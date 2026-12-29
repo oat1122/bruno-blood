@@ -11,6 +11,7 @@
 | S2 ช่องแก้โค้ด | `feat/s2-a`, `feat/s2-b` | เก็บข้อความและตัดบรรทัดแบบ A · ตำแหน่ง caret และข้อความพิมพ์ค้างแบบ B | U3, U14 |
 | S3 หน้าจอ | `feat/s3` | โมดูลละ `State`, `Msg`, `draw`, `on` ต่อกันด้วย `scope` | C3, U2, U8, U9 |
 | S4 Lua | `feat/s4` | นำ package `lua` มาแก้เอง เตรียม VM ต้นแบบแล้ว clone ต่อสคริปต์ | D1–D4 |
+| S5 HTTP/2, WebSocket, gRPC | `feat/s5` | ใช้ `H2Conn`, `WsClient` และ `grpc.CallState` ของ Blood ป้อนไบต์เอง ไม่ใช้ตัวต่อสายของ package | B17, B20, B21 |
 | S6 ของ macOS | `feat/s6` | เรียก framework ตรงจาก Blood ทั้งหมด callback เขียนลง pipe ให้หน้าจออ่าน | A5, A8, B13, B14, U23 |
 | S7 เครื่องยนต์ส่ง | `feat/s7` | 1 thread ต่อ 1 kqueue ช่องละ 1 request ไม่จอง RAM หลังอุ่นเครื่อง | B5, L1 |
 
@@ -39,6 +40,15 @@
 - บรรทัดที่จบพอดีขอบจอต้องไม่เกิดแถวว่าง และ undo ต้องคืน caret ไปแถวเดิม (`rows/row.blood:34`, `pane/pane.blood:145`)
 - จำผลตัดบรรทัดข้ามเฟรม และจำกัด RAM ของ undo
 - `U14` อ่านไฟล์เป็นช่วงแบบอ่านอย่างเดียว ไม่ผ่านตัวแก้ไข
+
+### B17, B20, B21 HTTP/2, gRPC, WebSocket (S5)
+
+- ส่งไบต์ที่ค้างให้หมดก่อนปิดสาย ไม่อย่างนั้น Close frame และ RST หาย (`mac/sender.blood:76`)
+- แยก error ของ stream ออกจาก error ของการเชื่อมต่อ header ผิดหนึ่ง stream ต้องไม่ทำให้ทั้งสายจบ (`session.blood:31`)
+- gRPC แบบ trailers-only และ 503 จาก proxy ต้องได้สถานะจริงทันที และ deadline ใช้ได้กับทุก transport (`rpc.blood:41-43`, `wire.blood:48`)
+- WebSocket เจอเฟรมผิดแล้วต้องส่ง Close 1002 ก่อนออก (`ws_client.blood:80`)
+- package เข้มเกินสำหรับ API client 3 จุด: 204 ที่มี `content-length: 0`, จำนวน PING กับ WINDOW_UPDATE และรายละเอียดสถานะ gRPC ที่ไม่ตรงกัน
+- ยังไม่ได้ลอง gRPC กับ server ที่ไม่ใช่ Blood และ WSS กับ server อื่น ให้ลองที่ B20 และ B21
 
 ### D1–D4 Lua (S4)
 

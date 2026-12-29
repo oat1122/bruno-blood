@@ -12,3 +12,4 @@
 - [package `lua`](lua-package.md) — ลูปไม่หยุดเมื่อยกเลิก, error ไม่บอกบรรทัด, เลขใหญ่เพี้ยน
 - [หน้าต่างของ `ui`](ui-window.md) — RAM 80 MB หลังวาด, ลากแล้วผิดแถว, `CAP_FILE_DROP`
 - [ช่องแก้โค้ด](code-editor.md) — ข้อความหายหลังยกเลิก IME, `view_escapes`, สีผิดเมื่อกระโดดกลางไฟล์
+- [HTTP/2, WebSocket, gRPC](http2-ws-grpc.md) — `EnhanceYourCalm`, ไบต์สุดท้ายหาย, gRPC ได้ `Internal` แทนสถานะจริง
