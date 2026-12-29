@@ -76,3 +76,19 @@ run.result(duration_ns, connections, stopped)        // model.contract.LoadResul
 - ใช้ `std.tasks.PoolTasks` กับ `net.r#loop.Tcp` ถ้า `Prepared.secure() -> bool` เป็นจริง ใช้ 1 worker และ `mac.tls.Tls(link.options, link.report)` ส่ง `.Some(link)` จาก `request.send.Link.new()` แล้ว `release()` หลังจบ
 - `Error.Sockets` หมายถึงซ็อกเก็ต พอร์ต หรือบัฟเฟอร์ของเครื่องนี้หมด ไม่มีผลสรุป ให้ทิ้งกราฟของรอบนั้น เมื่อ worker ล้มเหลวจะตั้ง `stop` เพื่อหยุด worker อื่น
 - HTTP ใช้ได้ถึง min(96, connections) workers ส่วน `net.r#loop.Direct` ใช้ได้เมื่อมี worker เดียว
+
+## `runner.report` ไฟล์รายงานของการรัน
+
+```blood
+let veil = request.send.Veil.new(secrets)            // ค่าลับทุกตัวที่การรันเปิดใช้
+let sheet = runner.report.Sheet.new(.Json, head)     // .Json .Junit .Html
+sheet.add(runner.report.row(move result, about, Keep {}, veil))   // ทีละผล ตามลำดับที่ได้จาก Event.Result
+file.write(sheet.take())                             // เขียนส่วนที่เสร็จแล้ว ไม่ต้องเก็บทั้งไฟล์ใน RAM
+file.write(sheet.finish(summary.elapsed_ns))
+```
+
+- `row` ซ่อนค่าลับทุกช่องก่อนเก็บ รวม cookie และส่วนท้ายของ `Authorization` ผู้เรียกส่งค่าลับให้ครบ
+- `About.reason` คือคำอธิบายที่คนอ่านได้ ว่าทำไมข้ามหรือไม่ได้คำตอบ ถ้าว่างจะใช้ `Failure.detail`
+- `Keep` เลือกว่าจะเก็บ header และ body ของฝั่งไหน body ที่ไม่ใช่ข้อความเก็บแค่ขนาด
+- `.Html` คืนค่าว่างจาก `take` จนกว่าจะ `finish` เพราะยอดรวมอยู่บนสุด และแสดง body เฉพาะตัวที่มีปัญหา ไม่เกิน 2,000 ตัวอักษร
+- ชื่อ field ใน JSON ตามรายงานของ Bruno โปรแกรมที่อ่านรายงานเดิมจึงอ่านได้
