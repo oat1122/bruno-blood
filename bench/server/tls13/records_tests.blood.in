@@ -1,0 +1,163 @@
+namespace bench.server
+
+priv const GET: str = "GET /fast HTTP/1.1\r\nHost: localhost\r\n\r\n"
+
+priv fn hello(dir: str, mut out: std.bytes.Bytes) -> tls.TlsHandshake
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, tls.Error, tls.BadServerName } {
+    let ca = std.sys.Fs.read("$dir/ca.pem")?
+    let cfg = tls.ClientConfig {
+        server_name: tls.ServerName.parse("127.0.0.1")?
+        roots: tls.TrustStore.from_pem(ca.view_of())?, alpn: ["http/1.1"]
+    }
+    let empty = std.bytes.Bytes.new()
+    match tls.TlsHandshake.client(move cfg, [7u8; 32], std.sys.Clock.wall()).step(mut empty, mut out)? {
+        .NeedMore { hs } => hs,
+        .Established { session, .. } => {
+            session.abort()
+            fail tls.Error.Truncated { at: .ClientHello }
+        },
+    }
+}
+
+priv fn split(server: Server, mut s: Slot, data: [u8]) -> Next {
+    let next = Next.Read
+    for b in data {
+        assert next == .Read
+        s.rx.push_byte(b)
+        next = receive(server, mut s)
+    }
+    next
+}
+
+test "one byte at a time through handshake, request and authenticated close" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let dir = std.os.env("K2_TLS_DIR")?
+        let config = identity(dir)?
+        defer config.close()
+        let s = slot(-1)
+        defer release(move s)
+        begin(mut s, config)?
+        let server = Server { total: std.sync.Atomic.new(0u64), state: std.sync.Mutex.new(initial()), delay: 0, big: [] }
+        defer destroy(move server)
+        let out = std.bytes.Bytes.with_capacity(4096)
+        let hs = hello(dir, mut out)?
+        let first = split(server, mut s, out.view_of())
+        out.clear()
+        let client = match hs.step(mut s.tx, mut out)? {
+            .Established { session, .. } => session,
+            .NeedMore { hs: waiting } => fail tls.Error.Truncated { at: waiting.abort() },
+        }
+        defer client.abort()
+        assert first == .Read
+        assert split(server, mut s, out.view_of()) == .Read
+        assert s.sessions.len() == 1
+        out.clear()
+        client.seal(GET, mut out)?
+        assert split(server, mut s, out.view_of()) == .Write
+        assert std.bytes.eq(s.http.tx.view_of(), FAST)
+        out.clear()
+        client.close_notify_in_place(mut out)
+        assert split(server, mut s, out.view_of()) == .Close
+        out.clear()
+        assert !s.sessions[0].is_alive()
+        assert s.tx.len() == 24
+    }
+}
+
+@timeout(ms: 5000)
+test "lost peer during handshake releases the slot for reuse" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live } {
+        let config = identity(std.os.env("K2_TLS_DIR")?)?
+        defer config.close()
+        let listener = listen(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+        let server = Server { total: std.sync.Atomic.new(0u64), state: std.sync.Mutex.new(initial()), delay: 0, big: [] }
+        defer destroy(move server)
+        let w = Worker { poll: std.sys.Poll.open()?, clients: Vec.new_linear<Slot>(), free: [], timers: std.VecDeque.with_capacity(8) }
+        defer close_worker(move w)?
+        let events = Vec.with_capacity<std.sys.PollEvent>(std.sys.POLL_BATCH)
+        for _ in 0u64..2 {
+            let client = std.sys.Net.connect(addr, .None)?
+            defer std.sys.Net.close_quiet(move client)
+            accept(mut w, listener) { mut s => try begin(mut s, config) }?
+            assert w.clients.len() == 1
+            assert w.clients[0].rx.is_empty()
+            std.sys.Net.send(client, [22u8, 3u8, 3u8, 0u8])?
+            read_event(mut w, server, mut events)?
+            assert w.clients[0].handshake.is_some()
+            assert w.clients[0].rx.len() == 4
+            std.sys.Net.shutdown_write(client)?
+            read_event(mut w, server, mut events)?
+            assert w.free.len() == 1
+            assert w.clients[0].handshake.is_none()
+        }
+    }
+}
+
+priv fn read_event(mut w: Worker, server: Server, mut events: Vec<std.sys.PollEvent>)
+    needs { std.os.Libc, std.sys.Poll, std.sys.Net } fails { std.sys.IoError } {
+    let n = std.sys.Poll.wait(mut w.poll, mut events, .Some(500_000_000))?
+    assert n == 1
+    advance(mut w, server, Event { slot: events[0].token.raw, ready: .Read })?
+}
+
+@timeout(ms: 5000)
+test "warm TLS poll and response have zero allocations and HTTP close sends close_notify" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live,
+              std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemStdio } {
+        let dir = std.os.env("K2_TLS_DIR")?
+        let config = identity(dir)?
+        defer config.close()
+        let listener = listen(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let peer = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?
+        defer std.sys.Net.close_quiet(move peer)
+        let server = Server { total: std.sync.Atomic.new(0u64), state: std.sync.Mutex.new(initial()), delay: 0, big: [] }
+        defer destroy(move server)
+        let w = Worker { poll: std.sys.Poll.open()?, clients: Vec.new_linear<Slot>(), free: [], timers: std.VecDeque.with_capacity(8) }
+        defer close_worker(move w)?
+        accept(mut w, listener) { mut s => try begin(mut s, config) }?
+        let out = std.bytes.Bytes.with_capacity(4096)
+        let hs = hello(dir, mut out)?
+        w.clients[0].rx.push_bytes(out.view_of())
+        out.clear()
+        let start = std.perf.now_ns()
+        let first = negotiate(mut w.clients[0])
+        let flight = std.perf.now_ns() - start
+        let client = match hs.step(mut w.clients[0].tx, mut out)? {
+            .Established { session, .. } => session,
+            .NeedMore { hs: waiting } => fail tls.Error.Truncated { at: waiting.abort() },
+        }
+        defer client.abort()
+        assert first == .Waiting
+        w.clients[0].rx.push_bytes(out.view_of())
+        let last = std.perf.now_ns()
+        assert negotiate(mut w.clients[0]) == .Established
+        let finish = std.perf.now_ns() - last
+        std.sys.Stdio.eprintln("server handshake flight_ns=$flight finish_ns=$finish")
+        let events = Vec.with_capacity<std.sys.PollEvent>(std.sys.POLL_BATCH)
+        let response = std.bytes.Bytes.with_capacity(512)
+        let plain = std.bytes.Bytes.with_capacity(512)
+        for i in 0u64..102 {
+            out.clear()
+            plain.clear()
+            let msg: str = if i == 101 { "GET /fast HTTP/1.1\r\nConnection: close\r\n\r\n" } else { GET }
+            client.seal(msg, mut out)?
+            std.sys.Net.send(peer, out.view_of())?
+            out.clear()
+            let before = std.perf.heap_allocs()
+            read_event(mut w, server, mut events)?
+            if i > 0 && i < 101 { assert std.perf.heap_allocs() == before }
+            while client.open(mut response, mut plain, mut out)? is .NeedMore {
+                assert std.sys.Net.recv_upto(peer, mut response, 512)? > 0
+            }
+            assert std.bytes.eq(plain.view_of(), FAST)
+        }
+        while client.open(mut response, mut plain, mut out)? is .NeedMore {
+            assert std.sys.Net.recv_upto(peer, mut response, 512)? > 0
+        }
+        assert client.peer_closed()
+        assert server.total.load(.Relaxed) == 102
+    }
+}

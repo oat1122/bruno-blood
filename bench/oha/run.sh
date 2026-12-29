@@ -7,6 +7,8 @@ case "$mode" in full|capacity) ;; *) exit 2 ;; esac
 mkdir -p bench/oha/.blood bench/server/.blood bench/results
 if [[ $endpoint == http ]]; then
     tools/blood.sh build bench.server.main --opt 3 -o bench/server/.blood/server >&2
+elif [[ $endpoint == tls1.3 ]]; then
+    bench/server/tls13.sh build >&2
 fi
 clients=1
 summary=summary
