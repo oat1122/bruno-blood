@@ -1,0 +1,145 @@
+namespace script.js
+
+fn Reader.primary(mut r: Reader) -> ExprId fails { Syntax } {
+    let t = r.tok
+    let at = t.at
+    let kind: Expr = match t.kind {
+        .Number => .Number { value: r.number(t)? }
+        .BigInt => .BigInt { digits: big_digits(r.b, at, t.end) }
+        .Text => .Text { value: r.text_value(t)? }
+        .True => .Bool { value: true }
+        .False => .Bool { value: false }
+        .Null => .Null
+        .This => .This
+        .Backquote => {
+            let pieces = r.template(false)?
+            return r.expr(at, .Template { pieces })?
+        }
+        .Slash | .DivideAssign => {
+            let regex = r.regex()?
+            return r.expr(at, .Regex { regex: Box.new(move regex) })?
+        }
+        .OpenParen => return r.in_brackets()?
+        .OpenBracket => return r.array()?
+        .OpenBrace => return r.object()?
+        .New => return r.new_value()?
+        .Import => return r.import_value()?
+        .Function => {
+            let function = r.function(FunctionHead { at })?
+            return r.expr(at, .Function { function: Box.new(move function) })?
+        }
+        .Class => {
+            let class = r.class(false)?
+            return r.expr(at, .Class { class: Box.new(move class) })?
+        }
+        .Async => if !t.escaped { return r.async_value()? } else { r.name_value()? }
+        .Super => {
+            if !(r.next_byte() is '.' | '[' | '(') { r.advance()?; fail r.expected("`.`, `[` or `(` after `super`") }
+            .Super
+        }
+        _ => r.name_value()?
+    }
+    r.advance()?
+    r.expr(at, move kind)?
+}
+
+/// The name at hand, which stays the next token.
+fn Reader.name_value(r: Reader) -> Expr fails { Syntax } {
+    if !r.at_name() { fail r.expected(if r.tok.kind == .Await { "a value to wait for" } else { "a value" }) }
+    let name = r.name_here()
+    if r.tok.escaped { r.no_keyword(name)? }
+    let Name { text, .. } = move name
+    .Name { name: move text }
+}
+
+/// What starts with `async`: a function, the head of `async a => b`, or a plain name.
+fn Reader.async_value(mut r: Reader) -> ExprId fails { Syntax } {
+    let at = r.tok.at
+    r.advance()?
+    if r.tok.kind == .Function && !r.tok.fresh {
+        let function = r.function(FunctionHead { at, is_async: true })?
+        return r.expr(at, .Function { function: Box.new(move function) })?
+    }
+    if !r.at_name() || r.tok.fresh || at != r.arrow_from { return r.expr(at, .Name { name: "async" })? }
+    let name = r.new_name("a parameter")?
+    let param = r.pattern(name.place, .Name { name: name.text })
+    if r.tok.kind != .Arrow || r.tok.fresh { fail r.expected("`=>` after the parameter") }
+    r.arrow = .Some(ArrowHead { params: [param], rest: .None, is_async: true })
+    ExprId { n: 0 }
+}
+
+/// `(a)`, `(a, b)`, or the head of `(a) => b`.
+fn Reader.in_brackets(mut r: Reader) -> ExprId fails { Syntax } {
+    let start = r.tok.at
+    let may_be_arrow = start == r.arrow_from
+    let before = std.mem.replace(mut r.only_pattern, .None)
+    let in_operator = std.mem.replace(mut r.in_operator, true)
+    r.advance()?
+    let from = r.tok.at
+    let items: Vec<ExprId> = []
+    let rest: Option<PatternId> = .None
+    while r.tok.kind != .CloseParen {
+        if may_be_arrow && r.eat(.Spread)? { rest = .Some(r.binding("a name for the rest")?); break }
+        items.push(r.assignment()?)
+        if !r.eat(.Comma)? { break }
+    }
+    r.in_operator = in_operator
+    let end = r.last
+    r.close(.CloseParen, ")", start)?
+    if may_be_arrow && r.tok.kind == .Arrow && !r.tok.fresh {
+        let params: Vec<PatternId> = []
+        for id in items { params.push(r.to_param(id, true)?) }
+        r.only_pattern = before
+        r.arrow = .Some(ArrowHead { params, rest, is_async: false })
+        return ExprId { n: 0 }
+    }
+    if items.is_empty() || rest is .Some(_) { fail r.expected("`=>` after the parameters") }
+    if r.b[end - 1] == ',' { fail r.fault(end - 1, "expected a value after this comma") }
+    r.no_loose_default()?
+    r.only_pattern = before
+    let id = items[0]
+    if items.len() > 1 {
+        id = r.expr(from, .Sequence { items })?
+        r.out.exprs[id.n.to_u64()].place.end = end
+    }
+    r.wrapped.push(id.n)
+    id
+}
+
+fn Reader.array(mut r: Reader) -> ExprId fails { Syntax } {
+    let start = r.tok.at
+    let in_operator = std.mem.replace(mut r.in_operator, true)
+    r.advance()?
+    let items: Vec<Item> = []
+    while r.tok.kind != .CloseBracket {
+        if r.eat(.Comma)? { items.push(.Hole); continue }
+        items.push(if r.eat(.Spread)? { .Spread { value: r.assignment()? } } else { .Value { value: r.assignment()? } })
+        if r.tok.kind != .CloseBracket && !r.eat(.Comma)? { r.close(.CloseBracket, "]", start)? }
+    }
+    r.in_operator = in_operator
+    let loose = !items.is_empty() && items[items.len() - 1] is .Spread(_) && r.b[r.last - 1] == ','
+    r.advance()?
+    let id = r.expr(start, .Array { items })?
+    if loose { r.comma_after_rest.push(id.n) }
+    id
+}
+
+/// `import(a)` or `import.meta`
+fn Reader.import_value(mut r: Reader) -> ExprId fails { Syntax } {
+    let at = r.tok.at
+    r.advance()?
+    if r.eat(.Dot)? {
+        if !(r.tok.kind == .Name && r.word(r.tok) == "meta") { fail r.expected("`meta` after `import.`") }
+        r.advance()?
+        return r.expr(at, .ImportMeta)?
+    }
+    let start = r.tok.at
+    r.need(.OpenParen, "`(` after `import`")?
+    let in_operator = std.mem.replace(mut r.in_operator, true)
+    let source = r.whole()?
+    let options: Option<ExprId> = if r.eat(.Comma)? && r.tok.kind != .CloseParen { .Some(r.whole()?) } else { .None }
+    let _ = options is .Some(_) && r.eat(.Comma)?
+    r.in_operator = in_operator
+    r.close(.CloseParen, ")", start)?
+    r.expr(at, .Import { source, options })?
+}

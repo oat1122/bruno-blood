@@ -1,0 +1,141 @@
+namespace script.js
+
+/// The place after the text in quotes at `at`.
+fn Reader.text_end(r: Reader, at: u64) -> u64 fails { Syntax } {
+    let quote = r.b[at]
+    let end = at + 1
+    while end < r.b.len() {
+        let c = r.b[end]
+        if c == quote { return end + 1 }
+        if c == '\\' {
+            end += if r.byte(end + 1) == '\r' && r.byte(end + 2) == '\n' { 3 } else { 2 }
+            continue
+        }
+        if c == '\n' || c == '\r' { break }
+        end += 1
+    }
+    fail r.fault(at, "expected `${if quote == '"' { "\"" } else { "'" }}` to end this text on the same line")
+}
+
+/// What the text token stands for.
+fn Reader.text_value(mut r: Reader, t: Token) -> str fails { Syntax } { r.unescape(t.at + 1, t.end - 1, false)? }
+
+/// Resolves the escapes in `at..end`.
+fn Reader.unescape(mut r: Reader, at: u64, end: u64, template: bool) -> str fails { Syntax } {
+    let stop = r.next_special(at, end, template)
+    if stop == end { return r.src[at..end].clone() }
+    let out = ""
+    let from = at
+    while stop < end {
+        out.push(r.src[from..stop])
+        if r.b[stop] == '\r' {
+            // JavaScript reads every line break in a template as `\n`.
+            out.push("\n")
+            from = if r.byte(stop + 1) == '\n' { stop + 2 } else { stop + 1 }
+        } else {
+            from = r.escape(stop, template, mut out)?
+        }
+        stop = r.next_special(from, end, template)
+    }
+    out.push(r.src[from..end])
+    out
+}
+
+fn Reader.next_special(r: Reader, at: u64, end: u64, template: bool) -> u64 {
+    if template { std.bytes.find_byte2(r.b, at, end, '\\', '\r') } else { std.bytes.find_byte(r.b, at, end, '\\') }
+}
+
+/// Adds what the escape at `at` stands for and gives the place after it.
+fn Reader.escape(mut r: Reader, at: u64, template: bool, mut out: str) -> u64 fails { Syntax } {
+    let c = r.byte(at + 1)
+    match c {
+        'n' => out.push("\n")
+        't' => out.push("\t")
+        'r' => out.push("\r")
+        'b' => out.push("\u{8}")
+        'f' => out.push("\u{c}")
+        'v' => out.push("\u{b}")
+        '\n' => {}
+        '\r' => return if r.byte(at + 2) == '\n' { at + 3 } else { at + 2 }
+        'x' => {
+            let .Some(n) = hex(r.b, at + 2, at + 4) else { fail r.fault(at, "expected two hex digits after `\\x`") }
+            std.text.push_char(mut out, std.text.Char(n))
+            return at + 4
+        }
+        'u' => return r.unicode(at, mut out)?
+        _ => {
+            if is_digit(c) { return r.octal(at, template, mut out)? }
+            if is_line_break(r.b, at + 1) { return at + 4 }
+            // Any other letter stands for itself.
+            let next = r.next_letter(at + 1)
+            out.push(r.src[at + 1..next])
+            return next
+        }
+    }
+    at + 2
+}
+
+fn Reader.unicode(mut r: Reader, at: u64, mut out: str) -> u64 fails { Syntax } {
+    let .Some((n, next)) = unicode_escape(r.b, at + 2) else {
+        fail r.fault(at, "expected four hex digits, or up to 10FFFF in braces, after `\\u`")
+    }
+    if n < 0xd800 || n >= 0xe000 {
+        std.text.push_char(mut out, std.text.Char(n))
+        return next
+    }
+    if n < 0xdc00 && r.byte(next) == '\\' && r.byte(next + 1) == 'u' && unicode_escape(r.b, next + 2) is .Some((low, after)) && low >= 0xdc00 && low < 0xe000 {
+        std.text.push_char(mut out, std.text.Char(0x10000 + (n - 0xd800) * 0x400 + (low - 0xdc00)))
+        return after
+    }
+    r.out.halves.push(Place { at, end: next })
+    out.push("\u{fffd}")
+    next
+}
+
+/// `\0`, and the octal escapes of old scripts: `\101` is `A`.
+fn Reader.octal(r: Reader, at: u64, template: bool, mut out: str) -> u64 fails { Syntax } {
+    if template && (r.b[at + 1] != '0' || is_digit(r.byte(at + 2))) {
+        fail r.fault(at, "expected no digit after `\\` in a template")
+    }
+    if r.b[at + 1] >= '8' { out.push(r.src[at + 1..at + 2]); return at + 2 }
+    let n: u32 = 0
+    let end = at + 1
+    while end < at + 4 && r.byte(end) >= '0' && r.byte(end) <= '7' && n * 8 + (r.b[end] - '0').to_u32() < 256 {
+        n = n * 8 + (r.b[end] - '0').to_u32()
+        end += 1
+    }
+    std.text.push_char(mut out, std.text.Char(n))
+    end
+}
+
+/// Reads the regular expression that starts with the `/` or `/=` at hand.
+fn Reader.regex(mut r: Reader) -> Regex fails { Syntax } {
+    let at = r.tok.at
+    let end = at + 1
+    let in_class = false
+    loop {
+        let c = r.byte(end)
+        if end >= r.b.len() || c == '\n' || c == '\r' || is_line_break(r.b, end) {
+            fail r.fault(at, "expected `/` to end this regular expression on the same line")
+        }
+        if c == '/' && !in_class { break }
+        if c == '[' { in_class = true } else if c == ']' { in_class = false }
+        // The letter after `\` is checked on its own, since it cannot be a line break either.
+        if c == '\\' && !(r.byte(end + 1) is '\n' | '\r' | 0 | 0xe2) { end += 1 }
+        end += 1
+        continue()
+    }
+    let flags = end + 1
+    let after = flags
+    while is_word_byte(r.byte(after)) {
+        if !(r.b[after] is 'd' | 'g' | 'i' | 'm' | 's' | 'u' | 'v' | 'y') || std.bytes.find_byte(r.b, flags, after, r.b[after]) < after {
+            fail r.fault(after, "expected each of the flags d, g, i, m, s, u, v, y at most once after the regular expression")
+        }
+        after += 1
+    }
+    r.tok = Token { kind: .Slash, at, end: after }
+    r.pos = after
+    let regex = Regex { pattern: r.src[at + 1..end].clone(), flags: r.src[flags..after].clone() }
+    r.advance()?
+    regex
+}

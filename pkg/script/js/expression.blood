@@ -1,0 +1,196 @@
+namespace script.js
+
+/// `a, b`
+fn Reader.expression(mut r: Reader) -> ExprId fails { Syntax } {
+    let before = std.mem.replace(mut r.only_pattern, .None)
+    let id = r.open_expression()?
+    r.no_loose_default()?
+    r.only_pattern = before
+    id
+}
+
+/// An expression that may still turn out to be a pattern.
+fn Reader.open_expression(mut r: Reader) -> ExprId fails { Syntax } {
+    let at = r.tok.at
+    let first = r.assignment()?
+    if r.tok.kind != .Comma { return first }
+    let items: Vec<ExprId> = [first]
+    while r.eat(.Comma)? { items.push(r.assignment()?) }
+    r.expr(at, .Sequence { items })?
+}
+
+/// One value: everything but a comma.
+fn Reader.whole(mut r: Reader) -> ExprId fails { Syntax } {
+    let before = std.mem.replace(mut r.only_pattern, .None)
+    let id = r.assignment()?
+    r.no_loose_default()?
+    r.only_pattern = before
+    id
+}
+
+/// Refuses `{ a = 1 }` where it did not become a pattern.
+@inline
+fn Reader.no_loose_default(r: Reader) fails { Syntax } {
+    if r.only_pattern is .Some(place) { fail r.fault(place.at, "expected `:` after the name, since `{ a = 1 }` is only a pattern") }
+}
+
+fn Reader.assignment(mut r: Reader) -> ExprId fails { Syntax } {
+    let outer = r.sink()?
+    let at = r.tok.at
+    if r.tok.kind == .Yield && r.around.yield == .Operator {
+        let id = r.yield_value()?
+        r.rise(outer)
+        return id
+    }
+    let older = std.mem.replace(mut r.only_pattern, .None)
+    let arrow_from = std.mem.replace(mut r.arrow_from, at)
+    let id = r.conditional()?
+    r.arrow_from = arrow_from
+    if r.tok.kind == .Arrow {
+        id = r.arrow_function(at, id)?
+    } else if r.tok.kind == .Assign {
+        r.only_pattern = if r.out.expr(id).kind is .Array(_) | .Object(_) { .None } else { r.only_pattern }
+        let target = r.to_pattern(id, false)?
+        r.advance()?
+        id = r.expr(at, .Assign { target, value: r.whole()? })?
+    } else if change_of(r.tok.kind) is .Some(op) {
+        r.need_target(id)?
+        r.advance()?
+        id = r.expr(at, .Change { op, target: id, value: r.whole()? })?
+    }
+    if older is .Some(_) { r.only_pattern = older }
+    r.rise(outer)
+    id
+}
+
+
+fn Reader.yield_value(mut r: Reader) -> ExprId fails { Syntax } {
+    let at = r.tok.at
+    r.advance()?
+    if !r.tok.fresh && r.eat(.Star)? {
+        let value = r.whole()?
+        return r.expr(at, .YieldAll { value })?
+    }
+    let bare = r.ends_here() || r.tok.kind is .CloseParen | .CloseBracket | .Comma | .Colon | .In
+    let value: Option<ExprId> = if bare { .None } else { .Some(r.whole()?) }
+    r.expr(at, .Yield { value })?
+}
+
+fn Reader.conditional(mut r: Reader) -> ExprId fails { Syntax } {
+    let at = r.tok.at
+    let when = r.binary(1)?
+    if r.tok.kind != .Question { return when }
+    r.advance()?
+    let in_operator = std.mem.replace(mut r.in_operator, true)
+    let then = r.whole()?
+    r.in_operator = in_operator
+    r.need(.Colon, "`:` and the other value of the condition")?
+    let otherwise = r.whole()?
+    r.expr(at, .Conditional { when, then, otherwise })?
+}
+
+/// Operators that bind at least as strong as `least`.
+fn Reader.binary(mut r: Reader, least: u8) -> ExprId fails { Syntax } {
+    let outer = std.mem.replace(mut r.tall, 0)
+    let at = r.tok.at
+    let left = if r.tok.kind == .Private { r.has_private(least)? } else { r.unary()? }
+    loop {
+        let (power, op) = operator(r.tok.kind)
+        if power < least || r.tok.kind == .In && !r.in_operator { break }
+        r.advance()?
+        // `a ** b ** c` is `a ** (b ** c)`.
+        let right = if power == 12 { r.right_power()? } else { r.binary(power + 1)? }
+        if power <= 3 { r.no_mix(op, left, right)? }
+        left = r.expr(at, match op {
+            .Binary { op } => .Binary { op, left, right }
+            .Logical { op } => .Logical { op, left, right }
+        })?
+        continue()
+    }
+    if outer > r.tall { r.tall = outer }
+    left
+}
+
+fn Reader.right_power(mut r: Reader) -> ExprId fails { Syntax } {
+    r.depth += 1
+    if r.depth > DEEPEST { fail r.too_deep(r.tok.at) }
+    let right = r.binary(12)?
+    r.depth -= 1
+    right
+}
+
+/// `#a in b`
+fn Reader.has_private(mut r: Reader, least: u8) -> ExprId fails { Syntax } {
+    let at = r.tok.at
+    let name = r.name_here()
+    r.advance()?
+    if r.tok.kind != .In || least > 8 || !r.in_operator { fail r.expected("`in` after the private name") }
+    r.advance()?
+    let object = r.binary(9)?
+    r.expr(at, .HasPrivate { name, object })?
+}
+
+/// `??` may not stand beside `&&` and `||` without brackets.
+fn Reader.no_mix(r: Reader, op: Change, left: ExprId, right: ExprId) fails { Syntax } {
+    let .Logical(mixed) = op else { return }
+    for id in [left, right] {
+        if r.out.expr(id).kind is .Logical { op: inner, .. } && (inner == .Nullish) != (mixed == .Nullish) && !has(r.wrapped, id.n) {
+            fail r.fault(r.out.expr(id).place.at, "expected brackets around this part, since `??` is beside `&&` or `||`")
+        }
+    }
+}
+
+/// How strong an operator binds, 0 when the token is none.
+@inline
+priv fn operator(t: Tok) -> (u8, Change) {
+    match t {
+        .Nullish => (1, .Logical(.Nullish))
+        .LogicalOr => (2, .Logical(.Or))
+        .LogicalAnd => (3, .Logical(.And))
+        .BitOr => (4, .Binary(.BitOr))
+        .BitXor => (5, .Binary(.BitXor))
+        .BitAnd => (6, .Binary(.BitAnd))
+        .Equal => (7, .Binary(.Equal))
+        .NotEqual => (7, .Binary(.NotEqual))
+        .StrictEqual => (7, .Binary(.StrictEqual))
+        .StrictNotEqual => (7, .Binary(.StrictNotEqual))
+        .Less => (8, .Binary(.Less))
+        .LessOrEqual => (8, .Binary(.LessOrEqual))
+        .Greater => (8, .Binary(.Greater))
+        .GreaterOrEqual => (8, .Binary(.GreaterOrEqual))
+        .Instanceof => (8, .Binary(.Instanceof))
+        .In => (8, .Binary(.In))
+        .ShiftLeft => (9, .Binary(.ShiftLeft))
+        .ShiftRight => (9, .Binary(.ShiftRight))
+        .ShiftRightUnsigned => (9, .Binary(.ShiftRightUnsigned))
+        .Plus => (10, .Binary(.Add))
+        .Minus => (10, .Binary(.Subtract))
+        .Star => (11, .Binary(.Multiply))
+        .Slash => (11, .Binary(.Divide))
+        .Percent => (11, .Binary(.Remainder))
+        .Power => (12, .Binary(.Power))
+        _ => (0, .Binary(.Add))
+    }
+}
+
+/// What `+=` and the like do.
+priv fn change_of(t: Tok) -> Option<Change> {
+    match t {
+        .AddAssign => .Some(.Binary(.Add))
+        .SubtractAssign => .Some(.Binary(.Subtract))
+        .MultiplyAssign => .Some(.Binary(.Multiply))
+        .DivideAssign => .Some(.Binary(.Divide))
+        .RemainderAssign => .Some(.Binary(.Remainder))
+        .PowerAssign => .Some(.Binary(.Power))
+        .ShiftLeftAssign => .Some(.Binary(.ShiftLeft))
+        .ShiftRightAssign => .Some(.Binary(.ShiftRight))
+        .ShiftRightUnsignedAssign => .Some(.Binary(.ShiftRightUnsigned))
+        .AndAssign => .Some(.Binary(.BitAnd))
+        .OrAssign => .Some(.Binary(.BitOr))
+        .XorAssign => .Some(.Binary(.BitXor))
+        .LogicalAndAssign => .Some(.Logical(.And))
+        .LogicalOrAssign => .Some(.Logical(.Or))
+        .NullishAssign => .Some(.Logical(.Nullish))
+        _ => .None
+    }
+}
