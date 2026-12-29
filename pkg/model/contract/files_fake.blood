@@ -19,10 +19,11 @@ priv struct Disk {
     trashed: Vec<str>
     changes: i64
     times: Map<str, i64>
+    plans: Vec<(str, Vec<u8>)>
 }
 
 priv fn Disk.new() -> Disk {
-    Disk { files: Map.new(), folders: Set.new(), failing: Map.new(), trashed: [], changes: 0, times: Map.new() }
+    Disk { files: Map.new(), folders: Set.new(), failing: Map.new(), trashed: [], changes: 0, times: Map.new(), plans: [] }
 }
 
 priv fn above(path: str) -> str {
@@ -37,8 +38,24 @@ priv fn within(path: str, folder: str) -> bool {
     path.len() > folder.len() && path.starts_with(folder) && path.byte(folder.len()) == '/'
 }
 
+priv fn failed(kind: FileErrorKind, path: str) -> FileError { FileError { kind, path: path.clone() } }
+
+/// Fails when the test asked for it.
 priv fn Disk.check(mut d: Disk, path: str) fails { FileError } {
-    if d.failing.remove(path) is .Some(kind) { fail FileError { kind, path: path.clone() } }
+    if d.failing.remove(path) is .Some(kind) { fail failed(kind, path) }
+}
+
+/// Something new needs a folder to be in.
+priv fn Disk.room(d: Disk, path: str) fails { FileError } {
+    let folder = above(path)
+    if !folder.is_empty() && !d.folders.contains(folder) { fail failed(.NotFound, path) }
+}
+
+/// There must be a file at `path` that holds `was`.
+priv fn Disk.expect(d: Disk, path: str, was: [u8]) fails { FileError } {
+    if d.folders.contains(path) { fail failed(.Other, path) }
+    let .Some(content) = d.files.get_view(path) else { fail failed(.NotFound, path) }
+    if !std.bytes.eq(content.view_of(), was) { fail failed(.Changed, path) }
 }
 
 priv fn Disk.exists(d: Disk, path: str) -> bool { d.files.contains(path) || d.folders.contains(path) }
@@ -66,6 +83,7 @@ priv fn Disk.info(d: Disk, path: str) -> Option<FileInfo> {
     .Some(FileInfo { name: last_part(path), size: content.len(), modified: d.times.lookup(path) ?? 0 })
 }
 
+/// Takes away what is at `from`, and puts it at `to` when that is given.
 priv fn Disk.take(mut d: Disk, from: str, to: Option<str>) {
     let paths: Vec<str> = []
     for p in d.files.keys_view() { if p == from || within(p, from) { paths.push(p.clone()) } }
@@ -83,24 +101,46 @@ priv fn Disk.take(mut d: Disk, from: str, to: Option<str>) {
     }
 }
 
-/// A disk in memory that starts empty.
+/// A disk in memory that starts empty. It has no links, and it sees letter case. Plans stay like files do.
 pub layer Files.Fake: Files, FilesControl {
     let state: Shared<Mutex<Disk>> = Shared.new_mutex(Disk.new())
 
     fn read(path: str) -> Vec<u8> fails { FileError } {
         state.with_mutex { mut d =>
             d.check(path)?
-            let .Some(content) = d.files.lookup(path) else { fail FileError { kind: .NotFound, path: path.clone() } }
+            if d.folders.contains(path) { fail failed(.Other, path) }
+            let .Some(content) = d.files.lookup(path) else { fail failed(.NotFound, path) }
             content
         }
     }
     fn write(path: str, content: [u8]) fails { FileError } {
         state.with_mutex { mut d =>
             d.check(path)?
-            if above(path).len() > 0 && !d.folders.contains(above(path)) {
-                fail FileError { kind: .NotFound, path: path.clone() }
-            }
+            d.room(path)?
+            if d.folders.contains(path) { fail failed(.Other, path) }
             d.put(path, content)
+        }
+    }
+    fn create(path: str, content: [u8]) fails { FileError } {
+        state.with_mutex { mut d =>
+            d.check(path)?
+            d.room(path)?
+            if d.exists(path) { fail failed(.Exists, path) }
+            d.put(path, content)
+        }
+    }
+    fn replace(path: str, was: [u8], content: [u8]) fails { FileError } {
+        state.with_mutex { mut d =>
+            d.check(path)?
+            d.expect(path, was)?
+            d.put(path, content)
+        }
+    }
+    fn remove(path: str, was: [u8]) fails { FileError } {
+        state.with_mutex { mut d =>
+            d.check(path)?
+            d.expect(path, was)?
+            d.take(path, .None)
         }
     }
     fn info(path: str) -> Option<FileInfo> fails { FileError } {
@@ -112,7 +152,7 @@ pub layer Files.Fake: Files, FilesControl {
     fn list(path: str) -> Vec<FileInfo> fails { FileError } {
         state.with_mutex { mut d =>
             d.check(path)?
-            if !d.folders.contains(path) { fail FileError { kind: .NotFound, path: path.clone() } }
+            if !d.folders.contains(path) { fail failed(.NotFound, path) }
             let found: Vec<FileInfo> = []
             for p in d.files.keys_view() { if above(p) == path { if d.info(p) is .Some(i) { found.push(i) } } }
             for p in d.folders.items_view() { if above(p) == path { if d.info(p) is .Some(i) { found.push(i) } } }
@@ -122,25 +162,48 @@ pub layer Files.Fake: Files, FilesControl {
     fn make_folder(path: str) fails { FileError } {
         state.with_mutex { mut d =>
             d.check(path)?
-            if d.files.contains(path) { fail FileError { kind: .Exists, path: path.clone() } }
+            let folder = path.clone()
+            while !folder.is_empty() {
+                if d.files.contains(folder) { fail failed(.Exists, path) }
+                folder = above(folder)
+            }
             d.make_folder(path)
         }
     }
     fn move_to(from: str, to: str) fails { FileError } {
         state.with_mutex { mut d =>
             d.check(from)?
-            if !d.exists(from) { fail FileError { kind: .NotFound, path: from.clone() } }
-            if d.exists(to) { fail FileError { kind: .Exists, path: to.clone() } }
+            if !d.exists(from) { fail failed(.NotFound, from) }
+            if d.exists(to) { fail failed(.Exists, to) }
+            d.room(to)?
+            if within(to, from) { fail failed(.Other, to) }
             d.take(from, .Some(to.clone()))
         }
     }
     fn trash(path: str) fails { FileError } {
         state.with_mutex { mut d =>
             d.check(path)?
-            if !d.exists(path) { fail FileError { kind: .NotFound, path: path.clone() } }
+            if !d.exists(path) { fail failed(.NotFound, path) }
             d.take(path, .None)
             d.trashed.push(path.clone())
         }
+    }
+    fn enter(folder: str) fails { FileError } {
+        state.with_mutex { mut d => if !d.folders.contains(folder) { fail failed(.NotFound, folder) } }
+    }
+    fn remember(plan: [u8]) -> str fails { FileError } {
+        state.with_mutex { mut d =>
+            d.changes += 1
+            let name = "${d.changes}"
+            d.plans.push((name.clone(), plan.to_vec()))
+            name
+        }
+    }
+    fn unfinished() -> Vec<(str, Vec<u8>)> fails { FileError } {
+        state.with_mutex { mut d => [d.plans[d.plans.len() - 1 - i].clone() for i in 0..d.plans.len()] }
+    }
+    fn forget(name: str) fails { FileError } {
+        state.with_mutex { mut d => d.plans = [plan.clone() for plan in d.plans if plan.0 != name] }
     }
     fn put(path: str, text: str) { state.with_mutex { mut d => d.put(path, text) } }
     fn text_of(path: str) -> Option<str> {
