@@ -1,0 +1,73 @@
+namespace bench.server
+
+priv struct Connection {
+    fd: i32
+    rx: std.bytes.Bytes
+    tx: std.bytes.Bytes
+    sent: u64 = 0
+    response: Send = .Local
+    close: bool = false
+}
+
+priv fn connection(fd: i32) -> Connection {
+    Connection { fd, rx: std.bytes.Bytes.with_capacity(LIMIT), tx: std.bytes.Bytes.with_capacity(4352) }
+}
+
+@derive(Copy, Eq)
+priv enum Next { Read, Write, Timer, Close }
+
+priv fn flush(fd: std.os.Fd, data: [u8], mut sent: u64) -> Next needs { std.os.Libc } {
+    let n = try { std.os.send(fd, data[sent..data.len])? } catch {
+        std.os.Errno { code } if code == std.os.EAGAIN || code == std.os.EINTR => return .Write,
+        std.os.Errno { .. } => return .Close,
+    }
+    if n == 0 { return .Close }
+    sent += n
+    if sent == data.len { .Read } else { .Write }
+}
+
+priv fn prepare(server: Server, mut c: Connection) -> Next {
+    match parse(c.rx.view_of()) {
+        .More => return .Read,
+        .Invalid => {
+            c.close = true
+            c.tx.clear()
+            reply(mut c.tx, "400 Bad Request", "{}")
+            c.response = .Local
+        },
+        .Ready(req) => {
+            c.response = route(server, req, mut c.tx)
+            c.close = req.close
+            let used = req.used
+            c.rx.consume(used)
+        },
+    }
+    if c.response is .Later && server.delay != 0 { .Timer } else { .Write }
+}
+
+priv fn drive(server: Server, mut c: Connection, ready: Next) -> Next needs { std.os.Libc } {
+    let fd = std.os.from_raw(c.fd)
+    defer { let _ = std.os.into_raw(move fd) }
+    if ready is .Read {
+        let n = try { c.rx.read_from_fd_upto(fd, LIMIT - c.rx.len())? } catch {
+            std.os.Errno { code } if code == std.os.EAGAIN || code == std.os.EINTR => return .Read,
+            std.os.Errno { .. } => return .Close,
+        }
+        if n == 0 { return .Close }
+        let step = prepare(server, mut c)
+        if !(step is .Write) { return step }
+    }
+    while true {
+        let result = match c.response {
+            .Large(i) => flush(fd, server.big[i].view_of(), mut c.sent),
+            _ => flush(fd, c.tx.view_of(), mut c.sent),
+        }
+        if !(result is .Read) { return result }
+        if c.close { return .Close }
+        c.sent = 0
+        if c.rx.is_empty() { return .Read }
+        let step = prepare(server, mut c)
+        if !(step is .Write) { return step }
+    }
+    .Close
+}
