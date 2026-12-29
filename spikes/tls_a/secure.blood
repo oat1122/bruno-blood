@@ -1,0 +1,130 @@
+/// Secure Transport over a socket of our own. It does no waiting and starts no thread: `SSLRead` and
+/// `SSLWrite` call `pull` and `push` below on the thread that called them.
+namespace spike_tls_a
+
+pub shareable extern service St {
+    fn context(allocator: u64, side: i32, kind: i32) -> u64 = "SSLCreateContext"
+    fn io(context: u64, pull: std.ffi.CFn<fn(u64, u64, u64) -> i32>, push: std.ffi.CFn<fn(u64, u64, u64) -> i32>) -> i32 = "SSLSetIOFuncs"
+    fn connection(context: u64, wire: u64) -> i32 = "SSLSetConnection"
+    fn peer_name(context: u64, name: [u8]) -> i32 = "SSLSetPeerDomainName"
+    fn min(context: u64, version: i32) -> i32 = "SSLSetProtocolVersionMin"
+    fn max(context: u64, version: i32) -> i32 = "SSLSetProtocolVersionMax"
+    fn option(context: u64, option: i32, on: u8) -> i32 = "SSLSetSessionOption"
+    fn handshake(context: u64) -> i32 = "SSLHandshake"
+    fn peer_trust(context: u64, mut trust: u64) -> i32 = "SSLCopyPeerTrust"
+    fn version(context: u64, mut version: i32) -> i32 = "SSLGetNegotiatedProtocolVersion"
+    fn cipher(context: u64, mut cipher: u16) -> i32 = "SSLGetNegotiatedCipher"
+    fn write(context: u64, data: [u8], mut done: u64) -> i32 = "SSLWrite"
+    fn read(context: u64, mut data: [u8], mut done: u64) -> i32 = "SSLRead"
+    fn close(context: u64) -> i32 = "SSLClose"
+    @c_symbol("spike_tls_a_pull") fn pull() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>
+    @c_symbol("spike_tls_a_push") fn push() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>
+}
+
+pub shareable extern service Sock {
+    fn socket(family: i32, kind: i32, protocol: i32) -> i32 = "socket"
+    fn connect(fd: i32, address: [u8]) -> i32 = "connect"
+    fn read(fd: i32, into: u64, room: u64) -> i64 = "read"
+    fn write(fd: i32, from: u64, count: u64) -> i64 = "write"
+    fn set(fd: i32, level: i32, name: i32, value: [u8]) -> i32 = "setsockopt"
+    fn control(fd: i32, command: i32, ...value: i32) -> i32 = "fcntl"
+    fn move_bytes(into: u64, from: u64, count: u64) = "memmove"
+}
+
+pub const WOULD_BLOCK: i32 = -9803
+priv const CLOSED: i32 = -9805
+priv const ASK_ABOUT_SERVER: i32 = -9841
+
+/// The wire record `SSLSetConnection` carries: descriptor, unread range, then the read buffer, so one
+/// `read` serves the record header and its body.
+priv const FROM: u64 = 8
+priv const TO: u64 = 16
+priv const HELD: u64 = 32
+priv const HOLDS: u64 = 16384
+
+@c_fn("spike_tls_a_pull")
+@overflow(wrap)
+priv fn pull(wire: u64, into: u64, length: u64) -> i32 needs { Sock, Atom } {
+    let want = Atom.load(length, 0)
+    let given: u64 = 0
+    while given < want {
+        let from = Atom.load(wire + FROM, 0)
+        let to = Atom.load(wire + TO, 0)
+        if from == to {
+            let count = Sock.read(Atom.load(wire, 0).to_i32(), wire + HELD, HOLDS)
+            if count <= 0 {
+                Atom.store(length, given, 0)
+                return if count == 0 { CLOSED } else { WOULD_BLOCK }
+            }
+            Atom.store(wire + FROM, 0, 0)
+            Atom.store(wire + TO, count.to_u64(), 0)
+            continue
+        }
+        let take = if to - from < want - given { to - from } else { want - given }
+        Sock.move_bytes(into + given, wire + HELD + from, take)
+        Atom.store(wire + FROM, from + take, 0)
+        given += take
+    }
+    0
+}
+
+@c_fn("spike_tls_a_push")
+@overflow(wrap)
+priv fn push(wire: u64, from: u64, length: u64) -> i32 needs { Sock, Atom } {
+    let want = Atom.load(length, 0)
+    let count = Sock.write(Atom.load(wire, 0).to_i32(), from, want)
+    Atom.store(length, if count < 0 { 0 } else { count.to_u64() }, 0)
+    if count.to_u64() == want { 0 } else { WOULD_BLOCK }
+}
+
+pub struct Secure { fd: i32, context: u64, wire: u64 }
+
+@derive(Show)
+pub struct BadTls { step: str, status: i32 }
+
+priv fn must(step: str, status: i32) fails { BadTls } { if status != 0 { fail BadTls { step: step.clone(), status } } }
+
+/// Connects and finishes the handshake before anything else, blocking. `anchors` 0 = system roots.
+pub fn Secure.open(port: u16, name: str, anchors: u64) -> Secure needs { St, Sock, Sys, Atom, Sec, Cf } fails { BadTls } {
+    let fd = Sock.socket(2, 1, 0)
+    let address: [u8; 16] = [16, 2, (port >> 8).to_u8(), (port & 255).to_u8(), 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]
+    must("connect", Sock.connect(fd, address))?
+    let on: [u8; 4] = [1, 0, 0, 0]
+    must("no delay", Sock.set(fd, 6, 1, on))?
+    let wire = Sys.calloc(1, HELD + HOLDS)
+    Atom.store(wire, fd.to_u64(), 0)
+    let context = St.context(0, 1, 0)
+    must("io", St.io(context, St.pull(), St.push()))?
+    must("connection", St.connection(context, wire))?
+    must("name", St.peer_name(context, std.bytes.of_str(name)))?
+    must("min", St.min(context, 8))?
+    // 10 is `kTLSProtocol13`: the header names it, the report says what it really gives.
+    let _ = St.max(context, 10)
+    must("ask about server", St.option(context, 0, 1))?
+    let status = St.handshake(context)
+    while status == ASK_ABOUT_SERVER {
+        let trust: u64 = 0
+        must("trust", St.peer_trust(context, mut trust))?
+        defer Cf.release(trust)
+        if anchors != 0 { let _ = Sec.set_anchors(trust, anchors) }
+        let error: u64 = 0
+        let trusted = Sec.evaluate(trust, mut error)
+        if error != 0 { Cf.release(error) }
+        if !trusted { fail BadTls { step: "certificate refused", status: 0 } }
+        status = St.handshake(context)
+    }
+    must("handshake", status)?
+    // F_SETFL, O_NONBLOCK
+    let _ = Sock.control(fd, 4, 4)
+    Secure { fd, context, wire }
+}
+
+/// Bytes `read` already took from the socket but `SSLRead` has not asked for yet.
+pub fn Secure.held(link: Secure) -> bool needs { Atom } { Atom.load(link.wire + FROM, 0) != Atom.load(link.wire + TO, 0) }
+
+pub fn Secure.free(move link: Secure) needs { St, Sys, Cf } {
+    let _ = St.close(link.context)
+    Cf.release(link.context)
+    let _ = Sys.close(link.fd)
+    Sys.free(link.wire)
+}

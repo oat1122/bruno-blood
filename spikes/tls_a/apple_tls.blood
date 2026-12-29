@@ -1,0 +1,121 @@
+/// `http.Tls` over Network.framework: only what one request through `HttpStream.open_tls` needs (T1e).
+/// The framework owns the socket, so the "transport token" is a TCP port on this machine.
+namespace spike_tls_a
+
+priv struct Open { link: Link, route: Route, name: str, alpn: http.TlsAlpn }
+
+priv struct Slots { cap: http.TlsMintCap, opens: Vec<Option<Open>> }
+
+priv fn tls_error(name: str, kind: http.TlsErrorKind, detail: str) -> http.ClientError {
+    http.ClientError.Request { method: http.Method.Get, url: name.clone(), kind: http.RequestError.Tls { kind, detail: detail.clone() } }
+}
+
+priv fn deadline(timeout_ns: Option<u64>) -> u64 {
+    match timeout_ns { .Some(ns) => std.perf.now_ns().saturating_add(ns), .None => std.u64.MAX }
+}
+
+/// Takes the connection out of its slot, so the lock is never held while waiting.
+priv fn take(slots: std.sync.Shared<std.sync.Mutex<Slots>>, s: http.TlsStream) -> Open fails { http.ClientError } {
+    let found: Option<Open> = std.sync.Shared.with_mutex<Slots, Option<Open>>(slots, |mut st: Slots| -> Option<Open> {
+        match http.TlsStream.parts(st.cap, s) {
+            .Some((slot, _)) => std.mem.replace(mut st.opens[slot.to_u64()], .None),
+            .None => .None,
+        }
+    })
+    match move found {
+        .Some(open) => open,
+        .None => fail tls_error("", .Closed, "stream is closed or busy"),
+    }
+}
+
+priv fn put(slots: std.sync.Shared<std.sync.Mutex<Slots>>, s: http.TlsStream, move open: Open) {
+    std.sync.Shared.with_mutex<Slots, ()>(slots, |mut st: Slots| {
+        if http.TlsStream.parts(st.cap, s) is .Some((slot, _)) { st.opens[slot.to_u64()] = .Some(move open) }
+    })
+}
+
+/// Waits until the handshake settles; `None` when `until_ns` comes first.
+priv fn Open.settle(mut open: Open, until_ns: u64) -> Option<http.TlsAlpn> needs { Mac } fails { http.ClientError } {
+    while open.link.state != READY {
+        if open.link.error != 0 { fail tls_error(open.name, .Handshake, "refused ${open.link.error >> 32}:${open.link.error.to_u32().to_i32()}") }
+        if !open.link.step(until_ns) { return .None }
+    }
+    let agreed = open.link.conn.agreed()
+    open.alpn = if agreed.alpn == "h2" { .H2 } else if agreed.alpn == "http/1.1" { .Http11 } else { .None }
+    .Some(open.alpn)
+}
+
+priv fn Open.read(mut open: Open, max_bytes: u64, until_ns: u64) -> Option<Vec<u8>> needs { Mac } fails { http.ClientError } {
+    if open.link.ended { return .Some([]) }
+    open.link.want(max_bytes)
+    while open.link.inbox.len() == 0 {
+        if open.link.error != 0 { fail tls_error(open.name, .Closed, "read failed") }
+        if !open.link.step(until_ns) { return .None }
+    }
+    let event = try { open.link.inbox.remove(0)? } catch { std.NotFound { .. } => return .None }
+    let room: Vec<u8> = Vec.zeroed_u8(max_bytes)
+    let count = take_bytes(event, mut room)
+    room.truncate(count)
+    .Some(room)
+}
+
+pub layer AppleTls(anchors: u64): http.Tls needs { Mac, Call } {
+    let slots: std.sync.Shared<std.sync.Mutex<Slots>> = std.sync.Shared.new_mutex<Slots>(Slots { cap: http.TlsIssuer.next(), opens: [] })
+
+    fn connect(_port: u64, config: http.TlsConnectConfig) -> http.TlsOpened fails { http.ClientError } {
+        fail tls_error(config.server_name, .Disabled, "use connect_start")
+    }
+
+    fn connect_start(port: u64, config: http.TlsConnectConfig) -> http.TlsStream fails { http.ClientError } {
+        let alpn: Vec<str> = if config.alpn_h2 { ["h2", "http/1.1"] } else { ["http/1.1"] }
+        let route = try {
+            Route.open(Wanted { host: "127.0.0.1", port: "$port", server_name: config.server_name.clone(), alpn, anchors })?
+        } catch { std.Malformed { .. } => fail tls_error(config.server_name, .Handshake, "bad server name") }
+        let open = Open { link: Link.open(route), route, name: config.server_name.clone(), alpn: .None }
+        std.sync.Shared.with_mutex<Slots, http.TlsStream>(slots, |mut st: Slots| -> http.TlsStream {
+            st.opens.push(.Some(move open))
+            http.TlsStream.mint(st.cap, (st.opens.len() - 1).to_u32(), 0)
+        })
+    }
+
+    fn handshake_within(s: http.TlsStream, timeout_ns: Option<u64>) -> Option<http.TlsAlpn> fails { http.ClientError } {
+        let open = take(slots, s)?
+        defer put(slots, s, move open)
+        open.settle(deadline(timeout_ns))?
+    }
+
+    fn read_within(s: http.TlsStream, max_bytes: u64, timeout_ns: Option<u64>) -> Option<Vec<u8>> fails { http.ClientError } {
+        let open = take(slots, s)?
+        defer put(slots, s, move open)
+        open.read(max_bytes, deadline(timeout_ns))?
+    }
+
+    fn write_some_within(s: http.TlsStream, data: [u8], timeout_ns: Option<u64>) -> Option<u64> fails { http.ClientError } {
+        let open = take(slots, s)?
+        defer put(slots, s, move open)
+        let taken = open.link.offer(data, deadline(timeout_ns))
+        if open.link.error != 0 { fail tls_error(open.name, .Closed, "write failed") }
+        taken
+    }
+
+    fn peer_info(s: http.TlsStream) -> http.TlsPeerInfo fails { http.ClientError } {
+        let open = take(slots, s)?
+        defer put(slots, s, move open)
+        if open.link.state != READY { fail tls_error(open.name, .Protocol, "handshake not completed") }
+        http.TlsPeerInfo { server_name: open.name.clone(), alpn: open.alpn }
+    }
+
+    fn close(move s: http.TlsStream) {
+        let gone: Option<Open> = std.sync.Shared.with_mutex<Slots, Option<Open>>(slots, |mut st: Slots| -> Option<Open> {
+            match http.TlsStream.unpack(st.cap, move s) {
+                .Some((slot, _)) => std.mem.replace(mut st.opens[slot.to_u64()], .None),
+                .None => .None,
+            }
+        })
+        if move gone is .Some(open) {
+            let Open { link, route, .. } = move open
+            link.close()
+            route.close()
+        }
+    }
+}
