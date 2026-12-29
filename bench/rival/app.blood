@@ -1,0 +1,157 @@
+namespace bench.rival
+
+/// `profile` และ `copy` ใต้โฟลเดอร์งานเป็นของทิ้ง ถูกลบและสร้างใหม่ได้ทุกครั้ง
+pub struct Setup {
+    app: str
+    work: str
+    collections: Vec<str>
+}
+
+pub struct App {
+    cdp: Cdp
+    pid: u64
+    spawned_ns: u64
+    port_ns: u64
+    page_ns: u64
+}
+
+pub fn reset_profile(setup: Setup) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let profile = std.path.join(setup.work, "profile")
+    if std.sys.Fs.exists(profile)? { std.sys.Fs.remove_tree(profile)? }
+    let data = std.path.join(profile, "data")
+    let saved = std.path.join(profile, "collections")
+    std.sys.Fs.make_dir_all(data)?
+    std.sys.Fs.make_dir_all(saved)?
+    std.sys.Fs.make_dir_all(std.path.join(profile, "home"))?
+    let place = std.json.encode<str>(saved)
+    let opened = std.json.encode<Vec<str>>(setup.collections)
+    // ไม่ตั้ง defaultLocation แล้ว Bruno จะสร้าง ~/Documents/bruno เอง
+    let preferences = "{\"preferences\":{\"onboarding\":{\"hasLaunchedBefore\":true,\"hasSeenWelcomeModal\":true,\"lastSeenVersion\":\"4.4.0\"},\"general\":{\"defaultLocation\":$place}},\"lastOpenedCollections\":$opened}"
+    std.sys.write_text(std.path.join(data, "preferences.json"), preferences)?
+}
+
+pub fn launch(setup: Setup) -> App
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks }
+    fails { Failure, std.sys.IoError } {
+    let profile = std.path.join(setup.work, "profile")
+    let data = std.path.join(profile, "data")
+    let port_file = std.path.join(data, "DevToolsActivePort")
+    if std.sys.Fs.exists(port_file)? { std.sys.Fs.remove(port_file)? }
+
+    let command = std.sys.command(std.path.join(setup.app, "Contents/MacOS/Bruno"))
+    command.args = [
+        "--user-data-dir=$data"
+        "--remote-debugging-port=0"
+        "--use-mock-keychain"
+        "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost"
+    ]
+    command.env = .Some(environment(std.path.join(profile, "home"))?)
+    let log = std.path.join(profile, "bruno.log")
+    let options = std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .File { path: log.clone(), append: true }
+        stderr: .MergeStdout
+        own_group: true
+        reset_sigpipe: true
+        detached: true
+    }
+    let spawned_ns = std.perf.now_ns()
+    let child = std.sys.spawn_io(command, options)?
+    let pid = match move child.detach() {
+        .Ok(id) => id.to_u64(),
+        .Err(refused) => {
+            let std.sys.IoDetachError { child: stuck, error } = move refused
+            stuck.abort()
+            fail Failure { why: "ปล่อย Bruno เป็นอิสระไม่ได้: $error" }
+        },
+    }
+    errdefer kill(pid)
+
+    let give_up = spawned_ns + 60000000000
+    let address = loop {
+        let lines = if std.sys.Fs.exists(port_file)? {
+            try { std.sys.Fs.read_text(port_file)?.lines() } catch {
+                std.Malformed { .. } => fail Failure { why: "อ่าน $port_file ไม่ได้" },
+                _ => ?,
+            }
+        } else {
+            Vec.new<str>()
+        }
+        if lines.len() >= 2 { break "ws://127.0.0.1:${lines[0]}${lines[1]}" }
+        if std.perf.now_ns() > give_up { fail Failure { why: "Bruno ไม่เปิด remote debugging ใน 60 วินาที ดู $log" } }
+        pause(2)
+    }
+    let port_ns = std.perf.now_ns()
+    let cdp = Cdp.open(address)?
+    errdefer cdp.close()
+    loop {
+        if cdp.attach_page()? { break }
+        if std.perf.now_ns() > give_up { fail Failure { why: "Bruno ไม่มีหน้าต่างใน 60 วินาที ดู $log" } }
+        pause(2)
+    }
+    App { cdp, pid, spawned_ns, port_ns, page_ns: std.perf.now_ns() }
+}
+
+/// บ้านปลอมทั้ง HOME และ CFFIXED_USER_HOME กันไม่ให้ macOS เขียน ~/Library และ ~/Documents ของจริง
+priv fn environment(home: str) -> Vec<str> needs { std.sys.Env } fails { Failure } {
+    let user = std.sys.Env.var("USER") ?? fail Failure { why: "ไม่มี USER" }
+    let temp = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    [
+        "HOME=$home"
+        "CFFIXED_USER_HOME=$home"
+        "USER=$user"
+        "LOGNAME=$user"
+        "SHELL=/bin/zsh"
+        "TMPDIR=$temp"
+        "LANG=en_US.UTF-8"
+        "PATH=/usr/bin:/bin:/usr/sbin:/sbin"
+        "BRUNO_INFO_ENDPOINT=http://127.0.0.1:9"
+    ]
+}
+
+priv fn Cdp.attach_page(mut c: Cdp) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Failure } {
+    let reply = c.call("Target.getTargets", "{}", 30000)?
+    let targets = reply.get("targetInfos") ?? .Null
+    for i in 0..targets.len() {
+        let target = targets.at(i) ?? .Null
+        if str_at(target, "type") != .Some("page") { continue }
+        let id = str_at(target, "targetId") ?? ""
+        let attached = c.call("Target.attachToTarget", "{\"targetId\":\"$id\",\"flatten\":true}", 30000)?
+        c.session = str_at(attached, "sessionId") ?? fail Failure { why: "ต่อกับหน้าต่างไม่ได้" }
+        return true
+    }
+    false
+}
+
+/// ขอให้ปิดตามปกติก่อน แล้วค่อยบังคับปิดเฉพาะกลุ่ม process ที่เราเปิดเอง
+pub fn App.quit(move app: App) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let App { cdp, pid, .. } = move app
+    cdp.close()
+    try { std.sys.Process.kill(pid, std.os.SIGTERM)? } catch { std.os.Errno { .. } => return exited(pid) }
+    for _ in 0..500 {
+        if exited(pid) { return true }
+        pause(20)
+    }
+    kill(pid)
+    false
+}
+
+/// ลูกที่จบแล้วแต่ยังไม่ถูกเก็บขึ้นสถานะ Z
+priv fn exited(pid: u64) -> bool needs { std.sys.Process } {
+    let state = output_of("/bin/ps", ["-o", "stat=", "-p", "$pid"]) ?? "Z"
+    state.starts_with("Z")
+}
+
+priv fn kill(pid: u64) needs { std.sys.Process } {
+    let members = family_of(pid) ?? Vec.new<Process>()
+    for p in members {
+        // ตัวที่จบไปก่อนแล้วจะตอบ ESRCH
+        let _ = try std.sys.Process.kill(p.pid, std.sys.SIGKILL)
+    }
+}
+
+pub fn pause(ms: u64) needs { std.tasks.Tasks } {
+    let _ = try std.tasks.sleep(std.time.millis(ms.to_i64()))
+}
