@@ -62,6 +62,16 @@ priv fn loader(work: std.sync.Channel<desktop.load.Job>, stop: std.sync.Atomic<b
 
 priv fn brake(stop: std.sync.Atomic<bool>, on: bool) { stop.store(on, .Release) }
 
+/// Runs folders, one at a time. The number of a run on `halts` ends it.
+priv fn batches(work: std.sync.Channel<desktop.runner.Job>, halts: std.sync.Channel<u64>, replies: std.sync.Channel<desktop.shell.Completion>, writer: std.os.Fd)
+    needs { mac.tls.System, model.contract.Files, model.contract.Secrets, request.cookie.Cookies, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Dns, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+    while (try work.recv()) is .Ok(job) {
+        desktop.runner.work(move job, halts) { move done =>
+            if replies.send(.Ran(move done)) is .Ok(_) { let _ = try std.sys.Net.send(writer, [1u8]) }
+        }
+    }
+}
+
 /// Tells the window when another program was in the open folder.
 priv fn watcher(folders: std.sync.Channel<str>, replies: std.sync.Channel<desktop.shell.Completion>, writer: std.os.Fd)
     needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Net } {
@@ -86,6 +96,8 @@ priv struct Queue {
     folders: view std.sync.Channel<str>
     loads: view std.sync.Channel<desktop.load.Job>
     stop: view std.sync.Atomic<bool>
+    runs: view std.sync.Channel<desktop.runner.Job>
+    halts: view std.sync.Channel<u64>
     replies: view std.sync.Channel<desktop.shell.Completion>
     reader: view std.os.Fd
     writer: view std.os.Fd
@@ -148,6 +160,9 @@ priv fn window(mut s: desktop.shell.State, queue: Queue, mut measure: desktop.sh
             brake(queue.stop, job is .Halt)
             if queue.loads.send(move job) is .Err(_) { return }
         }
+        for job in move desktop.runner.jobs(mut s.runner) {
+            if job is .Halt(run) { let _ = queue.halts.send(run) } else if queue.runs.send(move job) is .Err(_) { return }
+        }
     }
 }
 
@@ -170,6 +185,10 @@ priv fn run(mut measure: desktop.shell.Measurement, hub: request.send.Hub) needs
     let loads = std.sync.Channel.new<desktop.load.Job>(0)
     defer loads.release()
     let stop = std.sync.Atomic.new(false)
+    let runs = std.sync.Channel.new<desktop.runner.Job>(0)
+    defer runs.release()
+    let halts = std.sync.Channel.new<u64>(0)
+    defer halts.release()
     let replies = std.sync.Channel.new<desktop.shell.Completion>(0)
     defer replies.release()
     scope {
@@ -180,10 +199,13 @@ priv fn run(mut measure: desktop.shell.Measurement, hub: request.send.Hub) needs
         let names = [fork { request.send.resolve(hub) } for _ in 0..2]
         let others = fork { watcher(folders, replies, writer) }
         let tests = fork { loader(loads, stop, replies, writer) }
-        let outcome = try window(mut s, Queue { files, sends, folders, loads, stop, replies, reader, writer }, mut measure)
+        let batch = fork { batches(runs, halts, replies, writer) }
+        let outcome = try window(mut s, Queue { files, sends, folders, loads, stop, runs, halts, replies, reader, writer }, mut measure)
         desktop.shell.shutdown(mut s)
         stop.store(true, .Release)
         loads.close()
+        halts.close()
+        runs.close()
         // Before waiting for anyone, because the person may switch the machine off.
         let kept = try desktop.session.Store.write(desktop.shell.snapshot(s))
         if desktop.shell.unsaved_settings(s) is .Some(values) { let _ = keep(values) }
@@ -194,6 +216,7 @@ priv fn run(mut measure: desktop.shell.Measurement, hub: request.send.Hub) needs
         disk.join_ok()
         others.join_ok()
         tests.join_ok()
+        batch.join_ok()
         for task in move readers { task.join_ok() }
         for task in move names { task.join_ok() }
         let broken: Option<std.sys.IoError> = .None

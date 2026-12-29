@@ -24,11 +24,13 @@ paths:
 - key ที่มาจากข้างนอกใช้ `std.SecureMap` ไม่ใช้ `Map`
 - เรียกคำสั่งระบบที่รับ path ถี่ ๆ ใช้ `@ptr path: [u8]` ปิดท้ายด้วย 0 ไม่ใช้ `std.ffi.CStr` ซึ่งเพิ่ม 3 คำสั่งระบบต่อหนึ่ง path
 - `Vec.pop` กับ `Vec.insert` เป็นแบบล้มเหลวได้ ต้องมี `try` หรือ `?` · ต่อ Vec ด้วย `append_move(move b)` หรือ `append_copy(b)`
+- closure ที่รับมาเป็น parameter ใช้หลัง `scope { }` หรือหลังรายการ `[fork … for …]` ใน scope เดียวกันไม่ได้ (`UseUninit` ตอนเทสต์หรือ build ทั้งที่ `check` ผ่าน) ให้แยก `scope` เป็นฟังก์ชันของตัวเอง
 - `??` ใช้กับ `Option` เท่านั้น ผลที่ล้มเหลวได้ใช้ `try { f()? } catch { _ => ค่าแทน }`
 - field `priv` ใน `pub struct` ทำให้ package อื่นเขียน `ชื่อ {}` ไม่ได้
 
 ## UI
 - หน้าจอ = `draw(state, mut v)` วาดอย่างเดียว + `on(mut state, msg, cmds)` แก้ state อย่างเดียว
+- `v.paint_text` กับ `v.paint_rect` วาดลง node ล่าสุด จึงต้องเรียกก่อนประกาศลูกตัวแรก ไม่งั้นไปโผล่ในลูกและถูกตัดหาย
 - ใช้ key เดิมทุกเฟรม ไม่งั้น focus และ animation หาย · `ui.StyleId` อยู่ได้เฟรมเดียว เก็บ `ui.Style` แทน
 - เทสต์หน้าจอไม่ต้องเปิดหน้าต่าง: `ui.Scene.open` + `ui.FakeShell {}` + `ui.OutlineText {}`
 
