@@ -1,15 +1,17 @@
 #!/bin/sh
 set -eu
 umask 077
-case ${1:-1.3} in
-    1.2|1.3) export K2_TLS_VERSION="${1:-1.3}" ;;
-    *) echo 'usage: bench/server/https.sh [1.2|1.3]' >&2; exit 2 ;;
+# macOS Apache is built on LibreSSL without TLS 1.3, and cannot read files on /Volumes.
+case ${1:-1.2} in
+    1.2) export K2_TLS_VERSION=1.2 ;;
+    *) echo 'usage: bench/server/https.sh [1.2]' >&2; exit 2 ;;
 esac
 conf=$PWD/bench/server/httpd.conf
-mkdir -p bench/server/.blood
-K2_TLS_DIR=$(mktemp -d "$PWD/bench/server/.blood/tls.XXXXXX")
+K2_TLS_DIR=$(mktemp -d "${TMPDIR:-/tmp}/bruno-tls.XXXXXX")
 export K2_TLS_DIR
 cd "$K2_TLS_DIR"
+cp "$conf" httpd.conf
+conf=$K2_TLS_DIR/httpd.conf
 cleanup() {
     if [ -n "${pid:-}" ]; then
         kill "$pid" 2>/dev/null || :

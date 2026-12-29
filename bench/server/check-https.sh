@@ -13,7 +13,7 @@ stop() {
 cleanup() { stop; rm -rf "$tmp"; }
 trap cleanup EXIT
 trap 'exit 1' INT TERM HUP
-for version in 1.2 1.3; do
+for version in 1.2; do
     bench/server/https.sh "$version" > "$tmp/ca" &
     pid=$!
     for ((i=0; i<100; i++)); do
