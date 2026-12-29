@@ -1,0 +1,97 @@
+namespace net.h1
+
+@derive(Copy)
+priv struct Exchange {
+    request: view Request
+    plan: view Prepared
+}
+
+@derive(Copy)
+priv enum Stage { Head, Expect, Memory, Fill, Piece, Last, Read }
+
+priv struct Upload {
+    stage: Stage = .Head
+    offset: u64 = 0
+    produced: u64 = 0
+    blocked: bool = false
+    resume: u64 = 0
+    data: std.bytes.Bytes
+    frame: std.bytes.Bytes
+}
+
+priv fn start_body(mut tx: Upload, x: Exchange) {
+    tx.stage = match x.request.body {
+        .Memory(bytes) if bytes.len > 0 => .Memory,
+        .Chunks => .Fill,
+        _ => if x.plan.chunked { .Last } else { .Read },
+    }
+}
+
+priv fn frame(mut buf: std.bytes.Bytes, bytes: [u8]) {
+    buf.clear()
+    buf.push_hex(bytes.len, 0, .Lower)
+    buf.push_str("\r\n")
+    buf.push_bytes(bytes)
+    buf.push_str("\r\n")
+}
+
+priv fn fill<S: Stream>(mut tx: Upload, x: Exchange, mut stream: S) fails { Fault } {
+    tx.data.clear()
+    if !Stream.upload(mut stream, mut tx.data) { fail .Upload }
+    let n = tx.data.len()
+    tx.produced = std.u64.checked_add(tx.produced, n) ?? fail .Upload
+    if x.plan.length is .Some(total) && (tx.produced > total || (n == 0 && tx.produced != total)) { fail .Upload }
+    if n == 0 {
+        tx.stage = if x.plan.chunked { .Last } else { .Read }
+        return
+    }
+    if x.plan.chunked { frame(mut tx.frame, tx.data) }
+    tx.stage = .Piece
+}
+
+priv fn pending(tx: Upload, x: Exchange) -> [u8] {
+    match tx.stage {
+        .Head => x.plan.head.view_of(),
+        .Memory => if x.request.body is .Memory(bytes) { bytes } else { "" },
+        .Piece => if x.plan.chunked { tx.frame.view_of() } else { tx.data.view_of() },
+        .Last => "0\r\n\r\n",
+        _ => "",
+    }
+}
+
+priv fn advance(mut tx: Upload, x: Exchange) {
+    tx.offset = 0
+    match tx.stage {
+        .Head if x.plan.expect => {
+            tx.stage = .Expect
+            tx.resume = limit(std.perf.now_ns(), 1_000_000_000)
+        },
+        .Head => start_body(mut tx, x),
+        .Piece if x.request.body is .Chunks => { tx.stage = .Fill },
+        .Piece if x.plan.chunked => { tx.stage = .Last },
+        _ => { tx.stage = .Read },
+    }
+}
+
+priv fn write(mut c: Client, mut tx: Upload, x: Exchange) needs { net.r#loop.Transport } fails { Fault } {
+    if tx.stage is .Memory && x.plan.chunked && x.request.body is .Memory(bytes) {
+        frame(mut tx.frame, bytes)
+        tx.stage = .Piece
+    }
+    let buf = pending(tx, x)
+    let size = buf.len
+    let result = net.r#loop.Transport.write(mut c.io, c.id, buf[tx.offset..size])
+    let n = match result {
+        .Bytes(count) => count,
+        .Stopped(count) => count,
+        .Wait => { tx.blocked = true; return },
+        .Failed => fail .Transport,
+        .Eof | .Reset => fail .Disconnected,
+    }
+    if n > size - tx.offset { fail .Upload }
+    c.result.accepted = std.u64.checked_add(c.result.accepted, n) ?? fail .Upload
+    if result is .Stopped || n == 0 { fail .Upload }
+    tx.offset += n
+    tx.blocked = tx.offset < size
+    if !tx.blocked { advance(mut tx, x) }
+}

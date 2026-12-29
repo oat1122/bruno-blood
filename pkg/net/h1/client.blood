@@ -1,0 +1,128 @@
+namespace net.h1
+
+/// Nanoseconds. First byte and total are offsets from start, the other fields are phase durations.
+@derive(Copy)
+pub struct Times {
+    pub resolve: u64 = 0
+    pub connect: u64 = 0
+    pub tls: u64 = 0
+    pub first_byte: u64 = 0
+    pub body: u64 = 0
+    pub total: u64 = 0
+}
+
+/// Final or partial result. Accepted counts wire bytes across all attempts.
+pub struct Outcome {
+    pub fault: Option<Fault> = .None
+    pub status: u16 = 0
+    pub bytes: u64 = 0
+    pub accepted: u64 = 0
+    pub times: Times = Times {}
+    pub reused: bool = false
+    pub retried: bool = false
+}
+
+/// One outstanding send and at most one idle connection, owned by a worker.
+pub struct Client {
+    priv resolver: view net.r#loop.Resolver
+    priv stop: view std.sync.Atomic<bool>
+    priv io: net.r#loop.Connections
+    priv events: Vec<std.sys.PollEvent>
+    priv scratch: std.bytes.Bytes
+    priv pending: [u64; 96]
+    priv generation: u64 = 0
+    priv id: std.sys.Token = std.sys.Token { raw: 0 }
+    priv live: bool = false
+    priv start: u64 = 0
+    priv deadline: u64 = 0
+    priv seen: bool = false
+    priv result: Outcome = Outcome {}
+}
+
+/// Open with a running resolver. Set the shared stop flag to cancel any phase.
+pub fn Client.open(resolver: view net.r#loop.Resolver, stop: view std.sync.Atomic<bool>) -> Client
+    needs { std.sys.Poll } fails { std.sys.IoError } {
+    let pending = [0u64; 96]
+    Client {
+        resolver, stop, pending, io: net.r#loop.Connections.open(std.sys.SocketAddr.localhost(0), pending.len())?
+        events: Vec.with_capacity<std.sys.PollEvent>(std.sys.POLL_BATCH)
+        scratch: std.bytes.Bytes.with_capacity(16384)
+    }
+}
+
+priv fn disconnect(mut c: Client) needs { net.r#loop.Transport } {
+    if c.live {
+        net.r#loop.Transport.close(mut c.io, c.id)
+        c.live = false
+    }
+}
+
+/// Close the pooled transport with the same layer that opened it, then release the queue.
+pub fn Client.close(move c: Client) needs { net.r#loop.Transport, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    disconnect(mut c)
+    c.io.shutdown()?
+}
+
+priv fn stopped(stop: std.sync.Atomic<bool>) -> bool { stop.load(.Acquire) }
+
+priv fn check_time(c: Client) fails { Fault } {
+    if stopped(c.stop) || std.tasks.scope_cancelled() { fail .Cancelled }
+    if std.perf.now_ns() >= c.deadline { fail .Timeout }
+}
+
+priv fn limit(start: u64, ns: u64) -> u64 { std.u64.checked_add(start, ns) ?? std.u64.MAX }
+
+priv fn poll(mut c: Client, until: u64) needs { net.r#loop.Transport } fails { Fault } {
+    check_time(c)?
+    let now = std.perf.now_ns()
+    let end = std.num.min(until, c.deadline)
+    let wait = if end > now { std.num.min(end - now, 10_000_000) } else { 0u64 }
+    net.r#loop.Transport.poll(mut c.io, mut c.events, wait) ?? fail .Poll
+    check_time(c)?
+}
+
+priv fn reusable(mut c: Client, key: net.pool.Key) -> bool needs { net.r#loop.Transport } {
+    if !c.live || !(c.io.route is .Some(k) && k == key) { return false }
+    if (try net.r#loop.Transport.poll(mut c.io, mut c.events, 0)) is .Err { return false }
+    for e in c.events {
+        if e.token == c.id && (e.readable || e.error || e.hangup) { return false }
+    }
+    c.scratch.clear()
+    net.r#loop.Transport.read(mut c.io, c.id, mut c.scratch) is .Wait
+}
+
+priv fn exchange<S: Stream>(mut c: Client, r: Request, mut stream: S) needs { net.r#loop.Transport } fails { Fault } {
+    check_time(c)?
+    let plan = prepare(r)?
+    c.result.reused = reusable(mut c, r.key)
+    if !c.result.reused {
+        disconnect(mut c)
+        connect(mut c, r)?
+    }
+    let first = try transfer(mut c, Exchange { request: r, plan }, mut stream)
+    if first is .Err(reason) {
+        // Only an idempotent, replayable send racing a stale idle close before any response byte.
+        if !c.result.reused || c.seen || reason != .Disconnected || !idempotent(r.method) || r.body is .Chunks {
+            fail reason
+        }
+        check_time(c)?
+        disconnect(mut c)
+        c.result.retried = true
+        connect(mut c, r)?
+        transfer(mut c, Exchange { request: r, plan }, mut stream)?
+    }
+}
+
+/// Send one request and deliver response events synchronously on this worker.
+pub fn Client.send<S: Stream>(mut c: Client, r: Request, mut stream: S) -> Outcome needs { net.r#loop.Transport } {
+    c.start = std.perf.now_ns()
+    c.deadline = limit(c.start, r.timeout_ns)
+    c.result = Outcome {}
+    c.seen = false
+    if (try exchange(mut c, r, mut stream)) is .Err(err) {
+        disconnect(mut c)
+        c.result.fault = .Some(err)
+    }
+    c.result.times.total = std.perf.now_ns() - c.start
+    c.result.clone()
+}

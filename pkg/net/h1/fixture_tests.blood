@@ -1,0 +1,164 @@
+namespace net.h1
+
+priv const GET: str = "GET / HTTP/1.1\r\nHost: test\r\n\r\n"
+priv const OK: str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+
+@derive(Copy)
+priv struct Turn {
+    expect: [u8] = GET
+    reply: [u8] = OK
+    delay_ms: i64 = 0
+    cancel: bool = false
+}
+
+priv struct Call {
+    method: str = "GET"
+    host: str = "127.0.0.1"
+    tls: str = ""
+    certificate: str = ""
+    body: Body = .Empty
+    headers: Vec<Header> = []
+    pieces: Vec<str> = []
+    timeout_ns: u64 = 2_000_000_000
+    connect_ns: u64 = 500_000_000
+    pause_ms: i64 = 0
+    abort: bool = false
+}
+
+priv struct Log {
+    outcome: Outcome = Outcome {}
+    statuses: Vec<u16> = []
+    fields: std.bytes.Bytes
+    body: std.bytes.Bytes
+    chunks: u64 = 0
+    pieces: Vec<str>
+    sent: u64 = 0
+    abort: bool = false
+}
+
+priv fn log(pieces: Vec<str>) -> Log {
+    Log { fields: std.bytes.Bytes.new(), body: std.bytes.Bytes.new(), pieces: pieces.clone() }
+}
+
+impl Stream for Log {
+    fn event(mut s: Self, event: Event) -> bool {
+        match event {
+            .Status(code) => s.statuses.push(code),
+            .Header(h) | .Trailer(h) => {
+                if event is .Trailer { s.fields.push_byte(43) }
+                s.fields.push_bytes(h.name)
+                s.fields.push_byte(58)
+                s.fields.push_bytes(h.value)
+                s.fields.push_byte(10)
+            },
+            .Body(bytes) => {
+                s.body.push_bytes(bytes)
+                s.chunks += 1
+                if s.abort { return false }
+            },
+            .Headers(_) => (),
+        }
+        true
+    }
+
+    fn upload(mut s: Self, mut chunk: std.bytes.Bytes) -> bool {
+        if s.sent < s.pieces.len() {
+            chunk.push_str(s.pieces[s.sent])
+            s.sent += 1
+        }
+        true
+    }
+}
+
+priv fn pause(ms: i64) needs { std.sys.Clock } {
+    if ms > 0 { std.sys.Clock.sleep(std.time.Duration { ns: ms * 1_000_000 }) }
+}
+
+priv fn accepts(listener: std.os.Fd) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Clock } {
+    for _ in 0u64..1000 {
+        if (try std.sys.Net.accept_nonblocking(listener)) is .Ok(fd) { return .Some(move fd) }
+        pause(1)
+    }
+    .None
+}
+
+priv fn received(fd: std.os.Fd, expected: [u8]) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let rx = std.bytes.Bytes.new()
+    for _ in 0u64..1000 {
+        if rx.len() >= expected.len { return std.bytes.eq(rx, expected) }
+        match try std.sys.Net.recv_upto(fd, mut rx, 65536) {
+            .Ok(0) => return false,
+            .Ok(_) => (),
+            .Err(e) if e.kind is .WouldBlock => pause(1),
+            .Err(_) => return false,
+        }
+    }
+    false
+}
+
+priv fn serve(listener: std.os.Fd, script: Vec<Vec<Turn>>, stop: std.sync.Atomic<bool>) -> bool
+    needs { std.sys.Net, std.sys.Clock } {
+    for turns in script {
+        let .Some(fd) = accepts(listener) else { return false }
+        defer std.sys.Net.close_quiet(move fd)
+        for turn in turns {
+            if !received(fd, turn.expect) { return false }
+            if turn.cancel { stop.store(true, .Release) }
+            pause(turn.delay_ms)
+            if turn.reply.len > 0 && (try std.sys.Net.send(fd, turn.reply)) is .Err { return false }
+        }
+    }
+    true
+}
+
+priv fn issue(mut c: Client, port: u16, a: Call) -> Log needs { net.r#loop.Transport, std.sys.Clock } {
+    pause(a.pause_ms)
+    let out = log(a.pieces)
+    out.abort = a.abort
+    let headers = a.headers.clone()
+    headers.push(Header { name: "Host", value: "test" })
+    let r = Request {
+        key: net.pool.Key { host: a.host.clone(), port, tls: a.tls.clone(), certificate: a.certificate.clone() }
+        method: a.method.clone(), target: "/", body: a.body, headers
+        connect_ns: a.connect_ns, timeout_ns: a.timeout_ns
+    }
+    out.outcome = c.send(r, mut out)
+    move out
+}
+
+priv fn exercise(calls: Vec<Call>, script: Vec<Vec<Turn>>, address: std.sys.SocketAddr) -> Vec<Log>
+    needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.sys.Clock, std.sys.Dns } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(address, std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let port = std.sys.Net.local_port(listener)?
+    let stop = std.sync.Atomic.new(false)
+    let dns = net.r#loop.Resolver.new()
+    defer dns.release()
+    let client = Client.open(dns, stop)?
+    let results: Vec<Log> = []
+    scope {
+        let worker = fork { dns.serve() }
+        let server = fork { serve(listener, script, stop) }
+        let kick = fork { () }
+        let result = provide { net.r#loop.Tcp } {
+            for call in calls { results.push(issue(mut client, port, call)) }
+            try client.close()
+        }
+        dns.stop()
+        let _ = kick.join()
+        let _ = worker.join()
+        assert server.join() is .Ok(true)
+        result?
+    }
+    match try std.sys.Net.accept_nonblocking(listener) {
+        .Ok(extra) => { std.sys.Net.close_quiet(move extra); assert false },
+        .Err(e) => { assert e.kind is .WouldBlock },
+    }
+    move results
+}
+
+priv fn local(calls: Vec<Call>, script: Vec<Vec<Turn>>) -> Vec<Log>
+    needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.sys.Clock, std.sys.Dns } fails { std.sys.IoError } {
+    exercise(calls, script, std.sys.SocketAddr.localhost(0))?
+}

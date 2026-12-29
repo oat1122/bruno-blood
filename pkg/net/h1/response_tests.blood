@@ -1,0 +1,107 @@
+namespace net.h1
+
+@derive(Copy)
+priv struct Case {
+    method: Method = .Other
+    status: u16 = 200
+    length: u64 = 0
+    close: bool = false
+    eof: bool = false
+}
+
+priv fn check(d: Decoder, want: Case) {
+    assert d.status == want.status
+    assert d.bytes == want.length
+    assert d.close == want.close
+}
+
+priv fn splits(wire: [u8], want: Case) {
+    let d = Decoder.new(want.method)
+    let before = std.perf.heap_allocs()
+    for i in 0u64..=wire.len {
+        d.reset()
+        let first = d.feed(wire[0..i])
+        if i < wire.len || want.eof { assert first is .More }
+        if i < wire.len {
+            let last = d.feed(wire[i..wire.len])
+            if want.eof { assert last is .More } else { assert last is .Complete }
+        } else if !want.eof { assert first is .Complete }
+        if want.eof { assert d.finish() is .Complete }
+        check(d, want)
+    }
+    d.reset()
+    for i in 0u64..wire.len {
+        let p = d.feed(wire[i..i + 1])
+        if i + 1 == wire.len && !want.eof { assert p is .Complete }
+        else { assert p is .More }
+    }
+    if want.eof { assert d.finish() is .Complete }
+    check(d, want)
+    assert std.perf.heap_allocs() == before
+}
+
+test "every split including CRLF, informational responses and binary data" {
+    splits("HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"ok\":true}", length: 11)
+    splits("HTTP/1.1 103 Early Hints\r\nLink: x\r\n\r\nHTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 404 Miss\r\ncOntENt-LenGth:\t3 \r\nConnection: keep-alive, CLOSE\r\n\r\na\x00b", status: 404, length: 3, close: true)
+    splits("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nEOF!", length: 4, close: true, eof: true)
+    splits("HTTP/1.1 200 OK\r\n\r\nabc", length: 3, close: true, eof: true)
+}
+
+test "every split in chunk sizes, extensions, boundaries, and trailers" {
+    splits("HTTP/1.1 201 Created\r\nTransfer-Encoding: Chunked\r\n\r\nA;ext=\"x;y\"\r\n0123456789\r\n3\r\nabc\r\n0\r\nX-Test: yes\r\n\r\n", status: 201, length: 13)
+    splits("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", Case {})
+}
+
+test "HEAD, 204 and 304 finish on headers" {
+    splits("HTTP/1.1 200 OK\r\nContent-Length: 65536\r\n\r\n", method: .Head)
+    splits("HTTP/1.1 304 Cached\r\nContent-Length: 42\r\n\r\n", status: 304)
+    splits("HTTP/1.1 204 No Content\r\n\r\n", status: 204)
+}
+
+test "malformed or ambiguous response and early EOF never count" {
+    let cases: Vec<str> = [
+        "garbage\r\n\r\n"
+        "HTTP/1.1 20X OK\r\n\r\n"
+        "HTTP/1.1 101 Switching Protocols\r\n\r\n"
+        "HTTP/1.1 103 Early Hints\r\n\r\n"
+        "HTTP/1.1 200 OK\nContent-Length: 0\n\n"
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nx"
+        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\nx"
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 1\r\n\r\nxy"
+        "HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551616\r\n\r\n"
+        "HTTP/1.1 200 OK\r\nContent-Length : 0\r\n\r\n"
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n0\r\n\r\n"
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10000000000000000\r\n"
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nxy\r\n0\r\n"
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nxx\r\n0\r\n\r\n"
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nContent-Length: 0\r\n\r\n"
+    ]
+    let d = Decoder.new(.Other)
+    for wire in cases {
+        d.reset()
+        let result = d.feed(wire)
+        assert result is .Invalid || (result is .More && d.finish() is .Invalid)
+    }
+}
+
+test "reused decoder rechecks every head byte, status, and actual remaining size" {
+    let d = Decoder.new(.Other)
+    let before = std.perf.heap_allocs()
+    assert d.feed("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc") is .Complete
+    d.reset()
+    assert d.feed("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nxyz") is .Complete
+    check(d, length: 3)
+    d.reset()
+    assert d.feed("HTTP/1.1 400 NO\r\nContent-Length: 3\r\n\r\nabc") is .Complete
+    check(d, status: 400, length: 3)
+    d.reset()
+    assert d.feed("HTTP/1.1 400 NO\r\nContent-Length: 3\r\n\r\na") is .More
+    assert d.feed("bc") is .Complete
+    check(d, status: 400, length: 3)
+    d.reset()
+    assert d.feed("HTTP/1.1 400 NO\r\nContent-Length: 4\r\n\r\nabc") is .More
+    assert d.finish() is .Invalid
+    d.reset()
+    assert d.feed("HTTP/1.1 400 NO\r\nContent-Length: 3\r\n\r\nabcd") is .Invalid
+    assert std.perf.heap_allocs() == before
+}

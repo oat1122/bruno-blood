@@ -1,0 +1,109 @@
+namespace net.h1
+
+priv struct Reply {
+    parser: Decoder
+    body_start: u64 = 0
+    hangup: bool = false
+}
+
+priv fn read<S: Stream>(mut c: Client, mut rx: Reply, mut stream: S) -> Progress
+    needs { net.r#loop.Transport } fails { Fault } {
+    c.scratch.clear()
+    match net.r#loop.Transport.read(mut c.io, c.id, mut c.scratch) {
+        .Bytes(n) => {
+            if n == 0 || n != c.scratch.len() { fail .Framing }
+            if !c.seen {
+                c.seen = true
+                c.result.times.first_byte = std.perf.now_ns() - c.start
+            }
+            let body_start = rx.body_start
+            let progress = parse(mut rx.parser, c.scratch) { e =>
+                if e is .Headers(status) && status >= 200 { body_start = std.perf.now_ns() }
+                !stopped(c.stop) && Stream.event(mut stream, e)
+            }
+            rx.body_start = body_start
+            c.result.status = rx.parser.status
+            c.result.bytes = rx.parser.bytes
+            if progress is .Invalid && rx.parser.fault == .Surplus {
+                rx.parser.close = true
+                return .Complete
+            }
+            progress
+        },
+        .Wait => .More,
+        .Eof => rx.parser.finish(),
+        .Reset => fail .Disconnected,
+        .Failed | .Stopped(_) => fail .Transport,
+    }
+}
+
+priv fn pending_reply(mut c: Client) -> bool needs { net.r#loop.Transport } fails { Fault } {
+    poll(mut c, 0)?
+    for e in c.events {
+        if e.token == c.id && (e.readable || e.hangup || e.error) { return true }
+    }
+    false
+}
+
+priv fn drain<S: Stream>(mut c: Client, mut rx: Reply, mut stream: S) needs { net.r#loop.Transport } fails { Fault } {
+    loop {
+        check_time(c)?
+        let progress = read(mut c, mut rx, mut stream)?
+        check_time(c)?
+        if progress is .Complete {
+            c.result.times.body = std.perf.now_ns() - rx.body_start
+            disconnect(mut c)
+            return
+        }
+        if progress is .Invalid { fail rx.parser.fault }
+        if c.scratch.is_empty() { fail .Transport }
+    }
+}
+
+priv fn transfer<S: Stream>(mut c: Client, x: Exchange, mut stream: S) needs { net.r#loop.Transport } fails { Fault } {
+    let method = if x.request.method == "HEAD" { Method.Head } else { Method.Other }
+    let rx = Reply { parser: Decoder.new(method) }
+    let tx = Upload { frame: std.bytes.Bytes.new(), data: std.bytes.Bytes.new() }
+    loop {
+        check_time(c)?
+        let sending = rx.parser.status < 300 && !rx.hangup
+        if sending && tx.stage is .Expect && (rx.parser.continued || rx.parser.status >= 200 || std.perf.now_ns() >= tx.resume) {
+            start_body(mut tx, x)
+        }
+        if sending && !tx.blocked && !(tx.stage is .Read | .Expect) {
+            if tx.stage is .Fill { fill(mut tx, x, mut stream)? }
+            check_time(c)?
+            if !(tx.stage is .Read) && (try write(mut c, mut tx, x)) is .Err(reason) {
+                if reason == .Upload && !pending_reply(mut c)? { fail reason }
+                if (try drain(mut c, mut rx, mut stream)) is .Err(err) {
+                    if !c.seen && err is .Transport | .Disconnected { fail reason }
+                    fail err
+                }
+                return
+            }
+            if tx.stage is .Memory | .Last && !tx.blocked { continue }
+        }
+        let until = if !sending || tx.blocked || tx.stage is .Read { c.deadline }
+            else if tx.stage is .Expect { tx.resume } else { 0u64 }
+        poll(mut c, until)?
+        for i in 0u64..c.events.len() {
+            let e: std.sys.PollEvent = c.events[i]
+            if e.token != c.id { continue }
+            if e.error { return drain(mut c, mut rx, mut stream)? }
+            if e.writable { tx.blocked = false }
+            if e.readable || e.hangup {
+                rx.hangup = rx.hangup || e.hangup
+                let progress = read(mut c, mut rx, mut stream)?
+                check_time(c)?
+                if progress is .Invalid { fail rx.parser.fault }
+                if progress is .Complete {
+                    c.result.times.body = std.perf.now_ns() - rx.body_start
+                    if rx.parser.close || x.plan.close || rx.hangup || !(tx.stage is .Read) {
+                        disconnect(mut c)
+                    }
+                    return
+                }
+            }
+        }
+    }
+}

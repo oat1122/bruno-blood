@@ -1,0 +1,198 @@
+namespace net.pool
+
+/// Schedule through absolute until (ns). Zero success and error caps mean unlimited.
+pub struct Plan {
+    pub request: Request
+    pub connections: u64
+    pub batch: u64
+    pub until: u64
+    pub timeout_ns: u64 = 5_000_000_000
+    pub per_connection: u64 = 0
+    pub max_errors: u64 = 0
+}
+
+priv struct Worker {
+    plan: Plan
+    slots: Vec<Slot>
+    waiting: std.VecDeque<u64>
+    idle: [u64; 64] = [0u64; 64]
+    parked: u64 = 0
+    live: u64 = 0
+    starting: u64 = 0
+    scratch: std.bytes.Bytes
+    report: Report
+    scan: u64 = 0
+}
+
+priv fn worker(plan: Plan) -> Worker {
+    let slots = Vec.with_capacity<Slot>(plan.connections)
+    let waiting = std.VecDeque.with_capacity<u64>(plan.connections)
+    for i in 0u64..plan.connections {
+        slots.push(slot(i, plan.request))
+        waiting.push_back(i)
+    }
+    Worker { plan: plan.clone(), slots, waiting, scratch: std.bytes.Bytes.with_capacity(16384), report: Report.new() }
+}
+
+priv fn launch(mut w: Worker, mut io: net.r#loop.Connections, now: u64)
+    needs { net.r#loop.Transport } {
+    let available = std.num.min(std.num.min(w.plan.batch, 96) - w.starting, w.waiting.len())
+    for _ in 0u64..available {
+        let .Some(i) = w.waiting.pop_front() else { return }
+        w.report.dials += 1
+        if !dial(mut w.slots[i], mut io, now) {
+            record_error(mut w.report, .Connect)
+            if reached_limit(w) { return }
+            w.waiting.push_back(i)
+            continue
+        }
+        w.starting += 1
+        w.live += 1
+    }
+}
+
+priv fn release(mut w: Worker, mut io: net.r#loop.Connections, i: u64)
+    needs { net.r#loop.Transport } {
+    if w.slots[i].fresh { w.starting -= 1 }
+    retire(mut w.slots[i], mut io)
+    w.live -= 1
+}
+
+priv fn failed(mut w: Worker, mut io: net.r#loop.Connections, i: u64)
+    needs { net.r#loop.Transport } {
+    record_error(mut w.report, w.slots[i].failure)
+    release(mut w, mut io, i)
+    w.waiting.push_back(i)
+}
+
+priv fn park(mut w: Worker, i: u64, now: u64) -> bool {
+    if w.slots[i].decoder.status != w.plan.request.status {
+        w.slots[i].failure = .Status
+        return false
+    }
+    if w.slots[i].decoder.bytes != w.plan.request.length {
+        w.slots[i].failure = .Response
+        return false
+    }
+    let elapsed = now - w.slots[i].started
+    w.report.latency.record(elapsed)
+    w.report.success += 1
+    w.slots[i].served += 1
+    if w.slots[i].fresh {
+        w.starting -= 1
+        w.slots[i].fresh = false
+    }
+    w.slots[i].state = .Idle
+    true
+}
+
+priv fn complete(mut w: Worker, mut io: net.r#loop.Connections, event: std.sys.PollEvent)
+    needs { net.r#loop.Transport } {
+    let i = net.r#loop.index(event.token)
+    let now = std.perf.now_ns()
+    let unfinished = w.slots[i].state is .Sending
+    if !park(mut w, i, now) { return failed(mut w, mut io, i) }
+    if now >= w.plan.until || w.slots[i].served == w.plan.per_connection {
+        return release(mut w, mut io, i)
+    }
+    if unfinished || w.slots[i].decoder.close || w.plan.request.close || event.hangup || w.parked >= w.idle.len() {
+        release(mut w, mut io, i)
+        w.waiting.push_back(i)
+        return
+    }
+    w.idle[w.parked] = i
+    w.parked += 1
+}
+
+priv fn dispatch(mut w: Worker, mut io: net.r#loop.Connections, event: std.sys.PollEvent)
+    needs { net.r#loop.Transport } {
+    let i = net.r#loop.index(event.token)
+    if i >= w.slots.len() || w.slots[i].id != event.token || w.slots[i].state is .Closed { return }
+    if w.slots[i].state is .Idle { return release(mut w, mut io, i) }
+    if std.perf.now_ns() - w.slots[i].started >= w.plan.timeout_ns {
+        w.slots[i].failure = .Timeout
+        return failed(mut w, mut io, i)
+    }
+    if w.slots[i].state is .Dialing {
+        if event.error || event.hangup || !event.writable || net.r#loop.Transport.connected(mut io, event.token) is .None {
+            w.slots[i].failure = .Connect
+            return failed(mut w, mut io, i)
+        }
+        w.slots[i].state = .Sending
+    }
+    if event.readable || event.hangup || event.error {
+        match receive(mut w.slots[i], mut io, mut w.scratch) {
+            .Complete => return complete(mut w, mut io, event),
+            .Invalid => return failed(mut w, mut io, i),
+            .More => (),
+        }
+        let status = w.slots[i].decoder.status
+        if w.slots[i].state is .Sending && status >= 200 && status != w.plan.request.status {
+            w.slots[i].failure = .Status
+            return failed(mut w, mut io, i)
+        }
+        if event.error { return failed(mut w, mut io, i) }
+        if event.hangup { return }
+    }
+    if w.slots[i].state is .Sending && event.writable && !send(mut w.slots[i], mut io, w.plan.request.wire) {
+        failed(mut w, mut io, i)
+    }
+}
+
+priv fn expire(mut w: Worker, mut io: net.r#loop.Connections, now: u64)
+    needs { net.r#loop.Transport } {
+    for i in 0u64..w.slots.len() {
+        if w.slots[i].state is .Closed | .Idle { continue }
+        if now - w.slots[i].started >= w.plan.timeout_ns {
+            w.slots[i].failure = .Timeout
+            failed(mut w, mut io, i)
+        }
+    }
+    w.scan = now + std.num.min(w.plan.timeout_ns, 10_000_000)
+}
+
+priv fn cleanup(mut slots: Vec<Slot>, mut io: net.r#loop.Connections)
+    needs { net.r#loop.Transport } {
+    for s in mut slots { retire(mut s, mut io) }
+}
+
+/// Drive one poller. Each failed exchange consumes a request, never a replay.
+pub fn run(mut io: net.r#loop.Connections, plan: Plan, stop: std.sync.Atomic<bool>) -> Report
+    needs { net.r#loop.Transport } fails { std.sys.IoError }
+    requires plan.connections > 0 && plan.connections <= 65535 && plan.connections <= io.capacity()
+        && plan.batch > 0 && plan.timeout_ns > 0 && plan.request.wire.len > 0
+{
+    let w = worker(plan)
+    defer cleanup(mut w.slots, mut io)
+    let events = Vec.with_capacity<std.sys.PollEvent>(std.sys.POLL_BATCH)
+    let before: Option<u64> = .None
+    let warm: u64 = 0
+    let reused: Option<u64> = .None
+    while !stop.load(.Acquire) && !std.tasks.scope_cancelled() {
+        let now = std.perf.now_ns()
+        if now >= w.scan {
+            expire(mut w, mut io, now)
+            if reached_limit(w) { break }
+        }
+        if now < plan.until && !w.waiting.is_empty() { launch(mut w, mut io, now) }
+        if reached_limit(w) || (w.live == 0 && (w.waiting.is_empty() || now >= plan.until)) { break }
+        if before is .None && w.report.success >= 2 * plan.connections {
+            before = .Some(std.perf.heap_allocs())
+            warm = w.report.success
+        }
+        if before is .Some && reused is .None && w.starting == 0 && w.waiting.is_empty() {
+            reused = .Some(w.report.success)
+        }
+        net.r#loop.Transport.poll(mut io, mut events, if w.parked > 0 { 0 } else { w.scan - now })?
+        if stop.load(.Acquire) || std.tasks.scope_cancelled() { break }
+        dispatch_ready(mut w, mut io, events)
+        if reached_limit(w) { break }
+    }
+    w.report.cancelled = w.live
+    if before is .Some(n) {
+        w.report.measured = w.report.success - warm
+        if reused is .Some(n0) { w.report.hot = w.report.success - n0 }
+        w.report.allocs = std.perf.heap_allocs() - n
+    }
+    move w.report
+}

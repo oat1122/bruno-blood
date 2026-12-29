@@ -1,0 +1,81 @@
+namespace net.pool
+
+/// Borrowed prepared wire bytes and expected final response for load mode.
+@derive(Copy)
+pub struct Request {
+    pub wire: [u8]
+    pub method: net.h1.Method = .Other
+    pub status: u16
+    pub length: u64
+    pub close: bool = false
+}
+
+@derive(Copy)
+priv enum State { Closed, Dialing, Sending, Reading, Idle }
+
+priv struct Slot {
+    id: std.sys.Token
+    decoder: net.h1.Decoder
+    state: State = .Closed
+    started: u64 = 0
+    sent: u64 = 0
+    served: u64 = 0
+    fresh: bool = false
+    failure: Failure = .Disconnect
+}
+
+priv fn slot(i: u64, request: Request) -> Slot {
+    Slot { id: std.sys.Token { raw: i }, decoder: net.h1.Decoder.new(request.method) }
+}
+
+priv fn begin(mut s: Slot, now: u64) {
+    s.decoder.reset()
+    s.started = now
+    s.sent = 0
+    s.failure = .Disconnect
+    s.state = .Sending
+}
+
+priv fn dial(mut s: Slot, mut io: net.r#loop.Connections, now: u64) -> bool needs { net.r#loop.Transport } {
+    s.id.raw += 65536
+    if !net.r#loop.Transport.start(mut io, s.id) { return false }
+    s.fresh = true
+    begin(mut s, now)
+    s.state = .Dialing
+    true
+}
+
+priv fn retire(mut s: Slot, mut io: net.r#loop.Connections) needs { net.r#loop.Transport } {
+    if s.state is .Closed { return }
+    net.r#loop.Transport.close(mut io, s.id)
+    s.state = .Closed
+}
+
+priv fn send(mut s: Slot, mut io: net.r#loop.Connections, wire: [u8]) -> bool needs { net.r#loop.Transport } {
+    match net.r#loop.Transport.write(mut io, s.id, wire[s.sent..wire.len]) {
+        .Bytes(n) => {
+            if n == 0 || n > wire.len - s.sent { return false }
+            s.sent += n
+            if s.sent == wire.len { s.state = .Reading }
+            true
+        },
+        .Wait => true,
+        .Stopped(n) => { if n <= wire.len - s.sent { s.sent += n }; false },
+        .Failed | .Reset | .Eof => false,
+    }
+}
+
+priv fn receive(mut s: Slot, mut io: net.r#loop.Connections, mut scratch: std.bytes.Bytes) -> net.h1.Progress needs { net.r#loop.Transport } {
+    scratch.clear()
+    match net.r#loop.Transport.read(mut io, s.id, mut scratch) {
+        .Bytes(n) => {
+            if n == 0 || n != scratch.len() { return .Invalid }
+            let progress = s.decoder.feed(scratch)
+            if progress is .Invalid { s.failure = .Response }
+            progress
+        },
+        .Eof => s.decoder.finish(),
+        .Wait => .More,
+        .Stopped(_) | .Reset | .Failed => .Invalid,
+    }
+}
