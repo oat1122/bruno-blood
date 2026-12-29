@@ -11,6 +11,7 @@ let summary = runner.batch.run(suite, options, stop)
 
 - `load` ใช้ `model.contract.Files` กับ `request.prepare.Context` ที่มี root, collection, environment และ options อ่านไฟล์ที่เลือกกับโฟลเดอร์แม่ครั้งเดียว
 - `runner.plan.Selection {}` เลือกทั้งหมด กำหนด `folders` หรือ `requests` ด้วยรายการ `model.Id` ตามลำดับที่เลือก เริ่มต้น `recursive: true`
+- `places(items, selection) -> Vec<u64>` ตำแหน่งใน `items` ของ request ที่ `load` จะเลือก ตามลำดับที่ส่ง ไม่อ่านไฟล์ จึงใช้แสดงรายการก่อนรันได้
 - `include` ต้องมีอย่างน้อยหนึ่ง tag ถ้าระบุ ส่วน `exclude` ตัดออกเสมอ นับ tag ของโฟลเดอร์แม่ด้วย
 - แก้ `suite.entries[i].request` จากแท็บที่ยังไม่บันทึกได้ก่อนรัน ตั้ง `suite.workspace`, `send_cookies`, `store_cookies` ตามค่าของแอป
 - `runner.batch.Options {}` เริ่มที่ `per_host: 16`, `rounds: 1`, `delay_ms: 0`, `bail: false`, `serial: false` หนึ่งชุดส่งพร้อมกันรวมไม่เกิน 96

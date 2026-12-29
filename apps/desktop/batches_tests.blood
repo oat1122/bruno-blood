@@ -1,0 +1,76 @@
+namespace desktop
+
+@derive(Copy) priv struct Line {
+    work: view std.sync.Channel<desktop.runner.Job>
+    halts: view std.sync.Channel<u64>
+    replies: view std.sync.Channel<desktop.shell.Completion>
+}
+
+/// Sends a run of `count` requests to a port of this machine.
+priv fn send_out(l: Line, run: u64, port: u16, count: u64) needs { std.r#test.Asserts } {
+    let ids = model.Ids.new()
+    let suite = runner.plan.Suite {}
+    for i in 0..count { suite.entries.push(.{ request: .{ id: ids.next(), name: "$i", url: "http://127.0.0.1:$port/$i" } }) }
+    assert l.work.send(.Fire { run, suite: move suite, options: .{} }) is .Ok(_)
+}
+
+/// The rows that ended with `mark` and the end of the run.
+priv fn watched(l: Line, mark: desktop.runner.Mark, halt: u64) -> (u64, desktop.runner.Total) needs { std.r#test.Asserts } {
+    let rows = 0u64
+    loop {
+        let .Ok(.Ran(done)) = l.replies.recv_timeout(3_000_000_000) else { assert false; return (0, .{}) }
+        match move done {
+            .Progress { steps, .. } => {
+                for step in steps { if step.what is .Over(row) && row.mark == mark { rows += 1 } }
+                if halt > 0 { assert l.halts.send(halt) is .Ok(_) }
+            }
+            .Ended { total, .. } => return (rows, move total)
+            _ => { assert false }
+        }
+    }
+}
+
+@timeout(ms: 15000)
+test "a run over real sockets ends when it is done, when it is stopped and when the window closes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Files.Fake, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, std.os.Libc } {
+        provide { std.Unsafe } { provide { mac.tls.System } {
+            // It takes connections and never answers.
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move listener)
+            let silent = std.sys.Net.local_port(listener)?
+            let gone = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            let port = try std.sys.Net.local_port(gone)
+            std.sys.Net.close_quiet(move gone)
+            let closed = port?
+            let (reader, writer) = std.sys.Unix.pair_nonblocking()?
+            defer std.sys.Net.close_quiet(move reader)
+            defer std.sys.Net.close_quiet(move writer)
+            let work = std.sync.Channel.new<desktop.runner.Job>(0)
+            defer work.release()
+            let halts = std.sync.Channel.new<u64>(0)
+            defer halts.release()
+            let replies = std.sync.Channel.new<desktop.shell.Completion>(0)
+            defer replies.release()
+            let l = Line { work, halts, replies }
+            scope {
+                let task = fork { batches(work, halts, replies, writer) }
+                send_out(l, 1, closed, 20)
+                let (failed, total) = watched(l, .Failed, 0)
+                assert failed == 20 && !total.stopped
+                let before = std.perf.now_ns()
+                send_out(l, 2, silent, 20)
+                // A halt for an earlier run is not for this one.
+                assert halts.send(1) is .Ok(_)
+                let (skipped, total) = watched(l, .Skipped, 2)
+                assert total.stopped && skipped > 0 && std.perf.now_ns() - before < 1_000_000_000
+                send_out(l, 3, silent, 5)
+                assert replies.recv_timeout(3_000_000_000) is .Ok(.Ran(.Progress { run: 3, .. }))
+                let before = std.perf.now_ns()
+                halts.close()
+                work.close()
+                task.join_ok()
+                assert std.perf.now_ns() - before < 1_000_000_000
+            }
+        } }
+    }
+}
