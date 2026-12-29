@@ -1,0 +1,76 @@
+namespace bench.server
+
+priv const ACCEPT_BATCH: u64 = 512
+priv const WIRE_LIMIT: u64 = tls.RECORD_MAX_CIPHER + 5
+
+priv struct Slot {
+    http: Connection
+    handshake: Option<tls.ServerHandshake>
+    // A single mutable session stays in place across poll wakes.
+    sessions: Vec<tls.Session>
+    rx: std.bytes.Bytes
+    tx: std.bytes.Bytes
+    sent: u64 = 0
+    resume: Next = .Read
+}
+
+priv fn slot(fd: i32) -> Slot {
+    let http = connection(fd)
+    http.rx.reserve(2 * LIMIT + 1)
+    Slot {
+        http, handshake: .None, sessions: Vec.with_capacity<tls.Session>(1)
+        rx: std.bytes.Bytes.with_capacity(WIRE_LIMIT)
+        tx: std.bytes.Bytes.with_capacity(tls.sealed_len(LIMIT) + 128)
+    }
+}
+
+priv fn begin(mut s: Slot, config: tls.TlsServer) needs { std.sys.Random } fails { std.sys.IoError } {
+    let raw = try { std.sys.Random.bytes(32)? } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, "random"),
+    }
+    defer std.crypto.Wipe.wipe_in_place(mut raw)
+    if raw.len() != 32 { fail std.sys.io_of(std.os.EIO, "short seed") }
+    let seed = [0u8; 32]
+    for i in 0u64..32 { seed[i] = raw[i] }
+    wait_for_peer(mut s, config.handshake(seed))
+    std.crypto.Wipe.wipe_in_place(mut seed)
+}
+
+priv fn recycle(mut s: Slot) {
+    if s.handshake.take() is .Some(hs) { let _ = hs.abort() }
+    if !s.sessions.is_empty() {
+        s.sessions[0].mark_failed()
+        if s.sessions.try_pop() is .Some(session) { session.abort() }
+    }
+    reset(mut s.http)
+    s.rx.clear()
+    s.tx.clear()
+    s.sent = 0
+    s.resume = .Read
+}
+
+priv fn release(move s: Slot) {
+    if move s.handshake is .Some(hs) { let _ = hs.abort() }
+    for session in move s.sessions { session.abort() }
+}
+
+priv fn wait_for_peer(mut s: Slot, move hs: tls.ServerHandshake) {
+    if std.mem.replace(mut s.handshake, .Some(move hs)) is .Some(old) { let _ = old.abort() }
+}
+
+@derive(Copy, Eq)
+priv enum Handshake { Waiting, Established, Failed }
+
+priv fn negotiate(mut s: Slot) -> Handshake {
+    let .Some(hs) = s.handshake.take() else { return .Failed }
+    match hs.step(mut s.rx, mut s.tx) ?? return .Failed {
+        .NeedMore { hs: waiting } => {
+            wait_for_peer(mut s, move waiting)
+            .Waiting
+        },
+        .Established { session, .. } => {
+            s.sessions.push(move session)
+            .Established
+        },
+    }
+}

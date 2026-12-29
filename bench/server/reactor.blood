@@ -5,13 +5,14 @@ priv struct Timer { due: u64, slot: u64 }
 
 priv struct Worker {
     poll: std.sys.Poller
-    clients: Vec<Connection>
+    clients: Vec<Slot>
     free: Vec<u64>
     timers: std.VecDeque<Timer>
 }
 
-priv fn accept(mut w: Worker, listener: std.os.Fd) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
-    for _ in 0u64..32 {
+priv fn accept(mut w: Worker, listener: std.os.Fd, start: (mut Slot) -> Result<(), std.sys.IoError>)
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    for _ in 0u64..ACCEPT_BATCH {
         let fd = try { std.sys.Net.accept_nonblocking(listener)? } catch {
             std.sys.IoError { kind: .WouldBlock, .. } => return,
             // macOS reports a peer that reset while queued as an error of this one accept.
@@ -19,8 +20,9 @@ priv fn accept(mut w: Worker, listener: std.os.Fd) needs { std.sys.Net, std.sys.
         }
         let i = w.free.pop() ?? w.clients.len()
         let raw = std.os.into_raw(move fd)
-        if i == w.clients.len() { w.clients.push(connection(raw)) }
-        else { w.clients[i].fd = raw }
+        if i == w.clients.len() { w.clients.push(slot(raw)) }
+        else { w.clients[i].http.fd = raw }
+        start(mut w.clients[i])?
         std.sys.Poll.register(mut w.poll, raw, std.sys.Token { raw: i }, std.sys.Interest.of(.Readable))?
     }
 }
@@ -28,8 +30,8 @@ priv fn accept(mut w: Worker, listener: std.os.Fd) needs { std.sys.Net, std.sys.
 priv fn advance(mut w: Worker, server: Server, event: Event)
     needs { std.os.Libc, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     let i = event.slot
-    let raw = w.clients[i].fd
-    let next = drive(server, mut w.clients[i], event.ready)
+    let raw = w.clients[i].http.fd
+    let next = step(server, mut w.clients[i], event.ready)
     if event.ready == next && !(next is .Timer) { return }
     if next is .Close | .Timer {
         if !(event.ready is .Timer) { std.sys.Poll.deregister(mut w.poll, raw)? }
@@ -37,9 +39,7 @@ priv fn advance(mut w: Worker, server: Server, event: Event)
             w.timers.push_back(Timer { due: std.perf.now_ns() + server.delay, slot: i })
         } else {
             std.sys.Net.close_quiet(move std.os.from_raw(raw))
-            w.clients[i].fd = -1
-            w.clients[i].rx.clear()
-            w.clients[i].sent = 0
+            recycle(mut w.clients[i])
             w.free.push(i)
         }
         return
@@ -65,20 +65,21 @@ priv fn due(mut w: Worker, server: Server) -> Option<u64>
     .None
 }
 
-priv fn close_worker(mut w: Worker) needs { std.sys.Poll, std.sys.Net } fails { std.sys.IoError } {
+priv fn close_worker(move w: Worker) needs { std.sys.Poll, std.sys.Net } fails { std.sys.IoError } {
     defer std.sys.Poll.close(mut w.poll)?
-    for c in w.clients {
-        if c.fd >= 0 { std.sys.Net.close_quiet(move std.os.from_raw(c.fd)) }
+    for c in move w.clients {
+        if c.http.fd >= 0 { std.sys.Net.close_quiet(move std.os.from_raw(c.http.fd)) }
+        release(move c)
     }
 }
 
-priv fn serve(listener: std.os.Fd, server: Server)
+priv fn dispatch(listener: std.os.Fd, server: Server, start: (mut Slot) -> Result<(), std.sys.IoError>)
     needs { std.os.Libc, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     let w = Worker {
-        poll: std.sys.Poll.open()?, clients: [], free: Vec.with_capacity(1024)
+        poll: std.sys.Poll.open()?, clients: Vec.with_capacity<Slot>(256), free: Vec.with_capacity(1024)
         timers: std.VecDeque.with_capacity(1024)
     }
-    defer close_worker(mut w)?
+    defer close_worker(move w)?
     let tag = std.sys.Token { raw: std.u64.MAX }
     std.sys.Poll.register_fd(mut w.poll, listener.borrow(), tag, std.sys.Interest.of(.Readable))?
     let events = Vec.with_capacity<std.sys.PollEvent>(std.sys.POLL_BATCH)
@@ -86,7 +87,7 @@ priv fn serve(listener: std.os.Fd, server: Server)
         let timeout = due(mut w, server)?
         let _ = std.sys.Poll.wait(mut w.poll, mut events, timeout)?
         for e in events {
-            if e.token == tag { accept(mut w, listener)? }
+            if e.token == tag { accept(mut w, listener, start)? }
             else {
                 let ready = if e.writable { Next.Write } else { Next.Read }
                 advance(mut w, server, Event { slot: e.token.raw, ready })?
