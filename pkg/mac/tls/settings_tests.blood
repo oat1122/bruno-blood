@@ -1,0 +1,169 @@
+/// Settings, certificates and files of a connection that change between two sends or are not what they should be.
+namespace mac.tls
+
+/// Answers the next request of a server that keeps its connection, when it hears it.
+priv fn answer_next(mut server: Server, path: str) -> bool {
+    if heard(mut server, "GET /$path HTTP/1.1\r\n").is_empty() { return false }
+    (try server.child.write_all(std.bytes.of_str(OK))) is .Ok(_)
+}
+
+test "a CA file that became empty is refused also after a send without a CA file" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, std.Unsafe } {
+        provide { System } {
+            let dir = std.r#test.TempDir.new()?
+            defer { let _ = try dir.close() }
+            let d = dir.path()
+            material(d)?
+            std.sys.Fs.write("$d/empty.pem", std.bytes.of_str(""))?
+            let server = serve(d, "server", "-HTTP")?
+            defer stop(move server)
+            let url = "https://127.0.0.1:${server.port}/ok"
+            stage({ hub =>
+                let alone = reason(send(hub, get(url, .{ ca_path: "$d/empty.pem", system_cas: false })))
+                assert alone is .Some(f) && f.kind is .InvalidRequest
+                let _ = send(hub, get(url, .{ system_cas: false }))
+                let after = reason(send(hub, get(url, .{ ca_path: "$d/empty.pem", system_cas: false })))
+                let detail = if after is .Some(f) { f.detail.clone() } else { "accepted" }
+                assert detail == "$d/empty.pem: No certificate was found in this file."
+            })
+        }
+    }
+}
+
+test "an empty client certificate is refused also after a send without one" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, std.Unsafe } {
+        provide { System } {
+            let dir = std.r#test.TempDir.new()?
+            defer { let _ = try dir.close() }
+            let d = dir.path()
+            material(d)?
+            std.sys.Fs.write("$d/none.pem", std.bytes.of_str(""))?
+            let server = serve(d, "server", "-HTTP")?
+            defer stop(move server)
+            let url = "https://127.0.0.1:${server.port}/ok"
+            stage({ hub =>
+                let options = model.contract.WireOptions { ca_path: "$d/ca.pem", certificate: .Some(.Pem { cert: "$d/none.pem", key: "$d/none.pem" }) }
+                assert reason(send(hub, get(url, options))) is .Some(f) && f.kind is .InvalidRequest
+                assert last(send(hub, get(url, .{ ca_path: "$d/ca.pem" }))) is .Finished { .. }
+                assert reason(send(hub, get(url, options))) is .Some(f) && f.kind is .InvalidRequest
+            })
+        }
+    }
+}
+
+test "a changed passphrase is not hidden by the open connection" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, std.Unsafe } {
+        provide { System } {
+            let dir = std.r#test.TempDir.new()?
+            defer { let _ = try dir.close() }
+            let d = dir.path()
+            material(d)?
+            openssl(d, "pkcs8 -topk8 -in me.key -out locked.key -passout pass:made-up")?
+            let server = serve(d, "server", "-tls1_3 -Verify 2 -CAfile ca.pem -verify_return_error")?
+            defer stop(move server)
+            let url = "https://127.0.0.1:${server.port}/"
+            stage({ hub =>
+                let options = model.contract.WireOptions {
+                    ca_path: "$d/ca.pem", timeout_ms: 3000, certificate: .Some(.Pem { cert: "$d/me.pem", key: "$d/locked.key" })
+                }
+                options.passphrase = model.Secret.new("made-up")
+                let first = begin(hub, get("${url}one", options))
+                assert answer_next(mut server, "one")
+                assert last(follow(hub, first)) is .Finished { .. }
+                options.passphrase = model.Secret.new("wrong")
+                let second = begin(hub, get("${url}two", options))
+                let reached = answer_next(mut server, "two")
+                let why = reason(follow(hub, second))
+                assert !reached
+                assert why is .Some(f) && f.kind is .InvalidRequest
+            })
+        }
+    }
+}
+
+test "an unchecked connection is not used for a send that checks" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, std.Unsafe } {
+        provide { System } {
+            let dir = std.r#test.TempDir.new()?
+            defer { let _ = try dir.close() }
+            let d = dir.path()
+            material(d)?
+            let server = serve(d, "server", "-tls1_3")?
+            defer stop(move server)
+            let url = "https://127.0.0.1:${server.port}/"
+            stage({ hub =>
+                let first = begin(hub, get("${url}one", .{ verify_tls: false }))
+                assert answer_next(mut server, "one")
+                assert last(follow(hub, first)) is .Finished { .. }
+                let why = reason(send(hub, get("${url}two", .{ timeout_ms: 3000 })))
+                assert why is .Some(f) && f.kind is .Tls(.UnknownIssuer)
+            })
+        }
+    }
+}
+
+test "chains that do not hold are refused" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, std.Unsafe } {
+        provide { System } {
+            let dir = std.r#test.TempDir.new()?
+            defer { let _ = try dir.close() }
+            let d = dir.path()
+            material(d)?
+            issue(d, Leaf { name: "link", use: "basicConstraints=critical,CA:TRUE" })?
+            issue(d, Leaf { name: "far", ca: "link" })?
+            // Issued by a server certificate, which is no authority.
+            issue(d, Leaf { name: "forged", ca: "server" })?
+            issue(d, Leaf { name: "named", names: "DNS:*.localhost" })?
+            issue(d, Leaf { name: "bare", names: "DNS:127.0.0.1" })?
+            for (name, more) in [("far", "link"), ("forged", "server")] {
+                std.sys.Fs.write("$d/$name-chain.pem", std.bytes.of_str(std.sys.Fs.read_text("$d/$more.pem")?))?
+            }
+            let whole = serve(d, "far", "-cert_chain far-chain.pem -HTTP")?
+            defer stop(move whole)
+            let gap = serve(d, "far", "-HTTP")?
+            defer stop(move gap)
+            let forged = serve(d, "forged", "-cert_chain forged-chain.pem -HTTP")?
+            defer stop(move forged)
+            let client = serve(d, "me", "-HTTP")?
+            defer stop(move client)
+            let named = serve(d, "named", "-HTTP")?
+            defer stop(move named)
+            let bare = serve(d, "bare", "-HTTP")?
+            defer stop(move bare)
+            let said: Vec<str> = []
+            stage({ hub =>
+                for (port, host) in [(whole.port, "127.0.0.1"), (gap.port, "127.0.0.1"), (forged.port, "127.0.0.1"), (client.port, "127.0.0.1")
+                    (named.port, "localhost"), (named.port, "127.0.0.1"), (bare.port, "127.0.0.1")] {
+                    let why = reason(send(hub, get("https://$host:$port/ok", .{ ca_path: "$d/ca.pem" })))
+                    said.push(if why is .Some(f) { "${f.kind} ${f.detail}" } else { "accepted" })
+                }
+            })
+            assert said[0] == "accepted"
+            for i in 1u64..said.len() { assert said[i] != "accepted" }
+        }
+    }
+}
+
+test "the certificate of the settings goes to the first site only, and a folder is no CA file" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, std.Unsafe } {
+        provide { System } {
+            let dir = std.r#test.TempDir.new()?
+            defer { let _ = try dir.close() }
+            let d = dir.path()
+            material(d)?
+            let second = serve(d, "server", ASKS)?
+            defer stop(move second)
+            std.sys.Fs.write("$d/go", std.bytes.of_str("HTTP/1.1 307 Temporary Redirect\r\nLocation: https://localhost:${second.port}/ok\r\nContent-Length: 0\r\n\r\n"))?
+            let first = serve(d, "server", ASKS)?
+            defer stop(move first)
+            stage({ hub =>
+                let context = request.prepare.Context { root: d.clone(), options: .{ ca_path: "$d/ca.pem", certificate: .Some(.Pem { cert: "$d/me.pem", key: "$d/me.key" }) } }
+                let done = whole_send(hub, request.send.Job { request: model.Request { url: "https://127.0.0.1:${first.port}/go" }, context })
+                assert done.timeline.exchanges.len() == 2
+                assert done.outcome is .Failed(f) && f.kind is .Tls(.NeedsCertificate)
+                let why = reason(send(hub, get("https://127.0.0.1:${first.port}/ok", .{ ca_path: d.clone() })))
+                assert why is .Some(f) && f.phase == .Prepare && f.detail.contains(d)
+            })
+        }
+    }
+}
