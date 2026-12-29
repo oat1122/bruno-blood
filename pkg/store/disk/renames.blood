@@ -1,41 +1,107 @@
 namespace store.disk
 
-/// How one name takes the place of another in a single step. Neither path may pass through a link.
+/// What `std.sys.Fs` cannot do: these pass through no link on the way to `place`, and give a name to something else in one
+/// step. A link on the way fails with `ELOOP`.
 pub shareable service Renames {
     /// Swaps what two names stand for. Both must exist.
     fn swap(a: str, b: str) fails { std.sys.IoError }
     /// Gives something another name, and fails with `Exists` when that one is taken.
     fn place(from: str, to: str) fails { std.sys.IoError }
+    /// Gives something another name, also when that one is taken by a file.
+    fn over(from: str, to: str) fails { std.sys.IoError }
+    /// Opens the file or folder at `place`; `how` is the flags of `open`. A new file gets mode 0644.
+    fn open(place: str, how: i32) -> std.os.Fd from {} fails { std.sys.IoError }
+    /// What is at `place`. A link there is told as a link.
+    fn look(place: str) -> std.sys.Stat fails { std.sys.IoError }
+    /// `place` as the disk spells it: where letter case does not count, `/Shop` may be typed for `/shop`.
+    fn spelled(place: str) -> str
+    /// Deletes the file or link at `place`.
+    fn unlink(place: str) fails { std.sys.IoError }
+    /// Makes a folder in one that is there.
+    fn make_folder(place: str) fails { std.sys.IoError }
+    /// Sends what was written to `file` to the disk, which may still keep it in its cache.
+    fn send(file: std.os.Fd) fails { std.sys.IoError }
 }
 
-/// The C library of macOS.
+/// The C library of macOS. Every path goes in as `text` makes it. `std.ffi.CStr` would do that too, but puts each one on a
+/// guarded page of its own: three more system calls for every file in a list, which also keep the other threads waiting.
 pub shareable extern service LibSystem {
-    @target(os = "macos") priv fn renamex_np(from: std.ffi.CStr, to: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "renamex_np"
+    @target(os = "macos") priv fn renamex_np(@ptr from: [u8], @ptr to: [u8], flags: u32) -> i32 fails { std.os.Errno } = "renamex_np"
+    @target(os = "macos") priv fn open(@ptr path: [u8], flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "open"
+    @target(os = "macos") priv fn fstatat(folder: i32, @ptr path: [u8], mut into: std.sys.CStat, flags: i32) -> i32 fails { std.os.Errno } = "fstatat"
+    @target(os = "macos") priv fn realpath(@ptr path: [u8], @ptr mut into: [u8]) -> std.ffi.Ptr<u8> = "realpath"
+    @target(os = "macos") priv fn unlinkat(folder: i32, @ptr path: [u8], flags: i32) -> i32 fails { std.os.Errno } = "unlinkat"
+    @target(os = "macos") priv fn mkdirat(folder: i32, @ptr path: [u8], mode: u16) -> i32 fails { std.os.Errno } = "mkdirat"
+    @target(os = "macos") priv fn fsync(file: i32) -> i32 fails { std.os.Errno } = "fsync"
 }
 
-/// The renames of macOS.
-pub layer Renames.Mac: Renames needs { LibSystem } {
-    fn swap(a: str, b: str) fails { std.sys.IoError } { rename_with(a, b, std.os.RENAME_SWAP)? }
-    fn place(from: str, to: str) fails { std.sys.IoError } { rename_with(from, to, std.os.RENAME_EXCL)? }
-}
-
-/// `RENAME_NOFOLLOW_ANY` of `sys/stdio.h`: a link anywhere in the two paths is an error.
-priv const NO_LINKS: u32 = 16
+// `RENAME_NOFOLLOW_ANY`, `O_NOFOLLOW_ANY` and `AT_SYMLINK_NOFOLLOW_ANY` of the macOS SDK.
+priv const RENAME_NO_LINKS: u32 = 0x10
+priv const OPEN_NO_LINKS: i32 = 0x20000000
+priv const AT_NO_LINKS: i32 = 0x0800
 
 /// Of `sys/errno.h`.
 priv const EOPNOTSUPP: i32 = 102
 
-priv fn rename_with(from: str, to: str, how: u32) needs { LibSystem } fails { std.sys.IoError } {
-    let code = provide { std.mem.Arena } {
-        try {
-            let _ = LibSystem.renamex_np(std.ffi.CStr.from_str(from)?, std.ffi.CStr.from_str(to)?, how | NO_LINKS)?
-            0
-        } catch {
-            std.os.Errno { code } => code
-            std.Malformed { .. } => std.os.EINVAL
-        }
+/// The calls of macOS.
+pub layer Renames.Mac: Renames needs { LibSystem, std.sys.Fs } {
+    fn swap(a: str, b: str) fails { std.sys.IoError } { rename_with(a, b, std.os.RENAME_SWAP)? }
+    fn place(from: str, to: str) fails { std.sys.IoError } { rename_with(from, to, std.os.RENAME_EXCL)? }
+    fn over(from: str, to: str) fails { std.sys.IoError } { rename_with(from, to, 0)? }
+    fn open(place: str, how: i32) -> std.os.Fd fails { std.sys.IoError } { opened(place, how)? }
+    fn look(place: str) -> std.sys.Stat fails { std.sys.IoError } {
+        let path = text(place)?
+        let raw = std.sys.zero_stat()
+        let _ = answer(place) { try LibSystem.fstatat(std.os.AT_FDCWD, path, mut raw, AT_NO_LINKS) }?
+        std.sys.stat_meta(raw)
     }
-    if code != 0 { fail std.sys.io_of(code, to) }
+    fn spelled(place: str) -> str {
+        let .Ok(path) = try text(place) else { return place.clone() }
+        // `PATH_MAX`, which `realpath` relies on.
+        let found = [0u8; 1024]
+        if LibSystem.realpath(path, mut found).is_null() { return place.clone() }
+        let end: u64 = 0
+        while end < found.len() && found[end] != 0 { end += 1 }
+        std.text.from_utf8_lossy(found[..end])
+    }
+    fn unlink(place: str) fails { std.sys.IoError } {
+        let path = text(place)?
+        let _ = answer(place) { try LibSystem.unlinkat(std.os.AT_FDCWD, path, AT_NO_LINKS) }?
+    }
+    fn make_folder(place: str) fails { std.sys.IoError } {
+        // `mkdirat` has no such flag, so the folder above is opened with one.
+        let above = opened(std.path.parent(place) ?? "/", std.os.o_directory())?
+        defer std.sys.close_quiet(move above)
+        let leaf = text(std.path.file_name(place) ?? "")?
+        let _ = answer(place) { try LibSystem.mkdirat(above.borrow().raw_fd(), leaf, 0o777) }?
+    }
+    fn send(file: std.os.Fd) fails { std.sys.IoError } { let _ = answer("") { try LibSystem.fsync(file.borrow().raw_fd()) }? }
+}
+
+priv fn opened(place: str, how: i32) -> std.os.Fd needs { LibSystem } fails { std.sys.IoError } {
+    let path = text(place)?
+    std.os.from_raw(answer(place) { try LibSystem.open(path, how | OPEN_NO_LINKS | std.os.O_CLOEXEC, 0o644) }?)
+}
+
+priv fn rename_with(from: str, to: str, how: u32) needs { LibSystem } fails { std.sys.IoError } {
+    let source = text(from)?
+    let target = text(to)?
+    let _ = answer(to) { try LibSystem.renamex_np(source, target, how | RENAME_NO_LINKS) }?
+}
+
+/// A path as C wants it, which ends at the first zero.
+priv fn text(path: str) -> Vec<u8> fails { std.sys.IoError } {
+    let bytes = std.bytes.of_str(path)
+    if bytes.contains(0) { fail std.sys.io_of(std.os.EINVAL, path) }
+    bytes.push(0)
+    bytes
+}
+
+/// Calls the C library, again when a signal came in between.
+priv fn answer(path: str, call: () -> Result<i32, std.os.Errno>) -> i32 fails { std.sys.IoError } {
+    let got = call()
+    while got is .Err(e) && e.code == std.os.EINTR { got = call() }
+    match got { .Ok(value) => value, .Err(e) => fail std.sys.io_of(e.code, path) }
 }
 
 /// Whether the volume cannot do such a rename at all, as on exFAT and some file servers.

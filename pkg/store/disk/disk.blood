@@ -7,46 +7,58 @@ pub bundle Disk = { LibSystem, Renames.Mac, Volume }
 /// leaves the old or the new content, never half of it. It keeps no plans; `Journal` does.
 pub layer Volume: model.contract.Files needs { std.sys.Fs, Trash, Renames } {
     let roots: Shared<Mutex<Vec<Root>>> = Shared.new_mutex([])
+    let hollow: Shared<Mutex<std.SecureMap<str, bool>>> = no_files()
+    let locks: Shared<Mutex<Vec<Lock>>> = Shared.new_mutex([])
+    defer drop_locks(locks)
 
     fn read(path: str) -> Vec<u8> fails { model.contract.FileError } {
-        let place = way(roots, path, .Loose)?
-        try { std.sys.Fs.read_regular_bounded_nofollow(place, std.sys.MAX_FILE_LEN)?.into_vec() } catch { e => fail refused(e, path) }
+        let place = way(roots, path, .Above)?
+        let got = try read_at(place)
+        let empty = got is .Ok(content) && content.is_empty()
+        hollow.with_mutex { mut all => if empty { all.insert(path.clone(), true) } else if !all.is_empty() { let _ = all.remove(path) } }
+        match got { .Ok(content) => content, .Err(e) => fail refused(e, path) }
     }
+    fn was_empty(path: str) -> bool { hollow.with_mutex { mut all => all.contains(path) } }
     fn write(path: str, content: [u8]) fails { model.contract.FileError } {
-        let place = way(roots, path, .Loose)?
+        let place = way(roots, path, .Above)?
         let there = at(place, path)?
         if there is .Some(stat) { only_file(stat, path)? }
-        try {
-            // `write` keeps the mode bits of the file it replaces, and `write_durable` gives a new one 0644.
-            if there.is_some() { std.sys.Fs.write(place, content.to_vec())? } else { std.sys.Fs.write_durable(place, content, .Stable)? }
-        } catch { e => fail refused(e, path) }
+        // The one that is replaced can be made again or typed again, so this may wait less for the disk.
+        let mode: Option<u16> = if there is .Some(stat) { .Some(stat.mode) } else { .None }
+        try { publish_over(stage(place, mode, content, there.is_none())?, place)? } catch { e => fail refused(e, path) }
+        settle(place)
     }
     fn create(path: str, content: [u8]) fails { model.contract.FileError } {
-        let place = way(roots, path, .Strict)?
+        let place = way(roots, path, .None)?
         if at(place, path)?.is_some() { fail failure(.Exists, path, "") }
-        try { publish(stage(place, .None, content)?, place)? } catch { e => fail refused(e, path) }
+        try { publish(stage(place, .None, content, true)?, place)? } catch { e => fail refused(e, path) }
         settle(place)
     }
     fn replace(path: str, was: [u8], content: [u8]) fails { model.contract.FileError } {
-        let place = way(roots, path, .Strict)?
+        let place = way(roots, path, .None)?
         let mode = expect(place, path, was)?
-        let done = try { exchange(stage(place, .Some(mode), content)?, place, was, content.to_vec())? } catch { e => fail refused(e, path) }
+        let ending = try { exchange(stage(place, .Some(mode), content, true)?, place, was, content.to_vec())? } catch { e => fail refused(e, path) }
         settle(place)
-        if !done { fail failure(.Changed, path, "") }
+        whole(ending, path)?
     }
     fn remove(path: str, was: [u8]) fails { model.contract.FileError } {
-        let place = way(roots, path, .Strict)?
+        let place = way(roots, path, .None)?
         let _ = expect(place, path, was)?
-        let done = try { take_out(place, was)? } catch { e => fail refused(e, path) }
+        let ending = try { take_out(place, was)? } catch { e => fail refused(e, path) }
         settle(place)
-        if !done { fail failure(.Changed, path, "") }
+        whole(ending, path)?
     }
     fn info(path: str) -> Option<model.contract.FileInfo> fails { model.contract.FileError } {
-        let .Some(stat) = at(way(roots, path, .Loose)?, path)? else { return .None }
+        let place = try { way(roots, path, .Above)? } catch {
+            model.contract.FileError { kind, .. } if kind is .NotFound => return .None
+            e => fail e
+        }
+        let .Some(stat) = at(place, path)? else { return .None }
         .Some(described(std.path.file_name(path) ?? "", stat))
     }
     fn list(path: str) -> Vec<model.contract.FileInfo> fails { model.contract.FileError } {
-        let place = way(roots, path, .Folder)?
+        let place = way(roots, path, .All)?
+        if at(place, path)? is .Some(stat) && stat.kind is .Symlink { fail refused(std.sys.io_of(std.os.ELOOP, path), path) }
         let entries = try { std.sys.Fs.list(place)? } catch { e => fail refused(e, path) }
         let found: Vec<model.contract.FileInfo> = Vec.with_capacity(entries.len())
         for entry in entries {
@@ -56,19 +68,21 @@ pub layer Volume: model.contract.Files needs { std.sys.Fs, Trash, Renames } {
         found
     }
     fn make_folder(path: str) fails { model.contract.FileError } {
-        let place = way(roots, path, .Folder)?
-        try { std.sys.Fs.make_dir_all(place)? } catch { e => fail refused(e, path) }
+        let place = way(roots, path, .All)?
+        try { make_all(place)? } catch { e => fail refused(e, path) }
     }
     fn move_to(from: str, to: str) fails { model.contract.FileError } {
-        let source = way(roots, from, .Strict)?
-        let target = way(roots, to, .Strict)?
+        let source = way(roots, from, .None)?
+        let target = way(roots, to, .None)?
         if at(source, from)? is .None { fail failure(.NotFound, from, "") }
         try { rename_new(source, target)? } catch { e => fail refused(e, to) }
         settle(target)
         if (std.path.parent(source) ?? "") != (std.path.parent(target) ?? "") { settle(source) }
     }
     fn trash(path: str) fails { model.contract.FileError } {
-        let place = way(roots, path, .Strict)?
+        let place = way(roots, path, .None)?
+        // The Trash follows links on the way, so this is the last look at them.
+        if at(place, path)? is .None { fail failure(.NotFound, path, "") }
         Trash.put(place) catch { e => fail failure(e.kind, path, e.detail) }
         settle(place)
     }
@@ -77,36 +91,61 @@ pub layer Volume: model.contract.Files needs { std.sys.Fs, Trash, Renames } {
         // `resolve` also answers for a folder that is not there.
         let .Some(stat) = at(place, folder)? else { fail failure(.NotFound, folder, "") }
         if !(stat.kind is .Dir) { fail failure(.Other, folder, "this is not a folder") }
-        let name = if folder.ends_with("/") { folder[..folder.len() - 1].clone() } else { folder.clone() }
-        roots.with_mutex { mut all =>
-            for i in 0..all.len() { if all[i].folder == name { let _ = try all.remove(i); break } }
-            all.push(Root { folder: name, place })
+        choose(roots, folder, Renames.spelled(place))
+    }
+    fn real_path(path: str) -> str { if root_of(roots, path) is .Some(root) { below(root, path) } else { path.clone() } }
+    /// `name` is the path of a file. Nobody else can claim it, in this window or in another.
+    fn claim(name: str) -> bool fails { model.contract.FileError } {
+        try { take_lock(locks, way(roots, name, .None)?)? } catch {
+            std.sys.IoError { path, kind } => fail refused(std.sys.io(kind, path), name)
+            model.contract.FileError { kind, path, detail } => fail failure(kind, path, detail)
         }
     }
+    fn release(name: str) { if (try way(roots, name, .None)) is .Ok(place) { drop_lock(locks, place) } }
 }
 
 /// What is at `place`, which the caller calls `path`.
-priv fn at(place: str, path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { model.contract.FileError } {
-    try { .Some(std.sys.Fs.lstat(place)?) } catch {
+priv fn at(place: str, path: str) -> Option<std.sys.Stat> needs { Renames } fails { model.contract.FileError } {
+    try { .Some(Renames.look(place)?) } catch {
         std.sys.IoError { kind, .. } if kind is .NotFound | .NotDir => .None
         e => fail refused(e, path)
     }
 }
 
-/// Refuses anything but a file. A rename would put a file where a link was, and writing through it could leave the
-/// collection.
+/// Refuses anything but a file. A rename would put a file where a link was.
 priv fn only_file(stat: std.sys.Stat, path: str) fails { model.contract.FileError } {
     if stat.kind is .Symlink { fail failure(.Other, path, "this is a link to another file") }
     if !(stat.kind is .File) { fail failure(.Other, path, "this is not a file") }
 }
 
 /// Refuses unless there is a file that holds `was`, and answers its mode bits.
-priv fn expect(place: str, path: str, was: [u8]) -> u16 needs { std.sys.Fs } fails { model.contract.FileError } {
+priv fn expect(place: str, path: str, was: [u8]) -> u16 needs { std.sys.Fs, Renames } fails { model.contract.FileError } {
     let .Some(stat) = at(place, path)? else { fail failure(.NotFound, path, "") }
     only_file(stat, path)?
-    let bytes = try { std.sys.Fs.read_regular_bounded_nofollow(place, std.sys.MAX_FILE_LEN)? } catch { e => fail refused(e, path) }
-    if !std.bytes.eq(bytes.view_of(), was) { fail failure(.Changed, path, "") }
+    let bytes = try { read_at(place)? } catch { e => fail refused(e, path) }
+    if !std.bytes.eq(bytes, was) { fail failure(.Changed, path, "") }
     stat.mode
+}
+
+priv fn whole(ending: Ending, path: str) fails { model.contract.FileError } {
+    match ending {
+        .Done => {}
+        .Changed => fail failure(.Changed, path, "")
+        .Kept { place } => fail failure(.Other, path, "another program changed it at the same moment, and what it wrote is in $place now")
+    }
+}
+
+/// Makes the folder at `place` and those above it that are missing.
+priv fn make_all(place: str) needs { Renames } fails { std.sys.IoError } {
+    let there = try Renames.look(place)
+    if there is .Ok(stat) {
+        if !(stat.kind is .Dir) { fail std.sys.io_of(if stat.kind is .Symlink { std.os.ELOOP } else { std.os.EEXIST }, place) }
+        return
+    }
+    if there is .Err(e) && !(e.kind is .NotFound) { fail e }
+    make_all(std.path.parent(place) ?? "/")?
+    // Another program may have made it since.
+    if (try Renames.make_folder(place)) is .Err(e) && !(e.kind is .Exists) { fail e }
 }
 
 priv fn described(name: str, stat: std.sys.Stat) -> model.contract.FileInfo {
@@ -117,5 +156,13 @@ priv fn described(name: str, stat: std.sys.Stat) -> model.contract.FileInfo {
         _ => .Other
     }
     // A program can put the time of the content back, but not that of the last change to the file.
-    model.contract.FileInfo { name: name.clone(), kind, size: stat.len, modified: std.num.max(stat.modified.ns, stat.changed.ns) }
+    model.contract.FileInfo { name: name.clone(), kind, size: stat.len, modified: std.num.max(stat.modified.ns, stat.changed.ns), id: stat.inode }
+}
+
+/// Nobody can choose file names that slow this down, as they cannot know its key.
+priv fn no_files() -> Shared<Mutex<std.SecureMap<str, bool>>> needs { std.sys.Fs } {
+    let (_, number) = std.sys.Fs.temp_seed("")
+    let bytes = [0u8; 16]
+    for i in 0u64..8 { bytes[i] = (number >> (8 * i)).to_u8() }
+    Shared.new_mutex(std.SecureMap.with_key(std.crypto.SipKey.from_bytes(bytes)))
 }

@@ -44,4 +44,17 @@ It skips symbolic links and limits a file to 8 MiB, all file reads to 128 MiB an
 nesting to 20. The text readers also limit YAML depth to 48 and BRU input to 100,000 lines.
 Run `sh compat/formats.sh` to compare both readers and exercise the folder importer.
 
+# Write it as a new collection
+
+```blood
+namespace collection.exchange
+pub fn save(move from: collection.exchange.bruno.Import, parent: str) -> Saved
+    needs { model.contract.Files, model.contract.Secrets } fails { collection.edit.Error }
+pub struct Saved { folder: str, requests: u64, report: Vec<collection.exchange.bruno.Issue> }
+```
+
+The folder appears in `parent` when it is whole, and not at all when the disk refuses. Then the secrets go to the Keychain,
+and the report has those it refused. Every environment keeps its name, unless another one has the same; its file gets a
+name that is free, and the report says so when that is not the name of the environment.
+
 API READY

@@ -7,31 +7,29 @@ priv enum Step {
     /// `was` is `None` when there was no file.
     Write { path: str, was: Option<str>, now: str }
     Move { from: str, to: str }
-    /// `was` is `None` when the file could not be read, so it cannot be put back.
+    /// `was` is `None` when this is the only step, so nothing has to be put back.
     Trash { path: str, was: Option<Vec<u8>> }
     /// A hidden folder that is being filled.
     Draft(str)
 }
 
-/// Does the steps in order. When one fails, those before it are undone. Should the app die, `open` does that: until all is
-/// done the app keeps a plan in its own data.
+/// Does the steps in order. When one fails, those before it are undone. Should the app die, `open` sees to it: until all is
+/// done the app keeps a plan in its own data, and has it for itself.
 priv fn carry_out(steps: Vec<Step>) needs { model.contract.Files } fails { Error } {
-    let several = steps.len() > 1
-    let plan = if several { remember(steps)? } else { "" }
+    if steps.len() < 2 {
+        for step in steps { do_step(step)? }
+        return
+    }
+    let plan = begin(steps)?
+    defer model.contract.Files.release(plan)
     for i in 0..steps.len() {
         let .Err(e) = try do_step(steps[i]) else { continue }
-        if undo(steps, i) && several { forget(plan) }
-        fail e
+        if !undo(steps, i) { fail left_open(e) }
+        forget(plan)
+        fail moved_back(e, steps)
     }
-    if several { forget(plan) }
+    forget(plan)
 }
-
-priv fn remember(steps: Vec<Step>) -> str needs { model.contract.Files } fails { Error } {
-    try { model.contract.Files.remember(std.json.encode(steps))? } catch { e => fail Error.Disk(e) }
-}
-
-/// A plan that stays by accident does no harm: `open` sees that it is done.
-priv fn forget(plan: str) needs { model.contract.Files } { let _ = try model.contract.Files.forget(plan) }
 
 /// Does one step whole, or fails and changes nothing.
 priv fn do_step(step: Step) needs { model.contract.Files } fails { Error } {
@@ -40,12 +38,19 @@ priv fn do_step(step: Step) needs { model.contract.Files } fails { Error } {
             .Write { path, was: .Some(old), now } => model.contract.Files.replace(path, old, now)?
             .Write { path, now, .. } => model.contract.Files.create(path, now)?
             .Move { from, to } => model.contract.Files.move_to(from, to)?
-            .Trash { path, .. } => model.contract.Files.trash(path)?
+            .Trash { path, was } => {
+                // What goes must be what can be put back.
+                if was is .Some(old) && !(content_at(path)? is .Some(bytes) && std.bytes.eq(bytes, old)) {
+                    fail model.contract.FileError { kind: .Changed, path: path.clone() }
+                }
+                model.contract.Files.trash(path)?
+            }
             .Draft(path) => model.contract.Files.make_folder(path)?
         }
     } catch {
         e => {
-            if step is .Write { path, was, .. } && (e.kind is .Changed | .Exists || (e.kind is .NotFound && was.is_some())) {
+            if e.kind is .Changed { fail Error.Changed(e.path.clone()) }
+            if step is .Write { path, was, .. } && (e.kind is .Exists || (e.kind is .NotFound && was.is_some())) {
                 fail Error.Changed(path.clone())
             }
             fail Error.Disk(e)
@@ -58,8 +63,11 @@ priv fn do_step(step: Step) needs { model.contract.Files } fails { Error } {
 priv fn undo(steps: Vec<Step>, count: u64) -> bool needs { model.contract.Files } {
     let whole = true
     for k in 0..count {
-        let .Err(e) = try undo_one(steps[count - 1 - k]) else { continue }
-        if !(e.kind is .Changed | .NotFound | .Exists) { whole = false }
+        let step = steps[count - 1 - k]
+        let .Err(e) = try undo_one(step) else { continue }
+        if !is_conflict(e) { whole = false }
+        // What moved with it stays with it: a script back at the old path would belong to whatever took that.
+        else if step is .Move { .. } { break }
     }
     whole
 }
@@ -74,3 +82,51 @@ priv fn undo_one(step: Step) needs { model.contract.Files } fails { model.contra
         .Draft(path) => model.contract.Files.trash(path)?
     }
 }
+
+/// Whether another program is why something could not be done, so trying again would not help.
+priv fn is_conflict(e: model.contract.FileError) -> bool { e.kind is .Changed | .NotFound | .Exists }
+
+priv fn content_at(path: str) -> Option<Vec<u8>> needs { model.contract.Files } fails { model.contract.FileError } {
+    try { .Some(model.contract.Files.read(path)?) } catch {
+        model.contract.FileError { kind, .. } if kind is .NotFound => .None
+        e => fail e
+    }
+}
+
+/// `e` for a change that could not be undone either.
+priv fn left_open(e: Error) -> Error {
+    let half = "some of the files are changed already; opening the collection again finishes or undoes that"
+    match e {
+        // `Other`, because for the rest a window has words of its own, which would not say this.
+        .Disk(at) => {
+            let reason = if at.detail.is_empty() { "${at.kind}" } else { at.detail.clone() }
+            .Disk(model.contract.FileError { kind: .Other, path: at.path.clone(), detail: "$reason; $half" })
+        }
+        .Changed(path) => .Disk(model.contract.FileError { kind: .Other, path: path.clone(), detail: "another program changed it; $half" })
+        other => other.clone()
+    }
+}
+
+/// `e` with the path that a file has again once its move is undone.
+priv fn moved_back(e: Error, steps: Vec<Step>) -> Error {
+    match e { .Changed(path) => .Changed(origin(steps, steps.len(), path)), other => other.clone() }
+}
+
+/// Where the thing at `path` is after the steps.
+priv fn destination(steps: Vec<Step>, path: str) -> str {
+    let after = path.clone()
+    for step in steps { if step is .Move { from, to } && holds(from, after) { after = "$to${after[from.len()..]}" } }
+    after
+}
+
+/// Where the thing that is at `path` after the first `count` steps was before them.
+priv fn origin(steps: Vec<Step>, count: u64, path: str) -> str {
+    let before = path.clone()
+    for k in 0..count {
+        if steps[count - 1 - k] is .Move { from, to } && holds(to, before) { before = "$from${before[to.len()..]}" }
+    }
+    before
+}
+
+/// Whether `path` is `thing` or in it.
+priv fn holds(thing: str, path: str) -> bool { path == thing || path.starts_with("$thing/") }

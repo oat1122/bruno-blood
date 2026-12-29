@@ -1,4 +1,5 @@
-// New names for the secrets of a copied document, so that changing the copy does not change the original.
+// The names under which the Keychain holds the secrets of a document. They are in the file, which people share, so a name
+// changes only when it has to, and no secret gets a name that another one has.
 namespace collection.format
 
 /// A secret that must also be stored under a new name.
@@ -11,14 +12,36 @@ pub struct SecretCopy {
 /// A secret that must be stored under `name` before the document that refers to it is saved.
 pub struct NewSecret { name: str, value: model.Secret }
 
+/// What `secret` stood for before the Keychain got other values under the names of `old`.
+pub fn before(secret: model.Sensitive, old: Vec<NewSecret>) -> model.Sensitive {
+    if secret is .Stored(name) && old.find({ one => one.name == name }) is .Some(was) { return .Unsaved(was.value.clone()) }
+    secret.clone()
+}
+
+@derive(Copy, Eq)
+priv enum Job {
+    /// Learn the names in the document, which stays as it is.
+    Look
+    /// Move typed secrets out of it.
+    Take
+    /// Give the stored ones new names.
+    Rename
+}
+
+/// The name of the secret at a place in a document; empty for one that was typed.
+priv struct Named { place: str, name: str }
+
 priv struct Renaming {
-    base: str
-    taken: Vec<str>
-    copies: Vec<SecretCopy> = []
-    /// Move typed secrets out of the document instead of renaming stored ones.
-    taking: bool = false
+    job: Job
+    base: str = ""
+    /// Names that other files use.
+    taken: Vec<str> = []
     environment: bool = false
+    /// What the document says now, and what its file says.
+    seen: Vec<Named> = []
+    written: Vec<Named> = []
     found: Vec<NewSecret> = []
+    copies: Vec<SecretCopy> = []
 }
 
 /// Every name that an `@secret` line of a file stands for, however it is written and also when the file is broken. It may
@@ -48,64 +71,100 @@ pub fn secrets_in(bytes: [u8]) -> Vec<str> {
     out
 }
 
-/// Takes the values that belong in the Keychain out of a new document, which keeps only their names. Each name starts
-/// with `base` and is not in `taken`; in an environment it is the name of the variable.
+/// Takes the values that belong in the Keychain out of a document, which keeps only their names. A secret that is typed
+/// over keeps the name it has in the file. A new name starts with `base`; in an environment it is that of the variable.
+/// No other secret of the document has any of these names, and `taken` has none of them. The same document gives the same.
 pub fn take_secrets(mut document: Document, base: str, taken: Vec<str>) -> Vec<NewSecret> {
-    let c = codec(.Fresh, "", 0)
-    c.renaming = .Some(Renaming { base: base.clone(), taken: taken.clone(), taking: true, environment: document is .Environment(_) })
-    walk(mut c, mut document)
-    if move c.renaming is .Some(done) { done.found } else { [] }
+    let seen = look(mut document)
+    if !seen.any({ one => one.name.is_empty() }) { return [] }
+    let work = Renaming { job: .Take, base: base.clone(), taken: taken.clone(), environment: document is .Environment(_), seen }
+    if (try read(document.source(), mut model.Ids.new())) is .Ok(reading) {
+        let old = reading.document.clone()
+        work.written = look(mut old)
+    }
+    name_all(mut document, move work).found
 }
 
-/// Gives every secret of `document` a new name that starts with `base` and is not in `taken`. The caller copies the
-/// values in the Keychain. Secrets of an environment keep their names, because the environment is part of their key.
+/// Gives every secret of `document` a new name that starts with `base`, is not in `taken` and is new to the document. The
+/// caller copies the values in the Keychain. Secrets of an environment keep their names, because the environment is part
+/// of their key.
 pub fn rename_secrets(mut document: Document, base: str, taken: Vec<str>) -> Vec<SecretCopy> {
     if document is .Environment(_) { return [] }
+    let seen = look(mut document)
+    if seen.is_empty() { return [] }
+    let work = Renaming { job: .Rename, base: base.clone(), taken: taken.clone(), seen }
+    name_all(mut document, move work).copies
+}
+
+/// Every secret in the document.
+priv fn look(mut document: Document) -> Vec<Named> { visit_secrets(mut document, Renaming { job: .Look }).seen }
+
+priv fn name_all(mut document: Document, move work: Renaming) -> Renaming {
+    // Names that the file has where the document has nothing, such as a row that is switched off.
+    for name in secrets_in(document.source()) { work.written.push(Named { place: "", name: name.clone() }) }
+    visit_secrets(mut document, move work)
+}
+
+priv fn visit_secrets(mut document: Document, move work: Renaming) -> Renaming {
     let c = codec(.Fresh, "", 0)
-    c.renaming = .Some(Renaming { base: base.clone(), taken: taken.clone() })
+    c.renaming = .Some(work)
     walk(mut c, mut document)
-    if move c.renaming is .Some(done) { done.copies } else { [] }
+    c.renaming ?? Renaming { job: .Look }
 }
 
 /// `basic password` for the key `password` in `[auth.basic]`.
-priv fn place_of(c: Codec, key: str) -> str {
+priv fn wording(c: Codec, key: str) -> str {
     let full = "${c.here.prefix}${c.here.name}"
+    if full.ends_with(".") { full = full[..full.len() - 1].clone() }
     let section = if full.starts_with("auth.") { full[5..].clone() } else { full }
     if section.is_empty() { key.clone() } else { "${section.replace(".", " ")} ${key.replace("_", " ")}" }
 }
 
-priv fn new_name(mut c: Codec, place: str, mut value: model.Sensitive) {
-    let .Some(job) = std.mem.take(mut c.renaming) else { return }
-    if job.taking {
-        if value is .Unsaved(secret) {
-            let name = if job.environment { place.clone() } else { free_name("${job.base} $place", job) }
-            job.found.push(NewSecret { name: name.clone(), value: secret.clone() })
+/// Visits the secret at `place`, which a new name describes with `words`.
+priv fn visit_secret(mut c: Codec, place: str, words: str, mut value: model.Sensitive) {
+    let .Some(work) = std.mem.take(mut c.renaming) else { return }
+    match work.job {
+        .Look => match value {
+            .Stored(name) => work.seen.push(Named { place: place.clone(), name: name.clone() })
+            .Unsaved(_) => work.seen.push(Named { place: place.clone(), name: "" })
+            .Plain(_) => {}
+        }
+        .Take => if value is .Unsaved(secret) {
+            let name = if work.environment { words.clone() } else { old_name(place, work) ?? free_name(words, work) }
+            work.found.push(NewSecret { name: name.clone(), value: secret.clone() })
             value = .Stored(name)
         }
-    } else if value is .Stored(old) {
-        let to = ""
-        for done in job.copies { if done.from == old { to = done.to.clone() } }
-        if to.is_empty() {
-            to = free_name("${job.base} $place", job)
-            job.copies.push(SecretCopy { from: old.clone(), to: to.clone() })
+        .Rename => if value is .Stored(old) {
+            let to = ""
+            for done in work.copies { if done.from == old { to = done.to.clone() } }
+            if to.is_empty() {
+                to = free_name(words, work)
+                work.copies.push(SecretCopy { from: old.clone(), to: to.clone() })
+            }
+            value = .Stored(to)
         }
-        value = .Stored(to)
     }
-    c.renaming = .Some(job)
+    c.renaming = .Some(work)
 }
 
-priv fn free_name(name: str, job: Renaming) -> str {
+/// The name that the file has for the secret at `place`, unless something else uses that too.
+priv fn old_name(place: str, work: Renaming) -> Option<str> {
+    for one in work.written { if one.place == place && !one.name.is_empty() && !is_used(one.name, work) { return .Some(one.name.clone()) } }
+    .None
+}
+
+priv fn free_name(words: str, work: Renaming) -> str {
+    let name = "${work.base} $words"
     let candidate = name.clone()
     let number: u64 = 1
-    while job.taken.contains(candidate) || is_given(candidate, job) {
+    while is_used(candidate, work) || work.written.any({ one => one.name == candidate }) {
         number += 1
         candidate = "$name $number"
     }
     candidate
 }
 
-priv fn is_given(name: str, job: Renaming) -> bool {
-    for done in job.copies { if done.to == name || done.from == name { return true } }
-    for done in job.found { if done.name == name { return true } }
-    false
+priv fn is_used(name: str, work: Renaming) -> bool {
+    work.taken.contains(name) || work.seen.any({ one => one.name == name }) || work.found.any({ one => one.name == name })
+        || work.copies.any({ one => one.to == name })
 }
