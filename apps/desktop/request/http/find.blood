@@ -1,0 +1,211 @@
+namespace desktop.request.http
+
+/// The search in the editor, and what goes in the place of what it finds.
+priv struct Search {
+    open: bool = false
+    /// Whether the line for replacing shows.
+    swap: bool = false
+    find: widget.editor.tools.Find = widget.editor.tools.Find.new()
+    with: ui.TextField = ui.TextField {}
+    /// The text that was searched.
+    rev: u64 = 0
+    /// The current place gets selected as soon as it is known, but not while the person edits the text.
+    jump: bool = false
+    /// Whether the places on screen are the ones that were found.
+    marked: bool = true
+    /// How many places the last Replace all took.
+    swapped: Option<u64> = .None
+    /// The page the search is on, for the focus.
+    page: ui.Id = ui.Id.none()
+}
+
+/// What the search bar can be asked.
+pub enum Finding {
+    /// Opens the search on the page that is drawn there.
+    Open(ui.Id)
+    Words(ui.FieldChange)
+    With(ui.FieldChange)
+    Exact, Whole, Swap
+    Next { back: bool }
+    One, All
+    Close
+}
+
+/// Yellow enough to be seen under the text in the dark and in the light look.
+priv const FOUND: ui.Color = ui.Color.from_rgb(0xD9A441, 0.18)
+
+/// Starts a search in the editor on screen. `scope` is where `draw` draws.
+pub fn find(scope: ui.Id) -> Msg { .Find(.Open(scope.child("request"))) }
+
+/// Whether the focus is in an editor that can be searched, or in the search itself.
+pub fn is_inside<M>(s: State, scene: ui.Scene<M>, scope: ui.Id) -> bool {
+    let page = scope.child("request")
+    has_code(s) && (scene.focused() == widget.editor.core.focus_id(page.child("editor")) || widget.form.holds(scene, page.child("find"), scene.focused()))
+}
+
+priv fn has_code(s: State) -> bool {
+    s.tab is .Docs | .Tests | .Script || (s.tab is .Body && s.document.body.mode is .Text | .Json | .Xml | .Sparql | .Graphql)
+}
+
+priv fn words_id(page: ui.Id) -> ui.Id { page.child("find").child("words").child("box").child("field") }
+
+priv fn find_event(mut s: State, move msg: Finding, mut c: ui.Cmds<Msg>) -> Action {
+    // The keys before this one are not in the text yet.
+    if s.is_behind() && msg is .Open(_) | .Next { .. } | .One | .All {
+        c.after(std.time.millis(1), .Find(move msg))
+        return .None
+    }
+    match move msg {
+        .Open(page) => {
+            if !has_code(s) { return .None }
+            let word = picked(s)
+            if !word.is_empty() { s.search.find.field.set(word) }
+            s.search.find.field.select_all()
+            s.search.open = true
+            s.search.page = page
+            seek_from_caret(mut s, true)
+            c.focus(words_id(page))
+        }
+        .Words(change) => if s.search.find.field.apply_change(change) is .Changed { seek_from_caret(mut s, true) }
+        .With(change) => { let _ = s.search.with.apply_change(change) }
+        .Exact => { s.search.find.exact = !s.search.find.exact; seek_from_caret(mut s, true) }
+        .Whole => { s.search.find.whole = !s.search.find.whole; seek_from_caret(mut s, true) }
+        .Swap => s.search.swap = !s.search.swap
+        .Next { back } => {
+            catch_up(mut s)
+            if back || is_on_place(s) { s.search.find.turn(back) }
+            go(mut s)
+        }
+        .One => return replace_one(mut s)
+        .All => return replace_all(mut s)
+        .Close => {
+            s.search.open = false
+            mark(mut s)
+            c.focus(widget.editor.core.focus_id(s.search.page.child("editor")))
+        }
+    }
+    .None
+}
+
+/// The selected words, for a search that opens on them.
+priv fn picked(s: State) -> str {
+    let pick = s.editor.selection()
+    if pick.high() - pick.low() > 200 { return "" }
+    let part = s.editor.slice(pick.low(), pick.high())
+    if part.contains("\n") { "" } else { part }
+}
+
+priv fn seek_from_caret(mut s: State, jump: bool) {
+    s.search.rev = s.editor.revision()
+    s.search.jump = jump
+    s.search.marked = false
+    s.search.swapped = .None
+    s.search.find.restart(s.editor.selection().low())
+}
+
+/// Knows the current place now: the one that is selected, or else the next one from the caret.
+priv fn catch_up(mut s: State) {
+    if s.search.rev != s.editor.revision() { seek_from_caret(mut s, false) }
+    if !is_on_place(s) { s.search.find.aim(code_of(s.document, s.tab, s.variables), s.editor.selection().low()) }
+}
+
+priv fn place_of(f: widget.editor.tools.Find) -> Option<u64> { if f.at < f.hits.len() { .Some(f.hits[f.at]) } else { .None } }
+
+/// Whether the current place is what is selected.
+priv fn is_on_place(s: State) -> bool {
+    let pick = s.editor.selection()
+    place_of(s.search.find) is .Some(at) && at == pick.low() && at + s.search.find.size() == pick.high()
+}
+
+priv fn go(mut s: State) {
+    s.search.jump = false
+    if place_of(s.search.find) is .Some(at) { s.editor.select(at, at + s.search.find.size()) }
+}
+
+/// The first time it only goes to the place, so that nobody replaces what they have not seen.
+priv fn replace_one(mut s: State) -> Action {
+    catch_up(mut s)
+    if !is_on_place(s) { go(mut s); return .None }
+    let .Some(at) = place_of(s.search.find) else { return .None }
+    s.editor.replace(at, at + s.search.find.size(), s.search.with.value)
+    let end = at + s.search.with.value.len()
+    s.editor.select(end, end)
+    store_code(mut s)
+    look(mut s)
+    seek_from_caret(mut s, true)
+    .Changed
+}
+
+priv fn replace_all(mut s: State) -> Action {
+    let (text, count) = s.search.find.replaced(code_of(s.document, s.tab, s.variables), s.search.with.value)
+    if count == 0 { return .None }
+    s.editor.set_text(text)
+    store_code(mut s)
+    look(mut s)
+    seek_from_caret(mut s, false)
+    s.search.swapped = .Some(count)
+    .Changed
+}
+
+/// Reads on through the text, once every turn. True asks for another one.
+priv fn seek<M>(mut s: State, mut scene: ui.Scene<M>) -> bool {
+    if !s.search.open { return false }
+    if s.search.rev != s.editor.revision() { seek_from_caret(mut s, false) }
+    if s.search.find.done && s.search.marked { return false }
+    let known = s.search.find.is_placed()
+    s.search.find.step(code_of(s.document, s.tab, s.variables))
+    if s.search.jump && s.search.find.is_placed() { go(mut s) }
+    if s.search.find.done || !known { mark(mut s) }
+    s.search.marked = s.search.find.done
+    scene.invalidate()
+    true
+}
+
+priv fn found_marks(s: State) -> Vec<widget.editor.core.pane.Mark> {
+    if !s.search.open { return [] }
+    let size = s.search.find.size()
+    [.{ from: at, to: at + size, id: 0, color: FOUND } for at in s.search.find.hits]
+}
+
+/// Below this width the buttons of the search get a line of their own.
+priv const NARROW: f32 = 460.0
+
+priv fn search_bar(s: State, mut v: ui.View<Msg>, t: widget.theme.Theme, width: f32) {
+    let small = widget.theme.Theme { row: 30.0, md: 8.0, ..t.clone() }
+    let two = width < NARROW
+    v.col("find", ui.Box { h: .Hug, gap: t.xs, pad: ui.Insets { bottom: t.sm } }) { mut v =>
+        v.row("words", ui.Box { h: .Fixed(32.0), align: .Center, gap: t.xs }) { mut v =>
+            v.col("box", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                widget.control.field(mut v, small, .{ key: "field", label: "Search", placeholder: "ค้นหา", words: true }, s.search.find.field) { move change => .Find(.Words(change)) }
+                v.on_key(.Enter, ui.Mods {}, .Find(.Next { back: false }))
+                v.on_key(.Enter, ui.Mods { shift: true }, .Find(.Next { back: true }))
+            }
+            if !two { search_steps(s, mut v, small, 88.0) }
+            widget.control.button(mut v, small, .{ key: "close", label: "Close search", kind: .Quiet, symbol: .Some(.Close) }, .Find(.Close))
+        }
+        if two { v.row("steps", ui.Box { h: .Fixed(30.0), align: .Center, gap: t.xs }) { mut v => search_steps(s, mut v, widget.theme.Theme { md: 6.0, ..small.clone() }, 64.0) } }
+        if s.search.swap {
+            v.row("with", ui.Box { h: .Fixed(32.0), align: .Center, gap: t.xs }) { mut v =>
+                v.col("box", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                    widget.control.field(mut v, small, .{ key: "field", label: "Replace with", placeholder: "แทนด้วย", words: true }, s.search.with) { move change => .Find(.With(change)) }
+                    v.on_key(.Enter, ui.Mods {}, .Find(.One))
+                }
+                widget.control.button(mut v, small, .{ key: "one", label: "แทนที่นี้", kind: .Quiet }, .Find(.One))
+                widget.control.button(mut v, small, .{ key: "all", label: "แทนทั้งหมด", kind: .Quiet }, .Find(.All))
+            }
+        }
+    }
+}
+
+priv fn search_steps(s: State, mut v: ui.View<Msg>, t: widget.theme.Theme, room: f32) {
+    let note = if s.search.swapped is .Some(n) { "แทนแล้ว $n" } else { s.search.find.count() }
+    v.text_box("count", note, .Fixed(room), .Fixed(26.0), v.style(ui.Style { font: t.mono(), color: .Some(t.ash), text_align: .Some(.Center) }))
+    widget.control.button(mut v, t, .{ key: "back", label: "‹", kind: .Quiet }, .Find(.Next { back: true }))
+    v.describe_label("Previous match")
+    widget.control.button(mut v, t, .{ key: "next", label: "›", kind: .Quiet }, .Find(.Next { back: false }))
+    v.describe_label("Next match")
+    widget.control.button(mut v, t, .{ key: "exact", label: "Aa", kind: if s.search.find.exact { .Plain } else { .Quiet } }, .Find(.Exact))
+    v.describe_label("Match case")
+    widget.control.button(mut v, t, .{ key: "whole", label: "ทั้งคำ", kind: if s.search.find.whole { .Plain } else { .Quiet } }, .Find(.Whole))
+    widget.control.button(mut v, t, .{ key: "swap", label: "แทนที่", kind: if s.search.swap { .Plain } else { .Quiet } }, .Find(.Swap))
+}
