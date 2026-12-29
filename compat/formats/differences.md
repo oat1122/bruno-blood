@@ -11,12 +11,31 @@ unique ids and unchanged input text. No scripts run.
 The comparison checks the fields represented by `pkg/model` as mapped in `docs/format.md`
 section 8, including inactive auth and body modes, table order, annotations, enabled flags,
 typed variables, settings, example payloads and script code. It ignores generated identifiers
-and file metadata. It treats null and missing text as empty, compares typed objects as JSON,
+and file metadata. It checks null separately from empty strings, compares typed objects as JSON,
 normalizes HTTP method case and separates query and path rows. Failures need a reason and a
 positive line number. An omitted forwarding option stays off per Q21, with a warning, even
 where the reference materializes true. The test reports that difference separately.
 
-## Why 27 rows differ
+## Nulls, empty strings and missing fields
+
+The reference has 41 BRU folders without an auth mode. Absent or null means inheritance in
+those folders. An explicit empty mode or `none` disables authentication. YAML folders
+materialize their own mode. The old comparison missed all 41 because it used the empty
+mode for missing fields.
+
+A strict first pass treating every explicit null as distinct from string defaults found 732
+first differences. These include 412 request docs/URL checks, 73 folders, 160 collections,
+60 environments and 7 EdgeGrid checks. The model has no nullable string for these fields.
+The comparison now requires non-null text by default. Only string fields with a documented
+empty default use `plain` (docs, color, sequence text, proto path, inactive body text,
+multipart content type and optional login, token and signing fields). A null script means
+the phase must be absent. BRU emits an empty tests string even for 516 inputs without a
+tests block. No empty script is invented for them.
+
+## Why 28 rows differ
+
+- The CRLF line-comment YAML fixture deliberately encodes carriage returns in a script.
+  Imported text uses LF throughout, including script code.
 
 - OAuth1 private keys in 12 RSA text cases are redacted as `G0-FAKE-PEM` in the input and
   `G0-FAKE` in the expected model. In both File Key cases a relative file name is replaced
@@ -58,6 +77,7 @@ DIFF e2e/tests/mock-server/fixtures/workspaces/legacy-formats/mocks/legacy-pets-
 DIFF e2e/tests/mock-server/fixtures/workspaces/legacy-formats/mocks/legacy-settings-mock.yml | line 1: unsupported YAML request type
 DIFF e2e/tests/request/binary-file/fixtures/binary-file-missing-warning.yml | line 1: bundled OpenCollection needs the bundle importer
 DIFF e2e/tests/request/sensitive-field-warnings/fixtures/collection/login.yml | api key
+DIFF e2e/tests/scripting/crlf-line-comment/fixtures/collections/crlf-line-comment/opencollection.yml | script req CRLF to LF
 DIFF e2e/tests/variable-datatypes/fixtures/import/datatypes-collection.yml | line 1: bundled OpenCollection needs the bundle importer
 DIFF packages/bruno-lang/v2/tests/examples/fixtures/bru/complex-with-auth.bru | api key
 ```
