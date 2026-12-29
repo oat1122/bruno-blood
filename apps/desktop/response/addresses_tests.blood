@@ -1,0 +1,157 @@
+namespace desktop.response
+
+test "cloud signatures and OAuth callback codes stay hidden before Reveal" {
+    for url in [
+        "https://localhost/obj?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=mock-id%2Fscope&X-Amz-Security-Token=mock-sts&X-Amz-Signature=mock-s3"
+        "https://localhost/obj?X-Goog-Credential=mock-id%40localhost&X-Goog-SignedHeaders=host&X-Goog-Signature=mock-gcs"
+        "https://localhost/obj?sv=2024-11-04&sp=r&sig=mock-azure%2Bx%2Fy%3D&sr=b"
+        "http://localhost/cb?state=one&code=mock-code&scope=read"
+        "http://localhost/cb#access_token=mock-access&id_token=mock-id&token_type=Bearer"
+        "http://user:mock-p%2F%3F%23%40ss@localhost:8888/"
+    ] {
+        assert exposed(header("Location", url)) == ""
+        assert exposed(header("X-Next", percent(url, false))) == ""
+        assert exposed(header("X-Info", "{\"url\":${std.json.encode(url)}}")) == ""
+        assert desktop.response.pane.value_of(header("Location", url), true) == url
+    }
+}
+
+test "actual sender substitution in query keys, callback headers and cookies" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let ctx = request.prepare.Context { environment: .{ variables: [
+            .{ name: "field", value: "api_key" }, .{ name: "v", value: "mock-expanded" }
+        ] } }
+        let req = model.Request { url: "http://localhost/return?{{field}}={{v}}", headers: [
+            .{ name: "Cookie", value: "theme=light; sid={{v}}" }
+            .{ name: "X-Callback", value: "http://localhost/cb?code={{v}}" }
+            .{ name: "X-API_KEY", value: "{{v}}" }
+        ] }
+        let scope = request.vars.Scope {}
+        let wire = request.prepare.wire(req, ctx, mut scope)?
+        assert wire.url == "http://localhost/return?api_key=mock-expanded"
+        let count = 0u64
+        for h in wire.headers {
+            if !h.value.contains("mock-") { continue }
+            count += 1
+            assert exposed(h) == ""
+        }
+        assert count == 3
+        let hop = model.contract.Exchange { sent: model.contract.SentRequest { method: .Get, url: wire.url, headers: wire.headers } }
+        let s = initial()
+        let c = ui.Cmds.new<Msg>()
+        begin(mut s, tab_id(), .Get, req.url, 0)
+        record(mut s, tab_id(), model.contract.Timeline { exchanges: [hop] })
+        let _ = on(mut s, tab_id(), .Tab(.Timeline), mut c)
+        let _ = on(mut s, tab_id(), .Past(.Toggle(0)), mut c)
+        let (shown, spoken) = declarations(s)
+        assert shown.contains("X-Callback") && spoken.contains("localhost")
+        assert !shown.contains("mock-") && !spoken.contains("mock-")
+        let _ = on(mut s, tab_id(), .Past(.Reveal), mut c)
+        assert declarations(s).0.contains("mock-expanded")
+    }
+}
+
+test "JSON metadata with an access token is masked until Reveal" {
+    let h = header("X-Meta", r#"{"auth":{"access_token":"mock-bearer","expires_in":3600}}"#)
+    assert desktop.response.pane.value_of(h, true) == h.value
+    assert exposed(h) == ""
+}
+
+test "a bare userinfo address in a callback header is masked as in a Location" {
+    let value = "user:mock-pw@localhost:8080/next"
+    assert exposed(header("Location", value)) == ""
+    assert exposed(header("X-Callback", value)) == ""
+}
+
+test "plain metadata, IDs and diagnostic text remain readable" {
+    for h in [
+        header("ETag", "W/\"abc-123\"")
+        header("X-Request-ID", "req-a482-0123")
+        header("Location", "http://localhost:8080/users/person@localhost?country_code=TH&sort=key")
+        header("Link", "<http://localhost:8080/orders?author=me%40localhost&page=3>; rel=next")
+        header("Content-Disposition", "attachment; filename*=UTF-8''report%20for%20ops.txt")
+        header("X-Trace", r#"{"id":42,"url":"http://localhost/?page=1"}"#)
+    ] { assert desktop.response.pane.value_of(h, false) == h.value }
+    for text in ["HTTP 401: invalid token", "Cannot connect to http://localhost:8080/ as me@localhost", "Unknown host localhost:8080", "no matching key in config"] {
+        assert desktop.response.pane.safe_text(text) == text
+    }
+}
+
+test "a plain email filter stays readable in the Location header" {
+    let h = header("Location", "http://localhost/search?email=a@localhost&sort=created")
+    assert desktop.response.pane.value_of(h, false) == h.value
+}
+
+test "a secret in a JSON header is masked whatever its name and its place" {
+    let leaks = ""
+    for value in [
+        r#"{"authorization":"Bearer mock-a"}"#
+        r#"{"user":"a","password" : "mock-b"}"#
+        r#"[{"id":1,"api_key":"mock-c"}]"#
+        r#"{"cookies":{"sid":"mock-d"}}"#
+        "%7B%22access_token%22%3A%22mock-e%22%7D"
+    ] { if !exposed(header("X-Meta", value)).is_empty() { leaks.push("$value\n") } }
+    assert leaks == ""
+}
+
+test "a secret in a JSON parameter of an address is masked, as GraphQL over GET writes it" {
+    let leaks = ""
+    for url in [
+        r#"http://localhost/graphql?query=mutation&variables={"user":"a","password":"mock-a"}"#
+        "http://localhost/graphql?query=mutation&variables=%7B%22password%22%3A%22mock-a%22%7D"
+    ] {
+        let s = initial()
+        begin(mut s, tab_id(), .Get, url, 0)
+        let _ = on(mut s, tab_id(), .Tab(.Timeline), mut ui.Cmds.new<Msg>())
+        let (text, spoken) = declarations(s)
+        if text.contains("mock-a") || spoken.contains("mock-a") { leaks.push("$url\n") }
+    }
+    assert leaks == ""
+}
+
+test "names of codes and passwords in links people really get are secrets" {
+    let leaks = ""
+    for query in ["mode=resetPassword&oobCode=mock-a", "passcode=mock-a", "device_code=mock-a", "user_code=mock-a", "user=a&pw=mock-a"] {
+        if desktop.response.pane.safe_url("https://localhost/a?$query").contains("mock-a") { leaks.push("$query ") }
+    }
+    assert leaks == ""
+}
+
+test "a sign-in scheme or a first parameter in an ordinary header is masked" {
+    let leaks = ""
+    for h in [header("Authentication", "Bearer mock-a"), header("X-Upstream", "Basic mock-a"), header("X-Info", "access_token=mock-a; expires=3600")] {
+        if !exposed(h).is_empty() { leaks.push("${h.name} ") }
+    }
+    assert leaks == ""
+}
+
+priv fn hidden_of(list: [model.contract.Header]) -> str {
+    let out = ""
+    for h in list { if desktop.response.pane.value_of(h, false) != h.value { out.push("${h.name}\n") } }
+    out
+}
+
+test "ordinary headers whose names only sound like a secret stay readable" {
+    assert hidden_of([
+        header("Access-Control-Allow-Credentials", "true")
+        header("X-RateLimit-Limit-Tokens", "30000")
+        header("X-RateLimit-Remaining-Tokens", "29984")
+        header("Surrogate-Key", "product-1 product-2")
+        header("X-Cache-Key", "/orders?page=1")
+    ]) == ""
+}
+
+test "ordinary headers with an address and an @ further on stay readable" {
+    assert hidden_of([
+        header("User-Agent", "MyApp/1.0 (https://localhost; me@localhost)")
+        header("Content-Security-Policy", "connect-src https://localhost:8080 https://localhost; img-src https://localhost/@x")
+        header("WWW-Authenticate", "Bearer realm=\"https://localhost/token\",service=\"registry\",scope=\"repository:a:pull\"")
+    ]) == ""
+}
+
+test "words after an address stay readable" {
+    let mask = "••••••••"
+    let plain = "Cannot connect to http://localhost:8080 as me@localhost"
+    let (kept, cut) = (desktop.response.pane.safe_text(plain), desktop.response.pane.safe_text("GET http://localhost/?token=mock-a failed at once"))
+    assert "$kept\n$cut" == "$plain\nGET http://localhost/?token=$mask failed at once"
+}

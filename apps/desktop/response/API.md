@@ -61,7 +61,9 @@ if desktop.response.settle(mut s.replies, s.tabs.active, mut slot.sh, mut slot.s
 
 `desktop.response.pane.safe_url(url)` masks `user:password@` and the values of parameters with a secret name in the query, the path and the fragment. `safe_text` does it for the addresses in any text, `value_of` for a header. `is_secret(name)` is the one list of names, for headers and parameters.
 
-- A text is also read with `%..` undone, JSON escapes undone and line folds joined, in any order. Where the place of the secret is plain in the text as it is, only that is masked. A secret that only shows up in a decoded form masks the whole address, header value or text, and so does a text with more layers than five.
+- A header or text that is not known to hold an address is read for more: the members of JSON, the token behind `Bearer` or `Basic`, `user:password@host/`, and `name=value` at the start of any word. `Basic authentication` and `Bearer realm="a"` hold no secret.
+- A text is also read with `%..` undone, JSON escapes undone and line folds joined, in any order. In an address, and in a header that holds one, a single blank counts as a fold, too. In every other text it stands between two words. Where the place of the secret is plain in the text as it is, only that is masked. A secret that only shows up in a decoded form masks the whole address, header value or text, and so does a text with more layers than five.
+- A secret in the path of an address, and a token without a name or a scheme, cannot be told from any other word and are shown.
 - Addresses, header values, log lines, the reason phrase and the detail of a failure go through these before they are shown, spoken or copied. Reveal opens addresses, headers and log lines; the reason phrase and the detail of a failure stay masked.
 - The body and the results of tests are shown as they are.
 
