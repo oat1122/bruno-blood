@@ -1,0 +1,85 @@
+/// `tls load key=value...` drives HTTPS through the engine, `floor` measures what one request costs
+/// in Apple's code alone, `churn` connects and cancels, `group` tries a connection group.
+namespace spike_engine_tls
+
+pub fn request_text(args: [str]) -> str {
+    let path = option(args, "path", "/fast")
+    let host = "${option(args, "host", "127.0.0.1")}:${option(args, "port", "18444")}"
+    "GET $path HTTP/1.1\r\naccept: */*\r\nuser-agent: oha/1.17.0\r\nhost: $host\r\n\r\n"
+}
+
+pub fn target_from(args: [str]) -> apple.Target needs { apple.Mac, std.sys.Fs } fails { std.sys.IoError, apple.BadCertificate } {
+    let ca = option(args, "ca", "")
+    apple.Target {
+        host: option(args, "host", "127.0.0.1"), port: option(args, "port", "18444")
+        tls: number(args, "tls", 1) != 0
+        group: number(args, "group", 50)
+        anchors: if ca.is_empty() { 0 } else { apple.anchors_from_der(std.sys.Fs.read(ca)?)? }
+    }
+}
+
+priv fn load(args: [str]) -> Tally needs { apple.Mac, direct.Calls, Meter, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, apple.BadCertificate } {
+    let threads = number(args, "threads", 1)
+    let window = number(args, "seconds", 3) * 1000000000
+    let wire = request_text(args)
+    let begin = std.perf.now_ns()
+    let start = number(args, "start", begin)
+    let plan = pool.Plan {
+        request: pool.Request { wire: std.bytes.of_str(wire), status: 200, length: number(args, "length", 11) }
+        connections: number(args, "conns", 50), batch: number(args, "batch", 96) / threads
+        until: std.num.max(begin, start) + window + 30000000000
+        timeout_ns: number(args, "timeout_ms", 5000) * 1000000, per_connection: number(args, "per", 0)
+    }
+    let shared = if number(args, "shared", 0) == 0 { 0 } else { apple.Disp.queue(c"spike.shared", 0) }
+    let target = target_from(args)?
+    if number(args, "one_context", 0) != 0 { target.context = apple.Nw.context(c"spike.one") }
+    let names = option(args, "names", "")
+    let job = Job {
+        target, plan, queue: shared, design: design_from(args)
+        manner: apple.Manner { largest: number(args, "receive", 65536).to_u32(), batched: number(args, "batched", 0) != 0 }
+        names: if names.is_empty() { [] } else { names.split(",") }
+    }
+    let stop = std.sync.Atomic.new(false)
+    let gate = pool.Gate.new(threads, window, start)
+    let counting = number(args, "mallocs", 0) != 0
+    if counting { count_mallocs() }
+    let stop_ms = number(args, "stop_ms", 0)
+    let report = if stop_ms == 0 { lanes(job, threads, stop, gate)? } else {
+        let ended = scope {
+            let halt = fork { std.sys.Clock.sleep(std.time.nanos(stop_ms * 1000000)); stop.store(true, .Release) }
+            let ended = try lanes(job, threads, stop, gate)
+            let _ = halt.join()
+            move ended
+        }
+        ended?
+    }
+    if counting && report.from is .Some(a) && report.to is .Some(b) {
+        std.sys.Stdio.eprintln("malloc and free calls per request, Apple's included: ${ratio(heap_calls(a, b), report.hot)} over ${report.hot}")
+    }
+    let t = Tally.of(report, begin)
+    t.counts[PEAK] = Usage.now().peak
+    t
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, apple.BadCertificate } {
+    let args = std.os.args()
+    let procs = number(args, "procs", 1)
+    if procs > 1 {
+        let (t, merge_us) = crew(args, procs)?
+        std.sys.Stdio.write_out("${t.json(number(args, "conns", 50), number(args, "threads", 1), procs)}\n")?
+        std.sys.Stdio.eprintln("merging took $merge_us us")
+        return if t.good() { 0 } else { 1 }
+    }
+    provide { std.Unsafe } {
+        provide { apple.Mac, direct.Calls, FloorCalls, GroupCalls, Meter, std.tasks.PoolTasks } {
+            let verb = if args.is_empty() { "" } else { args[0].clone() }
+            if verb == "floor" { floor(args)?; return 0 }
+            if verb == "churn" { return if churn(args)? { 0 } else { 1 } }
+            if verb == "group" { group(args)?; return 0 }
+            let t = load(args)?
+            let raw = number(args, "raw", 0) != 0
+            std.sys.Stdio.write_out(if raw { t.encode() } else { "${t.json(number(args, "conns", 50), number(args, "threads", 1), 1)}\n" })?
+            return if t.good() { 0 } else { 1 }
+        }
+    }
+}

@@ -1,0 +1,73 @@
+/// One engine thread's share of a run, through any of the three designs.
+namespace spike_engine_tls
+
+@derive(Copy, Eq)
+pub enum Design {
+    /// Apple's queue puts events in a ring and the engine thread answers.
+    Ring
+    /// Apple's queue decodes and answers by itself, in a framer above TLS.
+    Inline
+    /// As `Inline`, with sockets of ours below Apple's TLS.
+    Own
+}
+
+pub const DESIGNS: [Design; 3] = [Design.Ring, Design.Inline, Design.Own]
+
+pub fn design_from(args: [str]) -> Design {
+    let name = option(args, "design", "inline")
+    if name == "ring" { .Ring } else if name == "own" { .Own } else { .Inline }
+}
+
+pub struct Job {
+    pub target: apple.Target
+    pub plan: pool.Plan
+    /// A dispatch queue all lanes share, 0 = one each.
+    pub queue: u64 = 0
+    pub design: Design = Design.Inline
+    pub manner: apple.Manner = apple.Manner {}
+    /// Host names the lanes take in turn; empty = the target's own.
+    pub names: Vec<str> = []
+}
+
+pub fn lane(job: Job, i: u64, plan: pool.Plan, stop: std.sync.Atomic<bool>, gate: pool.Gate) -> pool.Report
+    needs { apple.Mac, direct.Calls, Meter, std.sys.Clock } fails { std.sys.IoError } {
+    let host = if job.names.is_empty() { job.target.host.clone() } else { job.names[i % job.names.len()].clone() }
+    let target = apple.Target { host, ..job.target.clone() }
+    if job.design != Design.Ring {
+        let office = direct.Office.open(target, plan.request.wire, plan.connections, job.queue, job.design == Design.Own)?
+        let r = direct.run(office, plan, stop, gate)
+        r.judge(office.route())
+        r.unclean = if office.close() { 0 } else { 1 }
+        return r
+    }
+    let io = r#loop.Connections.open(target, plan.connections, job.queue, job.manner)?
+    let result = provide { r#loop.Network } { try pool.run(mut io, plan, stop, gate) }
+    let route = io.route()
+    let (sends, unasked, wakes) = (io.sends, io.unasked, io.wakes())
+    let clean = io.shutdown()
+    let r = result?
+    r.judge(route)
+    r.sends = sends
+    r.unasked = unasked
+    r.wakes = wakes
+    r.unclean = if clean { 0 } else { 1 }
+    r
+}
+
+pub fn lanes(job: Job, threads: u64, stop: std.sync.Atomic<bool>, gate: pool.Gate) -> pool.Report
+    needs { apple.Mac, direct.Calls, Meter, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    if threads == 1 { return lane(job, 0, job.plan, stop, gate)? }
+    let results = std.tasks.for_n_bounded(threads, threads) { i =>
+        let all = job.plan.connections
+        let share = pool.Plan { connections: (i + 1) * all / threads - i * all / threads, ..job.plan.clone() }
+        try lane(job, i, share, stop, gate)
+    }
+    let report = pool.Report.new()
+    for result in move results {
+        match move result {
+            .Ok(r) => report.merge(r),
+            .Err(err) => fail err,
+        }
+    }
+    report
+}

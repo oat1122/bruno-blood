@@ -1,0 +1,193 @@
+/// The connections of one engine thread and what the framework's queue has reported about them.
+namespace spike_engine_tls.r#loop
+
+priv const CHUNK: u64 = 65536
+
+priv struct Link {
+    id: u64 = 0
+    conn: spike_engine_tls.apple.Conn
+    pieces: [u64; 4] = [0; 4]
+    first: u64 = 0
+    held: u64 = 0
+    /// How much of the first piece was read.
+    at: u64 = 0
+    ready: bool = false
+    eof: bool = false
+    gone: bool = false
+    queued: bool = false
+    /// Sends handed over, and how many must have left before bytes can be an answer.
+    asked: u64 = 0
+    due: u64 = 1
+    answered: bool = false
+}
+
+pub struct Connections {
+    priv route: spike_engine_tls.apple.Route
+    /// The connections' parameters, one for each context.
+    priv groups: Vec<u64>
+    priv queue: u64
+    priv own_queue: bool
+    priv manner: spike_engine_tls.apple.Manner
+    priv inbox: spike_engine_tls.apple.Inbox
+    priv links: Vec<Link>
+    priv again: Vec<u64>
+    priv spare: Vec<u64>
+    /// Memory of connections the framework has let go of, for the next ones.
+    priv cells: Vec<u64>
+    priv wire: std.bytes.Bytes
+    priv outbox: u64 = 0
+    priv open: u64 = 0
+    /// Sends handed to the framework.
+    pub sends: u64 = 0
+    /// Connections dropped because bytes came that no request had asked for.
+    pub unasked: u64 = 0
+}
+
+/// `queue`: a serial dispatch queue to share, 0 = one of its own.
+pub fn Connections.open(target: spike_engine_tls.apple.Target, capacity: u64, queue: u64, manner: spike_engine_tls.apple.Manner) -> Connections
+    needs { spike_engine_tls.apple.Mac } fails { std.sys.IoError } {
+    let room: u64 = 64
+    while room < capacity * 16 { room *= 2 }
+    let route = spike_engine_tls.apple.Route.open(target)?
+    Connections {
+        route
+        groups: grouped(route, capacity)
+        queue: if queue == 0 { spike_engine_tls.apple.Disp.queue(c"spike.engine", 0) } else { queue }
+        own_queue: queue == 0
+        manner
+        inbox: spike_engine_tls.apple.Inbox.open(room)
+        links: Vec.filled<Link>(capacity, Link { conn: spike_engine_tls.apple.CLOSED })
+        again: Vec.with_capacity<u64>(capacity)
+        spare: Vec.with_capacity<u64>(capacity)
+        cells: Vec.with_capacity<u64>(capacity)
+        wire: std.bytes.Bytes.with_capacity(CHUNK)
+    }
+}
+
+priv fn grouped(route: spike_engine_tls.apple.Route, capacity: u64) -> Vec<u64> needs { spike_engine_tls.apple.Nw } {
+    let groups: Vec<u64> = []
+    for _ in 0..if route.group == 0 { 1 } else { capacity / route.group + 1 } {
+        let context = if route.group == 0 { 0 } else { spike_engine_tls.apple.new_context() }
+        groups.push(route.within(context))
+        if context != 0 { spike_engine_tls.apple.Nw.release(context) }
+    }
+    groups
+}
+
+pub fn Connections.capacity(io: Connections) -> u64 { io.links.len() }
+
+pub fn Connections.route(io: Connections) -> spike_engine_tls.apple.Route { io.route }
+
+pub fn Connections.wakes(io: Connections) -> u64 needs { spike_engine_tls.apple.Atom } { io.inbox.wakes() }
+
+/// Connections the framework has not let go of yet.
+pub fn Connections.known(io: Connections) -> u64 { io.open }
+
+/// Waits until the framework has let go of every connection that was closed.
+pub fn Connections.settle(mut io: Connections) needs { spike_engine_tls.apple.Mac } {
+    let events: Vec<std.sys.PollEvent> = []
+    let limit = std.perf.now_ns() + 10000000000
+    drain(mut io, mut events)
+    while io.open > 0 && std.perf.now_ns() < limit {
+        io.inbox.wait(10000000)
+        events.clear()
+        drain(mut io, mut events)
+    }
+}
+
+/// Cancels what is open and waits until the framework has let go of all of it.
+pub fn Connections.shutdown(move io: Connections) -> bool needs { spike_engine_tls.apple.Mac } {
+    for i in 0..io.links.len() { drop_link(mut io, i) }
+    io.settle()
+    let clean = io.open == 0 && io.inbox.lost() == 0
+    if io.outbox != 0 { spike_engine_tls.apple.Disp.release(io.outbox) }
+    // A callback still running would write to freed memory, so an unclean end keeps it all.
+    if !clean { return false }
+    spike_engine_tls.apple.Disp.sync(io.queue, 0, spike_engine_tls.apple.Ours.nothing())
+    if io.own_queue { spike_engine_tls.apple.Disp.release(io.queue) }
+    for parameters in io.groups { spike_engine_tls.apple.Nw.release(parameters) }
+    io.route.close()
+    let Connections { inbox, .. } = move io
+    inbox.close()
+    true
+}
+
+priv fn drop_link(mut io: Connections, i: u64) needs { spike_engine_tls.apple.Mac } {
+    if io.links[i].id == 0 { return }
+    while io.links[i].held > 0 { next_piece(mut io, i) }
+    io.links[i].conn.cancel()
+    io.links[i].id = 0
+}
+
+/// Lets go of the first unread piece.
+priv fn next_piece(mut io: Connections, i: u64) needs { spike_engine_tls.apple.Mac } {
+    let first = io.links[i].first
+    spike_engine_tls.apple.Disp.release(io.links[i].pieces[first])
+    io.links[i].first = (first + 1) % 4
+    io.links[i].held -= 1
+    io.links[i].at = 0
+}
+
+priv fn accept(mut io: Connections, i: u64, e: spike_engine_tls.apple.Event) needs { spike_engine_tls.apple.Mac } {
+    if e.kind == spike_engine_tls.apple.READY { io.links[i].ready = true }
+    if e.kind == spike_engine_tls.apple.GONE { io.links[i].gone = true }
+    if e.kind != spike_engine_tls.apple.RECEIVED { return }
+    if e.last { io.links[i].eof = true }
+    if e.data == 0 { return }
+    let at = (io.links[i].first + io.links[i].held) % 4
+    io.links[i].pieces[at] = e.data
+    io.links[i].held += 1
+    if e.sent < io.links[i].due {
+        io.links[i].gone = true
+        io.unasked += 1
+    }
+}
+
+priv fn drain(mut io: Connections, mut events: Vec<std.sys.PollEvent>) needs { spike_engine_tls.apple.Mac } {
+    while io.inbox.next() is .Some(e) {
+        if e.kind == spike_engine_tls.apple.CANCELLED {
+            spike_engine_tls.apple.release_cell(e.data)
+            io.cells.push(e.data)
+            io.open -= 1
+            continue
+        }
+        let i = e.id & 65535
+        if io.links[i].id != e.id {
+            if e.data != 0 { spike_engine_tls.apple.Disp.release(e.data) }
+            continue
+        }
+        accept(mut io, i, e)
+        events.push(std.sys.PollEvent {
+            token: std.sys.Token { raw: e.id }
+            readable: e.kind == spike_engine_tls.apple.RECEIVED
+            writable: e.kind == spike_engine_tls.apple.READY || e.kind == spike_engine_tls.apple.WRITABLE
+            hangup: io.links[i].eof
+            error: io.links[i].gone
+        })
+    }
+}
+
+/// Bytes or an end the engine has not read yet are reported again, as a level-triggered poll does.
+priv fn repeat(mut io: Connections, mut events: Vec<std.sys.PollEvent>) {
+    if io.again.is_empty() { return }
+    std.mem.swap(mut io.again, mut io.spare)
+    for i in io.spare {
+        io.links[i].queued = false
+        if io.links[i].id == 0 || (io.links[i].held == 0 && !io.links[i].eof) { continue }
+        events.push(std.sys.PollEvent {
+            token: std.sys.Token { raw: io.links[i].id }
+            readable: true, writable: false, hangup: io.links[i].eof, error: io.links[i].gone
+        })
+    }
+    io.spare.clear()
+}
+
+/// The request as `dispatch_data`, built again only when its bytes change.
+priv fn outbox(mut io: Connections, src: [u8]) -> u64 needs { spike_engine_tls.apple.Mac } {
+    if io.outbox != 0 && std.bytes.eq(io.wire, src) { return io.outbox }
+    if io.outbox != 0 { spike_engine_tls.apple.Disp.release(io.outbox) }
+    io.wire.clear()
+    io.wire.push_bytes(src)
+    io.outbox = spike_engine_tls.apple.Disp.data(src, 0, 0)
+    io.outbox
+}

@@ -1,0 +1,89 @@
+/// The S7 pool over another TLS than Network.framework's: `<binary> load key=value...`, with the
+/// options, counts and checks of `tls load`. For the user's decision, not for the product.
+namespace spike_engine_tls
+
+pub fn request_text(args: [str]) -> str {
+    let path = option(args, "path", "/fast")
+    "GET $path HTTP/1.1\r\naccept: */*\r\nuser-agent: oha/1.17.0\r\nhost: 127.0.0.1:${option(args, "port", "18444")}\r\n\r\n"
+}
+
+/// The test CA, for the other TLS as PEM and for macOS as a `CFArray`.
+priv struct Roots { pem: Vec<u8>, anchors: u64 }
+
+priv fn lane(args: [str], roots: Roots, plan: pool.Plan, stop: std.sync.Atomic<bool>, gate: pool.Gate) -> pool.Report
+    needs { apple.Mac, apple.Judge, Meter, std.sys.Clock, std.sys.Poll, std.sys.Net, std.os.Libc, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    let port = number(args, "port", 18444).to_u16()
+    let io = r#loop.Connections.open(option(args, "host", "127.0.0.1"), port, roots.pem.view_of(), roots.anchors, plan.connections)?
+    let result = provide { r#loop.Own } { try pool.run(mut io, plan, stop, gate) }
+    if number(args, "verbose", 0) != 0 { std.sys.Stdio.eprintln("cipher suite ${io.suite}") }
+    let (sends, unasked, checked) = (io.sends, io.unasked, io.checked)
+    let (refused, verify_ns) = (io.refused, io.verify_ns)
+    io.shutdown()?
+    let r = result?
+    r.sends = sends
+    r.unasked = unasked
+    r.checked = checked
+    r.refused = refused
+    r.verify_ns = verify_ns
+    r
+}
+
+priv fn load(args: [str]) -> Tally
+    needs { apple.Mac, apple.Judge, Meter, std.sys.Clock, std.sys.Fs, std.sys.Poll, std.sys.Net, std.os.Libc, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, apple.BadCertificate } {
+    let threads = number(args, "threads", 1)
+    let window = number(args, "seconds", 3) * 1000000000
+    let all = number(args, "conns", 50)
+    let wire = request_text(args)
+    let ca = option(args, "ca", "")
+    let roots = Roots {
+        pem: std.sys.Fs.read(option(args, "pem", ""))?.view_of().to_vec()
+        anchors: if ca.is_empty() { 0 } else { apple.anchors_from_der(std.sys.Fs.read(ca)?)? }
+    }
+    let begin = std.perf.now_ns()
+    let start = number(args, "start", begin)
+    let plan = pool.Plan {
+        request: pool.Request { wire: std.bytes.of_str(wire), status: 200, length: number(args, "length", 11) }
+        connections: all, batch: number(args, "batch", 96) / threads
+        until: std.num.max(begin, start) + window + 30000000000
+        timeout_ns: number(args, "timeout_ms", 5000) * 1000000, per_connection: number(args, "per", 0)
+    }
+    let stop = std.sync.Atomic.new(false)
+    let gate = pool.Gate.new(threads, window, start)
+    let report = pool.Report.new()
+    let results = std.tasks.for_n_bounded(threads, threads) { i =>
+        let share = pool.Plan { connections: (i + 1) * all / threads - i * all / threads, ..plan.clone() }
+        try lane(args, roots, share, stop, gate)
+    }
+    for result in move results {
+        match move result {
+            .Ok(r) => report.merge(r),
+            .Err(err) => fail err,
+        }
+    }
+    let t = Tally.of(report, begin)
+    t.counts[PEAK] = Usage.now().peak
+    t
+}
+
+pub fn main() -> u8
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Poll, std.sys.Net, std.sys.Random }
+    fails { std.sys.IoError, apple.BadCertificate } {
+    let args = std.os.args()
+    let procs = number(args, "procs", 1)
+    let (conns, threads) = (number(args, "conns", 50), number(args, "threads", 1))
+    if procs > 1 {
+        let (t, _) = crew(args, procs)?
+        std.sys.Stdio.write_out("${t.json(conns, threads, procs)}\n")?
+        return if t.good() { 0 } else { 1 }
+    }
+    provide { std.Unsafe } {
+        provide { apple.Mac, apple.Judge, Meter, std.os.Libc, std.tasks.PoolTasks } {
+            let t = load(args)?
+            let raw = number(args, "raw", 0) != 0
+            std.sys.Stdio.write_out(if raw { t.encode() } else { "${t.json(conns, threads, 1)}\n" })?
+            return if t.good() { 0 } else { 1 }
+        }
+    }
+}

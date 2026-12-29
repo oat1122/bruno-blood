@@ -1,0 +1,85 @@
+namespace spike_engine_tls.pool
+
+@derive(Copy)
+pub struct Request {
+    pub wire: [u8]
+    pub method: spike_engine_tls.h1.Method = .Other
+    pub status: u16
+    pub length: u64
+}
+
+@derive(Copy)
+priv enum State { Closed, Sending, Reading, Idle }
+
+priv struct Slot {
+    id: std.sys.Token
+    decoder: spike_engine_tls.h1.Decoder
+    state: State = .Closed
+    started: u64 = 0
+    sent: u64 = 0
+    served: u64 = 0
+    fresh: bool = false
+    ended: bool = false
+}
+
+priv fn slot(i: u64, request: Request) -> Slot {
+    Slot { id: std.sys.Token { raw: i }, decoder: spike_engine_tls.h1.Decoder.new(request.method) }
+}
+
+priv fn begin(mut s: Slot, now: u64) {
+    s.decoder.reset()
+    s.started = now
+    s.sent = 0
+    s.ended = false
+    s.state = .Sending
+}
+
+priv fn dial(mut s: Slot, mut io: spike_engine_tls.r#loop.Connections, now: u64) -> bool needs { spike_engine_tls.r#loop.Transport } {
+    s.id.raw += 65536
+    if !spike_engine_tls.r#loop.Transport.start(mut io, s.id) { return false }
+    s.fresh = true
+    begin(mut s, now)
+    true
+}
+
+priv fn retire(mut s: Slot, mut io: spike_engine_tls.r#loop.Connections) needs { spike_engine_tls.r#loop.Transport } {
+    if s.state is .Closed { return }
+    spike_engine_tls.r#loop.Transport.close(mut io, s.id)
+    s.state = .Closed
+}
+
+priv fn send(mut s: Slot, mut io: spike_engine_tls.r#loop.Connections, wire: [u8]) -> bool needs { spike_engine_tls.r#loop.Transport } {
+    match spike_engine_tls.r#loop.Transport.write(mut io, s.id, wire[s.sent..wire.len]) {
+        .Bytes(n) => {
+            if n == 0 || n > wire.len - s.sent { return false }
+            s.sent += n
+            if s.sent == wire.len { s.state = .Reading }
+            true
+        },
+        .Wait => true,
+        .Failed | .Eof => false,
+    }
+}
+
+/// A read that filled the buffer may have left bytes behind; they would answer the next request.
+priv fn alone(mut s: Slot, mut io: spike_engine_tls.r#loop.Connections, mut buf: [u8]) -> spike_engine_tls.h1.Progress needs { spike_engine_tls.r#loop.Transport } {
+    match spike_engine_tls.r#loop.Transport.read(mut io, s.id, mut buf) {
+        .Wait => .Complete,
+        .Eof => { s.ended = true; .Complete },
+        .Bytes(_) | .Failed => .Invalid,
+    }
+}
+
+priv fn receive(mut s: Slot, mut io: spike_engine_tls.r#loop.Connections, mut scratch: Vec<u8>) -> spike_engine_tls.h1.Progress needs { spike_engine_tls.r#loop.Transport } {
+    let buf = scratch.view_of_mut()
+    match spike_engine_tls.r#loop.Transport.read(mut io, s.id, mut buf) {
+        .Bytes(n) => {
+            if n == 0 || n > buf.len { return .Invalid }
+            let progress = s.decoder.feed(buf[0..n])
+            if progress is .Complete && n == buf.len { alone(mut s, mut io, mut buf) } else { progress }
+        },
+        .Eof => s.decoder.finish(),
+        .Wait => .More,
+        .Failed => .Invalid,
+    }
+}

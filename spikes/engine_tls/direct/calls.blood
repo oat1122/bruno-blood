@@ -1,0 +1,192 @@
+/// Our protocol above TLS, run by Apple's queue: it hands each piece of plaintext to the desk where
+/// it lies and sends the next request without waking another thread.
+namespace spike_engine_tls.direct
+
+priv const RAW: u64 = 0
+priv const ID: u64 = 8
+priv const DESK: u64 = 16
+/// 0 before TLS is up and once the framework takes the connection apart.
+priv const FRAMER: u64 = 24
+/// 1 while a request is out and bytes are welcome.
+priv const ASKED: u64 = 32
+priv const NEXT: u64 = 40
+priv const WIRE: u64 = 48
+priv const PARAMETERS: u64 = 56
+priv const ON_STATE: u64 = 64
+priv const ON_BEGIN: u64 = 128
+priv const ON_INPUT: u64 = 192
+priv const ON_OUTPUT: u64 = 256
+priv const ON_LOOK: u64 = 320
+priv const ON_TURN: u64 = 384
+priv const ON_STOP: u64 = 448
+priv const ON_ABOVE: u64 = 512
+
+pub shareable extern service Calls {
+    @c_symbol("spike_engine_tls_direct_state") fn state() -> std.ffi.Ptr<u8>
+    @c_symbol("spike_engine_tls_direct_begin") fn begin() -> std.ffi.Ptr<u8>
+    @c_symbol("spike_engine_tls_direct_input") fn input() -> std.ffi.Ptr<u8>
+    @c_symbol("spike_engine_tls_direct_output") fn output() -> std.ffi.Ptr<u8>
+    @c_symbol("spike_engine_tls_direct_look") fn look() -> std.ffi.Ptr<u8>
+    @c_symbol("spike_engine_tls_direct_turn") fn turn() -> std.ffi.Ptr<u8>
+    @c_symbol("spike_engine_tls_direct_stop") fn stop() -> std.ffi.Ptr<u8>
+    @c_symbol("spike_engine_tls_direct_above") fn above() -> std.ffi.Ptr<u8>
+    @c_symbol("spike_engine_tls_own_open") fn open() -> std.ffi.Ptr<u8>
+    @c_symbol("spike_engine_tls_own_asked") fn asked() -> std.ffi.Ptr<u8>
+    @c_symbol("spike_engine_tls_own_sealed") fn sealed() -> std.ffi.Ptr<u8>
+    @c_symbol("spike_engine_tls_own_carry") fn carry() -> std.ffi.Ptr<u8>
+    @c_symbol("spike_engine_tls_own_connected") fn connected() -> std.ffi.Ptr<u8>
+    @c_symbol("spike_engine_tls_own_readable") fn readable() -> std.ffi.Ptr<u8>
+    @c_symbol("spike_engine_tls_own_close") fn close() -> std.ffi.Ptr<u8>
+    @c_symbol("spike_engine_tls_own_stop") fn own_stop() -> std.ffi.Ptr<u8>
+    @c_symbol("spike_engine_tls_pump") fn pump() -> std.ffi.Ptr<u8>
+    @c_symbol("spike_engine_tls_anchor") fn anchor() -> std.ffi.Ptr<u8>
+    @c_symbol("spike_engine_tls_anchor_state") fn anchor_state() -> std.ffi.Ptr<u8>
+}
+
+/// Memory for one connection at a time, with a framer definition and parameters of its own, so that
+/// the framer knows whose it is. `pump`: 0 = the framework opens the socket.
+priv fn new_cell(desk: u64, route: spike_engine_tls.apple.Route, context: u64, wire: u64, pump: u64) -> u64
+    needs { spike_engine_tls.apple.Mac, Calls } {
+    let cell = spike_engine_tls.apple.Heap.calloc(1, CARRIER_BYTES)
+    spike_engine_tls.apple.Atom.store(cell + DESK, desk, spike_engine_tls.apple.RELAXED)
+    spike_engine_tls.apple.Atom.store(cell + WIRE, wire, spike_engine_tls.apple.RELAXED)
+    let calls = [
+        (ON_STATE, Calls.state()), (ON_BEGIN, Calls.begin()), (ON_INPUT, Calls.input()), (ON_OUTPUT, Calls.output())
+        (ON_LOOK, Calls.look()), (ON_TURN, Calls.turn()), (ON_STOP, Calls.stop()), (ON_ABOVE, Calls.above())
+    ]
+    for (at, call) in calls { spike_engine_tls.apple.write_block(cell + at, call.raw(), cell) }
+    let definition = spike_engine_tls.apple.Framer.definition(c"spike.http", 0, cell + ON_BEGIN)
+    let parameters = if pump == 0 { route.above(context, definition) } else {
+        write_carrier(cell, pump)
+        let below = spike_engine_tls.apple.Framer.definition(c"spike.carrier", 0, cell + ON_OPEN)
+        let carrier = spike_engine_tls.apple.Framer.options(below)
+        let http = spike_engine_tls.apple.Framer.options(definition)
+        defer for object in [below, carrier, http] { spike_engine_tls.apple.Nw.release(object) }
+        route.detached(context, [carrier, route.tls, http])
+    }
+    set(cell, PARAMETERS, parameters)
+    spike_engine_tls.apple.Nw.release(definition)
+    cell
+}
+
+/// False = there is no socket to be had, and nothing was started.
+priv fn connect(cell: u64, id: u64, route: spike_engine_tls.apple.Route, queue: u64) -> bool
+    needs { spike_engine_tls.apple.Nw, spike_engine_tls.apple.Sock, spike_engine_tls.apple.Heap, spike_engine_tls.apple.Atom } {
+    if word(cell, PUMP) != 0 && !take_socket(cell) { return false }
+    let raw = spike_engine_tls.apple.Nw.connection(route.endpoint, word(cell, PARAMETERS))
+    for (at, value) in [(RAW, raw), (ID, id), (FRAMER, 0), (ASKED, 0), (NEXT, 0)] {
+        spike_engine_tls.apple.Atom.store(cell + at, value, spike_engine_tls.apple.RELAXED)
+    }
+    spike_engine_tls.apple.Nw.set_queue(raw, queue)
+    spike_engine_tls.apple.Nw.on_state(raw, cell + ON_STATE)
+    spike_engine_tls.apple.Nw.start(raw)
+    // Only the connection's end answers it: with somebody waiting above, the framework empties TLS at
+    // every event. Without, it takes one piece per event and the last ones stay behind.
+    spike_engine_tls.apple.Nw.receive(raw, 1, 1, cell + ON_ABOVE)
+    true
+}
+
+priv fn word(cell: u64, at: u64) -> u64 needs { spike_engine_tls.apple.Atom } {
+    spike_engine_tls.apple.Atom.load(cell + at, spike_engine_tls.apple.RELAXED)
+}
+
+priv fn set(cell: u64, at: u64, value: u64) needs { spike_engine_tls.apple.Atom } {
+    spike_engine_tls.apple.Atom.store(cell + at, value, spike_engine_tls.apple.RELAXED)
+}
+
+priv fn send(cell: u64) needs { spike_engine_tls.apple.Framer, spike_engine_tls.apple.Atom } {
+    set(cell, ASKED, 1)
+    spike_engine_tls.apple.Framer.write_data(word(cell, FRAMER), word(cell, WIRE))
+}
+
+/// Runs on the connection's own queue, not on the framer's.
+@c_fn("spike_engine_tls_direct_state")
+priv fn on_state(block: u64, code: i32, _error: u64)
+    needs { spike_engine_tls.apple.Nw, spike_engine_tls.apple.Framer, spike_engine_tls.apple.Heap, spike_engine_tls.apple.Atom } {
+    let cell = spike_engine_tls.apple.owner_of(block)
+    let id = word(cell, ID)
+    // nw_connection_state: 1 waiting (a refused certificate too), 4 failed, 5 cancelled
+    if code == 1 || code == 4 {
+        let next = at_desk(word(cell, DESK)) { mut desk => desk.fail(id) }
+        if next is .Drop { hang_up(cell) }
+    }
+    if code == 5 {
+        spike_engine_tls.apple.Nw.release(word(cell, RAW))
+        if word(cell, PUMP) != 0 { drop_socket(cell) }
+        at_desk(word(cell, DESK)) { mut desk => { desk.cells.push(cell); desk.open -= 1 } }
+    }
+}
+
+/// TLS is up and the certificate was accepted: the first request may go.
+@c_fn("spike_engine_tls_direct_begin")
+priv fn on_begin(block: u64, framer: u64) -> i32 needs { spike_engine_tls.apple.Framer, spike_engine_tls.apple.Atom } {
+    let cell = spike_engine_tls.apple.owner_of(block)
+    let id = word(cell, ID)
+    set(cell, FRAMER, framer)
+    spike_engine_tls.apple.Framer.on_input(framer, cell + ON_INPUT)
+    spike_engine_tls.apple.Framer.on_output(framer, cell + ON_OUTPUT)
+    spike_engine_tls.apple.Framer.on_stop(framer, cell + ON_STOP)
+    if at_desk(word(cell, DESK), { mut desk => desk.hand(id) }) { send(cell) }
+    1
+}
+
+/// From here on the framework takes the connection apart, and a turn still queued must not touch it.
+@c_fn("spike_engine_tls_direct_stop")
+priv fn on_stop(block: u64, _framer: u64) -> bool needs { spike_engine_tls.apple.Atom } {
+    set(spike_engine_tls.apple.owner_of(block), FRAMER, 0)
+    true
+}
+
+/// The framework reports an end here and nowhere else when our framer had nothing left to read.
+/// Runs on the connection's own queue.
+@c_fn("spike_engine_tls_direct_above")
+priv fn on_above(block: u64, _content: u64, _context: u64, last: bool, error: u64)
+    needs { spike_engine_tls.apple.Nw, spike_engine_tls.apple.Framer, spike_engine_tls.apple.Atom } {
+    if !last && error == 0 { return }
+    let cell = spike_engine_tls.apple.owner_of(block)
+    let id = word(cell, ID)
+    let next = at_desk(word(cell, DESK)) { mut desk => desk.end(id) }
+    if next is .Drop { hang_up(cell) }
+}
+
+@c_fn("spike_engine_tls_direct_output")
+priv fn on_output(_block: u64, _framer: u64, _message: u64, _size: u64, _last: bool) {}
+
+/// Reads all there is, then acts in a later turn of the queue: by then TLS has handed over every
+/// record it held, so an answer nobody asked for has shown itself.
+@c_fn("spike_engine_tls_direct_input")
+priv fn on_input(block: u64, framer: u64) -> u64 needs { spike_engine_tls.apple.Framer, spike_engine_tls.apple.Atom } {
+    let cell = spike_engine_tls.apple.owner_of(block)
+    if word(cell, FRAMER) != framer { return 0 }
+    while word(cell, NEXT) != 2 && spike_engine_tls.apple.Framer.parse(framer, 1, 65536, 0, cell + ON_LOOK) {}
+    if word(cell, NEXT) != 0 { spike_engine_tls.apple.Framer.later(framer, cell + ON_TURN) }
+    0
+}
+
+@c_fn("spike_engine_tls_direct_look")
+priv fn on_look(block: u64, bytes: [u8], last: bool) -> u64 needs { spike_engine_tls.apple.Atom } {
+    if bytes.len == 0 && !last { return 0 }
+    let cell = spike_engine_tls.apple.owner_of(block)
+    let id = word(cell, ID)
+    let asked = word(cell, ASKED) != 0
+    let now = std.perf.now_ns()
+    let next = at_desk(word(cell, DESK)) { mut desk =>
+        let before = std.perf.heap_allocs()
+        let next = if asked { desk.answer(id, bytes, last, now) } else if bytes.len > 0 { desk.refuse(id) } else { desk.part(id) }
+        if desk.counting { desk.report.allocs += std.perf.heap_allocs() - before }
+        next
+    }
+    if next is .Send { set(cell, ASKED, 0); set(cell, NEXT, 1) }
+    if next is .Drop { set(cell, NEXT, 2) }
+    bytes.len
+}
+
+@c_fn("spike_engine_tls_direct_turn")
+priv fn on_turn(block: u64) needs { spike_engine_tls.apple.Nw, spike_engine_tls.apple.Framer, spike_engine_tls.apple.Atom } {
+    let cell = spike_engine_tls.apple.owner_of(block)
+    let id = word(cell, ID)
+    let next = word(cell, NEXT)
+    set(cell, NEXT, 0)
+    if next == 2 { return hang_up(cell) }
+    if next == 1 && word(cell, FRAMER) != 0 && at_desk(word(cell, DESK), { mut desk => desk.hand(id) }) { send(cell) }
+}

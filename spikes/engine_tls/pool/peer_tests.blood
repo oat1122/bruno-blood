@@ -1,0 +1,92 @@
+/// A scripted plain-TCP server, and the pool driven against it through Network.framework.
+namespace spike_engine_tls.pool
+
+priv const GET: str = "GET /test HTTP/1.1\r\nHost: localhost\r\n\r\n"
+priv const OK: str = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc"
+
+@derive(Copy)
+priv struct Turn { send: [u8] = "", read: bool = true, pause_ms: i64 = 0 }
+
+@derive(Copy)
+priv struct Probe {
+    status: u16 = 200
+    length: u64 = 3
+    count: u64 = 1
+    timeout_ms: u64 = 1000
+    stop_after_ms: i64 = 0
+    tls: bool = false
+    design: spike_engine_tls.Design
+}
+
+priv struct Outcome { report: Report, requests: u64, connections: u64 }
+
+priv fn pause(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.Duration { ns: ms * 1000000 }) }
+
+priv fn request_seen(fd: std.os.Fd) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let rx = std.bytes.Bytes.with_capacity(256)
+    while rx.len() < GET.len() {
+        if std.sys.Net.recv_upto(fd, mut rx, 256)? == 0 { return false }
+    }
+    std.bytes.eq(rx, GET)
+}
+
+priv fn next_peer(listener: std.os.Fd) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Clock } {
+    for _ in 0u64..300 {
+        match try std.sys.Net.accept_nonblocking(listener) {
+            .Ok(fd) => return .Some(move fd),
+            .Err(_) => pause(1),
+        }
+    }
+    .None
+}
+
+/// Plays one list of turns per connection. Answers how many requests and connections it saw.
+priv fn play(listener: std.os.Fd, script: Vec<Vec<Turn>>) -> (u64, u64) needs { std.sys.Net, std.sys.Clock } {
+    let requests: u64 = 0
+    let connections: u64 = 0
+    for turns in script {
+        let .Some(fd) = next_peer(listener) else { return (requests, connections) }
+        defer std.sys.Net.close_quiet(move fd)
+        let _ = try std.sys.Net.set_nonblocking(fd, false)
+        connections += 1
+        for turn in turns {
+            if turn.read {
+                match try request_seen(fd) {
+                    .Ok(true) => { requests += 1 },
+                    _ => break,
+                }
+            }
+            pause(turn.pause_ms)
+            if turn.send.len > 0 { let _ = try std.sys.Net.send(fd, turn.send) }
+        }
+    }
+    (requests, connections)
+}
+
+priv fn probe(p: Probe, script: Vec<Vec<Turn>>) -> Outcome
+    needs { std.sys.Net, std.tasks.Tasks, std.sys.Clock, spike_engine_tls.apple.Mac, spike_engine_tls.direct.Calls, spike_engine_tls.Meter } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let port = std.sys.Net.local_port(listener)?
+    let target = spike_engine_tls.apple.Target { host: "127.0.0.1", port: "$port", tls: p.tls }
+    let stop = std.sync.Atomic.new(false)
+    let gate = Gate.new(1, 1000000000, 0)
+    let plan = Plan {
+        request: Request { wire: GET, status: p.status, length: p.length }
+        connections: 1, batch: 1, until: std.perf.now_ns() + 1000000000
+        timeout_ns: p.timeout_ms * 1000000, per_connection: p.count
+    }
+    let job = spike_engine_tls.Job { target, plan, design: p.design }
+    let (result, seen) = scope {
+        let server = fork { play(listener, script) }
+        let halt = fork { if p.stop_after_ms > 0 { pause(p.stop_after_ms); stop.store(true, .Release) } }
+        let result = try spike_engine_tls.lane(job, 0, job.plan, stop, gate)
+        let _ = halt.join()
+        (move result, server.join())
+    }
+    let report = result?
+    assert report.unclean == 0
+    let .Ok((requests, connections)) = seen else { assert false; return Outcome { report, requests: 0, connections: 0 } }
+    Outcome { report, requests, connections }
+}

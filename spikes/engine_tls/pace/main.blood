@@ -1,0 +1,75 @@
+/// `pace <connections> <program> <args...>`: runs a load client that dials everything at once, but
+/// stops it for a moment every few dozen connections, because the listen queue holds 128. Reports
+/// what the child used, as one JSON line on standard error. After `spikes/engine/bench/ramp`.
+namespace spike_engine_tls.pace
+
+@repr(C)
+priv struct Used { words: [u64; 18] }
+
+@repr(C)
+priv struct Totals { words: [u64; 64] }
+
+priv extern service Darwin {
+    fn info(pid: i32, flavor: i32, arg: u64, mut dst: [u8]) -> i32 = "proc_pidinfo"
+    fn totals(pid: i32, flavor: i32, mut out: Totals) -> i32 = "proc_pid_rusage"
+    fn reap(pid: i32, mut status: std.sys.SpawnStatus, options: i32, mut used: Used) -> i32 fails { std.os.Errno } = "wait4"
+}
+
+@derive(Copy)
+priv struct Ramp { largest: u64 = 0, seen: u64 = 0, elapsed_ns: u64 = 0 }
+
+/// PROC_PIDLISTFDS returns 8-byte records; 2 in the second word is a socket.
+priv fn sockets(pid: i32, mut buf: [u8]) -> u64 needs { Darwin } {
+    let size = Darwin.info(pid, 1, 0, mut buf)
+    if size <= 0 || size.to_u64() >= buf.len { return 0 }
+    let count: u64 = 0
+    for i in 0u64..(size.to_u64() / 8) { if buf[i * 8 + 4] == 2 { count += 1 } }
+    count
+}
+
+priv fn signal(pid: i32, sig: i32) -> bool needs { std.sys.Process } { !((try std.sys.Process.kill(pid.to_u64(), sig)) is .Err) }
+
+priv fn ramp(pid: i32, wanted: u64) -> Ramp needs { Darwin, std.sys.Process, std.sys.Clock } {
+    let buf = [0u8; 8192]
+    let r = Ramp {}
+    let start = std.perf.now_ns()
+    while r.seen < wanted && std.perf.now_ns() - start < 1000000000 {
+        if sockets(pid, mut buf) < std.num.min(r.seen + 24, wanted) { continue }
+        if !signal(pid, std.os.SIGSTOP) { break }
+        let n = sockets(pid, mut buf)
+        // Time for the server to take the connections off its queue.
+        std.sys.Clock.sleep(std.time.nanos(3000000))
+        if !signal(pid, std.os.SIGCONT) { break }
+        r.largest = std.num.max(r.largest, n - r.seen)
+        r.seen = n
+    }
+    r.elapsed_ns = std.perf.now_ns() - start
+    r
+}
+
+priv fn measure(command: Vec<str>, wanted: u64) -> u8
+    needs { std.sys.ProcSys, Darwin, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { std.os.Errno, std.sys.IoError } {
+    let child = std.sys.SpawnPid { value: 0 }
+    let env: Vec<str> = ["LC_ALL=C"]
+    let code = std.sys.ProcSys.spawn_attrs(mut child, command[0], .None, .None, command, env)?
+    if code != 0 || child.value < 2 { return 1 }
+    let pid = child.value
+    let r = if wanted > 100 { ramp(pid, wanted) } else { Ramp { seen: wanted, largest: wanted } }
+    let _ = std.sys.wait_no_reap(std.sys.P_PID, pid, false)?
+    let totals = Totals { words: [0; 64] }
+    let _ = Darwin.totals(pid, 4, mut totals)
+    let used = Used { words: [0; 18] }
+    let status = std.sys.SpawnStatus { value: 0 }
+    let _ = Darwin.reap(pid, mut status, 0, mut used)?
+    let low: u64 = 0xFFFFFFFF
+    let cpu = (used.words[0] + used.words[2]) * 1000000 + (used.words[1] & low) + (used.words[3] & low)
+    std.sys.Stdio.eprintln("{\"cpu\":$cpu,\"switches\":${used.words[16] + used.words[17]},\"peak\":${totals.words[30]},\"largest_batch\":${r.largest},\"seen\":${r.seen},\"ramp_ns\":${r.elapsed_ns}}")
+    if status.value != 0 || r.seen < wanted { 1 } else { 0 }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { std.os.Errno, std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() < 2 { return 2 }
+    let wanted = std.text.parse_u64(args[0]) ?? return 2
+    provide { std.sys.ProcSys, Darwin } { measure(args[1..args.len()].to_vec(), wanted)? }
+}

@@ -1,0 +1,75 @@
+/// `Transport` over Network.framework: macOS does TLS and checks certificates. One serial dispatch
+/// queue, one ring and one wake descriptor serve every connection of an engine thread.
+namespace spike_engine_tls.r#loop
+
+pub layer Network: Transport needs { spike_engine_tls.apple.Mac } {
+    fn start(mut io: Connections, id: std.sys.Token) -> bool {
+        let i = index(id)
+        let cell = io.cells.pop() ?? spike_engine_tls.apple.new_cell()
+        let parameters = io.groups[if io.route.group == 0 { 0 } else { i / io.route.group }]
+        let conn = spike_engine_tls.apple.Conn.open(cell, id.raw, io.route.endpoint, parameters, io.inbox.ring, io.queue, io.manner)
+        io.links[i] = Link { id: id.raw, conn, queued: io.links[i].queued }
+        io.open += 1
+        true
+    }
+
+    fn poll(mut io: Connections, mut events: Vec<std.sys.PollEvent>, wait_ns: u64)
+        fails { std.sys.IoError } {
+        events.clear()
+        repeat(mut io, mut events)
+        drain(mut io, mut events)
+        if !events.is_empty() || wait_ns == 0 { return }
+        io.inbox.wait(wait_ns)
+        drain(mut io, mut events)
+    }
+
+    fn read(mut io: Connections, id: std.sys.Token, mut dst: [u8]) -> Flow {
+        let i = index(id)
+        if io.links[i].id != id.raw || io.links[i].gone { return .Failed }
+        let room = dst.len
+        let done: u64 = 0
+        while done < room && io.links[i].held > 0 {
+            let piece = io.links[i].pieces[io.links[i].first]
+            let n = spike_engine_tls.apple.copy_out(piece, io.links[i].at, mut dst[done..room])
+            done += n
+            io.links[i].at += n
+            if io.links[i].at == spike_engine_tls.apple.Disp.data_size(piece) {
+                next_piece(mut io, i)
+                io.links[i].conn.took()
+            }
+        }
+        if (io.links[i].held > 0 || io.links[i].eof) && !io.links[i].queued {
+            io.links[i].queued = true
+            io.again.push(i)
+        }
+        if done > 0 {
+            io.links[i].answered = true
+            return .Bytes(done)
+        }
+        if io.links[i].eof { .Eof } else { .Wait }
+    }
+
+    /// The first write after a read starts a new exchange: whatever is still unread belongs to
+    /// nobody, and so does anything that arrives before this write has left.
+    fn write(mut io: Connections, id: std.sys.Token, src: [u8]) -> Flow {
+        let i = index(id)
+        if io.links[i].id != id.raw || io.links[i].gone { return .Failed }
+        if !io.links[i].ready { return .Wait }
+        if io.links[i].answered {
+            if io.links[i].held > 0 { io.unasked += 1; return .Failed }
+            io.links[i].due = io.links[i].asked + 1
+            io.links[i].answered = false
+        }
+        if !io.links[i].conn.may_send(io.links[i].asked) { return .Wait }
+        let n = std.num.min(src.len, CHUNK)
+        let data = outbox(mut io, src[0..n])
+        io.links[i].conn.send(data)
+        io.links[i].asked += 1
+        io.sends += 1
+        .Bytes(n)
+    }
+
+    fn close(mut io: Connections, id: std.sys.Token) {
+        if io.links[index(id)].id == id.raw { drop_link(mut io, index(id)) }
+    }
+}

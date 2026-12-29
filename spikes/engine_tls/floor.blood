@@ -1,0 +1,136 @@
+/// A keep-alive request through Apple's stack with nothing of ours in it: a framer above TLS answers
+/// each response from inside Apple's own queue. No hand-off to a thread of ours, no engine, no HTTP
+/// parser. Not a lower bound: `inline` sends in a later turn of the queue and costs a little less.
+namespace spike_engine_tls
+
+priv const READY: u64 = 0
+priv const DONE: u64 = 128
+priv const FAILED: u64 = 256
+priv const CLOSED: u64 = 384
+priv const STOP: u64 = 512
+priv const DATA: u64 = 520
+priv const ON_BEGIN: u64 = 576
+priv const ON_INPUT: u64 = 640
+priv const ON_LOOK: u64 = 704
+priv const ON_OUTPUT: u64 = 768
+priv const ON_STATE: u64 = 832
+priv const LANE_BYTES: u64 = 896
+
+pub shareable extern service FloorCalls {
+    @c_symbol("spike_engine_tls_floor_begin") fn begin() -> std.ffi.Ptr<u8>
+    @c_symbol("spike_engine_tls_floor_input") fn input() -> std.ffi.Ptr<u8>
+    @c_symbol("spike_engine_tls_floor_look") fn look() -> std.ffi.Ptr<u8>
+    @c_symbol("spike_engine_tls_floor_output") fn output() -> std.ffi.Ptr<u8>
+    @c_symbol("spike_engine_tls_floor_state") fn state() -> std.ffi.Ptr<u8>
+}
+
+/// One privacy context and its connections. `at` is memory shared with the callbacks.
+priv struct Bare { at: u64, queue: u64, route: apple.Route, links: Vec<u64> }
+
+@c_fn("spike_engine_tls_floor_begin")
+priv fn begin(block: u64, framer: u64) -> i32 needs { apple.Framer, apple.Atom } {
+    let at = apple.owner_of(block)
+    apple.Framer.on_input(framer, at + ON_INPUT)
+    apple.Framer.on_output(framer, at + ON_OUTPUT)
+    apple.Framer.write_data(framer, apple.Atom.load(at + DATA, apple.RELAXED))
+    1
+}
+
+@c_fn("spike_engine_tls_floor_input")
+priv fn input(block: u64, framer: u64) -> u64 needs { apple.Framer, apple.Atom } {
+    let at = apple.owner_of(block)
+    if apple.Framer.parse(framer, 1, 65536, 0, at + ON_LOOK) && apple.Atom.load(at + STOP, apple.RELAXED) == 0 {
+        apple.Framer.write_data(framer, apple.Atom.load(at + DATA, apple.RELAXED))
+    }
+    0
+}
+
+@c_fn("spike_engine_tls_floor_look")
+priv fn look(block: u64, bytes: [u8], _last: bool) -> u64 needs { apple.Atom } {
+    let at = apple.owner_of(block)
+    if bytes.len > 0 && apple.Atom.load(at + STOP, apple.RELAXED) == 0 {
+        let _ = apple.Atom.add(at + DONE, 1, apple.RELAXED)
+    }
+    bytes.len
+}
+
+@c_fn("spike_engine_tls_floor_output")
+priv fn output(_block: u64, _framer: u64, _message: u64, _size: u64, _last: bool) {}
+
+@c_fn("spike_engine_tls_floor_state")
+priv fn state(block: u64, code: i32, _error: u64) needs { apple.Atom } {
+    let at = apple.owner_of(block)
+    let field = if code == 3 { READY } else if code == 5 { CLOSED } else { FAILED }
+    if code == 3 || code == 5 || code == 1 || code == 4 { let _ = apple.Atom.add(at + field, 1, apple.RELAXED) }
+}
+
+/// The i-th lane's queue, made in one of the ways that might give the framework a second thread.
+priv fn queue_for(kind: str, i: u64) -> u64 needs { apple.Mac } {
+    // QOS_CLASS_USER_INTERACTIVE and QOS_CLASS_UTILITY
+    if kind == "quality" { return apple.Disp.queue(c"floor", apple.Disp.quality(0, if i % 2 == 0 { 0x21 } else { 0x11 }, 0)) }
+    if kind == "workloop" { return apple.Disp.workloop(c"floor") }
+    apple.Disp.queue(c"floor", 0)
+}
+
+priv fn open_bare(target: apple.Target, wire: [u8], queue: u64) -> Bare needs { apple.Mac, FloorCalls } fails { std.sys.IoError } {
+    let at = apple.Heap.calloc(1, LANE_BYTES)
+    apple.Atom.store(at + DATA, apple.Disp.data(wire, 0, 0), apple.RELAXED)
+    apple.write_block(at + ON_BEGIN, FloorCalls.begin().raw(), at)
+    apple.write_block(at + ON_INPUT, FloorCalls.input().raw(), at)
+    apple.write_block(at + ON_LOOK, FloorCalls.look().raw(), at)
+    apple.write_block(at + ON_OUTPUT, FloorCalls.output().raw(), at)
+    apple.write_block(at + ON_STATE, FloorCalls.state().raw(), at)
+    let definition = apple.Framer.definition(c"spike.http", 0, at + ON_BEGIN)
+    let route = apple.Route.open(apple.Target { framer: definition, ..target.clone() })?
+    Bare { at, queue, route, links: [] }
+}
+
+priv fn Bare.dial(mut lane: Bare) needs { apple.Mac } {
+    let raw = apple.Nw.connection(lane.route.endpoint, lane.route.parameters)
+    apple.Nw.set_queue(raw, lane.queue)
+    apple.Nw.on_state(raw, lane.at + ON_STATE)
+    apple.Nw.start(raw)
+    lane.links.push(raw)
+}
+
+priv fn total(lanes: Vec<Bare>, field: u64) -> u64 needs { apple.Mac } {
+    let n: u64 = 0
+    for lane in lanes { n += apple.Atom.load(lane.at + field, apple.RELAXED) }
+    n
+}
+
+pub fn floor(args: [str]) needs { apple.Mac, FloorCalls, Meter, std.sys.Stdio, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, apple.BadCertificate } {
+    let count = number(args, "conns", 50)
+    let width = number(args, "threads", 1)
+    let seconds = number(args, "seconds", 3)
+    let wire = request_text(args)
+    let target = target_from(args)?
+    let lanes: Vec<Bare> = []
+    let kind = option(args, "kind", "queue")
+    for i in 0..width {
+        // nw_service_class_background and nw_service_class_interactive_video
+        if kind == "class" { target.class = if i % 2 == 0 { 2 } else { 1 } }
+        lanes.push(open_bare(target, std.bytes.of_str(wire), queue_for(kind, i))?)
+    }
+    let begin = std.perf.now_ns()
+    for i in 0..count {
+        lanes[i % width].dial()
+        while i + 1 >= total(lanes, READY) + total(lanes, FAILED) + 16 { std.sys.Clock.sleep(std.time.nanos(100000)) }
+    }
+    while total(lanes, READY) + total(lanes, FAILED) < count { std.sys.Clock.sleep(std.time.nanos(100000)) }
+    let setup = std.perf.now_ns() - begin
+    std.sys.Clock.sleep(std.time.nanos(500000000))
+    let before = Usage.now()
+    let first = total(lanes, DONE)
+    std.sys.Clock.sleep(std.time.nanos(seconds * 1000000000))
+    let after = Usage.now()
+    let done = total(lanes, DONE) - first
+    let us = (after.at_ns - before.at_ns) / 1000
+    for lane in lanes { apple.Atom.store(lane.at + STOP, 1, apple.RELAXED) }
+    for lane in lanes { for raw in lane.links { apple.Nw.cancel(raw) } }
+    while total(lanes, CLOSED) < count { std.sys.Clock.sleep(std.time.nanos(1000000)) }
+    let setup_ms = setup / 1000000
+    let speed = "{\"floor\":\"$kind\",\"conns\":$count,\"threads\":$width,\"failed\":${total(lanes, FAILED)},\"setup_ms\":$setup_ms,\"whole\":${total(lanes, DONE)},\"hot\":$done,\"rps\":${done * 1000000 / us}"
+    let cost = "\"cpu_us\":${ratio(after.cpu_us - before.cpu_us, done)},\"sys_us\":${ratio(after.system_us - before.system_us, done)},\"cores\":${ratio(after.cpu_us - before.cpu_us, us)},\"switches\":${ratio(after.switches - before.switches, done)},\"syscalls\":${ratio(after.syscalls - before.syscalls, done)},\"instructions\":${(after.instructions - before.instructions) / std.num.max(done, 1)}"
+    std.sys.Stdio.write_out("$speed,$cost,\"footprint_mb\":${ratio(after.footprint, 1048576)},\"os_threads\":${after.threads}}\n")?
+}

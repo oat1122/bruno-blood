@@ -1,0 +1,142 @@
+/// The engine thread when Apple's queue answers by itself: it dials, watches the clock, ends the run.
+namespace spike_engine_tls.direct
+
+/// Memory for one more connection. A context that is full is let go of; the cells made for it keep it.
+priv fn one_more(office: Office) -> u64 needs { spike_engine_tls.apple.Mac, Calls } {
+    let (made, context) = at_desk(office.desk) { mut desk => { desk.made += 1; (desk.made - 1, desk.context) } }
+    if office.route.group != 0 && made % office.route.group == 0 {
+        if context != 0 { spike_engine_tls.apple.Nw.release(context) }
+        context = spike_engine_tls.apple.new_context()
+        at_desk(office.desk) { mut desk => { desk.context = context } }
+    }
+    new_cell(office.desk, office.route, context, office.wire, office.pump)
+}
+
+priv fn dial_all(office: Office, batch: u64) -> bool needs { spike_engine_tls.apple.Mac, Calls } {
+    while true {
+        let now = std.perf.now_ns()
+        let .Some((id, old)) = at_desk(office.desk, { mut desk => desk.dial(batch, now) }) else { break }
+        let cell = if old != 0 { old } else { one_more(office) }
+        at_desk(office.desk) { mut desk => { desk.seats[id & 65535].cell = cell } }
+        if !connect(cell, id, office.route, office.queue) { at_desk(office.desk) { mut desk => { desk.undo(id, cell) } } }
+    }
+    at_desk(office.desk) { mut desk => desk.starting > 0 || !desk.waiting.is_empty() }
+}
+
+priv fn expire(raw: u64, now: u64) needs { spike_engine_tls.apple.Mac } {
+    let from: u64 = 0
+    while at_desk(raw, { mut desk => desk.late(from, now) }) is .Some((i, cell)) {
+        hang_up(cell)
+        from = i + 1
+    }
+}
+
+priv fn quit(raw: u64) needs { spike_engine_tls.apple.Mac } {
+    let from: u64 = 0
+    while at_desk(raw, { mut desk => desk.quit(from) }) is .Some((i, cell)) {
+        hang_up(cell)
+        from = i + 1
+    }
+}
+
+priv fn mark(raw: u64) needs { spike_engine_tls.Meter, spike_engine_tls.apple.Atom } {
+    while true {
+        match std.hot.try_box_ticket<Desk>(raw, KEY) {
+            .Claimed(ticket) => {
+                let (lease, desk) = std.hot.box_open<Desk>(move ticket)
+                desk.report.mark()
+                desk.counting = desk.report.to is .None
+                std.hot.box_restore<Desk>(move lease, move desk)
+                return
+            },
+            .Busy => (),
+            .Invalid => must_exist(false),
+        }
+    }
+}
+
+/// What outlives a run: where to connect, the desk, and the memory its connections use again.
+pub struct Office {
+    priv desk: u64
+    priv route: spike_engine_tls.apple.Route
+    priv wire: u64
+    priv queue: u64
+    priv own_queue: bool
+    /// 0 = the framework opens the sockets and does the input and output.
+    priv pump: u64
+}
+
+/// `own_sockets`: whether we open the sockets and carry the records, rather than the framework.
+pub fn Office.open(target: spike_engine_tls.apple.Target, wire: [u8], capacity: u64, queue: u64, own_sockets: bool) -> Office
+    needs { spike_engine_tls.apple.Mac, Calls, std.sys.Clock } fails { std.sys.IoError } {
+    let route = spike_engine_tls.apple.Route.open(target)?
+    let lane = if queue == 0 { spike_engine_tls.apple.Disp.queue(c"spike.direct", 0) } else { queue }
+    let port = std.text.parse_u64(target.port) ?? 0
+    let pump = if own_sockets { open_pump(route, port, lane) } else { 0 }
+    if own_sockets && pump == 0 { fail std.sys.IoError { kind: .Invalid, path: "no anchor" } }
+    let desk = std.hot.box_new_shared<Desk>(new_desk(capacity))
+    Office { desk, route, wire: spike_engine_tls.apple.Disp.data(wire, 0, 0), queue: lane, own_queue: queue == 0, pump }
+}
+
+pub fn Office.route(office: Office) -> spike_engine_tls.apple.Route { office.route }
+
+/// Connections the framework has not let go of yet.
+pub fn Office.known(office: Office) -> u64 { at_desk(office.desk) { mut desk => desk.open } }
+
+/// Waits until the framework has let go of every connection.
+pub fn Office.settle(office: Office) needs { std.sys.Clock } {
+    let limit = std.perf.now_ns() + 10000000000
+    while office.known() > 0 && std.perf.now_ns() < limit { std.sys.Clock.sleep(std.time.nanos(1000000)) }
+}
+
+/// Frees all but the connections' own memory: the framework may still hold blocks in it.
+pub fn Office.close(office: Office) -> bool needs { spike_engine_tls.apple.Mac, std.sys.Clock } {
+    office.settle()
+    if office.known() > 0 || (office.pump != 0 && !close_pump(office.pump)) { return false }
+    spike_engine_tls.apple.Disp.sync(office.queue, 0, spike_engine_tls.apple.Ours.nothing())
+    if office.own_queue { spike_engine_tls.apple.Disp.release(office.queue) }
+    spike_engine_tls.apple.Disp.release(office.wire)
+    let context = at_desk(office.desk) { mut desk => desk.context }
+    if context != 0 { spike_engine_tls.apple.Nw.release(context) }
+    office.route.close()
+    std.hot.box_drop<Desk>(office.desk)
+    true
+}
+
+pub fn run(office: Office, plan: spike_engine_tls.pool.Plan, stop: std.sync.Atomic<bool>, gate: spike_engine_tls.pool.Gate) -> spike_engine_tls.pool.Report
+    needs { spike_engine_tls.apple.Mac, Calls, spike_engine_tls.Meter, std.sys.Clock } {
+    let raw = office.desk
+    at_desk(raw) { mut desk => { desk.renew(plan) } }
+    let warm = false
+    let from: u64 = 0
+    let to: u64 = 0
+    let scan: u64 = 0
+    loop {
+        if stop.load(.Acquire) || std.tasks.scope_cancelled() { quit(raw); break }
+        let busy = dial_all(office, plan.batch)
+        let now = std.perf.now_ns()
+        if !warm && at_desk(raw, { mut desk => desk.is_warm(now) }) {
+            warm = true
+            gate.arrive(now)
+        }
+        if from == 0 && gate.opened(now) is .Some(at) {
+            from = now
+            let until = std.num.min(plan.until, at + gate.length_ns)
+            at_desk(raw) { mut desk => { desk.until = until } }
+            mark(raw)
+        }
+        let until = at_desk(raw) { mut desk => desk.until }
+        if from != 0 && to == 0 && now >= until { to = now; mark(raw) }
+        if now >= scan { expire(raw, now); scan = now + std.num.min(plan.timeout_ns, 10000000) }
+        if at_desk(raw, { mut desk => desk.live == 0 && (now >= desk.until || desk.waiting.is_empty()) }) { break }
+        let pause = std.num.min(if busy || !warm { 200000 } else { 10000000 }, scan - now)
+        let ns = if to == 0 && until > now { std.num.min(pause, until - now) } else { pause }
+        if office.pump == 0 { std.sys.Clock.sleep(std.time.nanos(ns)) } else { attend(office.pump, ns) }
+    }
+    if from != 0 && to == 0 { mark(raw) }
+    at_desk(raw) { mut desk =>
+        desk.report.sends = desk.sends
+        desk.report.unasked = desk.unasked
+        std.mem.replace(mut desk.report, spike_engine_tls.pool.Report.new())
+    }
+}

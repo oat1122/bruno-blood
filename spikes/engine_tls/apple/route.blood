@@ -1,0 +1,143 @@
+/// Where to connect and how to secure it, turned into Network.framework objects once and shared by
+/// every connection of one lane.
+namespace spike_engine_tls.apple
+
+pub const TLS12: u16 = 0x0303
+pub const TLS13: u16 = 0x0304
+
+pub struct Target {
+    pub host: str
+    pub port: str
+    /// Plain TCP when false, for tests against a scripted server.
+    pub tls: bool = true
+    /// A `CFArray` of extra roots, 0 = the system's own roots only.
+    pub anchors: u64 = 0
+    pub min: u16 = TLS12
+    pub max: u16 = TLS13
+    /// A protocol definition of ours to run above TLS, 0 = none.
+    pub framer: u64 = 0
+    /// A privacy context to share, 0 = its own.
+    pub context: u64 = 0
+    /// Connections per context, 0 = all in one. Whenever one opens, the framework gives every other
+    /// one of its context a new list of all of them, so 500 in one context take 8 s to open.
+    pub group: u64 = 50
+    /// An `nw_service_class_t`; 0 = best effort, the default.
+    pub class: i32 = 0
+}
+
+@derive(Copy)
+pub struct Route {
+    pub endpoint: u64
+    pub parameters: u64
+    priv context: u64
+    pub group: u64
+    /// The TLS options, 0 = plain TCP.
+    pub tls: u64
+    priv verify_queue: u64
+    /// Counters and the verify block. Never freed: the framework may drop the block late.
+    priv note: u64
+}
+
+pub fn Route.open(target: Target) -> Route needs { Mac } fails { std.sys.IoError } {
+    let endpoint = provide { std.mem.Arena } { try endpoint_of(target) }
+    match endpoint {
+        .Ok(at) => route_to(at, target),
+        .Err(_) => fail std.sys.IoError { kind: .Invalid, path: "host or port" },
+    }
+}
+
+priv fn endpoint_of(target: Target) -> u64 needs { Nw, std.mem.Arena } fails { std.Malformed } {
+    Nw.host(std.ffi.CStr.from_str(target.host)?, std.ffi.CStr.from_str(target.port)?)
+}
+
+priv fn secure(target: Target, verify: u64, verify_queue: u64) -> u64 needs { Mac } {
+    let tls = Nw.tls_options()
+    let sec = Nw.tls_sec_options(tls)
+    defer Sec.release(sec)
+    Sec.min_version(sec, target.min)
+    Sec.max_version(sec, target.max)
+    Sec.alpn(sec, c"http/1.1")
+    Sec.verify_with(sec, verify, verify_queue)
+    tls
+}
+
+priv fn route_to(endpoint: u64, target: Target) -> Route needs { Mac } {
+    let note = Heap.calloc(1, VERIFY + BLOCK_BYTES)
+    Atom.store(note + ANCHORS, target.anchors, RELAXED)
+    write_block(note + VERIFY, Ours.on_verify().raw(), note)
+    let verify_queue = Disp.queue(c"spike.tls.verify", 0)
+    let tcp = Nw.tcp_options()
+    defer Nw.release(tcp)
+    Nw.tcp_no_delay(tcp, true)
+
+    let parameters = Nw.parameters()
+    let stack = Nw.copy_stack(parameters)
+    defer Nw.release(stack)
+    Nw.stack_transport(stack, tcp)
+    let tls = if target.tls { secure(target, note + VERIFY, verify_queue) } else { 0 }
+    if tls != 0 { Nw.stack_prepend(stack, tls) }
+    if target.framer != 0 {
+        let above = Framer.options(target.framer)
+        Nw.stack_prepend(stack, above)
+        Nw.release(above)
+    }
+
+    let context = if target.context == 0 { new_context() } else { Nw.retain(target.context) }
+    Nw.use_context(parameters, context)
+    if target.class != 0 { Nw.service_class(parameters, target.class) }
+    Route { endpoint, parameters, context, group: if target.context == 0 { target.group } else { 0 }, tls, verify_queue, note }
+}
+
+pub fn new_context() -> u64 needs { Nw } {
+    let context = Nw.context(c"spike.engine")
+    Nw.context_no_log(context)
+    context
+}
+
+/// A copy of the parameters for another context, 0 = the same.
+pub fn Route.within(route: Route, context: u64) -> u64 needs { Nw } {
+    let parameters = Nw.copy_parameters(route.parameters)
+    if context != 0 { Nw.use_context(parameters, context) }
+    parameters
+}
+
+/// The same with a protocol of ours on top.
+pub fn Route.above(route: Route, context: u64, definition: u64) -> u64 needs { Nw, Framer } {
+    let parameters = route.within(context)
+    let stack = Nw.copy_stack(parameters)
+    defer Nw.release(stack)
+    let options = Framer.options(definition)
+    defer Nw.release(options)
+    Nw.stack_prepend(stack, options)
+    parameters
+}
+
+/// Parameters for protocols that carry their own bytes and never reach the framework's transport. It
+/// insists on having one, so it gets UDP, which is ready without a packet. Lowest first, 0 = none.
+pub fn Route.detached(route: Route, context: u64, protocols: [u64]) -> u64 needs { Nw } {
+    let parameters = Nw.parameters()
+    let stack = Nw.copy_stack(parameters)
+    defer Nw.release(stack)
+    let udp = Nw.udp_options()
+    defer Nw.release(udp)
+    Nw.stack_transport(stack, udp)
+    for options in protocols { if options != 0 { Nw.stack_prepend(stack, options) } }
+    Nw.use_context(parameters, if context == 0 { route.context } else { context })
+    parameters
+}
+
+pub fn Route.checked(route: Route) -> u64 needs { Atom } { Atom.load(route.note + CHECKED, RELAXED) }
+
+pub fn Route.refused(route: Route) -> u64 needs { Atom } { Atom.load(route.note + REFUSED, RELAXED) }
+
+pub fn Route.verify_ns(route: Route) -> u64 needs { Atom } { Atom.load(route.note + SPENT_NS, RELAXED) }
+
+/// Only after every connection of the route reported `cancelled`.
+pub fn Route.close(route: Route) needs { Mac } {
+    Nw.release(route.endpoint)
+    Nw.release(route.parameters)
+    Nw.release(route.context)
+    if route.tls != 0 { Nw.release(route.tls) }
+    Disp.sync(route.verify_queue, 0, Ours.nothing())
+    Disp.release(route.verify_queue)
+}

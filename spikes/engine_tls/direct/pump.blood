@@ -1,0 +1,122 @@
+/// Watches the sockets of one engine thread. While there is work, the watching runs on Apple's
+/// queue, behind the work it found, so a busy run hands nothing from thread to thread; when nothing
+/// is left, the engine thread waits instead.
+namespace spike_engine_tls.direct
+
+priv const KQ: u64 = 0
+priv const OUTER: u64 = 8
+priv const ANCHOR: u64 = 16
+priv const ANCHOR_LINK: u64 = 24
+priv const ANCHOR_ENDED: u64 = 32
+priv const ROOM: u64 = 40
+priv const PORT: u64 = 48
+/// Touched by the engine thread only.
+priv const RUNNING: u64 = 56
+/// A `timespec` of zero.
+priv const AT_ONCE: u64 = 64
+priv const WAIT_FOR: u64 = 80
+priv const DRY: u64 = 96
+priv const ARM: u64 = 128
+priv const WOKEN: u64 = 160
+priv const ON_PUMP: u64 = 192
+priv const ON_ANCHOR: u64 = 256
+priv const ON_ANCHOR_INPUT: u64 = 320
+priv const ON_ANCHOR_OUTPUT: u64 = 384
+priv const ON_ANCHOR_STATE: u64 = 448
+priv const EVENTS: u64 = 512
+priv const BATCH: u64 = 64
+priv const BUFFER: u64 = 65536
+
+/// Asks the kernel once which sockets have something, gives each its turn, then asks again.
+@c_fn("spike_engine_tls_pump")
+priv fn on_pump(block: u64) needs { spike_engine_tls.apple.Framer, spike_engine_tls.apple.Heap, spike_engine_tls.apple.Atom } {
+    let pump = spike_engine_tls.apple.owner_of(block)
+    let n = spike_engine_tls.apple.Heap.kevent(word(pump, KQ).to_i32(), 0, 0, pump + EVENTS, BATCH.to_i32(), pump + AT_ONCE)
+    if n <= 0 {
+        let _ = spike_engine_tls.apple.Heap.kevent(word(pump, OUTER).to_i32(), pump + DRY, 1, 0, 0, 0)
+        return
+    }
+    for i in 0..n.to_u64() { arrive(pump + EVENTS + i * 32) }
+    spike_engine_tls.apple.Framer.later(word(pump, ANCHOR), block)
+}
+
+/// The engine thread's wait, for at most `ns`. Starts the pump when a socket has something.
+priv fn attend(pump: u64, ns: u64) needs { spike_engine_tls.apple.Framer, spike_engine_tls.apple.Heap, spike_engine_tls.apple.Atom } {
+    set(pump, WAIT_FOR, ns / 1000000000)
+    set(pump, WAIT_FOR + 8, ns % 1000000000)
+    let arm = if word(pump, RUNNING) == 0 { 1 } else { 0 }
+    if spike_engine_tls.apple.Heap.kevent(word(pump, OUTER).to_i32(), pump + ARM, arm, pump + WOKEN, 1, pump + WAIT_FOR) <= 0 { return }
+    // ident 1 is the pump saying that it ran dry; otherwise it is the inner queue
+    let dry = word(pump, WOKEN) == 1
+    set(pump, RUNNING, if dry { 0 } else { 1 })
+    if !dry { spike_engine_tls.apple.Framer.later(word(pump, ANCHOR), pump + ON_PUMP) }
+}
+
+/// A connection that never carries anything: work reaches Apple's queue only through a live framer.
+@c_fn("spike_engine_tls_anchor")
+priv fn on_anchor(block: u64, framer: u64) -> i32 needs { spike_engine_tls.apple.Nw, spike_engine_tls.apple.Framer, spike_engine_tls.apple.Atom } {
+    let pump = spike_engine_tls.apple.owner_of(block)
+    spike_engine_tls.apple.Framer.on_input(framer, pump + ON_ANCHOR_INPUT)
+    spike_engine_tls.apple.Framer.on_output(framer, pump + ON_ANCHOR_OUTPUT)
+    spike_engine_tls.apple.Atom.store(pump + ANCHOR, spike_engine_tls.apple.Nw.retain(framer), spike_engine_tls.apple.RELEASE)
+    1
+}
+
+@c_fn("spike_engine_tls_anchor_state")
+priv fn on_anchor_state(block: u64, code: i32, _error: u64) needs { spike_engine_tls.apple.Atom } {
+    if code == 5 { spike_engine_tls.apple.Atom.store(spike_engine_tls.apple.owner_of(block) + ANCHOR_ENDED, 1, spike_engine_tls.apple.RELEASE) }
+}
+
+/// Waits a few milliseconds at most for `at` to be set, once per engine thread.
+priv fn appears(at: u64) -> bool needs { spike_engine_tls.apple.Atom, std.sys.Clock } {
+    for _ in 0u64..50000 {
+        if spike_engine_tls.apple.Atom.load(at, spike_engine_tls.apple.ACQUIRE) != 0 { return true }
+        std.sys.Clock.sleep(std.time.nanos(100000))
+    }
+    false
+}
+
+/// 0 = the framework would not start the anchor.
+priv fn open_pump(route: spike_engine_tls.apple.Route, port: u64, queue: u64) -> u64 needs { spike_engine_tls.apple.Mac, Calls, std.sys.Clock } {
+    let pump = spike_engine_tls.apple.Heap.calloc(1, EVENTS + BATCH * 32)
+    set(pump, KQ, spike_engine_tls.apple.Heap.kqueue().to_u64())
+    set(pump, OUTER, spike_engine_tls.apple.Heap.kqueue().to_u64())
+    set(pump, ROOM, spike_engine_tls.apple.Heap.calloc(1, BUFFER))
+    set(pump, PORT, port)
+    spike_engine_tls.apple.write_block(pump + ON_PUMP, Calls.pump().raw(), pump)
+    spike_engine_tls.apple.write_block(pump + ON_ANCHOR, Calls.anchor().raw(), pump)
+    spike_engine_tls.apple.write_block(pump + ON_ANCHOR_INPUT, Calls.asked().raw(), pump)
+    spike_engine_tls.apple.write_block(pump + ON_ANCHOR_OUTPUT, Calls.output().raw(), pump)
+    spike_engine_tls.apple.write_block(pump + ON_ANCHOR_STATE, Calls.anchor_state().raw(), pump)
+    // struct kevent: EVFILT_READ with EV_ADD | EV_ONESHOT on the inner queue
+    set(pump, ARM, word(pump, KQ))
+    set(pump, ARM + 8, 0x0011FFFF)
+    // ident 1, EVFILT_USER with EV_ADD | EV_CLEAR; afterwards NOTE_TRIGGER
+    set(pump, DRY, 1)
+    set(pump, DRY + 8, 0x0021FFF6)
+    let _ = spike_engine_tls.apple.Heap.kevent(word(pump, OUTER).to_i32(), pump + DRY, 1, 0, 0, 0)
+    set(pump, DRY + 8, 0x010000000000FFF6)
+
+    let definition = spike_engine_tls.apple.Framer.definition(c"spike.anchor", 0, pump + ON_ANCHOR)
+    let options = spike_engine_tls.apple.Framer.options(definition)
+    let parameters = route.detached(0, [options])
+    let link = spike_engine_tls.apple.Nw.connection(route.endpoint, parameters)
+    for object in [definition, options, parameters] { spike_engine_tls.apple.Nw.release(object) }
+    set(pump, ANCHOR_LINK, link)
+    spike_engine_tls.apple.Nw.set_queue(link, queue)
+    spike_engine_tls.apple.Nw.on_state(link, pump + ON_ANCHOR_STATE)
+    spike_engine_tls.apple.Nw.start(link)
+    if appears(pump + ANCHOR) { pump } else { 0 }
+}
+
+/// Only after every socket was closed. The blocks' memory stays, as everywhere.
+priv fn close_pump(pump: u64) -> bool needs { spike_engine_tls.apple.Mac, std.sys.Clock } {
+    let limit = std.perf.now_ns() + 5000000000
+    while word(pump, RUNNING) != 0 && std.perf.now_ns() < limit { attend(pump, 10000000) }
+    spike_engine_tls.apple.Nw.cancel(word(pump, ANCHOR_LINK))
+    if word(pump, RUNNING) != 0 || !appears(pump + ANCHOR_ENDED) { return false }
+    for object in [ANCHOR, ANCHOR_LINK] { spike_engine_tls.apple.Nw.release(word(pump, object)) }
+    for queue in [KQ, OUTER] { let _ = spike_engine_tls.apple.Heap.close(word(pump, queue).to_i32()) }
+    spike_engine_tls.apple.Heap.free(word(pump, ROOM))
+    true
+}

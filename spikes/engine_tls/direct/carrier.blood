@@ -1,0 +1,207 @@
+/// Carries TLS records between a socket of ours and Apple's TLS. A framer below TLS stands where the
+/// transport would, so a request costs one read and one write of ours instead of eight system calls
+/// of the framework's. Everything here but `dial_socket` and `hang_up` runs on Apple's queue.
+namespace spike_engine_tls.direct
+
+priv const FD: u64 = 576
+priv const BELOW: u64 = 584
+priv const MESSAGE: u64 = 592
+/// 0 = the framework has the socket and nothing in this file is used.
+priv const PUMP: u64 = 600
+/// Turns that kernel events still wait for. While there are any, the connection is not let go.
+priv const PENDING: u64 = 608
+priv const STAGE: u64 = 616
+priv const FAULT: u64 = 624
+/// 1 once the framework takes the connection apart.
+priv const STOPPED: u64 = 632
+priv const ON_OPEN: u64 = 640
+priv const ON_ASKED: u64 = 704
+priv const ON_SEALED: u64 = 768
+priv const ON_CARRY: u64 = 832
+priv const ON_CONNECTED: u64 = 896
+priv const ON_READABLE: u64 = 960
+priv const ON_CLOSE: u64 = 1024
+priv const ON_OWN_STOP: u64 = 1088
+priv const CHANGE: u64 = 1152
+priv const CARRIER_BYTES: u64 = 1184
+
+priv const NEW: u64 = 0
+priv const STARTED: u64 = 1
+priv const GIVEN_UP: u64 = 2
+priv const CLOSING: u64 = 3
+
+/// The high half of a `kevent`'s second word is its flags: EV_ADD, EV_DELETE, EV_ONESHOT.
+priv const WATCH_READ: u64 = 0x0001FFFF
+priv const FORGET_READ: u64 = 0x0002FFFF
+priv const WATCH_CONNECT: u64 = 0x0011FFFE
+priv const FORGET_CONNECT: u64 = 0x0002FFFE
+priv const RESET: u64 = 54
+priv const NO_ROOM: u64 = 55
+
+priv fn write_carrier(cell: u64, pump: u64) needs { spike_engine_tls.apple.Atom, spike_engine_tls.apple.Ours, Calls } {
+    set(cell, PUMP, pump)
+    let calls = [
+        (ON_OPEN, Calls.open()), (ON_ASKED, Calls.asked()), (ON_SEALED, Calls.sealed()), (ON_CARRY, Calls.carry())
+        (ON_CONNECTED, Calls.connected()), (ON_READABLE, Calls.readable()), (ON_CLOSE, Calls.close())
+        (ON_OWN_STOP, Calls.own_stop())
+    ]
+    for (at, call) in calls { spike_engine_tls.apple.write_block(cell + at, call.raw(), cell) }
+}
+
+/// Starts connecting to 127.0.0.1 without waiting; the kernel queue says how it went. A real client
+/// would take the socket from the engine's own dialler here. -1 = refused at once, as when every
+/// local port is taken.
+priv fn dial_socket(port: u64) -> i32 needs { spike_engine_tls.apple.Sock, spike_engine_tls.apple.Heap } {
+    let fd = spike_engine_tls.apple.Sock.socket(2, 1, 0)
+    if fd < 0 { return -1 }
+    let on: [u8; 4] = [1, 0, 0, 0]
+    // TCP_NODELAY, SO_NOSIGPIPE, O_NONBLOCK
+    let _ = spike_engine_tls.apple.Sock.set(fd, 6, 1, on)
+    let _ = spike_engine_tls.apple.Sock.set(fd, 0xFFFF, 0x1022, on)
+    let _ = spike_engine_tls.apple.Sock.control(fd, 4, 4)
+    let address: [u8; 16] = [16, 2, (port >> 8).to_u8(), (port & 255).to_u8(), 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]
+    match try spike_engine_tls.apple.Sock.connect(fd, address) {
+        .Err(e) if e.code != std.os.EINPROGRESS => { let _ = spike_engine_tls.apple.Heap.close(fd); -1 },
+        _ => fd,
+    }
+}
+
+/// Prepares the cell for one more connection. False = no socket to be had.
+priv fn take_socket(cell: u64) -> bool needs { spike_engine_tls.apple.Sock, spike_engine_tls.apple.Heap, spike_engine_tls.apple.Atom } {
+    let fd = dial_socket(word(word(cell, PUMP), PORT))
+    if fd < 0 { return false }
+    for (at, value) in [(FD, fd.to_u64()), (BELOW, 0), (MESSAGE, 0), (PENDING, 0), (STAGE, NEW), (FAULT, 0), (STOPPED, 0)] { set(cell, at, value) }
+    true
+}
+
+/// The framework has let go: nothing here can run for this connection any more.
+priv fn drop_socket(cell: u64) needs { spike_engine_tls.apple.Nw, spike_engine_tls.apple.Heap, spike_engine_tls.apple.Atom } {
+    let _ = spike_engine_tls.apple.Heap.close(word(cell, FD).to_i32())
+    for at in [BELOW, MESSAGE] { if word(cell, at) != 0 { spike_engine_tls.apple.Nw.release(word(cell, at)) } }
+}
+
+priv fn watch(cell: u64, what: u64) needs { spike_engine_tls.apple.Heap, spike_engine_tls.apple.Atom } {
+    set(cell, CHANGE, word(cell, FD))
+    set(cell, CHANGE + 8, what)
+    set(cell, CHANGE + 24, cell)
+    let _ = spike_engine_tls.apple.Heap.kevent(word(word(cell, PUMP), KQ).to_i32(), cell + CHANGE, 1, 0, 0, 0)
+}
+
+/// Gives one kernel event its turn on the queue.
+priv fn arrive(event: u64) needs { spike_engine_tls.apple.Framer, spike_engine_tls.apple.Atom } {
+    let cell = word(event, 24)
+    let what = word(event, 8)
+    let connecting = what & 0xFFFF == WATCH_CONNECT & 0xFFFF
+    // EV_EOF while connecting: it failed, and the high word says why
+    if connecting && what & 0x80000000 != 0 { set(cell, FAULT, std.num.max(what >> 32, 1)) }
+    set(cell, PENDING, word(cell, PENDING) + 1)
+    spike_engine_tls.apple.Framer.later(word(cell, BELOW), cell + if connecting { ON_CONNECTED } else { ON_READABLE })
+}
+
+/// Every turn starts here. True when the connection is closing; the last such turn lets it go.
+priv fn is_closing(cell: u64) -> bool needs { spike_engine_tls.apple.Nw, spike_engine_tls.apple.Atom } {
+    set(cell, PENDING, word(cell, PENDING) - 1)
+    if word(cell, STAGE) != CLOSING { return word(cell, STOPPED) != 0 }
+    if word(cell, PENDING) == 0 { spike_engine_tls.apple.Nw.cancel(word(cell, RAW)) }
+    true
+}
+
+priv fn give_up(cell: u64, code: u64) needs { spike_engine_tls.apple.Framer, spike_engine_tls.apple.Atom } {
+    if word(cell, FAULT) != 0 { return }
+    set(cell, FAULT, code)
+    spike_engine_tls.apple.Framer.failed(word(cell, BELOW), code.to_i32())
+}
+
+/// The framework set up our place in the stack. TLS waits until the socket is connected.
+@c_fn("spike_engine_tls_own_open")
+priv fn on_open(block: u64, framer: u64) -> i32
+    needs { spike_engine_tls.apple.Nw, spike_engine_tls.apple.Framer, spike_engine_tls.apple.Heap, spike_engine_tls.apple.Atom } {
+    let cell = spike_engine_tls.apple.owner_of(block)
+    spike_engine_tls.apple.Framer.on_input(framer, cell + ON_ASKED)
+    spike_engine_tls.apple.Framer.on_output(framer, cell + ON_SEALED)
+    spike_engine_tls.apple.Framer.on_stop(framer, cell + ON_OWN_STOP)
+    set(cell, MESSAGE, spike_engine_tls.apple.Framer.message(framer))
+    set(cell, BELOW, spike_engine_tls.apple.Nw.retain(framer))
+    if spike_engine_tls.apple.Atom.exchange(cell + STAGE, STARTED, spike_engine_tls.apple.SEQ_CST) == NEW { watch(cell, WATCH_CONNECT) }
+    2
+}
+
+@c_fn("spike_engine_tls_own_connected")
+priv fn on_connected(block: u64)
+    needs { spike_engine_tls.apple.Nw, spike_engine_tls.apple.Framer, spike_engine_tls.apple.Heap, spike_engine_tls.apple.Atom } {
+    let cell = spike_engine_tls.apple.owner_of(block)
+    if is_closing(cell) { return }
+    let fault = word(cell, FAULT)
+    if fault != 0 { return spike_engine_tls.apple.Framer.failed(word(cell, BELOW), fault.to_i32()) }
+    watch(cell, WATCH_READ)
+    spike_engine_tls.apple.Framer.ready(word(cell, BELOW))
+}
+
+@c_fn("spike_engine_tls_own_readable")
+priv fn on_readable(block: u64)
+    needs { spike_engine_tls.apple.Nw, spike_engine_tls.apple.Framer, spike_engine_tls.apple.Sock, spike_engine_tls.apple.Heap, spike_engine_tls.apple.Atom } {
+    let cell = spike_engine_tls.apple.owner_of(block)
+    if is_closing(cell) { return }
+    let room = word(word(cell, PUMP), ROOM)
+    let n = BUFFER
+    // A full buffer: there may be more, and it must be seen before the next request goes out.
+    while n == BUFFER && word(cell, STOPPED) == 0 {
+        n = match try spike_engine_tls.apple.Sock.read(word(cell, FD).to_i32(), room, BUFFER) {
+            .Ok(n) => n.to_u64(),
+            .Err(e) if e.code == std.os.EAGAIN || e.code == std.os.EINTR => return,
+            .Err(_) => 0,
+        }
+        if n > 0 { spike_engine_tls.apple.Framer.deliver(word(cell, BELOW), room, n, word(cell, MESSAGE), false) }
+    }
+    if n > 0 { return }
+    // TLS has already said goodbye if the server did; without that, an end is a cut.
+    watch(cell, FORGET_READ)
+    give_up(cell, RESET)
+}
+
+/// The framework ends the connection, by itself or because we asked. TLS has sent its goodbye.
+@c_fn("spike_engine_tls_own_stop")
+priv fn on_own_stop(block: u64, _framer: u64) -> bool needs { spike_engine_tls.apple.Heap, spike_engine_tls.apple.Atom } {
+    let cell = spike_engine_tls.apple.owner_of(block)
+    set(cell, STOPPED, 1)
+    watch(cell, FORGET_CONNECT)
+    watch(cell, FORGET_READ)
+    true
+}
+
+/// TLS wants bytes that have not come yet.
+@c_fn("spike_engine_tls_own_asked")
+priv fn on_asked(_block: u64, _framer: u64) -> u64 { 0 }
+
+@c_fn("spike_engine_tls_own_sealed")
+priv fn on_sealed(block: u64, framer: u64, _message: u64, _size: u64, _last: bool) needs { spike_engine_tls.apple.Framer, spike_engine_tls.apple.Atom } {
+    let cell = spike_engine_tls.apple.owner_of(block)
+    while spike_engine_tls.apple.Framer.parse_output(framer, 1, BUFFER, 0, cell + ON_CARRY) {}
+}
+
+/// One request always fits an idle socket. Larger bodies would need a wait for room, not built here:
+/// such a connection fails instead of losing bytes.
+@c_fn("spike_engine_tls_own_carry")
+priv fn on_carry(block: u64, bytes: [u8], _last: bool) -> u64 needs { spike_engine_tls.apple.Framer, spike_engine_tls.apple.Sock, spike_engine_tls.apple.Atom } {
+    let cell = spike_engine_tls.apple.owner_of(block)
+    if bytes.len == 0 || word(cell, FAULT) != 0 { return bytes.len }
+    let sent = try { spike_engine_tls.apple.Sock.write(word(cell, FD).to_i32(), bytes)?.to_u64() } catch { std.os.Errno { .. } => 0u64 }
+    if sent != bytes.len && word(cell, STAGE) != CLOSING { give_up(cell, NO_ROOM) }
+    bytes.len
+}
+
+/// Stops the kernel events first, so that no turn is left behind when the framework lets go.
+@c_fn("spike_engine_tls_own_close")
+priv fn on_close(block: u64) needs { spike_engine_tls.apple.Nw, spike_engine_tls.apple.Heap, spike_engine_tls.apple.Atom } {
+    let cell = spike_engine_tls.apple.owner_of(block)
+    set(cell, STAGE, CLOSING)
+    watch(cell, FORGET_CONNECT)
+    watch(cell, FORGET_READ)
+    if word(cell, PENDING) == 0 { spike_engine_tls.apple.Nw.cancel(word(cell, RAW)) }
+}
+
+/// Ends a connection from any thread. Its last event is still to come.
+priv fn hang_up(cell: u64) needs { spike_engine_tls.apple.Nw, spike_engine_tls.apple.Framer, spike_engine_tls.apple.Atom } {
+    let started = word(cell, PUMP) != 0 && spike_engine_tls.apple.Atom.exchange(cell + STAGE, GIVEN_UP, spike_engine_tls.apple.SEQ_CST) != NEW
+    if started { spike_engine_tls.apple.Framer.later(word(cell, BELOW), cell + ON_CLOSE) } else { spike_engine_tls.apple.Nw.cancel(word(cell, RAW)) }
+}

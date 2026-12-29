@@ -1,0 +1,113 @@
+/// One serial dispatch queue writes events, one engine thread reads them. A writer never allocates,
+/// never locks, and makes one system call only when the reader is asleep.
+namespace spike_engine_tls.apple
+
+priv const TAIL: u64 = 0
+priv const HEAD: u64 = 128
+priv const ASLEEP: u64 = 256
+priv const LOST: u64 = 384
+priv const WAKES: u64 = 392
+priv const MASK: u64 = 400
+priv const KQ: u64 = 408
+priv const TRIGGER: u64 = 416
+priv const WOKEN: u64 = 448
+priv const WAIT_FOR: u64 = 480
+priv const RECORDS: u64 = 512
+
+pub const READY: u64 = 1
+/// Refused, failed or cut off: nothing more will come.
+pub const GONE: u64 = 2
+pub const RECEIVED: u64 = 3
+pub const WRITABLE: u64 = 4
+/// The framework let go of the connection; `data` is the memory to free.
+pub const CANCELLED: u64 = 5
+
+/// `data` is a retained `dispatch_data_t`, 0 = none. `sent` is how many sends the framework had
+/// finished when this happened.
+@derive(Copy)
+pub struct Event { pub kind: u64, pub id: u64, pub data: u64 = 0, pub sent: u64 = 0, pub last: bool = false }
+
+/// The writer's side.
+@derive(Copy)
+pub struct Ring { priv at: u64 }
+
+/// Exactly one serial queue may push.
+@overflow(wrap)
+priv fn push(ring: Ring, event: Event) needs { Atom, Heap } {
+    let tail = Atom.load(ring.at + TAIL, RELAXED)
+    let mask = Atom.load(ring.at + MASK, RELAXED)
+    if tail - Atom.load(ring.at + HEAD, ACQUIRE) > mask {
+        let _ = Atom.add(ring.at + LOST, 1, RELAXED)
+        return
+    }
+    let record = ring.at + RECORDS + (tail & mask) * 32
+    Atom.store(record, event.kind | (if event.last { 256 } else { 0 }), RELAXED)
+    Atom.store(record + 8, event.id, RELAXED)
+    Atom.store(record + 16, event.data, RELAXED)
+    Atom.store(record + 24, event.sent, RELAXED)
+    Atom.store(ring.at + TAIL, tail + 1, SEQ_CST)
+    if Atom.load(ring.at + ASLEEP, SEQ_CST) != 0 && Atom.exchange(ring.at + ASLEEP, 0, SEQ_CST) != 0 {
+        let _ = Atom.add(ring.at + WAKES, 1, RELAXED)
+        let _ = Heap.kevent(Atom.load(ring.at + KQ, RELAXED).to_i32(), ring.at + TRIGGER, 1, 0, 0, 0)
+    }
+}
+
+/// The reader's side. Its one wake descriptor is a kqueue holding one `EVFILT_USER` event.
+@derive(Copy)
+pub struct Inbox { pub ring: Ring, priv mask: u64, priv kq: i32, priv head: u64 = 0, priv tail: u64 = 0 }
+
+/// `room` is a power of two.
+pub fn Inbox.open(room: u64) -> Inbox needs { Atom, Heap } {
+    let at = Heap.calloc(1, RECORDS + room * 32)
+    let kq = Heap.kqueue()
+    Atom.store(at + MASK, room - 1, RELAXED)
+    Atom.store(at + KQ, kq.to_u64(), RELAXED)
+    // struct kevent: ident 1, then EVFILT_USER with EV_ADD | EV_CLEAR; afterwards NOTE_TRIGGER
+    Atom.store(at + TRIGGER, 1, RELAXED)
+    Atom.store(at + TRIGGER + 8, 0x0021FFF6, RELAXED)
+    let _ = Heap.kevent(kq, at + TRIGGER, 1, 0, 0, 0)
+    Atom.store(at + TRIGGER + 8, 0x010000000000FFF6, RELAXED)
+    Inbox { ring: Ring { at }, mask: room - 1, kq }
+}
+
+@overflow(wrap)
+pub fn Inbox.next(mut inbox: Inbox) -> Option<Event> needs { Atom } {
+    let at = inbox.ring.at
+    if inbox.head == inbox.tail {
+        Atom.store(at + HEAD, inbox.head, RELEASE)
+        inbox.tail = Atom.load(at + TAIL, ACQUIRE)
+        if inbox.head == inbox.tail { return .None }
+    }
+    let record = at + RECORDS + (inbox.head & inbox.mask) * 32
+    let word = Atom.load(record, RELAXED)
+    inbox.head += 1
+    .Some(Event {
+        kind: word & 255
+        id: Atom.load(record + 8, RELAXED)
+        data: Atom.load(record + 16, RELAXED)
+        sent: Atom.load(record + 24, RELAXED)
+        last: word & 256 != 0
+    })
+}
+
+/// Sleeps until an event arrives or `ns` passes.
+pub fn Inbox.wait(inbox: Inbox, ns: u64) needs { Atom, Heap } {
+    let at = inbox.ring.at
+    Atom.store(at + ASLEEP, 1, SEQ_CST)
+    if Atom.load(at + TAIL, SEQ_CST) == inbox.head {
+        Atom.store(at + WAIT_FOR, ns / 1000000000, RELAXED)
+        Atom.store(at + WAIT_FOR + 8, ns % 1000000000, RELAXED)
+        let _ = Heap.kevent(inbox.kq, 0, 0, at + WOKEN, 1, at + WAIT_FOR)
+    }
+    Atom.store(at + ASLEEP, 0, SEQ_CST)
+}
+
+pub fn Inbox.lost(inbox: Inbox) -> u64 needs { Atom } { Atom.load(inbox.ring.at + LOST, RELAXED) }
+
+pub fn Inbox.wakes(inbox: Inbox) -> u64 needs { Atom } { Atom.load(inbox.ring.at + WAKES, RELAXED) }
+
+/// The queue that writes must have run dry first.
+pub fn Inbox.close(move inbox: Inbox) needs { Heap } {
+    let _ = Heap.close(inbox.kq)
+    Heap.free(inbox.ring.at)
+}

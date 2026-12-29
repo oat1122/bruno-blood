@@ -1,0 +1,194 @@
+/// The connections of one engine thread: their sockets, handshakes and sessions, and macOS's verdict.
+namespace spike_engine_tls.r#loop
+
+priv const WIRE: u64 = tls.RECORD_MAX_CIPHER + 5
+
+@derive(Copy, Eq)
+priv enum Stage { Closed, Dialing, Shaking, Open }
+
+priv struct Link {
+    id: u64 = 0
+    raw: i32 = -1
+    stage: Stage = .Closed
+    /// Whether the poller watches for room to write instead of bytes to read.
+    writing: bool = true
+    shaking: Option<tls.TlsHandshake>
+    sessions: Vec<tls.Session>
+    rx: std.bytes.Bytes
+    tx: std.bytes.Bytes
+    plain: std.bytes.Bytes
+    /// How much of `plain` was read, and of `tx` was written.
+    taken: u64 = 0
+    sent: u64 = 0
+    eof: bool = false
+    queued: bool = false
+    answered: bool = false
+}
+
+pub struct Connections {
+    priv client: tls.Client
+    priv host: str
+    priv anchors: u64
+    priv port: u16
+    priv queue: std.sys.Poller
+    priv links: Vec<Link>
+    priv seen: Vec<std.sys.PollEvent>
+    priv again: Vec<u64>
+    priv spare: Vec<u64>
+    pub sends: u64 = 0
+    pub unasked: u64 = 0
+    pub checked: u64 = 0
+    pub refused: u64 = 0
+    pub verify_ns: u64 = 0
+    pub suite: str = ""
+}
+
+priv fn client_for(host: str, pem: [u8]) -> tls.Client fails { tls.Error, tls.BadServerName } {
+    tls.Client.from_config(tls.ClientConfig {
+        server_name: tls.ServerName.parse(host)?, roots: tls.TrustStore.from_pem(pem)?, alpn: ["http/1.1"]
+    })
+}
+
+pub fn Connections.open(host: str, port: u16, pem: [u8], anchors: u64, capacity: u64) -> Connections
+    needs { std.sys.Poll } fails { std.sys.IoError } {
+    let queue = std.sys.Poll.open()?
+    let client = try { client_for(host, pem)? } catch {
+        _ => fail std.sys.IoError { kind: .Invalid, path: "server name or CA" },
+    }
+    let links = Vec.new_linear<Link>()
+    for _ in 0..capacity {
+        links.push(Link {
+            shaking: .None, sessions: Vec.with_capacity<tls.Session>(1)
+            rx: std.bytes.Bytes.with_capacity(WIRE), tx: std.bytes.Bytes.with_capacity(1024)
+            plain: std.bytes.Bytes.with_capacity(1024)
+        })
+    }
+    Connections {
+        client, host: host.clone(), anchors, port, queue, links, seen: Vec.with_capacity<std.sys.PollEvent>(std.sys.POLL_BATCH)
+        again: Vec.with_capacity<u64>(capacity), spare: Vec.with_capacity<u64>(capacity)
+    }
+}
+
+pub fn Connections.capacity(io: Connections) -> u64 { io.links.len() }
+
+pub fn Connections.shutdown(move io: Connections) needs { std.sys.Poll, std.sys.Net } fails { std.sys.IoError } {
+    for i in 0..io.links.len() { drop_link(mut io, i) }
+    let Connections { client, links, queue, .. } = move io
+    for link in move links {
+        if move link.shaking is .Some(hs) { let _ = hs.abort() }
+        for session in move link.sessions { session.abort() }
+    }
+    client.close()
+    std.sys.Poll.close(mut queue)?
+}
+
+priv fn drop_link(mut io: Connections, i: u64) needs { std.sys.Poll, std.sys.Net } {
+    let raw = io.links[i].raw
+    if raw < 0 { return }
+    let _ = try std.sys.Poll.deregister(mut io.queue, raw)
+    std.sys.Net.close_quiet(move std.os.from_raw(raw))
+    if io.links[i].shaking.take() is .Some(hs) { let _ = hs.abort() }
+    if io.links[i].sessions.try_pop() is .Some(session) { session.abort() }
+    io.links[i].rx.clear()
+    io.links[i].tx.clear()
+    io.links[i].plain.clear()
+    io.links[i].taken = 0
+    io.links[i].sent = 0
+    io.links[i].id = 0
+    io.links[i].raw = -1
+    io.links[i].stage = .Closed
+    io.links[i].writing = true
+    io.links[i].eof = false
+    io.links[i].answered = false
+}
+
+@derive(Copy, Eq)
+priv enum Pull { Filled, Nothing, Ended, Broken }
+
+priv fn pull(mut l: Link) -> Pull needs { std.os.Libc } {
+    let fd = std.os.from_raw(l.raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    let n = try { l.rx.read_from_fd_upto(fd, WIRE - l.rx.len())? } catch {
+        std.os.Errno { code } if code == std.os.EAGAIN || code == std.os.EINTR => return .Nothing,
+        std.os.Errno { .. } => return .Broken,
+    }
+    if n == 0 { .Ended } else { .Filled }
+}
+
+/// Writes what waits; false when the connection is broken.
+priv fn flush(mut l: Link) -> bool needs { std.os.Libc } {
+    while l.sent < l.tx.len() {
+        let size = l.tx.len()
+        let n = try { std.os.Libc.write(l.raw, l.tx.view_of()[l.sent..size])?.to_u64() } catch {
+            std.os.Errno { code } if code == std.os.EAGAIN || code == std.os.EINTR => return true,
+            std.os.Errno { .. } => return false,
+        }
+        l.sent += n
+    }
+    l.tx.clear()
+    l.sent = 0
+    true
+}
+
+priv fn watch(mut queue: std.sys.Poller, mut l: Link) -> bool needs { std.sys.Poll } {
+    let writing = l.sent < l.tx.len()
+    if l.writing == writing { return true }
+    let interest = if writing { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+    if (try std.sys.Poll.modify(mut queue, l.raw, std.sys.Token { raw: l.id }, interest)) is .Err { return false }
+    l.writing = writing
+    true
+}
+
+priv fn judge(mut io: Connections, peer: tls.PeerInfo) -> bool needs { spike_engine_tls.apple.Mac, spike_engine_tls.apple.Judge } {
+    let begin = std.perf.now_ns()
+    let trusted = spike_engine_tls.apple.trusts(peer.chain, io.host, io.anchors)
+    io.verify_ns += std.perf.now_ns() - begin
+    if trusted { io.checked += 1 } else { io.refused += 1 }
+    if io.suite.is_empty() { io.suite = "${peer.suite}" }
+    trusted
+}
+
+@derive(Copy, Eq)
+priv enum Step { Waiting, Ready, Broken }
+
+/// Moves a handshake on as far as its bytes allow.
+priv fn shake(mut io: Connections, i: u64) -> Step
+    needs { std.sys.Poll, std.sys.Net, std.os.Libc, spike_engine_tls.apple.Mac, spike_engine_tls.apple.Judge } {
+    if io.links[i].stage is .Dialing {
+        let fd = std.os.from_raw(io.links[i].raw)
+        defer { let _ = std.os.into_raw(move fd) }
+        if (try std.sys.Net.connect_finish(fd)) is .Err { return .Broken }
+        io.links[i].stage = .Shaking
+    } else {
+        if !flush(mut io.links[i]) { return .Broken }
+        match pull(mut io.links[i]) {
+            .Filled => (),
+            .Nothing => return if watch(mut io.queue, mut io.links[i]) { .Waiting } else { .Broken },
+            .Ended | .Broken => return .Broken,
+        }
+    }
+    let .Some(hs) = io.links[i].shaking.take() else { return .Broken }
+    let step = match hs.step(mut io.links[i].rx, mut io.links[i].tx) ?? return .Broken {
+        .NeedMore { hs: waiting } => {
+            if std.mem.replace(mut io.links[i].shaking, .Some(move waiting)) is .Some(old) { let _ = old.abort() }
+            Step.Waiting
+        },
+        .Established { session, peer } => {
+            // Before our Finished leaves, so nothing is ever sent to a server macOS refuses.
+            let trusted = judge(mut io, peer)
+            io.links[i].sessions.push(move session)
+            if !trusted { return .Broken }
+            io.links[i].stage = .Open
+            Step.Ready
+        },
+    }
+    if !flush(mut io.links[i]) || !watch(mut io.queue, mut io.links[i]) { return .Broken }
+    step
+}
+
+priv fn seed() -> [u8; 32] needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(32)?
+    let out = [0u8; 32]
+    for i in 0u64..32 { out[i] = raw[i] }
+    out
+}

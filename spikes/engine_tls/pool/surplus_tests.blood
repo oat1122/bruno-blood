@@ -1,0 +1,81 @@
+/// Bytes nobody asked for must never answer the next request.
+namespace spike_engine_tls.pool
+
+/// Holds every request after the first one back, so that the framework has time to hand over
+/// whatever else the server sent.
+priv layer Hesitant: spike_engine_tls.r#loop.Transport needs { spike_engine_tls.r#loop.Transport, std.sys.Clock } {
+    fn write(mut io: spike_engine_tls.r#loop.Connections, id: std.sys.Token, src: [u8]) -> spike_engine_tls.r#loop.Flow {
+        if io.sends > 0 { pause(60) }
+        spike_engine_tls.r#loop.Transport.write(mut io, id, src)
+    }
+    ..
+}
+
+priv fn sized(total: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_bytes("HTTP/1.1 200 OK\r\nContent-Length: ${total - 42}\r\n\r\n")
+    while out.len() < total { out.push_bytes("a") }
+    move out
+}
+
+@timeout(ms: 9000)
+test "two responses in one packet are one error, not two successes" {
+    provide { std.Unsafe, std.sys.Net.Live, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        provide { spike_engine_tls.apple.Mac, spike_engine_tls.direct.Calls, spike_engine_tls.Meter } {
+            for design in spike_engine_tls.DESIGNS {
+                let o = probe(Probe { count: 2, design }, [[Turn { send: "$OK$OK" }, Turn {}]])?
+                assert o.report.success == 0 && o.report.errors == 1 && o.requests == 1
+            }
+        }
+    }
+}
+
+@timeout(ms: 9000)
+test "a surplus response behind a full read buffer never answers the next request" {
+    provide { std.Unsafe, std.sys.Net.Live, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        provide { spike_engine_tls.apple.Mac, spike_engine_tls.direct.Calls, spike_engine_tls.Meter } {
+            let one = sized(16384)
+            assert one.len() == 16384
+            let two = std.bytes.Bytes.with_capacity(32768)
+            two.push_bytes(one)
+            two.push_bytes(one)
+            for design in spike_engine_tls.DESIGNS {
+                let o = probe(Probe { count: 2, length: 16342, timeout_ms: 200, design }, [[Turn { send: two }, Turn {}, Turn {}]])?
+                assert o.report.success <= 1 && o.report.errors == 1
+            }
+        }
+    }
+}
+
+@timeout(ms: 9000)
+test "a surplus response the framework held back never answers the next request" {
+    provide { std.Unsafe, std.sys.Net.Live, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        provide { spike_engine_tls.apple.Mac, spike_engine_tls.direct.Calls, spike_engine_tls.Meter } {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move listener)
+            std.sys.Net.set_nonblocking(listener, true)?
+            let port = std.sys.Net.local_port(listener)?
+            let target = spike_engine_tls.apple.Target { host: "127.0.0.1", port: "$port", tls: false }
+            let io = spike_engine_tls.r#loop.Connections.open(target, 1, 0, spike_engine_tls.apple.Manner {})?
+            let stop = std.sync.Atomic.new(false)
+            let gate = Gate.new(1, 1000000000, 0)
+            let plan = Plan {
+                request: Request { wire: GET, status: 200, length: 3 }
+                connections: 1, batch: 1, until: std.perf.now_ns() + 1000000000, per_connection: 3
+            }
+            let script: Vec<Vec<Turn>> = [[Turn { send: OK }, Turn { send: OK, read: false, pause_ms: 20 }, Turn {}]]
+            let result = scope {
+                let server = fork { play(listener, script) }
+                let kick = fork { () }
+                let r = provide { spike_engine_tls.r#loop.Network } { provide { Hesitant } { try run(mut io, plan, stop, gate) } }
+                let _ = kick.join()
+                let _ = server.join()
+                move r
+            }
+            let r = result?
+            let unasked = io.unasked
+            assert io.shutdown()
+            assert r.success == 1 && r.errors == 1 && unasked == 1
+        }
+    }
+}

@@ -1,0 +1,126 @@
+/// `Transport` over sockets of our own and Blood's `tls` client, macOS judging the certificate too.
+/// That package calls itself EARLY PRE-ALPHA and UNAUDITED: this only gives the user a number to
+/// decide with, and can reach nothing but 127.0.0.1.
+namespace spike_engine_tls.r#loop
+
+/// Whether the bytes read so far hold one more whole record.
+priv fn whole_record(rx: [u8]) -> bool {
+    rx.len >= 5 && rx.len >= 5 + rx[3].to_u64() * 256 + rx[4].to_u64()
+}
+
+priv fn take(mut l: Link, mut dst: [u8]) -> Flow needs { std.os.Libc } {
+    let room = dst.len
+    let done: u64 = 0
+    loop {
+        if l.taken < l.plain.len() && done < room {
+            let n = std.num.min(room - done, l.plain.len() - l.taken)
+            let from = l.taken
+            let _ = std.slice.copy_bytes(mut dst[done..done + n], l.plain.view_of()[from..from + n])
+            l.taken += n
+            done += n
+        }
+        if l.taken == l.plain.len() { l.plain.clear(); l.taken = 0 }
+        if done > 0 && (done == room || !whole_record(l.rx.view_of())) { l.answered = true; return .Bytes(done) }
+        if l.eof { return .Eof }
+        match l.sessions[0].open(mut l.rx, mut l.plain, mut l.tx) ?? return .Failed {
+            .Data | .Handled => (),
+            .PeerClosed => { l.eof = true },
+            .NeedMore => match pull(mut l) {
+                .Filled => (),
+                .Nothing => return .Wait,
+                // An end without close_notify may be a cut, so it is never an end of a response.
+                .Ended | .Broken => return .Failed,
+            },
+        }
+    }
+}
+
+/// Bytes the poller will not report again, because they already left the socket.
+priv fn repeat(mut io: Connections, mut events: Vec<std.sys.PollEvent>) {
+    if io.again.is_empty() { return }
+    std.mem.swap(mut io.again, mut io.spare)
+    for i in io.spare {
+        io.links[i].queued = false
+        if io.links[i].id == 0 { continue }
+        events.push(std.sys.PollEvent { token: std.sys.Token { raw: io.links[i].id }, readable: true, writable: false, hangup: false, error: false })
+    }
+    io.spare.clear()
+}
+
+pub layer Own: Transport
+    needs { std.sys.Poll, std.sys.Net, std.os.Libc, std.sys.Random, std.sys.Clock, spike_engine_tls.apple.Mac, spike_engine_tls.apple.Judge } {
+    fn start(mut io: Connections, id: std.sys.Token) -> bool {
+        let i = index(id)
+        let bytes = seed() ?? return false
+        let raw = match try std.sys.Net.connect_start(std.sys.SocketAddr.localhost(io.port)) {
+            .Ok(.Connected { fd }) => std.os.into_raw(move fd),
+            .Ok(.InProgress { fd }) => std.os.into_raw(move fd),
+            .Err(_) => return false,
+        }
+        if (try std.sys.Poll.register(mut io.queue, raw, id, std.sys.Interest.of(.Writable))) is .Err {
+            std.sys.Net.close_quiet(move std.os.from_raw(raw))
+            return false
+        }
+        let hs = io.client.handshake(bytes, std.sys.Clock.wall())
+        if std.mem.replace(mut io.links[i].shaking, .Some(move hs)) is .Some(old) { let _ = old.abort() }
+        io.links[i].id = id.raw
+        io.links[i].raw = raw
+        io.links[i].stage = .Dialing
+        true
+    }
+
+    fn poll(mut io: Connections, mut events: Vec<std.sys.PollEvent>, wait_ns: u64)
+        fails { std.sys.IoError } {
+        events.clear()
+        repeat(mut io, mut events)
+        let _ = std.sys.Poll.wait(mut io.queue, mut io.seen, .Some(if events.is_empty() { wait_ns } else { 0 }))?
+        for k in 0..io.seen.len() {
+            let e = io.seen[k]
+            let i = index(e.token)
+            if io.links[i].id != e.token.raw { continue }
+            if io.links[i].stage is .Open {
+                if !e.writable { events.push(e); continue }
+                if !flush(mut io.links[i]) || !watch(mut io.queue, mut io.links[i]) { events.push(std.sys.PollEvent { error: true, ..e }) }
+                continue
+            }
+            let step = shake(mut io, i)
+            if step is .Waiting { continue }
+            events.push(std.sys.PollEvent { token: e.token, readable: false, writable: step is .Ready, hangup: false, error: step is .Broken })
+        }
+    }
+
+    fn read(mut io: Connections, id: std.sys.Token, mut dst: [u8]) -> Flow {
+        let i = index(id)
+        if io.links[i].id != id.raw || !(io.links[i].stage is .Open) { return .Failed }
+        let flow = take(mut io.links[i], mut dst)
+        if !flush(mut io.links[i]) || !watch(mut io.queue, mut io.links[i]) { return .Failed }
+        let more = io.links[i].plain.len() > 0 || whole_record(io.links[i].rx.view_of())
+        if more && !io.links[i].queued {
+            io.links[i].queued = true
+            io.again.push(i)
+        }
+        flow
+    }
+
+    /// As in `Network.write`: the first write after a read starts a new exchange, and whatever is
+    /// still here then was asked for by nobody.
+    fn write(mut io: Connections, id: std.sys.Token, src: [u8]) -> Flow {
+        let i = index(id)
+        if io.links[i].id != id.raw { return .Failed }
+        if !(io.links[i].stage is .Open) || io.links[i].tx.len() > 0 { return .Wait }
+        if io.links[i].answered {
+            if io.links[i].plain.len() > 0 || io.links[i].rx.len() > 0 { io.unasked += 1; return .Failed }
+            io.links[i].answered = false
+        }
+        let n = std.num.min(src.len, 16384)
+        io.links[i].tx.reserve(tls.sealed_len(n))
+        if io.links[i].sessions[0].seal(src[0..n], mut io.links[i].tx) is .Err { return .Failed }
+        io.sends += 1
+        if !flush(mut io.links[i]) || !watch(mut io.queue, mut io.links[i]) { return .Failed }
+        .Bytes(n)
+    }
+
+    fn close(mut io: Connections, id: std.sys.Token) {
+        if io.links[index(id)].id == id.raw { drop_link(mut io, index(id)) }
+    }
+}

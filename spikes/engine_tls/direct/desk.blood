@@ -1,0 +1,213 @@
+/// The pool's bookkeeping when the queue that receives an answer also handles it. Whoever holds the
+/// desk's box works on it: Apple's queue for answers, the engine thread for dialling and the clock.
+namespace spike_engine_tls.direct
+
+@derive(Copy, Eq)
+pub enum Next { Nothing, Send, Drop }
+
+pub struct Seat {
+    /// 0 = closed.
+    id: u64 = 0
+    turn: u64 = 0
+    cell: u64 = 0
+    decoder: spike_engine_tls.h1.Decoder
+    started: u64 = 0
+    served: u64 = 0
+    fresh: bool = false
+    /// Whether a request is out.
+    asked: bool = false
+}
+
+pub struct Desk {
+    status: u16
+    length: u64
+    until: u64
+    timeout_ns: u64
+    per_connection: u64
+    seats: Vec<Seat>
+    waiting: std.VecDeque<u64>
+    /// Memory of connections the framework has let go of.
+    cells: Vec<u64>
+    /// How many there are in all, and the context for the next ones.
+    made: u64 = 0
+    context: u64 = 0
+    live: u64 = 0
+    starting: u64 = 0
+    /// Connections the framework still knows.
+    open: u64 = 0
+    sends: u64 = 0
+    unasked: u64 = 0
+    /// Whether the measured part is on.
+    counting: bool = false
+    report: spike_engine_tls.pool.Report
+}
+
+priv const KEY: std.hot.BoxKey<Desk> = std.hot.box_key<Desk>()
+
+/// The desk lives as long as its run, so losing it is a bug of ours: stop the program.
+priv fn must_exist(found: bool) requires found {}
+
+/// Runs `work` with the desk to itself; the other side holds it for microseconds at most.
+priv fn at_desk<R>(raw: u64, work: |mut Desk| -> R) -> R {
+    loop {
+        match std.hot.try_box_ticket<Desk>(raw, KEY) {
+            .Claimed(ticket) => {
+                let (lease, desk) = std.hot.box_open<Desk>(move ticket)
+                let answer = work(mut desk)
+                std.hot.box_restore<Desk>(move lease, move desk)
+                return answer
+            },
+            .Busy => (),
+            .Invalid => must_exist(false),
+        }
+    }
+}
+
+priv fn new_desk(capacity: u64) -> Desk {
+    Desk {
+        status: 0, length: 0, until: 0, timeout_ns: 0, per_connection: 0
+        seats: Vec.with_capacity<Seat>(capacity), waiting: std.VecDeque.with_capacity<u64>(capacity)
+        cells: Vec.with_capacity<u64>(capacity), report: spike_engine_tls.pool.Report.new()
+    }
+}
+
+/// Makes the desk ready for one more run. Every connection of the last one has ended.
+pub fn Desk.renew(mut desk: Desk, plan: spike_engine_tls.pool.Plan) {
+    desk.status = plan.request.status
+    desk.length = plan.request.length
+    desk.until = plan.until
+    desk.timeout_ns = plan.timeout_ns
+    desk.per_connection = plan.per_connection
+    desk.sends = 0
+    desk.unasked = 0
+    desk.counting = false
+    desk.waiting.clear()
+    for i in 0u64..plan.connections {
+        if i == desk.seats.len() { desk.seats.push(Seat { decoder: spike_engine_tls.h1.Decoder.new(plan.request.method) }) }
+        desk.seats[i].served = 0
+        desk.waiting.push_back(i)
+    }
+}
+
+/// The next slot to dial, if fewer than `batch` are on their way.
+pub fn Desk.dial(mut desk: Desk, batch: u64, now: u64) -> Option<(u64, u64)> {
+    if desk.starting >= batch || now >= desk.until { return .None }
+    let i = desk.waiting.pop_front() ?? return .None
+    desk.seats[i].turn += 65536
+    desk.seats[i].id = desk.seats[i].turn + i
+    desk.seats[i].fresh = true
+    desk.seats[i].asked = false
+    desk.seats[i].started = now
+    desk.seats[i].decoder.reset()
+    desk.report.dials += 1
+    desk.starting += 1
+    desk.live += 1
+    desk.open += 1
+    .Some((desk.seats[i].id, desk.cells.pop() ?? 0))
+}
+
+pub fn Desk.holds(desk: Desk, id: u64) -> bool { desk.seats[id & 65535].id == id }
+
+/// Counts a request just before it goes out, unless its connection was given up meanwhile.
+pub fn Desk.hand(mut desk: Desk, id: u64) -> bool {
+    if !desk.holds(id) { return false }
+    desk.sends += 1
+    desk.seats[id & 65535].asked = true
+    true
+}
+
+pub fn Desk.leave(mut desk: Desk, id: u64) -> Next {
+    let i = id & 65535
+    if desk.seats[i].fresh { desk.starting -= 1 }
+    desk.seats[i].id = 0
+    desk.live -= 1
+    .Drop
+}
+
+pub fn Desk.fail(mut desk: Desk, id: u64) -> Next {
+    if !desk.holds(id) { return .Nothing }
+    desk.report.errors += 1
+    desk.leave(id)
+}
+
+/// There was no socket for it, so the framework never heard of it.
+pub fn Desk.undo(mut desk: Desk, id: u64, cell: u64) {
+    let _ = desk.fail(id)
+    desk.cells.push(cell)
+    desk.open -= 1
+}
+
+/// Bytes came although no request was out: they would answer the next one.
+pub fn Desk.refuse(mut desk: Desk, id: u64) -> Next {
+    if !desk.holds(id) { return .Nothing }
+    desk.unasked += 1
+    desk.fail(id)
+}
+
+/// What one piece of a response means. The caller sends or cancels as told.
+pub fn Desk.answer(mut desk: Desk, id: u64, bytes: [u8], last: bool, now: u64) -> Next {
+    if !desk.holds(id) { return .Nothing }
+    let i = id & 65535
+    let progress = if bytes.len > 0 { desk.seats[i].decoder.feed(bytes) } else { desk.seats[i].decoder.finish() }
+    if progress is .More && last { progress = desk.seats[i].decoder.finish() }
+    if progress is .More { return .Nothing }
+    let right = desk.seats[i].decoder.status == desk.status && desk.seats[i].decoder.bytes == desk.length
+    if progress is .Invalid || !right { return desk.fail(id) }
+    desk.report.latency.record(now - desk.seats[i].started)
+    desk.report.success += 1
+    desk.seats[i].served += 1
+    if now >= desk.until || desk.seats[i].served == desk.per_connection { return desk.leave(id) }
+    if desk.seats[i].decoder.close || last {
+        desk.waiting.push_back(i)
+        return desk.leave(id)
+    }
+    if desk.seats[i].fresh {
+        desk.starting -= 1
+        desk.seats[i].fresh = false
+    }
+    desk.seats[i].decoder.reset()
+    desk.seats[i].started = now
+    desk.seats[i].asked = false
+    .Send
+}
+
+/// The connection ended and nobody read an answer from it.
+pub fn Desk.end(mut desk: Desk, id: u64) -> Next {
+    if desk.holds(id) && desk.seats[id & 65535].asked { desk.fail(id) } else { desk.part(id) }
+}
+
+/// The server closed while no request was out: dial again, nothing was lost.
+pub fn Desk.part(mut desk: Desk, id: u64) -> Next {
+    if !desk.holds(id) { return .Nothing }
+    if !desk.seats[id & 65535].fresh { desk.waiting.push_back(id & 65535) } else { desk.report.errors += 1 }
+    desk.leave(id)
+}
+
+/// The memory of a connection whose answer is too late; it counts as failed from here on.
+pub fn Desk.late(mut desk: Desk, from: u64, now: u64) -> Option<(u64, u64)> {
+    for i in from..desk.seats.len() {
+        let id = desk.seats[i].id
+        if id == 0 || now < desk.seats[i].started + desk.timeout_ns { continue }
+        desk.report.timeouts += 1
+        let _ = desk.fail(id)
+        return .Some((i, desk.seats[i].cell))
+    }
+    .None
+}
+
+/// Gives up one open connection of a run that was stopped.
+pub fn Desk.quit(mut desk: Desk, from: u64) -> Option<(u64, u64)> {
+    for i in from..desk.seats.len() {
+        if desk.seats[i].id == 0 { continue }
+        desk.report.cancelled += 1
+        let _ = desk.leave(desk.seats[i].id)
+        return .Some((i, desk.seats[i].cell))
+    }
+    .None
+}
+
+pub fn Desk.is_warm(mut desk: Desk, now: u64) -> bool {
+    if desk.report.success < 2 * desk.seats.len() || desk.starting > 0 || !desk.waiting.is_empty() { return false }
+    desk.report.warm_at = now
+    true
+}

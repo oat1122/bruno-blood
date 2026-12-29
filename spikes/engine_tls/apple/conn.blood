@@ -1,0 +1,169 @@
+/// One `nw_connection_t` and the memory its callbacks work in.
+namespace spike_engine_tls.apple
+
+priv const RAW: u64 = 0
+priv const ID: u64 = 8
+priv const RING: u64 = 16
+priv const SENT: u64 = 24
+priv const HELD: u64 = 32
+priv const PARKED: u64 = 40
+priv const WANTED: u64 = 48
+priv const LARGEST: u64 = 56
+priv const ON_STATE: u64 = 64
+priv const ON_RECEIVED: u64 = 128
+priv const ON_SENT: u64 = 192
+priv const ON_BATCH: u64 = 256
+priv const NEXT: u64 = 320
+priv const CELL_BYTES: u64 = 384
+
+/// Received pieces the engine has not read yet, per connection: past this no receive is armed.
+pub const PIECES: u64 = 4
+/// Sends handed over that the framework has not finished, per connection.
+priv const SENDS: u64 = 4
+
+/// How a connection uses the framework.
+@derive(Copy)
+pub struct Manner {
+    /// Most bytes one receive may bring.
+    pub largest: u32 = 65536
+    /// Sends and the following receive in one `nw_connection_batch`. For measuring only: nothing is
+    /// armed between an answer and the next request, so bytes nobody asked for go unseen.
+    pub batched: bool = false
+}
+
+@derive(Copy)
+pub struct Conn { priv cell: u64, priv batched: bool = false }
+
+pub const CLOSED: Conn = Conn { cell: 0 }
+
+pub fn new_cell() -> u64 needs { Heap, Atom, Ours } {
+    let cell = Heap.calloc(1, CELL_BYTES)
+    write_block(cell + ON_STATE, Ours.on_state().raw(), cell)
+    write_block(cell + ON_RECEIVED, Ours.on_received().raw(), cell)
+    write_block(cell + ON_SENT, Ours.on_sent().raw(), cell)
+    write_block(cell + ON_BATCH, Ours.on_batch().raw(), cell)
+    cell
+}
+
+/// `cell` is the `data` of a `CANCELLED` event; afterwards it may serve another connection.
+pub fn release_cell(cell: u64) needs { Nw, Atom } { Nw.release(Atom.load(cell + RAW, RELAXED)) }
+
+/// Starts connecting. Every event arrives in `ring`, marked with `id`, by way of `queue`.
+pub fn Conn.open(cell: u64, id: u64, endpoint: u64, parameters: u64, ring: Ring, queue: u64, manner: Manner) -> Conn needs { Nw, Atom } {
+    let raw = Nw.connection(endpoint, parameters)
+    Atom.store(cell + RAW, raw, RELAXED)
+    Atom.store(cell + ID, id, RELAXED)
+    Atom.store(cell + RING, ring.at, RELAXED)
+    for word in [SENT, HELD, PARKED, WANTED, NEXT] { Atom.store(cell + word, 0, RELAXED) }
+    // The high half says whether receives wait for the next send.
+    Atom.store(cell + LARGEST, manner.largest.to_u64() + if manner.batched { 0x100000000 } else { 0 }, RELAXED)
+    Nw.set_queue(raw, queue)
+    Nw.on_state(raw, cell + ON_STATE)
+    Nw.start(raw)
+    Conn { cell, batched: manner.batched }
+}
+
+priv fn ring_of(cell: u64) -> Ring needs { Atom } { Ring { at: Atom.load(cell + RING, RELAXED) } }
+
+priv fn arm(cell: u64) needs { Nw, Atom } {
+    Nw.receive(Atom.load(cell + RAW, RELAXED), 1, Atom.load(cell + LARGEST, RELAXED).to_u32(), cell + ON_RECEIVED)
+}
+
+priv fn waits(cell: u64) -> bool needs { Atom } { Atom.load(cell + LARGEST, RELAXED) > 0xFFFFFFFF }
+
+@c_fn("spike_engine_tls_on_state")
+priv fn on_state(block: u64, code: i32, _error: u64) needs { Nw, Atom, Heap } {
+    let cell = owner_of(block)
+    let id = Atom.load(cell + ID, RELAXED)
+    let ring = ring_of(cell)
+    // nw_connection_state: 1 waiting (a refused certificate too), 3 ready, 4 failed, 5 cancelled
+    if code == 3 { if !waits(cell) { arm(cell) }; push(ring, Event { kind: READY, id }) }
+    if code == 1 || code == 4 { push(ring, Event { kind: GONE, id }) }
+    if code == 5 { push(ring, Event { kind: CANCELLED, id, data: cell }) }
+}
+
+/// Arms the next receive before it reports this one. Bytes the framework already holds therefore
+/// come out before it can finish a send made in answer to this event, and `sent` gives them away.
+@c_fn("spike_engine_tls_on_received")
+priv fn on_received(block: u64, content: u64, _context: u64, last: bool, error: u64) needs { Nw, Disp, Atom, Heap } {
+    let cell = owner_of(block)
+    let id = Atom.load(cell + ID, RELAXED)
+    let ring = ring_of(cell)
+    if content != 0 { Disp.retain(content) }
+    if !last && error == 0 && !waits(cell) {
+        if Atom.add(cell + HELD, 1, SEQ_CST) + 1 < PIECES { arm(cell) } else { Atom.store(cell + PARKED, 1, SEQ_CST) }
+    }
+    let sent = Atom.load(cell + SENT, RELAXED)
+    if content != 0 || last { push(ring, Event { kind: RECEIVED, id, data: content, sent, last }) }
+    if error != 0 { push(ring, Event { kind: GONE, id }) }
+}
+
+@c_fn("spike_engine_tls_on_sent")
+priv fn on_sent(block: u64, error: u64) needs { Atom, Heap } {
+    let cell = owner_of(block)
+    let id = Atom.load(cell + ID, RELAXED)
+    if error != 0 { push(ring_of(cell), Event { kind: GONE, id }); return }
+    let _ = Atom.add(cell + SENT, 1, SEQ_CST)
+    if Atom.load(cell + WANTED, SEQ_CST) != 0 && Atom.exchange(cell + WANTED, 0, SEQ_CST) != 0 {
+        push(ring_of(cell), Event { kind: WRITABLE, id })
+    }
+}
+
+/// Hands `data` to the framework, once. From here on it counts as sent, whatever a clock says.
+pub fn Conn.send(conn: Conn, data: u64) needs { Nw, Atom } {
+    if !conn.batched { return hand_over(conn.cell, data) }
+    Atom.store(conn.cell + NEXT, data, RELAXED)
+    Nw.batch(Atom.load(conn.cell + RAW, RELAXED), conn.cell + ON_BATCH)
+}
+
+priv fn hand_over(cell: u64, data: u64) needs { Nw, Atom } {
+    let context = Atom.load(Nw.message_context().raw(), RELAXED)
+    Nw.send(Atom.load(cell + RAW, RELAXED), data, context, true, cell + ON_SENT)
+}
+
+/// Run by `nw_connection_batch` before it returns.
+@c_fn("spike_engine_tls_on_batch")
+priv fn on_batch(block: u64) needs { Nw, Atom } {
+    let cell = owner_of(block)
+    hand_over(cell, Atom.load(cell + NEXT, RELAXED))
+    arm(cell)
+}
+
+/// Whether another send may follow `asked` earlier ones. If not, a `WRITABLE` event will say when.
+pub fn Conn.may_send(conn: Conn, asked: u64) -> bool needs { Atom } {
+    if asked - Atom.load(conn.cell + SENT, RELAXED) < SENDS { return true }
+    Atom.store(conn.cell + WANTED, 1, SEQ_CST)
+    if asked - Atom.load(conn.cell + SENT, SEQ_CST) >= SENDS { return false }
+    Atom.exchange(conn.cell + WANTED, 0, SEQ_CST) != 0
+}
+
+/// One received piece was read to its end.
+@overflow(wrap)
+pub fn Conn.took(conn: Conn) needs { Nw, Atom } {
+    if conn.batched { return }
+    let _ = Atom.add(conn.cell + HELD, 0xFFFFFFFFFFFFFFFF, SEQ_CST)
+    if Atom.load(conn.cell + PARKED, SEQ_CST) != 0 && Atom.exchange(conn.cell + PARKED, 0, SEQ_CST) != 0 { arm(conn.cell) }
+}
+
+pub fn Conn.cancel(conn: Conn) needs { Nw, Atom } { Nw.cancel(Atom.load(conn.cell + RAW, RELAXED)) }
+
+/// Copies bytes of `data` from offset `at` into `into`, once. Answers how many.
+pub fn copy_out(data: u64, at: u64, mut into: [u8]) -> u64 needs { Disp, Heap } {
+    let size = Disp.data_size(data)
+    let done: u64 = 0
+    while done < into.len && at + done < size {
+        let start: u64 = 0
+        let part = Disp.data_region(data, at + done, mut start)
+        let from: u64 = 0
+        let count: u64 = 0
+        let map = Disp.data_map(part, mut from, mut count)
+        let skip = at + done - start
+        let n = std.num.min(count - skip, into.len - done)
+        let to = done + n
+        Heap.copy_out(mut into[done..to], from + skip, n)
+        Disp.release(map)
+        Disp.release(part)
+        done = to
+    }
+    done
+}
