@@ -1,0 +1,131 @@
+namespace runner.batch
+
+test "skipped protocols and broken files leave the two neighbours free to overlap" {
+    provide { Trial } {
+        let suite = list(["first", "ws", "grpc", "invalid", "last"])
+        suite.entries[1].request.kind = .WebSocket
+        suite.entries[2].request.kind = .Grpc
+        suite.entries[3].problem = "invalid"
+        let out = example(suite, Options {})
+        assert out.summary.overlapped == 2
+        assert out.summary.skipped == 3 && out.summary.overlap_percent == 100.0
+        assert [r.request for r in out.log.rows] == [e.request.id for e in suite.entries]
+    }
+}
+
+@timeout(ms: 30000)
+test "only an unchecked safe 5xx retries beside a successful check, an unsafe write and a 4xx" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, Steps.Checks } {
+        let rules: Vec<Rule> = [
+            .{ path: "/busy", wait_ms: 25, status: 503 }, .{ path: "/expected", wait_ms: 25, status: 429 }
+            .{ path: "/write", wait_ms: 25, status: 500 }, .{ path: "/gone", wait_ms: 25, status: 410 }
+        ]
+        grow(4, move rules) { p =>
+            let suite = paths(p.port, ["busy", "expected", "write", "gone"])
+            suite.entries[1].request.assertions = [.{ expression: "res.status", value: "429" }]
+            suite.entries[2].request.method = .Post
+            suite.entries[2].request.parallel = .Together
+            let out = walk(p, suite, Options {})
+            assert hits(p.farm, "/busy") == 2
+            assert hits(p.farm, "/expected") == 1 && hits(p.farm, "/write") == 1 && hits(p.farm, "/gone") == 1
+            assert out.summary.retried == 1 && out.summary.overlapped == 3
+            assert out.summary.alone.is_empty()
+        }?
+    }
+}
+
+@timeout(ms: 30000)
+test "two successive stale cookies turn off speculation on the rotating host" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, Steps.Checks } {
+        let rules: Vec<Rule> = [.{ path: "/item", wait_ms: 5, headers: "Set-Cookie: sid=%n; Path=/\r\n" }]
+        grow(4, move rules) { p =>
+            let suite = paths(p.port, ["item" for _ in 0u64..40])
+            let out = walk(p, suite, Options { per_host: 4 })
+            assert out.summary.passed == 40 && out.summary.resent <= 5
+            assert hits(p.farm, "/item") == 40 + out.summary.resent
+        }?
+    }
+}
+
+test "an outstanding first request permits exactly 96 later answers to wait" {
+    let book = ledger(100)
+    assert advance_run(mut book, .Begin)
+    assert advance_run(mut book, .Launch(0))
+    for i in 1u64..97 {
+        assert advance_run(mut book, .Launch(i))
+        assert advance_run(mut book, .Receive(i))
+    }
+    assert !advance_run(mut book, .Launch(97))
+    assert advance_run(mut book, .Receive(0))
+    assert advance_run(mut book, .Report(0))
+    assert advance_run(mut book, .Report(1))
+    assert advance_run(mut book, .Launch(97))
+}
+
+test "a full body budget admits the missing first request but holds later ones" {
+    provide { Trial } {
+        let suite = list(["one", "two"])
+        let stop = Stop.new()
+        defer stop.release()
+        let options = Options {}
+        let run = Run { suite, options, stop, rounds: 1 }
+        let s = State { summary: Summary {}, slots: [Slot {}, Slot {}], book: ledger(2), bytes: 256_000_000 }
+        provide { Quiet } {
+            assert choose(run, mut s) is .Some(first) && first.at.index == 0
+            s.first = 1
+            assert choose(run, mut s).is_none()
+            s.bytes -= 1
+            assert choose(run, mut s) is .Some(next) && next.at.index == 1
+        }
+    }
+}
+
+@timeout(ms: 30000)
+test "a send with no eligible neighbour uses the jar directly" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, Steps.Checks } {
+        let rules: Vec<Rule> = [
+            .{ path: "/from", status: 302, headers: "Location: /to\r\nSet-Cookie: key=1; Path=/\r\n" }
+            .{ path: "/to", when: "key=1" }, .{ path: "/write" }
+        ]
+        grow(2, move rules) { p =>
+            let suite = paths(p.port, ["from", "write"])
+            suite.entries[1].request.method = .Post
+            let out = walk(p, suite, Options {})
+            assert out.summary.passed == 2 && out.summary.resent == 0
+            assert hits(p.farm, "/from") == 1
+        }?
+    }
+}
+
+test "a safe failure overlapping a different host retries even when its own host has one slot" {
+    provide { Trial } {
+        let suite = list(["first", "second"])
+        let stop = Stop.new()
+        defer stop.release()
+        let options = Options {}
+        let run = Run { suite, options, stop, rounds: 1 }
+        let s = State { summary: Summary {}, slots: [Slot { overlap: true }, Slot {}] }
+        let a = candidate(run, s, 0)
+        a.result = .Some(.{ request: a.at.request, outcome: .Answered(.{ head: .{ status: 429 } }) })
+        provide { Quiet } { assert retry(mut a, run, mut s) is .Some(.Retry) }
+    }
+}
+
+priv layer Quiet: Reports { fn emit(move _event: Event) {} }
+
+@timeout(ms: 30000)
+test "a high per-host option still admits at most sixteen and a smaller hub drains its queue" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, Steps.Checks } {
+        let rules: Vec<Rule> = [.{ path: "/item", wait_ms: 20 }]
+        grow(20, move rules) { p =>
+            let suite = paths(p.port, ["item" for _ in 0u64..64])
+            let out = walk(p, suite, Options { per_host: 96 })
+            assert out.summary.passed == 64 && out.summary.retried == 0
+            assert p.farm.field.with({ f => f.peak }) <= 16
+        }?
+        grow(2, [Rule { path: "/item", wait_ms: 1 }]) { p =>
+            let out = walk(p, paths(p.port, ["item" for _ in 0u64..300]), Options { per_host: 96 })
+            assert out.summary.passed == 300 && hits(p.farm, "/item") == 300
+        }?
+    }
+}

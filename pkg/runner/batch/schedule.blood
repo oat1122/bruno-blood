@@ -1,50 +1,13 @@
 namespace runner.batch
 
-@derive(Copy)
-priv struct Run {
-    suite: view runner.plan.Suite
-    options: view Options
-    stop: view Stop
-    rounds: u32
-}
-
-priv struct State {
-    summary: Summary
-    book: Ledger = ledger(0)
-    round: u32 = 0
-    index: u64 = 0
-    jumps: u64 = 0
-    sent: bool = false
-}
-
-priv struct Attempt {
-    at: Place
-    job: request.send.Job
-    needs: runner.plan.Needs
-    reason: str = ""
-    before: model.contract.ScriptOutcome = model.contract.ScriptOutcome {}
-    result: Option<model.contract.SendResult> = .None
-    cookie: str = ""
-    overlap: bool = false
-    deferred: bool = false
-}
-
-priv fn place(run: Run, round: u32, index: u64) -> Place {
-    .{ request: run.suite.entries[index].request.id, round, index }
-}
-
-priv fn step(run: Run, at: Place) -> Step {
-    Step { at, path: run.suite.entries[at.index].path, rounds: run.rounds, stop: run.stop }
-}
-
 priv fn candidate(run: Run, s: State, index: u64) -> Attempt needs { Steps } {
     let at = place(run, s.round, index)
-    let job = run.suite.job(index, s.summary.layers)
-    shadow(mut job, s.summary.changes)
+    let input = Input { suite: run.suite, index, state: s }
+    let job = template(input)
     let reason = run.suite.entries[index].problem.clone()
     if job.request.kind is .Grpc { reason = "gRPC is not supported in collection runs" }
     if job.request.kind is .WebSocket { reason = "WebSocket is not supported in collection runs" }
-    let needs = if reason.is_empty() { runner.plan.inspect(job, Steps.access(job)) }
+    let needs = if reason.is_empty() { resolve(input, mut job) }
         else { runner.plan.Needs { access: runner.plan.Access {} } }
     Attempt { at, job: move job, needs: move needs, reason: move reason }
 }
@@ -53,19 +16,7 @@ priv fn separate(a: Attempt, s: Summary) -> bool {
     !s.serial.is_none() || !a.needs.together || a.needs.access.opaque || a.needs.timed || s.alone.contains(a.at.request)
 }
 
-priv fn waits(wave: Vec<Attempt>, a: Attempt, run: Run) -> Option<Wait> {
-    if a.needs.unknown { return .Some(.Barrier) }
-    let active = 0u32
-    for i in 0..wave.len() {
-        let prior = wave[wave.len() - 1 - i]
-        if a.needs.waits_for(prior.needs.access) { return .Some(.Variable(prior.at.request)) }
-        if a.needs.host == prior.needs.host { active += 1 }
-    }
-    if active >= std.num.max(1u32, run.options.per_host) { .Some(.Host) } else { .None }
-}
-
 priv fn prepare(mut a: Attempt, run: Run, mut s: State) needs { Steps } {
-    if !a.reason.is_empty() { return }
     if !a.needs.prompt.is_empty() && !a.needs.access.opaque {
         a.reason = "Missing prompt ${a.needs.prompt}"
         return
@@ -73,7 +24,6 @@ priv fn prepare(mut a: Attempt, run: Run, mut s: State) needs { Steps } {
     a.before = Steps.before(mut a.job, step(run, a.at))
     script_tests(mut a.before, .PreRequest)
     if !a.before.changes.is_empty() {
-        remember(mut s.summary, a.before.changes)
         shadow(mut a.job, a.before.changes)
         apply(mut a.job.layers, a.before.changes)
     }
@@ -88,24 +38,110 @@ priv fn prepare(mut a: Attempt, run: Run, mut s: State) needs { Steps } {
     }
 }
 
-priv fn choose(run: Run, mut s: State) -> Vec<Attempt> needs { Steps, Reports } {
-    let wave: Vec<Attempt> = []
-    let limit = std.num.min(s.index + 96, run.suite.entries.len())
-    for i in s.index..limit {
+priv fn blocked(mut s: State, run: Run, a: Attempt) -> bool needs { Reports } {
+    let i = a.at.index
+    if s.slots[i].gate is .New {
+        for name in a.needs.access.writes {
+            let key = s.writers.ensure_str(name, [])
+            s.writers.push_at(key, i)
+        }
+    }
+    if i == s.index { return false }
+    if a.needs.unknown || a.needs.access.writes.any({ name => a.needs.access.reads.contains(name) }) {
+        waiting(a.at, .Barrier, i - 1)
+        s.waiters += 1
+        s.slots[i].gate = .Variable(i - 1)
+        return true
+    }
+    for name in a.needs.access.reads {
+        let .Some(writes) = s.writers.get_view(name) else { continue }
+        let end = std.slice.partition_point(writes.view_of()) { j => j < i }
+        if end == 0 || writes[end - 1] < s.index { continue }
+        let j = writes[end - 1]
+        Reports.emit(.Waiting { at: a.at, why: .Variable(run.suite.entries[j].request.id), variable: name.clone(), waits_for: .Some(j) })
+        s.waiters += 1
+        s.slots[i].gate = .Variable(j)
+        return true
+    }
+    false
+}
+
+priv fn full(host: Host, limit: u64, first: bool) -> bool {
+    if host.changes > 0 && !first { return true }
+    if host.streak >= 2 { return host.active > 0 || (host.pending > 0 && !first) }
+    host.active >= limit
+}
+
+priv fn barrier(mut s: State, run: Run, index: u64) needs { Reports } {
+    if s.barrier.is_some() { return }
+    s.barrier = .Some(index)
+    if s.index < index { waiting(place(run, s.round, index), .Barrier, index - 1) }
+    if s.summary.serial.is_some() { return }
+    for i in index + 1..s.slots.len() {
         if run.stop.requested() { break }
+        waiting(place(run, s.round, i), .Barrier, index)
+    }
+}
+
+// When all remaining URLs have the same literal host, filling a slot needs just one plan.
+priv fn saturated(run: Run, mut s: State, capacity: u64) -> bool needs { Reports } {
+    if s.hosts.len() != 1 || s.waiters > 0 { return false }
+    let host = s.hosts.values_view()[0]
+    if !full(host, capacity, s.first == s.index) { return false }
+    let limit = if s.barrier is .Some(b) { b + 1 } else { s.slots.len() }
+    if s.scanned >= limit { return true }
+    if s.barrier.is_some() || s.writers.len() > 0 { return false }
+    let name = s.hosts.keys_view()[0]
+    for i in s.first..limit {
+        let raw = run.suite.entries[i].request.url
+        if run.stop.requested() || raw.contains("{{") { return false }
+        let .Ok(url) = try std.url.parse(raw) else { return false }
+        if !std.text.eq_ignore_ascii_case(url.host, name) { return false }
+    }
+    for i in s.first..limit {
+        if run.stop.requested() { break }
+        if s.slots[i].gate is .New { waiting(place(run, s.round, i), .Host, host.last) }
+    }
+    s.scanned = limit
+    true
+}
+
+priv fn choose(run: Run, mut s: State) -> Option<Attempt> needs { Steps, Reports } {
+    let limit = if s.barrier is .Some(b) { b + 1 } else { s.slots.len() }
+    let capacity = std.num.clamp(run.options.per_host, 1u32, 16u32).to_u64()
+    if saturated(run, mut s, capacity) { return .None }
+    for i in s.first..limit {
+        if run.stop.requested() { break }
+        let gate = s.slots[i].gate
+        if gate is .Taken { continue }
+        if i != s.index && (s.bytes >= BODY_LIMIT || !room(s.book, i)) { return .None }
+        if gate is .Host(h) && full(s.hosts.values_view()[h], capacity, i == s.index) { continue }
+        if gate is .Variable(j) {
+            if j >= s.index { continue }
+            s.waiters -= 1
+        }
         let a = candidate(run, s, i)
+        if !a.reason.is_empty() { return .Some(move a) }
         let solo = separate(a, s.summary)
-        if !wave.is_empty() {
-            if solo { Reports.emit(.Waiting { at: a.at, why: .Barrier }); break }
-            if waits(wave, a, run) is .Some(why) { Reports.emit(.Waiting { at: a.at, why }); break }
+        if solo {
+            barrier(mut s, run, i)
+            if i != s.index { break }
+        }
+        if blocked(mut s, run, a) { continue }
+        a.host = s.hosts.ensure_str(a.needs.host, Host {})
+        if full(s.hosts.values_view()[a.host], capacity, i == s.index) {
+            waiting(a.at, .Host, s.hosts.values_view()[a.host].last)
+            s.slots[i].gate = .Host(a.host)
+            continue
         }
         if s.summary.serial.is_none() {
             if a.needs.timed { s.summary.serial = .Some(.ResponseTime) }
             else if a.needs.access.opaque { s.summary.serial = .Some(.OpaqueStep) }
         }
+        a.deferred = !solo
         prepare(mut a, run, mut s)
-        wave.push(move a)
-        if solo { break }
+        return .Some(move a)
     }
-    wave
+    s.scanned = if s.barrier is .Some(b) { b + 1 } else { limit }
+    .None
 }

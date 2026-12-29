@@ -1,0 +1,93 @@
+namespace runner.batch
+
+priv fn rejected(a: Attempt) -> bool {
+    let .Some(result) = a.result else { return false }
+    let review = a.checked
+    if !result.passed() || review.outcome.error.is_some() || review.outcome.tests.any({ t => t.status is .Failed }) ||
+        a.before.tests.any({ t => t.status is .Failed }) || review.assertions.any({ t => t.status is .Failed }) { return true }
+    let .Answered(answer) = result.outcome else { return false }
+    let status = answer.head.status
+    if status != 429 && (status < 500 || status >= 600) { return false }
+    let tests = a.before.tests
+    let after = review.outcome.tests
+    (tests.is_empty() && after.is_empty() && review.assertions.is_empty()) ||
+        tests.any({ t => !(t.status is .Passed) }) || after.any({ t => !(t.status is .Passed) }) ||
+        review.assertions.any({ t => !(t.status is .Passed) })
+}
+
+priv fn cancelled(a: Attempt) -> bool {
+    a.result is .Some(r) && r.outcome is .Failed(f) && f.kind is .Cancelled
+}
+
+priv fn examine(mut a: Attempt, run: Run) needs { Steps } {
+    if !a.needs.access.checks_only && a.result is .Some(r) && r.outcome is .Answered(answer) {
+        a.checked = Steps.after(a.job, Reply { answer, captures: a.needs.captures }, step(run, a.at))
+    }
+}
+
+priv fn retry(mut a: Attempt, run: Run, mut s: State) -> Option<Wait> needs {
+    request.cookie.Cookies, request.send.Sends, Reports, Steps
+} {
+    if cancelled(a) { return .None }
+    if stale(a) { return .Some(.Cookies) }
+    examine(mut a, run)
+    if !a.job.request.method.is_safe() || !rejected(a) { return .None }
+    if !s.slots[s.index].overlap { drain(run, mut s) }
+    if s.slots[s.index].overlap { .Some(.Retry) } else { .None }
+}
+
+priv struct Retry { attempt: Attempt, why: Wait }
+
+priv fn again(mut s: State, workers: Workers, move next: Retry) -> Attempt needs {
+    request.send.Sends, Reports, request.cookie.Cookies, Steps
+} {
+    let Retry { attempt: a, why } = move next
+    let Workers { run, work } = workers
+    let i = a.at.index
+    waiting(a.at, why, i)
+    drain(run, mut s)
+    s.slots[i].overlap = false
+    a.deferred = false
+    a.checked = Review {}
+    a.result = .None
+    if run.stop.requested() {
+        a.before = model.contract.ScriptOutcome {}
+        a.result = .Some(.{ request: a.at.request, outcome: .Failed(.{ kind: .Cancelled }) })
+        return move a
+    }
+    if why is .Cookies { s.summary.resent += 1 } else { s.summary.retried += 1 }
+    if a.needs.access.checks_only {
+        let fresh = candidate(run, s, i)
+        a.job = move fresh.job
+        a.needs = move fresh.needs
+    }
+    launch(move a, mut s, work)
+    drain(run, mut s)
+    let .Some(item) = s.slots[i].answer.take() else { assert false; return move a }
+    s.bytes -= body_size(item.view())
+    let final = item.take()
+    examine(mut final, run)
+    if why is .Retry && !rejected(final) && !s.summary.alone.contains(final.at.request) {
+        s.summary.alone.push(final.at.request)
+    }
+    move final
+}
+
+priv fn final_answer(move a: Attempt, mut s: State, workers: Workers) -> Attempt needs {
+    Steps, Reports, request.send.Sends, request.cookie.Cookies
+} {
+    let i = a.at.index
+    if !(s.book.slots[i] is .Answer) { return move a }
+    let reason = retry(mut a, workers.run, mut s)
+    s.hosts.with_value_mut(a.host) { mut h =>
+        if changes_cookie(a) { h.changes -= 1 }
+        if h.streak < 2 { h.streak = if reason is .Some(.Cookies) { h.streak + 1 } else { 0 } }
+    }
+    if reason is .Some(why) { a = again(mut s, workers, .{ attempt: move a, why }) }
+    s.hosts.with_value_mut(a.host) { mut h => h.pending -= 1 }
+    if !cancelled(a) {
+        s.slots[i].countable = true
+        if s.slots[i].overlap { s.summary.overlapped += 1 }
+    }
+    move a
+}
