@@ -82,6 +82,7 @@ pub fn detach(mut document: Document)
 pub fn blank_request(kind: model.RequestKind) -> model.Request
 pub struct SecretCopy { from: str, to: str }
 pub fn rename_secrets(mut document: Document, base: str, taken: Vec<str>) -> Vec<SecretCopy>
+pub fn drop_secrets(mut document: Document) -> Vec<str>
 pub struct NewSecret { name: str, value: model.Secret }
 pub fn take_secrets(mut document: Document, base: str, taken: Vec<str>) -> Vec<NewSecret>
 pub fn secrets_in(bytes: [u8]) -> Vec<str>
@@ -108,6 +109,8 @@ pub fn save(path: str, mut document: collection.format.Document) needs { model.c
 pub fn save_script(path: str, mut script: model.ScriptFile) needs { model.contract.Files } fails { Error }
 pub struct Replacement { path: str, was: str, text: str }
 pub fn replace(files: Vec<Replacement>) -> (u64, Option<Error>) needs { model.contract.Files }
+pub fn replace_then(files: Vec<Replacement>, last: () -> bool) -> (u64, Option<Error>) needs { model.contract.Files }
+pub fn obstacle(files: Vec<Replacement>) -> Option<Error> needs { model.contract.Files }
 pub fn create(folder: str, mut document: collection.format.Document) -> str needs { model.contract.Files } fails { Error }
 pub fn create_with(folder: str, mut document: collection.format.Document, fill: (str) -> Result<(), Error>) -> str
     needs { model.contract.Files } fails { Error }
@@ -116,6 +119,7 @@ pub fn move_into(path: str, folder: str) -> str needs { model.contract.Files } f
 pub fn reorder(root: str, order: Vec<model.Item>, at: u64) -> Vec<model.Seq> needs { model.contract.Files } fails { Error }
 pub struct Duplicate { path: str, secrets: Vec<collection.format.SecretCopy> }
 pub fn duplicate(path: str, name: str, taken: Vec<str>) -> Duplicate needs { model.contract.Files } fails { Error }
+pub fn duplicate_bare(path: str, name: str) -> Duplicate needs { model.contract.Files } fails { Error }
 pub fn delete(path: str) needs { model.contract.Files } fails { Error }
 pub fn file_name(name: str) -> str
 ```
@@ -126,10 +130,13 @@ pub fn file_name(name: str) -> str
   the folder itself, wherever that is reached from, and never in another one that has its path since.
 - `create_with` is `create` for a collection with content. `fill` gets the folder under a hidden name.
 - `Changed` means another program made, changed or deleted the file since it was read. Nothing was written; ask the user.
+- A password that belongs to a file is replaced in the `last` of `replace_then`: when the Keychain refuses it, the files go
+  back and the answer is `(0, .None)`. `obstacle` says beforehand what would stop them.
 - `create` picks a free file name from the name in the document and answers the new path.
 - Before `rename` or `reorder`, save an open document; after it, load the document again.
 - `duplicate` refuses to copy a password in clear, and a file that cannot be read as a whole and has any word in it that goes
   with passwords.
+- `duplicate_bare` is for when the names in the Keychain are not known. The copy has no secret, and no variable that was one.
 - `duplicate` answers the secrets to copy in the Keychain. After renaming an environment, or moving something to another
   collection, the caller must move the Keychain entries too: their key has the folder and the environment in it.
 

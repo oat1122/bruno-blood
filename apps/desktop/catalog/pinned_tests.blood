@@ -1,0 +1,114 @@
+// The secrets that go with a send: all that it needs, and none that it does not.
+namespace desktop.catalog
+
+priv fn hidden(name: str) -> model.Variable { model.Variable { name: name.clone(), secret: .Some(.Stored(name.clone())) } }
+
+/// A request to localhost that uses `text`, in a collection with a login and an environment with two secrets.
+priv fn job_with(text: str, auth: model.Auth) -> request.send.Job {
+    let request = model.Request { url: "http://localhost/orders", headers: [.{ name: "X-Text", value: text.clone() }], auth: auth.clone() }
+    let context = request.prepare.Context { root: ROOT, environment: .{ name: "Live", variables: [hidden("token"), hidden("spare")] } }
+    context.collection.defaults.auth = model.Auth { mode: .Basic, basic: .{ username: "ann", password: .Stored("login") } }
+    request.send.Job { request, context }
+}
+
+priv fn open_test(value: model.Sensitive) -> Option<str> { if value is .Unsaved(secret) { .Some(secret.open().to_owned()) } else { .None } }
+
+/// Whether nobody has to ask the Keychain again to send the job.
+priv fn is_complete(job: request.send.Job) -> bool {
+    provide { model.contract.Secrets.Fake, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let scope = request.vars.Scope { layers: job.layers.clone(), folder: ROOT, workspace: job.workspace.clone(), secrets: job.secrets.clone(), unlock: open_test }
+        let .Ok(ready) = try request.prepare.wire(job.request, job.context, mut scope) else { return false }
+        scope.layers = request.prepare.visible(job.request, job.context, job.layers)
+        let auth = request.prepare.effective(job.request, job.context)
+        for value in passwords(auth) { if scope.credential(value).is_none() { return false } }
+        let _ = scope.render(auth.digest.username.clone(), .Text)
+        let choice = try request.send.offer(mut ready.options, .{ url: ready.url, root: ROOT, certificates: job.context.collection.config.certificates }, mut scope)
+        choice is .Ok(_) && scope.lacking.is_empty()
+    }
+}
+
+/// The names that go with the job, each with its environment.
+priv fn taken_along(mut job: request.send.Job) -> str needs { Catalog } {
+    job.secrets = Catalog.secrets(job)
+    std.text.join(["${pair.0.environment}/${pair.0.name}" for pair in job.secrets], " ")
+}
+
+priv fn fill() needs { model.contract.Secrets } fails { model.contract.SecretError } {
+    for name in ["own", "login", "box", "proxy", "cert", "other", "one", "two", "three"] { put_secret("", name, "made-up-$name")? }
+    for name in ["token", "spare", "who", "word"] { put_secret("Live", name, "made-up-$name")? }
+}
+
+test "a send takes the password of the sign-in it uses, wherever that comes from" {
+    provide { model.contract.Files.Fake, model.contract.Secrets.Fake, std.tasks.PoolTasks, Catalog.Disk("/cache") } {
+        fill()?
+        let basic = model.Auth { mode: .Basic, basic: .{ username: "ann", password: .Stored("own") } }
+        let edge = model.EdgeGrid { access_token: .Stored("one"), client_token: .Stored("two"), client_secret: .Stored("three") }
+        for (auth, names) in [
+            (basic.clone(), "/own"), (model.Auth { mode: .Inherit }, "/login")
+            (model.Auth { mode: .None, basic: basic.basic.clone() }, "")
+            (model.Auth { mode: .Bearer, bearer: .Stored("own"), basic: .{ password: .Stored("two") } }, "/own")
+            (model.Auth { mode: .ApiKey, api_key: .{ name: "k", value: .Stored("own") } }, "/own")
+            (model.Auth { mode: .Digest, digest: .{ username: "ann", password: .Stored("own") } }, "/own")
+            (model.Auth { mode: .Wsse, wsse: .{ username: "ann", password: .Stored("own") } }, "/own")
+            (model.Auth { mode: .EdgeGrid, edge_grid: edge }, "/one /two /three")
+        ] {
+            let job = job_with("plain", auth)
+            let got = taken_along(mut job)
+            assert got == names && is_complete(job)
+        }
+        let inside = job_with("plain", model.Auth { mode: .Inherit })
+        inside.context.folders = [model.Folder { name: "Box", defaults: .{ auth: model.Auth { mode: .Basic, basic: .{ username: "bob", password: .Stored("box") } } } }]
+        let got = taken_along(mut inside)
+        assert got == "/box" && is_complete(inside)
+    }
+}
+
+test "a send takes the secret variables it uses, also through other variables, and no others" {
+    provide { model.contract.Files.Fake, model.contract.Secrets.Fake, std.tasks.PoolTasks, Catalog.Disk("/cache") } {
+        fill()?
+        for (text, names) in [("plain", ""), ("{{token}}", "Live/token"), ("{{line}}", "Live/token"), ("{{token}} {{line}} {{spare}}", "Live/token Live/spare"), ("{{off}}", "")] {
+            let job = job_with(text, model.Auth { mode: .None })
+            job.context.collection.defaults.pre_vars = [.{ name: "line", value: "Bearer {{word}}" }, .{ name: "word", value: "{{token}}" }, .{ enabled: false, ..hidden("off") }]
+            let got = taken_along(mut job)
+            assert got == names && is_complete(job)
+        }
+        let login = job_with("plain", model.Auth { mode: .Digest, digest: .{ username: "{{who}}", password: .Plain("{{word}}") } })
+        login.context.environment.variables = [hidden("who"), hidden("word"), hidden("spare")]
+        let got = taken_along(mut login)
+        assert got == "Live/who Live/word" && is_complete(login)
+    }
+}
+
+test "a send takes the password of its proxy and of the certificate for its host only" {
+    provide { model.contract.Files.Fake, model.contract.Secrets.Fake, std.tasks.PoolTasks, Catalog.Disk("/cache") } {
+        fill()?
+        let job = job_with("plain", model.Auth { mode: .None })
+        job.context.collection.config.certificates = [
+            .{ domain: "elsewhere.test", passphrase: .Stored("other") }, .{ domain: "localhost", passphrase: .Stored("cert"), enabled: false }
+            .{ domain: "local*", passphrase: .Stored("cert") }
+        ]
+        job.context.collection.config.proxy = model.Proxy { password: .Stored("proxy") }
+        let inherits = taken_along(mut job.clone())
+        assert inherits == "/cert"
+        job.context.collection.config.proxy.mode = .Custom
+        let own = taken_along(mut job)
+        assert own == "/proxy /cert" && is_complete(job)
+    }
+}
+
+test "a secret that is missing or cannot be read is left out, and what the caller gave stays" {
+    provide { model.contract.Files.Fake, model.contract.Secrets.Fake, std.tasks.PoolTasks, Catalog.Disk("/cache") } {
+        fill()?
+        let missing = job_with("{{token}}", model.Auth { mode: .Bearer, bearer: .Stored("nowhere") })
+        let left = taken_along(mut missing)
+        assert left == "Live/token" && !is_complete(missing)
+        let locked = job_with("{{token}}", model.Auth { mode: .Bearer, bearer: .Stored("own") })
+        model.contract.SecretsControl.fail_next(.Locked)
+        let rest = taken_along(mut locked)
+        assert rest == "Live/token"
+        let given = job_with("plain", model.Auth { mode: .Bearer, bearer: .Stored("own") })
+        given.secrets = [(.{ folder: ROOT, name: "own" }, model.Secret.new("made-up-given"))]
+        let kept = taken_along(mut given)
+        assert kept == "/own" && given.secrets[0].1.open() == "made-up-given"
+    }
+}
