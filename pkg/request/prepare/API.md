@@ -13,9 +13,9 @@ request.prepare.challenge(r: model.Request, ctx: Context, move scope: request.va
 
 `prompts` names each `{{?name}}` the send would use and nobody gave a value for. Ask for them, and send with a layer of level `Prompt` that has them under their name with the question mark.
 
-Use one scope per send. The sender supplies the folders in `scope.folder` and `scope.workspace`, any preloaded `(model.contract.SecretKey, model.Secret)` pairs in `scope.secrets`, and a function `unlock: fn(model.Sensitive) -> Option<str>` that opens an Unsaved value only for dispatch. The default denies access. Leave the callback unset for UI inspection. A secret counts only under its whole key, and a variable that needs one `secrets` does not have adds the key to `scope.lacking`. A missing named credential fails authentication. An unresolved template reference remains in the text. Keep the resulting WireRequest away from logs and history.
+Use one scope per send. The sender supplies the folders in `scope.folder` and `scope.workspace`, any preloaded `(model.contract.SecretKey, model.Secret)` pairs in `scope.secrets`, and a function `unlock: fn(model.Sensitive) -> Option<str>` that opens an Unsaved value only for dispatch. The default denies access. Leave the callback unset for UI inspection. A secret counts only under its whole key, and a variable that needs one `secrets` does not have adds the key to `scope.lacking`. A missing named credential fails authentication. An unresolved template reference remains in the text. Expanded credentials and secret variables are retained in `scope.filled: Vec<model.Secret>` for redaction. Keep the resulting WireRequest away from logs and history.
 
-An edited, nonempty query table replaces the URL query. Automatic headers advertise gzip, deflate and zstd. Host and framing are left to the transport. For HTTP/2 negotiated under Auto, the transport must remove Connection. Files stay as paths and multipart parts stay separate until upload.
+An edited, nonempty query table replaces the URL query. A bare row expands its name as query text. Other rows stay one parameter when the address is encoded, also with `&` in the value. Automatic headers advertise gzip, deflate and zstd. Host and framing are left to the transport. For HTTP/2 negotiated under Auto, the transport must remove Connection. Files stay as paths and multipart parts stay separate until upload.
 
 ## Variables and mock data
 
@@ -34,11 +34,12 @@ Standalone rendering uses the supplied RNG and Unix milliseconds. The wire call 
 ```blood
 request.auth.basic.apply(mut w: model.contract.WireRequest, auth: model.Auth, mut s: request.vars.Scope)
     needs { std.sys.Random, std.sys.Clock } fails { Error }
+request.auth.basic.select_digest(head: model.contract.ResponseHead) -> Option<view model.contract.Header> from { head }
 request.auth.basic.digest(mut w: model.contract.WireRequest, head: model.contract.ResponseHead, mut config: Digest)
     -> bool needs { std.sys.Random } fails { Error }
 ```
 
-Wire calls apply. For Digest, pass the original scope to challenge and call digest with the same prepared request and the 401 response head. Retry only if it returns true. Its Authorization header prevents a second retry. WSSE signs after interpolation. EdgeGrid supports in-memory POST bytes and returns StreamingBody for a file or multipart POST. Wire maps auth errors to prepare.Error.Auth.
+Wire calls apply. select_digest considers every WWW-Authenticate line and prefers MD5 with qop=auth over legacy MD5. For Digest, pass the original scope to challenge and call digest with the same prepared request and the 401 response head. Retry only if it returns true. Its Authorization header prevents a second retry. WSSE signs after interpolation. EdgeGrid supports in-memory POST bytes and returns StreamingBody for a file or multipart POST. Wire maps auth errors to prepare.Error.Auth.
 
 ## Response bytes
 

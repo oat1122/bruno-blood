@@ -16,29 +16,21 @@ settle<M>(mut s: State, mut sh: ui.Window, mut scene: ui.Scene<M>, scope: ui.Id)
 
 Call `settle` after dispatch. Hold Send, Close and document switches while `is_behind()` is true. Each valid bulk revision sets `Turn.changed`. Cancel restores the original records and reports the reversal. An invalid line keeps the last good records and sets `unapplied()` even in another section. Include that signal when asking whether to discard an open request.
 
-## Bulk editing
+## Which record a row is
 
-Each line uses `Name: value`. The prefix `~ ` disables a row. The edit decides which record a line belongs to, never its name (`widget.table.Owners`):
+A row is worked out from what is on the screen and from the records at the moment editing began, never from the steps between. The same text always gives the same records, so undo, redo and Cancel need no memory of their own.
 
-- Lines before and after the changed stretch keep their record. In the stretch, line k keeps the record of line k when it has as many lines as before. Otherwise a line that equals an old one takes its record, the first and the last line keep theirs when they still begin or end with the same letter, and the rest are new. When one line becomes several, its first part keeps the record.
-- A record keeps all that the text does not show: type, description, operator, place, kind, secret and origin.
-- Undo and redo bring back the records that belonged to that exact text, up to 16 MB of them. A line that is typed again by hand is a new line.
-- A line that cannot be read keeps its record, and the request keeps the last good rows until it can. `unapplied()` is true meanwhile.
-- Cancel puts back the records of the moment the editor was opened. It leaves external changes in place if the draft never applied a revision.
+- **Bulk text** exists only for Headers and Query (`widget.table.Edits.Text`). Each line is `Name: value`, and `~ ` in front disables it. A line takes the nearest unused opening record of its name, else the unused opening record at its own place, else a new one. A masked value shows as empty, and empty keeps it as long as the name is the same. An unreadable line keeps the last good rows and sets `unapplied()`.
+- **A cell** that shows what its opening record showed is that record, untouched: a stored secret, no files, or a path that contains the separator. To remove a stored secret, delete its row.
+- **A path value** belongs to a name and its count in the address, as in the second `:id`. It comes back with its slot while the document is open. Only values are typed there (`Edits.Values`).
 
-A row with a masked value shows its name and an empty value. What is typed there replaces the value and stays masked. Empty again means what was there before; clear such a value in its cell. A stored variable becomes `Unsaved`, never readable text.
+Paths of a multipart Files value are separated with ` ␞ ` (space, U+241E, space). A comma is part of a path.
 
-Tab moves from the text to Apply and Shift-Tab moves to Cancel. Both buttons return focus to Bulk edit.
-
-The path table has no bulk editor. It sets `widget.table.State.fixed: bool`: the address decides which rows there are, and only values are typed. The slots of the address keep value and description by the rules above. The file binds its rows to slots by name when it is opened. A row of the file without a slot does not show and stays in the document. One name is one value: an empty row does not show beside another slot of the same name.
-
-`Layout.help: str` is the line that says how to write a row. For a multipart Files value it shows that paths are separated with ` ␞ ` (space, U+241E, space): `Report v1.2, final.pdf ␞ /tmp/b.png` denotes two paths. A comma is part of a path. The separator is reserved in the field and in bulk text. The file table has one path on each line.
-
-The request and environment editors keep a separate map of removed variables per draft. Clear it when replacing the sheet.
+In the text, Tab moves to Apply and Shift-Tab to Cancel. Both return the focus to Bulk edit. `settle` scrolls the auth and settings forms to the focused control, because Tab skips what is out of sight.
 
 ```blood
-desktop.variables.store(mut vars: Vec<model.Variable>, mut grid: widget.table.State, mut ids: model.Ids,
-    mut by_id: Map<u64, model.Variable>, edited: Option<u64>)
+desktop.variables.store(mut vars: Vec<model.Variable>, mut grid: widget.table.State, first: Vec<model.Variable>,
+    mut ids: model.Ids, edited: Option<u64>)
 ```
 
 The split is in `desktop.request`. The left and right callbacks receive their own dimensions in points.
@@ -63,16 +55,15 @@ colors(t: widget.theme.Theme) -> widget.editor.core.pane.Colors
 
 In `widget.table`, assign a stable id to each new row whose id is zero. The host maps committed rows to the model when `on` returns true or `changed()` is true immediately after `settle`. The return value of `settle` still requests another turn. Call it for the ordinary grid too, so keyboard focus can return to the correct row. Use `kind_id(id)` as the origin for `Msg.Kind(id)` menus.
 
-`refresh` synchronizes the rows after an external edit such as typing in the URL. It leaves an invalid draft in place. `Row.source: MaskSource` tracks an opaque reference or the text that was visible before masking. Drop the field history with `end_edit` when changing masking mode. `restored()` distinguishes undo to a blank starting field from manually clearing it.
+`refresh` synchronizes the rows after an external edit such as typing in the URL. It leaves an invalid draft in place. Drop the field history with `end_edit` when changing masking mode.
 
 ```blood
-enum MaskSource { None, Reference(str), Text(str) }
+enum Edits { Values, Rows, Text }
 State.new() -> State
 State.is_behind(s: State) -> bool
 State.unapplied(s: State) -> bool
 State.changed(s: State) -> bool
 State.refresh(mut s: State, move rows: Vec<Row>)
-State.restored(s: State) -> bool
 State.end_edit(mut s: State)
 State.kind_id(s: State, id: u64) -> ui.Id
 visible(s: State, height: f32) -> ui.ListAt
