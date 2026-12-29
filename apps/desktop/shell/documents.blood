@@ -1,8 +1,11 @@
 namespace desktop.shell
 
-/// An open request in its editor, and its files as they are on disk. The editor may be ahead of them.
+/// An open request or settings file in the shared editor. The editor may be ahead of them.
 priv struct Document {
     editor: desktop.request.http.State
+    folder_names: Vec<str> = []
+    page: Option<desktop.collection.State> = .None
+    closing: Option<u64> = .None
     api: str
     lua: str
     /// Counts edits, so a finished save knows whether it was the last word.
@@ -10,6 +13,8 @@ priv struct Document {
     saving: bool = false
     /// Cmd-S was pressed again while saving.
     again: bool = false
+    /// To be saved once the tree has changed, because its file may move or go.
+    held: bool = false
     /// What another program did to the files, until the person decides.
     outside: Option<desktop.catalog.Outside> = .None
     /// The save under way started by itself, so only a problem is worth a word.
@@ -19,9 +24,10 @@ priv struct Document {
 
 priv fn document(s: State, id: model.Id) -> Option<u64> { s.documents.find_index { doc => doc.editor.document.id == id } }
 
-/// The request of a tab, or none while it is still being read.
+/// The request of a tab, or none for settings and pending reads.
 pub fn State.request(s: State, id: model.Id) -> Option<view model.Request> from { s } {
     let .Some(i) = document(s, id) else { return .None }
+    if s.documents[i].page.is_some() { return .None }
     .Some(s.documents[i].editor.document)
 }
 
@@ -32,18 +38,20 @@ priv fn saving(s: State) -> bool {
 
 /// Puts a request in an editor of its own.
 priv fn attach(mut s: State, move request: model.Request, api: str, lua: str) {
+    let id = request.id
     let editor = desktop.request.http.initial(move request, s.ids.split(10000000))
-    editor.known = names(s)
     s.documents.push(Document { editor: move editor, api: api.clone(), lua: lua.clone() })
+    tell_known(mut s, id)
 }
 
-/// The variables that a request can use. Values stay out of the editors.
-priv fn names(s: State) -> Vec<str> {
+/// The variables that a request can use. Values stay out of the editors. The page of the collection itself has its own rows.
+priv fn names(s: State, root: bool) -> Vec<str> {
     let out: Vec<str> = []
     for env in s.workspace.environments {
         if env.id != s.workspace.environment { continue }
         for variable in env.variables { if variable.enabled { out.push(variable.name.clone()) } }
     }
+    if root { return out }
     for variable in s.workspace.collection.defaults.pre_vars { if variable.enabled { out.push(variable.name.clone()) } }
     out
 }
@@ -52,6 +60,7 @@ priv fn names(s: State) -> Vec<str> {
 priv fn edited(mut s: State, id: model.Id) {
     let (.Some(at), .Some(i)) = (s.tabs.find(id), document(s, id)) else { return }
     s.documents[i].edits += 1
+    tell_known(mut s, id)
     s.tabs.opened[at].method = s.documents[i].editor.document.method.clone()
     s.tabs.opened[at].dirty = true
     s.revision += 1
@@ -60,7 +69,7 @@ priv fn edited(mut s: State, id: model.Id) {
 
 priv fn read(mut s: State, id: model.Id) {
     let .Some(item) = s.tree.item(id) else { return }
-    let path = item.path.clone()
+    let path = desktop.catalog.file_path(item)
     s.pending.push(.Open { id, folder: s.workspace.folder.clone(), path, ids: s.ids.split(1000000) })
 }
 
@@ -68,12 +77,14 @@ priv fn read(mut s: State, id: model.Id) {
 priv fn save(mut s: State, id: model.Id) -> str {
     let .Some(at) = s.tabs.find(id) else { return "" }
     let .Some(i) = document(s, id) else { return "" }
+    if s.documents[i].page.is_some() && s.documents[i].outside.is_some() { return "เลือกว่าจะใช้ไฟล์บนดิสก์หรือเก็บที่แก้ไว้ก่อนบันทึก" }
     if s.documents[i].saving { s.documents[i].again = true; return "" }
-    let whole: collection.format.Document = .Request(s.documents[i].editor.document.clone())
+    if s.changing { s.documents[i].held = true; return "" }
+    let whole = contents(s.documents[i])
     if !collection.format.take_secrets(mut whole.clone(), "", []).is_empty() {
         s.documents[i].saving = true
         s.pending.push(.Keep {
-            id, folder: s.workspace.folder.clone(), path: s.tabs.opened[at].path.clone(), request: s.documents[i].editor.document.clone()
+            id, folder: s.workspace.folder.clone(), path: s.tabs.opened[at].path.clone(), file: move whole
         })
         return ""
     }
@@ -83,10 +94,8 @@ priv fn save(mut s: State, id: model.Id) -> str {
         collection.format.WriteError.Unwritable(what) => return "บันทึกไม่ได้: $what"
     }
     collection.format.settle(mut whole, api.clone())
-    if whole is .Request(r) {
-        s.documents[i].editor.document = r.clone()
-        s.documents[i].editor.document.script.lua_source = r.script.lua.clone()
-    }
+    adopt(mut s.documents[i], move whole)
+    s.documents[i].editor.document.script.lua_source = s.documents[i].editor.document.script.lua.clone()
     let doc = s.documents[i]
     let path = "${s.workspace.folder}/${s.tabs.opened[at].path}"
     let files: Vec<collection.edit.Replacement> = []
@@ -106,22 +115,22 @@ priv fn kept(mut s: State, id: model.Id, path: str, move done: desktop.catalog.K
     s.documents[i].saving = false
     let problem = done.problem.clone()
     if problem.is_empty() {
-        let whole: collection.format.Document = .Request(s.documents[i].editor.document.clone())
+        let whole = contents(s.documents[i])
         let found = collection.format.take_secrets(mut whole, path, done.taken)
         // One that was typed over in the meantime goes to the Keychain first.
         let current = found.all { new => done.secrets.any({ old => old.name == new.name && old.value == new.value }) }
-        if current && whole is .Request(r) {
-            s.documents[i].editor.document = r.clone()
-        }
+        if current { adopt(mut s.documents[i], move whole) }
         problem = save(mut s, id)
     }
-    if !problem.is_empty() { c.send(.Notice(.Show(.Error(problem)))) }
+    if !problem.is_empty() { s.documents[i].closing = .None; c.send(.Notice(.Show(.Error(problem)))) }
 }
 
 priv const UNREAD: str = "มีบรรทัดที่ยังอ่านไม่ได้ในช่อง Bulk edit แก้หรือกดยกเลิกในช่องนั้นก่อน"
 
 priv fn save_all(mut s: State, mut c: ui.Cmds<Msg>) {
     let dirty = [tab.id for tab in s.tabs.opened if tab.dirty]
+    if document(s, s.tabs.active) is .Some(i) && s.documents[i].page.is_some() && s.documents[i].api.is_empty()
+        && !dirty.contains(s.tabs.active) && !unapplied(s, s.tabs.active) { dirty.push(s.tabs.active) }
     for i in 0..s.documents.len() { s.documents[i].quiet = false }
     if unread(s).any({ id => !dirty.contains(id) }) { c.send(.Notice(.Show(.Error("ยังไม่ได้บันทึก · $UNREAD")))) }
     for id in dirty {
@@ -140,10 +149,15 @@ priv fn saved(mut s: State, id: model.Id, edits: u64, files: Vec<collection.edit
             if files[n].path.ends_with(".api") { s.documents[i].api = files[n].text.clone() } else { s.documents[i].lua = files[n].text.clone() }
         }
         if problem.is_empty() && edits == s.documents[i].edits && s.tabs.find(id) is .Some(at) { s.tabs.opened[at].dirty = false }
+        if s.documents[i].page.is_some() { settings_saved(mut s, i, problem) }
         if s.documents[i].again {
             s.documents[i].again = false
             if problem.is_empty() { let _ = save(mut s, id) }
         }
+    }
+    if document(s, id) is .Some(i) && s.documents[i].closing == .Some(edits) {
+        s.documents[i].closing = .None
+        if problem.is_empty() && !is_touched(s, id) { shut(mut s, id) }
     }
     let word: widget.control.Notice = if !problem.is_empty() { .Error(problem.clone()) }
         else if quiet { return }
@@ -175,14 +189,40 @@ priv fn changed(mut s: State, folder: str, made: desktop.catalog.Change, move do
     }
     if made is .Rename { id, name } && done.problem.is_empty() && document(s, id) is .Some(i) { s.documents[i].editor.document.name = name.clone() }
     follow_items(mut s, deleted)
+    refresh_parents(mut s)
     if done.made.exists() {
         desktop.sidebar.show(mut s.tree, done.made)
-        open_tab(mut s, done.made)
+        if s.tree.item(done.made) is .Some(item) && item.kind is .Request(_) { open_tab(mut s, done.made) }
         if made is .AddRequest(_) | .AddFolder(_) { ask_name(mut s, done.made, mut c) }
     }
     if !done.problem.is_empty() { c.send(.Notice(.Show(.Error(done.problem.clone())))) }
+    save_held(mut s, mut c)
     let waiting = std.mem.take(mut s.waiting)
     for next in waiting { change(mut s, next) }
+}
+
+priv fn save_held(mut s: State, mut c: ui.Cmds<Msg>) {
+    for id in [doc.editor.document.id for doc in s.documents if doc.held] {
+        let .Some(i) = document(s, id) else { continue }
+        s.documents[i].held = false
+        // Nobody asked for this one, so the clock decides again: there may be newer edits by now, or a question on screen.
+        if s.documents[i].quiet {
+            if s.save_at.is_none() { s.save_at = .Some(s.now) }
+            continue
+        }
+        let problem = save(mut s, id)
+        if !problem.is_empty() { s.documents[i].closing = .None; c.send(.Notice(.Show(.Error(problem)))) }
+    }
+}
+
+/// The person gave up every edit, so no save that waits may still write one.
+priv fn give_up(mut s: State) {
+    s.save_at = .None
+    for i in 0..s.documents.len() {
+        s.documents[i].held = false
+        s.documents[i].again = false
+        s.documents[i].closing = .None
+    }
 }
 
 /// Closes a tab and forgets its request.

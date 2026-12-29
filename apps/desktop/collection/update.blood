@@ -1,0 +1,133 @@
+namespace desktop.collection
+
+priv fn version(now: model.HttpVersion) -> model.HttpVersion {
+    match now { .Inherit => .Auto, .Auto => .Http1, .Http1 => .Http2, .Http2 => .Inherit }
+}
+
+priv fn cycle(mut s: State, mut r: model.Request, which: Choice) -> bool {
+    let cfg = std.mem.replace(mut s.extra.config, model.Config {})
+    match which {
+        .Kind => cfg.presets.kind = match cfg.presets.kind { .Http => .Graphql, .Graphql => .Grpc, .Grpc => .WebSocket, .WebSocket => .Http }
+        .Http => cfg.http_version = version(cfg.http_version)
+        .Graphql => cfg.graphql_version = version(cfg.graphql_version)
+        .Proxy => cfg.proxy.mode = match cfg.proxy.mode { .Inherit => .Off, .Off => .Custom, .Custom => .Inherit }
+        .Protocol => cfg.proxy.protocol = match cfg.proxy.protocol { "http" => "https", "https" => "socks4", "socks4" => "socks5", _ => "http" }
+        .Login => cfg.proxy.auth_enabled = !cfg.proxy.auth_enabled
+        .Add => cfg.certificates.push(.{ id: s.ids.next() })
+        .Remove(id) => cfg.certificates.retain { cert => cert.id != id }
+        .Enabled(id) => for cert in mut cfg.certificates { if cert.id == id { cert.enabled = !cert.enabled } }
+        .Format(id) => for cert in mut cfg.certificates {
+            if cert.id != id { continue }
+            let other = s.others.remove(id) ?? (if cert.files is .Pem { .. } { model.CertificateFiles.Pfx { path: "" } } else { .Pem { cert: "", key: "" } })
+            s.others.insert(id, std.mem.replace(mut cert.files, move other))
+        }
+        .Parallel => r.parallel = match r.parallel { .Auto => .Together, .Together => .Alone, .Alone => .Auto }
+    }
+    s.extra.config = move cfg
+    true
+}
+
+priv fn password(s: State, key: Field) -> model.Sensitive {
+    if key is .Password { return s.extra.config.proxy.password.clone() }
+    if key is .Passphrase(id) {
+        for cert in s.extra.config.certificates { if cert.id == id { return cert.passphrase.clone() } }
+    }
+    .Plain("")
+}
+
+priv fn value(s: State, r: model.Request, key: Field) -> str {
+    let cfg = s.extra.config
+    match key {
+        .Name => r.name.clone()
+        .Tags => std.text.join(r.tags, ", ")
+        .Url => cfg.presets.url.clone()
+        .Environment => cfg.presets.environment.clone()
+        .Host => cfg.proxy.host.clone()
+        .Port => cfg.proxy.port.clone()
+        .Bypass => cfg.proxy.bypass.clone()
+        .Username => cfg.proxy.username.clone()
+        .Password | .Passphrase(_) => if password(s, key) is .Plain(text) { text.clone() } else { "" }
+        .Domain(id) | .Cert(id) | .Key(id) | .Pfx(id) => {
+            for cert in cfg.certificates {
+                if cert.id != id { continue }
+                if key is .Domain(_) { return cert.domain.clone() }
+                if cert.files is .Pem { cert, key: path } { return if key is .Key(_) { path.clone() } else { cert.clone() } }
+                if cert.files is .Pfx { path } { return path.clone() }
+            }
+            ""
+        }
+    }
+}
+
+priv fn apply(mut s: State, mut r: model.Request, key: Field, text: str, original: Option<model.Sensitive>) {
+    match key {
+        .Name => r.name = text.clone()
+        .Tags => r.tags = [tag.trim() for tag in text.split(",") if !tag.trim().is_empty()]
+        .Url => s.extra.config.presets.url = text.clone()
+        .Environment => s.extra.config.presets.environment = text.clone()
+        .Host => s.extra.config.proxy.host = text.clone()
+        .Port => s.extra.config.proxy.port = text.clone()
+        .Bypass => s.extra.config.proxy.bypass = text.clone()
+        .Username => s.extra.config.proxy.username = text.clone()
+        .Password => s.extra.config.proxy.password = original.clone() ?? model.Sensitive.from_text(text.clone())
+        .Domain(id) | .Passphrase(id) => for cert in mut s.extra.config.certificates {
+            if cert.id != id { continue }
+            if key is .Domain(_) { cert.domain = text.clone() }
+            else { cert.passphrase = original.clone() ?? model.Sensitive.from_text(text.clone()) }
+        }
+        .Cert(_) | .Key(_) | .Pfx(_) => {}
+    }
+}
+
+/// Apply a native file panel result to the certificate that requested it.
+pub fn picked(mut s: State, key: Field, path: str) -> bool {
+    for row in mut s.extra.config.certificates {
+        match (key, row.files.clone()) {
+            (.Pfx(id), .Pfx { .. }) if row.id == id => row.files = .Pfx { path: path.clone() }
+            (.Cert(id), .Pem { key: pem_key, .. }) if row.id == id => row.files = .Pem { cert: path.clone(), key: pem_key.clone() }
+            (.Key(id), .Pem { cert, .. }) if row.id == id => row.files = .Pem { cert: cert.clone(), key: path.clone() }
+            _ => continue
+        }
+        return true
+    }
+    false
+}
+
+/// The typed secrets are in the Keychain now. Where one took the place of the old one, undo must not say that the old
+/// one is back.
+pub fn stored(mut s: State) {
+    for key in [key for key in s.originals.keys()] {
+        let now = password(s, key)
+        if !(now is .Stored(_)) || s.originals.get_cloned(key) != .Some(now) { continue }
+        if s.fields.remove(key) is .Some(f) {
+            widget.input.forget(mut f)
+            s.fields.insert(key, move f)
+        }
+    }
+}
+
+/// Update a form and report whether its file changed.
+pub fn on(mut s: State, mut r: model.Request, move msg: Msg) -> bool {
+    match move msg {
+        .Page(_) => false
+        .Cycle(which) => cycle(mut s, mut r, which)
+        .Pick(field) => { s.picking = .Some(field); false }
+        .Clear(field) => {
+            let _ = s.fields.remove(field)
+            let _ = s.originals.remove(field)
+            apply(mut s, mut r, field, "", .None)
+            true
+        }
+        .Edit { field, change } => {
+            if !s.fields.contains(field) && field is .Password | .Passphrase(_) { s.originals.insert(field, password(s, field)) }
+            let f = s.fields.remove(field) ?? ui.TextField { value: value(s, r, field) }
+            let changed = f.apply_change(change) is .Changed
+            if changed {
+                let original: Option<model.Sensitive> = if change.operation is .Undo && f.undo_stack.entries.is_empty() { s.originals.get_cloned(field) } else { .None }
+                apply(mut s, mut r, field, f.value, original)
+            }
+            s.fields.insert(field, move f)
+            changed
+        }
+    }
+}

@@ -1,0 +1,99 @@
+namespace runner.load.engine
+
+test "HEAD and sign-in stay on the wire, query and sign-in stay out of the display URL" {
+    provide { std.sys.MemFs } {
+        let p = fixed(.{ method: .Head, url: "https://user:password@localhost:444/a?secret=1#fragment" })?
+        assert p.address() == "https://localhost:444/a" && p.secure()
+        let text = std.bytes.to_str(p.bytes)?
+        assert text.starts_with("HEAD /a?secret=1 HTTP/1.1\r\n")
+        assert text.contains("Authorization: Basic ") && !text.contains("fragment")
+    }
+}
+
+test "a changing host or port and inherited Digest are refused before a single dial" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, model.contract.Secrets.Fake } {
+        let job = request.send.Job { request: model.Request { url: r#"http://{{$randomUUID}}.localhost/a"# } }
+        assert (try prepare(job)) is .Err(.Changed)
+        job.request.url = r#"http://localhost:{{$randomInt}}/a"#
+        assert (try prepare(job)) is .Err(_)
+        job.request.url = "http://localhost/"
+        job.context.collection.defaults.auth.mode = .Digest
+        assert (try prepare(job)) is .Err(.Digest)
+    }
+}
+
+test "body files are cached and the total disk payload is bounded" {
+    provide { std.sys.MemFs } {
+        let file = "/madeup"
+        std.sys.write_text(file, "sample")?
+        let wire = model.contract.WireRequest { url: "http://localhost", method: .Post, body: .Whole(.File(file.clone())) }
+        let p = fixed(wire)?
+        std.sys.write_text(file, "other")?
+        assert std.bytes.to_str(p.bytes)?.ends_with("\r\n\r\nsample")
+        std.sys.Fs.write(file, Vec.filled<u8>(MAX_FILES + 1, 97))?
+        assert (try fixed(wire)) is .Err(.TooLarge)
+    }
+}
+
+test "the fixed wire frames a complete chunk, carries close and rejects a mismatched length and Digest" {
+    provide { std.sys.MemFs } {
+        let wire = model.contract.WireRequest { url: "http://localhost/a?b=1", method: .Post,
+            headers: [.{ name: "Transfer-Encoding", value: "chunked" }, .{ name: "Connection", value: "close" }],
+            body: .Whole(.Bytes(std.bytes.of_str("abc"))) }
+        let p = fixed(wire)?
+        let text = std.bytes.to_str(p.bytes)?
+        assert p.close && text.starts_with("POST /a?b=1 HTTP/1.1\r\n")
+        assert text.ends_with("\r\n\r\n3\r\nabc\r\n0\r\n\r\n") && !text.contains("Content-Length:")
+        wire.headers = [.{ name: "Content-Length", value: "4" }]
+        assert (try fixed(wire)) is .Err(.Request)
+        wire.headers = [.{ name: "authorization", value: "dIgEsT username=test" }]
+        assert (try fixed(wire)) is .Err(.Digest)
+    }
+}
+
+test "an address the app can send to can be loaded too, also with a space in it" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, model.contract.Secrets.Fake } {
+        for path in ["/orders/สวัสดี", "/a?q={x}|y", "/a?q=1 2", "/a b"] {
+            let j = request.send.Job { request: .{ url: "http://localhost:8080$path", settings: .{ encode_url: false } } }
+            let wanted = std.url.parse(j.request.url)?
+            let made = try prepare(j)
+            std.test.assert_eq(path, made is .Ok(_), true)
+            assert std.bytes.to_str(made?.bytes)?.starts_with("GET ${wanted.path}")
+        }
+    }
+}
+
+test "the client certificate of the collection is offered or the run is refused, never left out in silence" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, model.contract.Secrets.Fake } {
+        let j = request.send.Job { request: .{ url: "https://localhost/" } }
+        j.context.root = "/shop"
+        j.context.collection.config.certificates = [.{ domain: "localhost", files: .Pem { cert: "me.pem", key: "me.key" } }]
+        let made = try prepare(j)
+        assert made?.options.certificate is .Some(.Pem { cert, key }) && cert == "/shop/me.pem" && key == "/shop/me.key"
+        j.context.collection.config.certificates = [.{ domain: "*.localhost:444", files: .Pfx { path: "client.pfx" }, passphrase: .Stored("pass") }]
+        assert prepare(j)?.options.certificate.is_none()
+        j.request.url = "https://shop.localhost:444/"
+        assert (try prepare(j)) is .Err(.Secret)
+        model.contract.Secrets.put(.{ folder: "/shop", name: "pass" }, model.Secret.new("made-up"))?
+        let p = prepare(j)?
+        assert p.options.certificate is .Some(.Pfx { path }) && path == "/shop/client.pfx"
+        assert p.options.passphrase.open() == "made-up"
+    }
+}
+
+@timeout(ms: 8000)
+test "per-send values with a space do not break off a run that has started" {
+    provide { Fixture, net.r#loop.Tcp } {
+        let listener = door()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let j = request.send.Job { request: .{ url: "http://127.0.0.1:$port/?money={{$$randomCurrencyName}}", settings: .{ encode_url: false } } }
+        let ready: Option<Prepared> = .None
+        for _ in 0..50 { if ready.is_none() && (try prepare(j)) is .Ok(p) { ready = .Some(p.clone()) } }
+        let .Some(p) = ready else { assert false; return }
+        let end = try play(p, listener, .{ connections: 1, count: 300 }, Script {})
+        if end is .Err(e) { std.test.fail_msg("the whole run was lost: ${std.text.show(e)}") }
+        let (r, heard) = end?
+        assert r.requests == 300 && heard.heads.len() == 300
+    }
+}

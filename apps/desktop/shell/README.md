@@ -26,6 +26,9 @@
 | ส่งและรับผล | [sender.blood](sender.blood), [route.blood](route.blood) |
 | ตรวจ assertion และเก็บตัวแปรจากคำตอบ | [checking.blood](checking.blood) |
 | วางคำสั่ง cURL ในช่อง URL | [pasting.blood](pasting.blood) |
+| ถามค่าก่อนส่ง (`{{?ชื่อ}}`) | [asking.blood](asking.blood) |
+| เปิดหน้ายิงโหลด และเตรียม request ให้มัน | [load.blood](load.blood), [../load/](../load/) |
+| หน้าตั้งค่า และการบันทึกเอง | [settings.blood](settings.blood) |
 | เมนู: คลิกขวาและรายการเลือก, แถบเมนูของ macOS | [menu.blood](menu.blood), [bar.blood](bar.blood) |
 | ปุ่มลัด | [shortcuts.blood](shortcuts.blood) |
 | วัดเวลา RAM และ CPU (`--measure`) | [measure.blood](measure.blood) |
@@ -35,4 +38,6 @@
 - งานที่ user แก้ไว้ต้องไม่หายเงียบ: ทุกทางที่ปิดหรือแทนที่ต้องผ่าน `guard_close` และการเปลี่ยนจากนอกแอปต้องผ่าน `outside.blood`
 - การเปลี่ยนต้นไม้ไฟล์ทำทีละอย่าง ที่มาระหว่างนั้นรอใน `waiting`
 - ผลที่กลับมาช้าต้องเทียบเลขรอบก่อนใช้ (`revision`, `load_revision`, `run` ของแท็บ)
+- ผลตรวจของคำตอบใช้ได้เมื่อ `run` ใหม่กว่า `settled` ของแท็บเท่านั้น กดยกเลิกหรือปิดแท็บแล้วตัวแปรต้องไม่เปลี่ยน
+- การบันทึกเองหยุดรอระหว่างที่มีคำถามบนจอ และเลื่อนเวลาออกทุกครั้งที่แก้ต่อ
 - `Cmds.scope` ของ Blood 0.0.26 ใช้กับ `Msg` ที่ถือข้อความไม่ได้ ใช้ `scoped` ใน `update.blood` แทน

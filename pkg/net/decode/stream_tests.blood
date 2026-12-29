@@ -1,10 +1,21 @@
 namespace net.decode
 
+priv fn drain(mut d: Decoder, mut out: Vec<u8>) fails { Error } {
+    loop {
+        let .Some(bytes) = d.step()? else { return }
+        out.append_move(move bytes)
+    }
+}
+
 priv fn chunks(coding: str, bytes: [u8], limit: u64) -> Vec<u8> fails { Error } {
     let d = Decoder.new(coding, limit)?
     let out: Vec<u8> = []
-    for i in 0u64..bytes.len { out.append_move(d.push(bytes[i..i + 1])?) }
-    out.append_move(Decoder.finish(move d)?)
+    for i in 0u64..bytes.len {
+        d.push(bytes[i..i + 1])
+        drain(mut d, mut out)?
+    }
+    d.end()
+    drain(mut d, mut out)?
     out
 }
 
@@ -26,9 +37,13 @@ test "single-byte splits, concatenated gzip, raw and zlib deflate and stacked en
 
 test "limits are cumulative and failed decoders stay closed" {
     let d = Decoder.new("identity", 2)?
-    assert d.push(b"12")? == [49u8, 50]
-    assert (try d.push(b"3")) is .Err(.Limit)
-    assert (try d.push(b"")) is .Err(.Closed)
+    let out: Vec<u8> = []
+    d.push(b"12")
+    drain(mut d, mut out)?
+    assert out == [49u8, 50]
+    d.push(b"3")
+    assert (try d.step()) is .Err(.Limit)
+    assert (try d.step()) is .Err(.Closed)
     let raw = Vec.filled<u8>(65536, 65)
     assert (try chunks("gzip", std.compress.gzip.compress(raw), 32)) is .Err(.Limit)
     assert (try chunks("deflate", std.compress.deflate.deflate_zlib(raw), 32)) is .Err(.Limit)
@@ -52,15 +67,20 @@ test "full dynamic blocks and trailing checksums across boundaries" {
     for encoded in [std.compress.deflate.deflate_zlib(raw), std.compress.deflate.deflate(raw)] {
         for split in [0u64, 1, 2, 6, encoded.len() - 2, encoded.len()] {
             let d = Decoder.new("deflate", raw.len())?
-            let out = d.push(encoded.view_of()[..split])?
-            out.append_move(d.push(encoded.view_of()[split..])?)
+            let out: Vec<u8> = []
+            d.push(encoded.view_of()[..split])
+            drain(mut d, mut out)?
+            d.push(encoded.view_of()[split..])
+            drain(mut d, mut out)?
             assert out == raw
-            assert Decoder.finish(move d)?.is_empty()
+            d.end()
+            drain(mut d, mut out)?
+            assert out.len() == raw.len()
         }
     }
 }
 
-test "brotli comes out at the end, alone and stacked, within the limit" {
+test "brotli, alone and stacked, within the limit" {
     let raw = std.bytes.of_str("hello localhost ".repeat(5000))
     let br = brotli.compress(raw)
     assert chunks("br", br, raw.len())? == raw
@@ -69,7 +89,42 @@ test "brotli comes out at the end, alone and stacked, within the limit" {
     assert (try chunks("br", br, raw.len() - 1)) is .Err(.Limit)
     assert (try chunks("br", br.view_of()[..br.len() - 1], raw.len())) is .Err(.Invalid)
     assert (try chunks("br", b"", 10)) is .Err(.Invalid)
-    let endless = Decoder.new("br", 0)?
-    endless.push(Vec.filled<u8>(FRAMING, 0))?
-    assert (try endless.push(b"1")) is .Err(.Limit)
+    br.push(0)
+    assert (try chunks("br", br, raw.len())) is .Err(.Invalid)
+    assert (try chunks("br", brotli.compress("x"), 0)) is .Err(.Limit)
+}
+
+/// The largest step, the number of steps and the bytes of a body that comes in one piece.
+priv fn paces(coding: str, bytes: [u8], limit: u64) -> (u64, u64, u64) fails { Error } {
+    let d = Decoder.new(coding, limit)?
+    d.push(bytes)
+    d.end()
+    let largest = 0u64
+    let steps = 0u64
+    let all = 0u64
+    while d.step()? is .Some(out) {
+        largest = std.num.max(largest, out.len())
+        steps += 1
+        all += out.len()
+    }
+    (largest, steps, all)
+}
+
+test "a small body that unpacks to a large one comes in small steps, whatever its codings" {
+    let size = 20_000_000u64
+    let zeros = Vec.filled<u8>(size, 0)
+    let gzip = std.compress.gzip.compress(zeros)
+    let zstd = std.compress.zstd.compress(zeros)
+    let br = brotli.compress(zeros)
+    let bodies: Vec<(str, Vec<u8>)> = [
+        ("gzip", gzip.clone()), ("deflate", std.compress.deflate.deflate_zlib(zeros)), ("zstd", zstd.clone()), ("br", br.clone())
+        ("gzip, gzip", std.compress.gzip.compress(gzip)), ("br, gzip", std.compress.gzip.compress(br))
+        ("gzip, br", brotli.compress(gzip)), ("zstd, br", brotli.compress(zstd)), ("br, zstd", std.compress.zstd.compress(br))
+    ]
+    let wrong: Vec<str> = []
+    for (coding, body) in bodies {
+        let (largest, steps, all) = paces(coding, body, size)?
+        if all != size || largest > STEP || steps < size / STEP { wrong.push("$coding: $all bytes in $steps steps of up to $largest") }
+    }
+    assert wrong == []
 }

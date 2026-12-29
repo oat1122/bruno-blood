@@ -1,0 +1,167 @@
+namespace net.decode.br
+
+/// The first 8 bits of a code pick a cell of 256: its symbol and how many bits that takes, or where the cells
+/// for longer codes start and how many more bits pick one there.
+priv const ROOT: u64 = 256
+/// The largest alphabet, the one of the commands.
+priv const LONGEST: u64 = 704
+
+priv const LENGTH_ORDER: [u8; 18] = [1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+priv const LENGTH_BITS: [u8; 16] = [2, 2, 2, 3, 2, 2, 2, 4, 2, 2, 2, 3, 2, 2, 2, 4]
+priv const LENGTH_VALUE: [u8; 16] = [0, 4, 3, 2, 0, 4, 3, 1, 0, 4, 3, 2, 0, 4, 3, 5]
+
+/// Read the next symbol. The caller has filled the bits.
+@inline(always)
+@overflow(wrap)
+priv fn symbol(mut b: Bits, cells: [u16], code: u64) -> u64 {
+    let cell = cells[code + (b.acc & 255)].to_u64()
+    if (cell & 15) > 8 {
+        let more = (1u64 << ((cell & 15) - 8)) - 1
+        cell = cells[code + (cell >> 4) + ((b.acc >> 8) & more)].to_u64()
+    }
+    spend(mut b, cell & 15)
+    cell >> 4
+}
+
+/// Read a prefix code (RFC 7932, 3.4 and 3.5) and add its cells to `cells`. Gives where they start.
+priv fn read_code(mut b: Bits, src: [u8], alphabet: u64, mut cells: Vec<u16>) -> u64 fails { net.decode.Error } {
+    let lengths: [u8; 704] = [0; 704]
+    let skip = take(mut b, src, 2)
+    if skip == 1 { simple(mut b, src, alphabet, mut lengths)? }
+    else { complex(mut b, src, skip, mut lengths[..alphabet], mut cells)? }
+    add_code(lengths[..alphabet], mut cells)
+}
+
+/// Up to four symbols, named one by one.
+priv fn simple(mut b: Bits, src: [u8], alphabet: u64, mut lengths: [u8]) fails { net.decode.Error } {
+    let count = take(mut b, src, 2) + 1
+    let width = 64 - (alphabet - 1).leading_zeros()
+    let named: [u64; 4] = [0; 4]
+    for i in 0..count {
+        named[i] = take(mut b, src, width)
+        if named[i] >= alphabet { fail .Invalid }
+        for j in 0..i { if named[j] == named[i] { fail .Invalid } }
+    }
+    let sizes: [u8; 4] = match count {
+        1 | 2 => [1, 1, 0, 0]
+        3 => [1, 2, 2, 0]
+        _ => if take(mut b, src, 1) == 0 { [2, 2, 2, 2] } else { [1, 2, 3, 3] }
+    }
+    for i in 0..count { lengths[named[i]] = sizes[i] }
+}
+
+/// The length of every symbol, itself written in a prefix code.
+priv fn complex(mut b: Bits, src: [u8], skip: u64, mut lengths: [u8], mut cells: Vec<u16>) fails { net.decode.Error } {
+    let sizes: [u8; 18] = [0; 18]
+    let space: i64 = 32
+    let used: u64 = 0
+    for i in skip..18 {
+        fill(mut b, src)
+        let key = b.acc & 15
+        spend(mut b, LENGTH_BITS[key].to_u64())
+        let size = LENGTH_VALUE[key]
+        if size == 0 { continue }
+        sizes[LENGTH_ORDER[i].to_u64()] = size
+        space -= (32u64 >> size.to_u64()).to_i64()
+        used += 1
+        if space <= 0 { break }
+    }
+    if space != 0 && used != 1 { fail .Invalid }
+    let start = add_code(sizes, mut cells)
+    read_lengths(mut b, src, cells, start, mut lengths)?
+    cells.truncate(start)
+}
+
+priv fn read_lengths(mut b: Bits, src: [u8], cells: [u16], code: u64, mut lengths: [u8]) fails { net.decode.Error } {
+    let space: i64 = 32768
+    let at: u64 = 0
+    let previous: u64 = 8
+    let repeated: u64 = 0
+    let run: u64 = 0
+    while at < lengths.len && space > 0 {
+        fill(mut b, src)
+        let size = symbol(mut b, cells, code)
+        if size < 16 {
+            run = 0
+            lengths[at] = size.to_u8()
+            at += 1
+            if size != 0 {
+                previous = size
+                space -= (32768u64 >> size).to_i64()
+            }
+            continue
+        }
+        let same = if size == 16 { previous } else { 0u64 }
+        if same != repeated { run = 0 }
+        repeated = same
+        let before = run
+        let extra = size - 14
+        if run > 0 { run = (run - 2) << extra }
+        run += take(mut b, src, extra) + 3
+        let count = run - before
+        if count > lengths.len - at { fail .Invalid }
+        for i in at..at + count { lengths[i] = same.to_u8() }
+        at += count
+        if same != 0 { space -= (count << (15 - same)).to_i64() }
+    }
+    if space != 0 { fail .Invalid }
+}
+
+/// Add the cells of the code with these lengths, shortest codes first and equal ones in the order of the symbols.
+@overflow(wrap)
+priv fn add_code(lengths: [u8], mut cells: Vec<u16>) -> u64 {
+    let start = cells.len()
+    let next: [u16; 17] = [0; 17]
+    let used: u64 = 0
+    let only: u64 = 0
+    for i in 0..lengths.len {
+        let size = lengths[i].to_u64()
+        if size == 0 { continue }
+        next[size + 1] += 1
+        used += 1
+        only = i
+    }
+    if used == 1 {
+        for _ in 0..ROOT { cells.push((only << 4).to_u16()) }
+        return start
+    }
+    next[1] = 0
+    for size in 2u64..16 { next[size] = (next[size] + next[size - 1]) << 1 }
+    let codes: [u16; 704] = [0; 704]
+    let deepest: [u8; 256] = [0; 256]
+    for _ in 0..ROOT { cells.push(0) }
+    for i in 0..lengths.len {
+        let size = lengths[i].to_u64()
+        if size == 0 { continue }
+        let code = next[size].reverse_bits().to_u64() >> (16 - size)
+        next[size] += 1
+        codes[i] = code.to_u16()
+        if size > 8 {
+            deepest[code & 255] = std.num.max(deepest[code & 255], size.to_u8())
+            continue
+        }
+        let at = code
+        while at < ROOT {
+            cells[start + at] = ((i << 4) | size).to_u16()
+            at += 1u64 << size
+        }
+    }
+    for first in 0u64..256 {
+        let deep = deepest[first].to_u64()
+        if deep == 0 { continue }
+        cells[start + first] = (((cells.len() - start) << 4) | deep).to_u16()
+        for _ in 0..1u64 << (deep - 8) { cells.push(0) }
+    }
+    for i in 0..lengths.len {
+        let size = lengths[i].to_u64()
+        if size <= 8 { continue }
+        let code = codes[i].to_u64()
+        let link = cells[start + (code & 255)].to_u64()
+        let at = code >> 8
+        while at < 1u64 << ((link & 15) - 8) {
+            cells[start + (link >> 4) + at] = ((i << 4) | size).to_u16()
+            at += 1u64 << (size - 8)
+        }
+    }
+    start
+}

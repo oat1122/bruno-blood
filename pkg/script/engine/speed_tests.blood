@@ -1,0 +1,132 @@
+// Run alone, in a release build:
+// QUEUE_WAIT=300 tools/queue.sh alone tools/blood.sh test pkg/script/engine/speed_tests.blood --release --show-output
+namespace script.engine
+
+priv const SAMPLE: str = r#"
+test("status is 200", function() assert(res.status() == 200) end)
+test("has a user", function()
+  local body = res.body
+  assert(body.name == "Somchai")
+  assert(#body.name == 7, "short name")
+end)
+test("has an id", function() assert(res.body.id ~= nil) end)
+bru.setVar("userId", res.body.id)
+bru.setVar("token", "Bearer " .. res.body.name)
+if bru.getVar("userId") ~= 7 then error("wrong id") end
+"#
+
+priv fn median(mut times: Vec<u64>) -> u64 {
+    times.sort()
+    times[times.len() / 2]
+}
+
+/// Nanoseconds and heap allocations of one of `n` runs of the first script, or of the copy alone.
+priv fn each(t: Template, scripts: Vec<Script>, how: Run, n: u64, only_copy: bool) -> (u64, u64) needs { std.tasks.Tasks } fails { Failure } {
+    let from = std.perf.now_ns()
+    let allocs = std.perf.heap_allocs()
+    for _ in 0..n {
+        if only_copy {
+            let vm = copy_of(t, how.limits)
+            vm.set_seed(1)
+            continue
+        }
+        let shelf = std.sync.Mutex.new(Shelf {})
+        let ran = try { play(World { template: t, scripts, shelf }, scripts[0].name, how)? }
+        let _ = std.sync.Mutex.into_inner(move shelf)
+        ran?
+    }
+    ((std.perf.now_ns() - from) / n, (std.perf.heap_allocs() - allocs) / n)
+}
+
+/// A VM in which the first script ran to its end.
+priv fn after(t: Template, scripts: Vec<Script>, how: Run) -> lua.Vm needs { std.tasks.Tasks } fails { Failure } {
+    let vm = copy_of(t, how.limits)
+    let shelf = std.sync.Mutex.new(Shelf {})
+    let world = World { template: t, scripts, shelf }
+    let ran = try {
+        provide { Host.Nothing, Shelves(shelf), Answer, Slow(world) } {
+            provide { Bridge(how) } {
+                vm.run_traced(scripts[0].chunk, false) catch { f => fail failure_of(move f, scripts[0].name) }
+            }
+        }
+    }
+    let _ = std.sync.Mutex.into_inner(move shelf)
+    let _ = ran?
+    vm
+}
+
+/// Bytes that such a VM took from the heap in all, and how many a copy of it needs.
+priv fn size(t: Template, scripts: Vec<Script>, how: Run) -> (u64, u64) needs { std.tasks.Tasks } fails { Failure } {
+    let from = std.perf.heap_bytes()
+    let vm = after(t, scripts, how)?
+    let taken = std.perf.heap_bytes()
+    let copy = vm.clone()
+    copy.set_seed(1)
+    (taken - from, std.perf.heap_bytes() - taken)
+}
+
+priv fn lua_functions(count: u64) -> str {
+    let out = ""
+    for i in 0..count { out.push("function host.g$i(a, b) if a then return host.f0(a, b) end return b end ") }
+    out
+}
+
+/// As many functions as an app may have in the end.
+priv fn many(host: u64, lua: u64) -> Module {
+    let functions: Vec<str> = []
+    for i in 0..host { functions.push("f$i") }
+    Module { name: "many", functions, lua: "local host = ... ${lua_functions(lua)} return host" }
+}
+
+priv fn show(what: str, t: Template, scripts: Vec<Script>, how: Run, only_copy: bool = false) needs { std.tasks.Tasks, std.sys.Stdio } fails { Failure } {
+    let times: Vec<u64> = []
+    let allocs = 0u64
+    for _ in 0..21 {
+        let (ns, a) = each(t, scripts, how, 200, only_copy)?
+        times.push(ns)
+        allocs = a
+    }
+    let (taken, held) = size(t, scripts, how)?
+    let of_run = if only_copy { "" } else { ", took $taken bytes and holds $held" }
+    std.sys.Stdio.write_out("$what: ${median(mut times)} ns, $allocs allocations$of_run\n") ?? ()
+}
+
+@tag("slow")
+test "speed" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        assert tell(SAMPLE)? == "pass status is 200\npass has a user\npass has an id\nend"
+        let stop = std.sync.Atomic.new(false)
+        let memory = Memory.new()
+        let how = Run.new(stop, memory)
+        let sample: Vec<Script> = [compile("sample.lua", SAMPLE)?]
+        let small: Vec<Script> = [compile("small.lua", "local x = 1")?]
+        for (host, lua) in [(0u64, 0u64), (150, 0), (0, 300), (150, 300)] {
+            let modules: Vec<Module> = []
+            for m in doubles() { modules.push(m.clone()) }
+            if host + lua > 0 { modules.push(many(host + 1, lua)) }
+            let t = Template.new(modules, 7)?
+            std.sys.Stdio.write_out("+$host host functions, +$lua Lua functions\n")?
+            show("  copy", t, small, how, true)?
+            show("  copy + local x = 1", t, small, how)?
+            show("  copy + sample", t, sample, how)?
+        }
+        let t = Template.new(doubles(), 7)?
+        let library: Vec<Script> = [
+            compile("asks.lua", "require('lib')")?,
+            compile("lib.lua", "local host = {} ${lua_functions(300)} return host")?,
+        ]
+        show("copy + require of 300 Lua functions", t, library, how)?
+        let walls: Vec<u64> = []
+        for _ in 0..21 {
+            let from = std.perf.now_ns()
+            let done = std.tasks.run_workers(8) { _i =>
+                try { each(t, sample, how, 125, false)? } is .Ok(_)
+            }
+            for ok in done { assert ok }
+            walls.push(std.perf.now_ns() - from)
+        }
+        std.sys.Stdio.write_out("1000 scripts on 8 threads: ${median(mut walls) / 1000} us\n")?
+        assert size(t, sample, how)?.0 < 100_000
+        assert memory.used() == 0
+    }
+}

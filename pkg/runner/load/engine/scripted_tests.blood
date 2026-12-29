@@ -1,0 +1,95 @@
+namespace runner.load.engine
+
+priv struct Script { gap_ms: u64 = 0, first: str = "", reply: str = REPLY, extra: str = "", idle_ms: u64 = 0 }
+
+priv struct Heard { heads: Vec<str> = [], connections: u64 = 0 }
+
+priv fn nap(ms: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.nanos(ms * 1_000_000)) }
+
+priv fn scripted(listener: std.os.Fd, done: std.sync.Atomic<bool>, act: Script) -> Heard needs { std.sys.Net, std.sys.Clock } {
+    let heard = Heard {}
+    while !done.load(.Acquire) {
+        let .Ok(fd) = try std.sys.Net.accept_nonblocking(listener) else { nap(1); continue }
+        heard.connections += 1
+        let raw = std.os.into_raw(move fd)
+        if !act.first.is_empty() { say(raw, act.first) }
+        let data = std.bytes.Bytes.with_capacity(4096)
+        let since = std.perf.now_ns()
+        let answered = false
+        while !done.load(.Acquire) {
+            let f = std.os.from_raw(raw)
+            let got = try std.sys.Net.recv_upto(f, mut data, 2048)
+            let _ = std.os.into_raw(move f)
+            if got is .Ok(0) { break }
+            if got is .Err(e) {
+                if !(e.kind is .WouldBlock) { break }
+                if act.idle_ms > 0 && answered && std.perf.now_ns() - since > act.idle_ms * 1_000_000 { break }
+                std.sys.Clock.sleep(std.time.nanos(100_000))
+                continue
+            }
+            if !std.bytes.ends_with(data, "\r\n\r\n") { continue }
+            heard.heads.push(data.to_str() ?? "")
+            data.clear()
+            if act.gap_ms > 0 { nap(act.gap_ms) }
+            say(raw, act.reply)
+            if !act.extra.is_empty() { nap(3); say(raw, act.extra) }
+            answered = true
+            since = std.perf.now_ns()
+        }
+        std.sys.Net.close_quiet(move std.os.from_raw(raw))
+    }
+    heard
+}
+
+priv fn play(p: Prepared, listener: std.os.Fd, options: Options, act: Script) -> (model.contract.LoadResult, Heard)
+    needs { net.r#loop.Transport, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.tasks.Tasks } fails { Error } {
+    let consent = p.destination().consent("")?
+    let stop = std.sync.Atomic.new(false)
+    let done = std.sync.Atomic.new(false)
+    scope {
+        let server = fork { scripted(listener, done, act) }
+        let kick = fork { () }
+        let result = try run(p, consent, .{ options, stop })
+        done.store(true, .Release)
+        kick.join_ok()
+        let heard = server.join_ok()
+        (result?, heard)
+    }
+}
+
+priv fn door() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    listener
+}
+
+@timeout(ms: 8000)
+test "an answer nobody asked for is not taken for the answer to the next request" {
+    provide { Fixture, net.r#loop.Tcp } {
+        let listener = door()?
+        defer std.sys.Net.close_quiet(move listener)
+        let p = fixed(.{ url: "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/" })?
+        let act = Script { extra: "HTTP/1.1 500 NO\r\nContent-Length: 0\r\n\r\n" }
+        let (r, heard) = play(p, listener, .{ connections: 1, count: 10, rate: 50.0 }, act)?
+        std.test.assert_eq("asked", heard.heads.len(), 10u64)
+        assert r.requests == 10 && r.failures == 0 && r.statuses.len() == 1 && r.statuses[0].status == 200
+    }
+}
+
+@timeout(ms: 8000)
+test "100, 304 with a length, chunks with trailers and a body behind HEAD count once each" {
+    provide { Fixture, net.r#loop.Tcp } {
+        let listener = door()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        for reply in ["HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 201 OK\r\nContent-Length: 1\r\n\r\nx", "HTTP/1.1 304 No\r\nContent-Length: 50\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: X\r\n\r\n1\r\na\r\n0\r\nX: y\r\n\r\n", "HTTP/1.1 204 No\r\n\r\n"] {
+            let p = fixed(.{ url: "http://127.0.0.1:$port/" })?
+            let (r, heard) = play(p, listener, .{ connections: 1, count: 6 }, Script { reply: reply.clone() })?
+            assert r.requests == 6 && r.failures == 0 && heard.heads.len() == 6 && heard.connections == 1
+        }
+        let p = fixed(.{ method: .Head, url: "http://127.0.0.1:$port/" })?
+        let (r, heard) = play(p, listener, .{ connections: 1, count: 6, rate: 100.0 }, Script { reply: REPLY })?
+        assert r.requests + r.failures == 6 && heard.heads.len() == 6
+    }
+}

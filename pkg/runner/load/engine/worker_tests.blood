@@ -1,0 +1,107 @@
+namespace runner.load.engine
+
+priv layer FirstReset: net.r#loop.Transport needs { net.r#loop.Transport } {
+    fn read(mut io: net.r#loop.Connections, token: std.sys.Token, mut dst: std.bytes.Bytes) -> net.r#loop.Flow {
+        let result = net.r#loop.Transport.read(mut io, token, mut dst)
+        if token.raw == 65536 && result is .Bytes(_) { return .Reset }
+        result
+    }
+    ..
+}
+
+priv fn check_worker(address: std.sys.SocketAddr, stop: std.sync.Atomic<bool>) -> Board
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, net.r#loop.Transport } fails { Error } {
+    let p = fixed(.{ url: "http://${address.text()}/" })?
+    let team = Team {
+        options: Options { count: 1000, connections: 1 }, addresses: [address]
+        board: std.sync.Mutex.new(Board { run: runner.load.stats.Run.new(), active: 1 })
+        next: std.sync.Atomic.new(0u64), live: .None, source: std.sync.Channel.new<Vec<u8>>(1)
+    }
+    let start = std.perf.now_ns()
+    let window = Window { start, until: start + SECOND, deadline: start + SECOND, warm: false }
+    let result = try worker(p, team, Lane { stop, window })
+    let Team { board, live, source, .. } = move team
+    source.release()
+    if move live is .Some(sink) { sink.release() }
+    let totals = board.into_inner()
+    result.ok() ?? fail .Network
+    totals
+}
+
+@timeout(ms: 6000)
+test "a reset loses only one answer and warm scheduled exchanges including statistics allocate nothing" {
+    provide { Fixture, net.r#loop.Tcp, FirstReset } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let address = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+        let h = host()
+        scope {
+            let server = fork { serve(listener, h, .Fast) }
+            let kick = fork { () }
+            let result = try check_worker(address, h.stop)
+            h.done.store(true, .Release)
+            kick.join_ok()
+            let _ = server.join_ok()
+            let totals = result?
+            let r = totals.run.result(SECOND, 1, false)
+            assert r.requests == 999 && r.failures == 1 && r.failure_kinds[0].kind == .Closed
+            assert h.seen.load(.Acquire) == r.requests + r.failures
+            assert totals.dials == 2 && totals.measured > 990 && totals.allocs == 0
+        }
+    }
+}
+
+test "a worker finishing early cannot close an older graph point before a delayed peer" {
+    let board = Board { run: runner.load.stats.Run.new(), active: 2 }
+    let live: Option<std.sync.Sink<model.contract.LoadResult>> = .None
+    let point = Progress { live, connections: 2 }
+    let a = Local { tally: runner.load.stats.Tally.new() }
+    let b = Local { tally: runner.load.stats.Tally.new() }
+    a.tally.answered(.{ elapsed: 120, status: 204 })
+    submit(mut board, a, point)
+    a.second = 1
+    submit(mut board, a, Progress { last: true, ..point })
+    assert board.closed == 0
+    b.tally.failed(.Timeout, 1, 0)
+    submit(mut board, b, point)
+    assert board.closed == 1
+    b.second = 1
+    submit(mut board, b, Progress { last: true, ..point })
+    let r = board.run.result(SECOND + 100, 2, false)
+    if move live is .Some(sink) { sink.release() }
+    assert r.seconds.len() == 2 && r.requests == 2 && r.failures == 2
+    assert r.seconds.all({ s => s.requests == 1 && s.failures == 1 })
+}
+
+@timeout(ms: 15000)
+test "the seconds of a run with several workers add up to its total, and the live graph is its beginning" {
+    provide { Fixture, net.r#loop.Tcp } {
+        let listener = door()?
+        defer std.sys.Net.close_quiet(move listener)
+        let p = fixed(.{ url: "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/" })?
+        let consent = p.destination().consent("")?
+        let stop = std.sync.Atomic.new(false)
+        let done = std.sync.Atomic.new(false)
+        let live = std.sync.Channel.new<model.contract.LoadResult>(8)
+        let options = Options { duration_ns: 2_300_000_000, connections: 24, workers: 4, warmup_ns: 200_000_000, rate: 2000.0 }
+        scope {
+            let server = fork { rough(listener, done) }
+            let kick = fork { () }
+            let result = try run(p, consent, .{ options, stop, live: .Some(live) })
+            done.store(true, .Release)
+            kick.join_ok()
+            let seen = server.join_ok()
+            let shots = live.into_vec()
+            let r = result?
+            let answers = 0u64
+            let broken = 0u64
+            for s in r.seconds { answers += s.requests; broken += s.failures }
+            assert r.seconds.len() == 3 && answers == r.requests && broken == r.failures && r.duration == options.duration_ns
+            assert r.requests + r.failures <= 4600 && r.requests + r.failures > 4500 && seen.whole >= r.requests
+            assert shots.len() == 2 && shots[1].seconds.len() == 2
+            for i in 0u64..2 { assert shots[1].seconds[i].requests == r.seconds[i].requests }
+            assert shots[1].requests == r.seconds[0].requests + r.seconds[1].requests
+        }
+    }
+}

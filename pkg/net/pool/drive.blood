@@ -1,0 +1,65 @@
+namespace net.pool
+
+/// Drive one poller. Each failed exchange consumes a request, never a replay.
+pub fn run(mut io: net.r#loop.Connections, plan: Plan, stop: std.sync.Atomic<bool>) -> Report
+    needs { net.r#loop.Transport } fails { std.sys.IoError }
+    requires plan.connections > 0 && plan.connections <= 65535 && plan.connections <= io.capacity()
+        && plan.batch > 0 && plan.timeout_ns > 0 && plan.request.wire.len > 0
+{
+    drive(mut io, plan, stop) { _ => () }?
+}
+
+/// Drive the same poller with batched outcomes for a scheduled load.
+pub fn drive(mut io: net.r#loop.Connections, plan: Plan, stop: std.sync.Atomic<bool>, observe: [Sample] -> ()) -> Report
+    needs { net.r#loop.Transport } fails { std.sys.IoError } {
+    let w = worker(plan)
+    defer cleanup(mut w.slots, mut io)
+    let events = Vec.with_capacity<std.sys.PollEvent>(std.sys.POLL_BATCH)
+    let before: Option<u64> = .None
+    let warm: u64 = 0
+    let reused: Option<u64> = .None
+    while !stop.load(.Acquire) && !std.tasks.scope_cancelled() {
+        let now = std.perf.now_ns()
+        if now >= plan.deadline { break }
+        if now >= w.scan {
+            expire(mut w, mut io, now)
+            if reached_limit(w) { break }
+        }
+        if now >= w.resume && now < plan.until && !w.waiting.is_empty() {
+            launch(mut w, mut io, now)
+        }
+        if w.fatal is .Some(e) { fail e.clone() }
+        if plan.schedule.is_some() {
+            if (w.exhausted || now >= plan.until) && w.inflight == 0 { break }
+        } else if reached_limit(w) || (w.live == 0 && (w.waiting.is_empty() || now >= plan.until)) { break }
+        if before is .None && w.report.success >= 2 * plan.connections {
+            before = .Some(std.perf.heap_allocs())
+            warm = w.report.success
+        }
+        if before is .Some && reused is .None && w.starting == 0 && w.waiting.is_empty() {
+            reused = .Some(w.report.success)
+        }
+        let wait = w.scan - now
+        if plan.schedule.is_some() {
+            observe(w.samples)
+            w.samples.clear()
+            wait = std.num.min(wait, plan.deadline - now)
+            if w.resume > now { wait = std.num.min(wait, w.resume - now) }
+            else if now < plan.until && !w.waiting.is_empty() && w.starting < plan.batch && !w.exhausted { wait = 0 }
+        }
+        net.r#loop.Transport.poll(mut io, mut events, if w.parked > 0 { 0 } else { wait })?
+        if plan.deadline != std.u64.MAX && std.perf.now_ns() >= plan.deadline { break }
+        if stop.load(.Acquire) || std.tasks.scope_cancelled() { break }
+        dispatch_ready(mut w, mut io, events)
+        if w.fatal is .Some(e) { fail e.clone() }
+        if reached_limit(w) { break }
+    }
+    if plan.schedule.is_some() { observe(w.samples) }
+    w.report.cancelled = if plan.schedule.is_some() { w.inflight } else { w.live }
+    if before is .Some(n) {
+        w.report.measured = w.report.success - warm
+        if reused is .Some(n0) { w.report.hot = w.report.success - n0 }
+        w.report.allocs = std.perf.heap_allocs() - n
+    }
+    move w.report
+}

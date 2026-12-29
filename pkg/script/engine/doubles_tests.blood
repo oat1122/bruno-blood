@@ -1,0 +1,130 @@
+// Stand-ins for the modules that D4 to D9 write, for every test of the engine.
+namespace script.engine
+
+/// What the doubles of one test keep on the host side.
+priv struct Shelf {
+    vars: Vec<(str, lua.Value)> = []
+    lines: Vec<str> = []
+}
+
+/// Everything that a script of a test can reach.
+@derive(Copy)
+priv struct World {
+    template: view Template
+    scripts: view Vec<Script>
+    shelf: view std.sync.Mutex<Shelf>
+}
+
+priv fn doubles() -> [Module; 3] {
+    [
+        Module { name: "bru", functions: ["getVar", "setVar", "sleep", "run", "stop"] },
+        Module { name: "test", functions: ["report"], lua: r#"
+            local host, pcall = ..., pcall
+            return function(name, check)
+              local ok, err = pcall(check)
+              host.report(name, ok, err)
+            end
+        "# },
+        Module { name: "res", functions: ["status", "body"], lua: r#"
+            local host = ...
+            return setmetatable({ status = host.status }, { __index = function(_, key)
+              if key == "body" then return host.body() end
+            end })
+        "# },
+    ]
+}
+
+priv fn text_of(args: [lua.Value], i: u64) -> str fails { Failure } {
+    if i >= args.len() { fail refusal("expected text as argument ${i + 1}") }
+    args[i].to_str() ?? fail refusal("expected text as argument ${i + 1}")
+}
+
+/// Variables and results: a module that needs nothing.
+priv layer Shelves(shelf: view std.sync.Mutex<Shelf>): Host needs { Host } {
+    fn call(c: Call, args: [lua.Value]) -> Vec<lua.Value> fails { Failure } {
+        match "${c.module}.${c.function}" {
+            "bru.getVar" => {
+                let key = text_of(args, 0)?
+                std.sync.Mutex.with(shelf) { mut s =>
+                    let found = lua.Value.Nil
+                    for (k, v) in s.vars { if k == key { found = v.clone() } }
+                    [found]
+                }
+            },
+            "bru.setVar" => {
+                let key = text_of(args, 0)?
+                let value = if args.len() > 1 { args[1].clone() } else { lua.Value.Nil }
+                std.sync.Mutex.with(shelf) { mut s =>
+                    s.vars.retain({ v => v.0 != key })
+                    s.vars.push((key, value))
+                }
+                []
+            },
+            "test.report" => {
+                let ok = args.len() > 1 && args[1] == .Bool(true)
+                let line = if ok { "pass ${text_of(args, 0)?}" } else {
+                    let at = if c.caught.is_empty() { "" } else { " ${c.caught[0].script}:${c.caught[0].line}" }
+                    "FAIL ${text_of(args, 0)?}$at ${text_of(args, 2)?}"
+                }
+                std.sync.Mutex.with(shelf) { mut s => s.lines.push(line) }
+                []
+            },
+            _ => Host.call(c, args)?,
+        }
+    }
+    fn print(line: str, at: Place) {
+        std.sync.Mutex.with(shelf) { mut s => s.lines.push("${at.script}:${at.line} $line") }
+    }
+    ..
+}
+
+/// An answer as `res`.
+priv layer Answer: Host needs { Host } {
+    fn call(c: Call, args: [lua.Value]) -> Vec<lua.Value> fails { Failure } {
+        if c.module != "res" { return Host.call(c, args)? }
+        match c.function {
+            "status" => [.Num(200.0)],
+            _ => [.Table([
+                lua.Entry { key: .Str(b"id".to_vec()), value: .Num(7.0) },
+                lua.Entry { key: .Str(b"name".to_vec()), value: .Str(b"Somchai".to_vec()) },
+            ])],
+        }
+    }
+    ..
+}
+
+/// Functions that block, and one that runs another script inside the calling one.
+priv layer Slow(world: World): Host needs { Host, std.tasks.Tasks } {
+    fn call(c: Call, args: [lua.Value]) -> Vec<lua.Value> fails { Failure } {
+        match "${c.module}.${c.function}" {
+            "bru.sleep" => {
+                let left = if args.len() > 0 { args[0].as_i64() ?? 0 } else { 0 }
+                while left > 0 && !c.run.stopped() {
+                    let _ = try std.tasks.sleep(std.time.millis(std.num.min(left, 10)))
+                    left -= 10
+                }
+                []
+            },
+            "bru.run" => {
+                play(world, text_of(args, 0)?, c.run.inside())?
+                []
+            },
+            _ => Host.call(c, args)?,
+        }
+    }
+    fn module(name: str, at: Place) -> Option<Script> fails { Failure } {
+        for s in world.scripts { if s.name == "$name.lua" { return .Some(s.clone()) } }
+        Host.module(name, at)?
+    }
+    ..
+}
+
+/// Run the script called `name` with all doubles in place.
+priv fn play(world: World, name: str, how: Run) needs { std.tasks.Tasks } fails { Failure } {
+    for s in world.scripts {
+        if s.name == name {
+            return provide { Host.Nothing, Shelves(world.shelf), Answer, Slow(world) } { run(world.template, s, how)? }
+        }
+    }
+    fail refusal("no script '$name'")
+}

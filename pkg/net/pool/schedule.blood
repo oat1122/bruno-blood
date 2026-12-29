@@ -1,0 +1,127 @@
+namespace net.pool
+
+/// Shared start and admission counter. Zero means unlimited for either limit.
+@derive(Copy)
+pub struct Schedule {
+    start: u64
+    next: view std.sync.Atomic<u64>
+    count: u64 = 0
+    rate: f64 = 0.0
+    source: Option<view std.sync.Channel<Vec<u8>>> = .None
+    socket_errors: Option<view std.sync.Channel<std.sys.IoError>> = .None
+    tls: Option<view std.sync.Channel<model.contract.SendEvent>> = .None
+}
+
+/// Terminal outcome of one attempt, including a partial write or read.
+@derive(Copy)
+pub struct Sample {
+    status: u16
+    failure: Option<model.contract.FailureKind>
+    elapsed: u64
+    sent: u64
+    received: u64
+}
+
+priv fn admit(mut w: Worker, i: u64, now: u64) -> bool {
+    let .Some(p) = w.plan.schedule else { return true }
+    if now >= w.plan.until || now < w.resume || w.exhausted { return false }
+    if p.count == 0 && p.rate == 0.0 && p.source.is_none() {
+        w.slots[i].due = now
+        w.inflight += 1
+        return true
+    }
+    let (due, bytes) = reserve(p, now)
+    if due > now {
+        if due == std.u64.MAX { w.exhausted = true }
+        w.resume = due
+        return false
+    }
+    if !bytes.is_empty() { w.slots[i].payload = move bytes }
+    w.slots[i].due = due
+    w.inflight += 1
+    true
+}
+
+priv fn reserve(p: Schedule, now: u64) -> (u64, Vec<u8>) from {} {
+    let data: Vec<u8> = []
+    let due = now
+    loop {
+        let k = position(p.next)
+        if p.count > 0 && k >= p.count { return (std.u64.MAX, []) }
+        if p.rate > 0.0 {
+            due = p.start.saturating_add((k.to_f64() * 1e9 / p.rate).to_u64())
+            if due > now { return (due, move data) }
+        }
+        if p.source is .Some(source) && data.is_empty() {
+            let .Some(bytes) = pull(source) else {
+                return (if source.is_closed() { std.u64.MAX } else { now + 100_000 }, [])
+            }
+            data = move bytes
+        }
+        if p.count == 0 && p.rate == 0.0 { return (due, move data) }
+        if take_ticket(p.next, k) { return (due, move data) }
+    }
+}
+
+priv fn note(mut w: Worker, i: u64, failure: Option<model.contract.FailureKind>) {
+    let .Some(p) = w.plan.schedule else { return }
+    let reason = failure
+    if p.tls is .Some(report) && (failure.is_some() || w.slots[i].fresh) {
+        let (kind, fatal) = tls_failure(report)
+        if fatal.is_some() { w.fatal = move fatal; return }
+        if kind.is_some() && failure.is_some() { reason = kind }
+    }
+    w.inflight -= 1
+    let s = w.slots[i]
+    w.samples.push(.{ status: s.decoder.status, elapsed: std.perf.now_ns() - s.due, failure: reason,
+        sent: s.sent, received: s.received })
+    w.slots[i].payload.clear()
+}
+
+priv fn reason_of(f: Failure) -> model.contract.FailureKind {
+    match f {
+        .Timeout => .Timeout
+        .Disconnect => .Closed
+        .Connect => .Refused
+        .Status | .Response => .Protocol
+    }
+}
+
+priv fn write_request(mut w: Worker, mut io: net.r#loop.Connections, i: u64) -> bool needs { net.r#loop.Transport } {
+    if w.slots[i].payload.is_empty() { return send(mut w.slots[i], mut io, w.plan.request.wire) }
+    let s = w.slots[i]
+    let result = net.r#loop.Transport.write(mut io, s.id, s.payload.view_of()[s.sent..])
+    let len = s.payload.len()
+    accepted(mut w.slots[i], result, len)
+}
+
+priv fn fallback(mut w: Worker, mut io: net.r#loop.Connections, i: u64) -> bool needs { net.r#loop.Transport } {
+    let .Some(other) = w.plan.fallback else { return false }
+    if w.slots[i].retried || sockets_failed(mut w) { return false }
+    if w.plan.schedule is .Some(p) && p.tls is .Some(report) {
+        let (_, fatal) = tls_failure(report)
+        if fatal.is_some() { w.fatal = move fatal; return false }
+    }
+    if w.slots[i].state is .Dialing { net.r#loop.Transport.close(mut io, w.slots[i].id) }
+    w.slots[i].retried = true
+    w.slots[i].id.raw += 65536
+    let first = io.target
+    io.target = other
+    let started = net.r#loop.Transport.start(mut io, w.slots[i].id)
+    io.target = first
+    if started {
+        w.slots[i].fresh = true
+        w.slots[i].state = .Dialing
+    }
+    started
+}
+
+priv fn position(next: std.sync.Atomic<u64>) -> u64 { next.load(.Relaxed) }
+
+priv fn take_ticket(next: std.sync.Atomic<u64>, k: u64) -> bool {
+    next.compare_exchange(k, k + 1, .Relaxed, .Relaxed).1
+}
+
+priv fn pull(source: std.sync.Channel<Vec<u8>>) -> Option<Vec<u8>> from {} {
+    source.try_recv().ok()
+}

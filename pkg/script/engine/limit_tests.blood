@@ -1,0 +1,78 @@
+namespace script.engine
+
+/// Ways to go on after an error. Not one of them may outlive a limit.
+priv const CATCHERS: [str; 11] = [
+    "BODY",
+    "pcall(function() BODY end)",
+    "xpcall(function() BODY end, function() print('handled') end)",
+    "xpcall(function() error('x') end, function() BODY end)",
+    "test('caught', function() BODY end)",
+    "pcall(string.gsub, 'a', 'a', function() pcall(function() BODY end) end)",
+    "pcall(table.sort, { 2, 1 }, function() BODY end)",
+    "pcall(tostring, setmetatable({}, { __tostring = function() BODY end }))",
+    "pcall(function() local x = setmetatable({}, { __index = function() BODY end }).x end)",
+    "pcall(function() for _ in function() BODY end do end end)",
+    "pcall(pcall, pcall, function() BODY end)",
+]
+
+priv fn assert_stops(body: str, message: str, limits: Limits) needs { std.tasks.Tasks, std.r#test.Asserts } fails { Failure } {
+    for i in 0..CATCHERS.len() {
+        let text = "\n${CATCHERS[i].replace("BODY", body)}\nprint('went on')"
+        let got = tell(text, [], limits)?
+        assert "$text => ${got.starts_with("Limit run.lua:2: $message") && !got.contains("\n")} $got" == "$text => true $got"
+    }
+}
+
+test "steps" {
+    provide { std.tasks.PoolTasks } {
+        assert_stops("while true do end", "script exceeded maximum execution steps", Limits { steps: 100_000 })?
+        assert_stops("('a'):rep(3000):find(('a*'):rep(8) .. 'b')", "pattern too complex", Limits { steps: 1_000_000 })?
+    }
+}
+
+test "memory of one script" {
+    let small = Limits { memory: 2_000_000 }
+    provide { std.tasks.PoolTasks } {
+        assert_stops("local s = 'x' while true do s = s .. s end", "script exceeded maximum memory limit", small)?
+        assert_stops("local t = {} while true do t[#t + 1] = {} end", "script exceeded maximum memory limit", small)?
+        assert_stops("('x'):rep(1e9)", "script exceeded maximum memory limit", small)?
+    }
+}
+
+test "calls inside calls" {
+    provide { std.tasks.PoolTasks } {
+        assert_stops("local function f() return 1 + f() end f()", "stack overflow: script exceeded maximum call depth", Limits { calls: 500 })?
+        assert_stops("local function f() pcall(f) end f()", "stack overflow: script exceeded maximum call depth", Limits {})?
+    }
+}
+
+test "what print may write" {
+    provide { std.tasks.PoolTasks } {
+        let got = tell("pcall(function()\n  while true do print('0123456789') end\nend)\nprint('went on')", [], Limits { printed: 33 })?
+        assert got == "run.lua:2 0123456789\nrun.lua:2 0123456789\nrun.lua:2 0123456789\nLimit run.lua:2: script exceeded maximum printed output < run.lua:1"
+    }
+}
+
+priv fn alone(template: Template, script: Script, how: Run) -> str {
+    provide { Host.Nothing } {
+        run(template, script, how) catch { f => return told(f) }
+    }
+    "end"
+}
+
+test "memory of all scripts running together" {
+    let template = Template.new([], 7)?
+    let hungry = compile("run.lua", "\nlocal t = {}\npcall(function() while true do t[#t + 1] = {} end end)")?
+    let modest = compile("run.lua", "local s = ('x'):rep(1000)")?
+    let stop = std.sync.Atomic.new(false)
+    let memory = Memory.new(20_000_000)
+    let how = Run.new(stop, memory)
+    provide { std.tasks.PoolTasks } {
+        let seen = std.tasks.run_workers(4) { _i => alone(template, hungry, how) }
+        for s in seen {
+            assert s == "Limit run.lua:3: scripts running together exceeded the memory limit they share < run.lua:3"
+        }
+    }
+    assert memory.used() == 0
+    assert alone(template, modest, how) == "end"
+}

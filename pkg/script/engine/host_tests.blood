@@ -1,0 +1,92 @@
+namespace script.engine
+
+/// `net.send` as D8 may write it: a module with needs of its own.
+priv layer Net: Host needs { Host, model.contract.ScriptSend } {
+    fn call(c: Call, args: [lua.Value]) -> Vec<lua.Value> fails { Failure } {
+        if c.module != "net" { return Host.call(c, args)? }
+        let request = model.contract.WireRequest { method: .Get, url: text_of(args, 0)? }
+        let answer = model.contract.ScriptSend.send(move request) catch { _ => fail refusal("could not connect") }
+        [.Num(answer.head.status.to_f64())]
+    }
+    ..
+}
+
+test "a module may need more than the engine knows of" {
+    let modules: [Module; 1] = [Module { name: "net", functions: ["send"] }]
+    let template = Template.new(modules, 7)?
+    let script = compile("run.lua", "local ok, why = pcall(net.send, 'http://localhost/a')\nif ok then return 'sent' end\nreturn why")?
+    let stop = std.sync.Atomic.new(false)
+    let memory = Memory.new()
+    let how = Run.new(stop, memory)
+    provide { model.contract.ScriptSend.Fake } {
+        provide { Host.Nothing, Net } {
+            assert eval(template, script, how)? == lua.Value.from_str("could not connect")
+        }
+        model.contract.ScriptSendControl.answer_with(model.contract.Response { head: model.contract.ResponseHead { status: 200 } })
+        provide { Host.Nothing, Net } {
+            assert eval(template, script, how)? == lua.Value.from_str("sent")
+        }
+        assert model.contract.ScriptSendControl.asked() == ["http://localhost/a", "http://localhost/a"]
+    }
+}
+
+test "require asks the host, once per run" {
+    provide { std.tasks.PoolTasks } {
+        let lib = "print('loading')\nlocal lib = { n = 0 }\nfunction lib.up() lib.n = lib.n + 1 return lib.n end\nfunction lib.fail() error('from lib') end\nreturn lib"
+        assert tell("local a = require('lib')\na.up()\nprint(require('lib').up(), a == require('lib'))\na.fail()", [("lib.lua", lib)])? ==
+            "lib.lua:1 loading\nrun.lua:3 2\ttrue\nRuntime lib.lua:4: from lib < run.lua:4"
+        assert tell("\nrequire('none')")? == "Runtime run.lua:2: module 'none' not found"
+        assert tell("\nrequire('a')", [("a.lua", "require('b')"), ("b.lua", "\nrequire('a')")])? ==
+            "Runtime b.lua:2: module 'a' requires itself < a.lua:1 < run.lua:2"
+    }
+}
+
+/// Stops the script at its own request, as another thread would.
+priv layer Stopper(stop: view std.sync.Atomic<bool>, asked: view std.sync.Atomic<bool>): Host needs { Host } {
+    fn call(c: Call, args: [lua.Value]) -> Vec<lua.Value> fails { Failure } {
+        if c.function != "stop" { return Host.call(c, args)? }
+        raise(stop)
+        if c.run.stopped() { raise(asked) }
+        fail refusal("too late to be seen")
+    }
+    ..
+}
+
+test "a script cannot catch that it was stopped, and its host functions can see it" {
+    let template = Template.new(doubles(), 7)?
+    let script = compile("run.lua", "\npcall(bru.stop)\nerror('went on')")?
+    let stop = std.sync.Atomic.new(false)
+    let asked = std.sync.Atomic.new(false)
+    let memory = Memory.new()
+    provide { Host.Nothing, Stopper(stop, asked) } {
+        // The second one is told to stop before it begins.
+        for end in ["Cancelled run.lua:2: script cancelled", "Cancelled run.lua: script cancelled"] {
+            let .Err(f) = try { run(template, script, Run.new(stop, memory))? } else { return std.r#test.fail_msg("ran to its end") }
+            assert told(f) == end
+        }
+    }
+    assert raised(asked)
+}
+
+test "a script stops with the task it runs in" {
+    let template = Template.new(doubles(), 7)?
+    let stop = std.sync.Atomic.new(false)
+    let memory = Memory.new()
+    provide { std.tasks.PoolTasks } {
+        for text in ["print('go') while true do end", "print('go') bru.sleep(60000)"] {
+            let scripts: Vec<Script> = [compile("run.lua", text)?]
+            let shelf = std.sync.Mutex.new(Shelf {})
+            let world = World { template, scripts, shelf }
+            let ready = std.sync.Atomic.new(false)
+            let end = scope {
+                let token = std.tasks.scope_token()
+                let task = fork { busy(world, Run.new(stop, memory), ready) }
+                wait_for(ready)
+                std.tasks.CancelToken.cancel(token)
+                std.tasks.Task.join_ok(move task)
+            }
+            let _ = std.sync.Mutex.into_inner(move shelf)
+            assert end == "Cancelled run.lua:1: script cancelled"
+        }
+    }
+}

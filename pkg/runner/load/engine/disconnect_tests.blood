@@ -1,0 +1,119 @@
+namespace runner.load.engine
+
+priv struct Seen { heads: u64 = 0, whole: u64 = 0, connections: u64 = 0, texts: Vec<str> = [] }
+
+priv struct Guest { raw: i32, data: std.bytes.Bytes }
+
+priv fn say(raw: i32, text: str) needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    let _ = try std.sys.Net.send(fd, text)
+}
+
+priv fn rough(listener: std.os.Fd, done: std.sync.Atomic<bool>) -> Seen needs { std.sys.Net, std.sys.Clock } {
+    let seen = Seen {}
+    let guests: Vec<Guest> = []
+    let until = std.perf.now_ns() + 12 * SECOND
+    while !done.load(.Acquire) && std.perf.now_ns() < until {
+        let quiet = true
+        loop {
+            let .Ok(fd) = try std.sys.Net.accept_nonblocking(listener) else { break }
+            quiet = false
+            seen.connections += 1
+            if seen.connections % 17 == 0 { std.sys.Net.close_quiet(move fd); continue }
+            guests.push(.{ raw: std.os.into_raw(move fd), data: std.bytes.Bytes.with_capacity(4096) })
+        }
+        let i = 0u64
+        while i < guests.len() {
+            let fd = std.os.from_raw(guests[i].raw)
+            let got = try std.sys.Net.recv_upto(fd, mut guests[i].data, 2048)
+            let _ = std.os.into_raw(move fd)
+            let leave = false
+            match got {
+                .Ok(0) => { leave = true }
+                .Ok(_) => { quiet = false }
+                .Err(e) => { if !(e.kind is .WouldBlock) { leave = true } }
+            }
+            if !leave && std.bytes.ends_with(guests[i].data, "\r\n\r\n") {
+                seen.texts.push(guests[i].data.to_str() ?? "")
+                guests[i].data.clear()
+                seen.heads += 1
+                let raw = guests[i].raw
+                match seen.heads % 10 {
+                    0 => { leave = true }
+                    1 => { say(raw, "HTTP/1.1 2"); leave = true }
+                    2 => { say(raw, "HTTP/1.1 200 OK\r\nContent-Le"); leave = true }
+                    3 => { say(raw, "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nhalf"); leave = true }
+                    4 => { say(raw, CLOSE); seen.whole += 1; leave = true }
+                    5 => { say(raw, REPLY); seen.whole += 1; leave = true }
+                    _ => { say(raw, REPLY); seen.whole += 1 }
+                }
+            }
+            if leave {
+                std.sys.Net.close_quiet(move std.os.from_raw(guests[i].raw))
+                let _ = try guests.swap_remove(i)
+            } else { i += 1 }
+        }
+        if quiet { std.sys.Clock.sleep(std.time.nanos(100_000)) }
+    }
+    for g in guests { std.sys.Net.close_quiet(move std.os.from_raw(g.raw)) }
+    seen
+}
+
+@timeout(ms: 15000)
+test "connections that break at every stage count once, in the total and over the seconds" {
+    provide { Fixture, net.r#loop.Tcp } {
+        for lanes in [(1u32, 1u32), (40, 3), (90, 4)] {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move listener)
+            std.sys.Net.set_nonblocking(listener, true)?
+            let p = fixed(.{ url: "http://localhost:${std.sys.Net.local_port(listener)?}/" })?
+            let consent = p.destination().consent("")?
+            let stop = std.sync.Atomic.new(false)
+            let done = std.sync.Atomic.new(false)
+            let options = Options { count: 2003, connections: lanes.0, workers: lanes.1 }
+            scope {
+                let server = fork { rough(listener, done) }
+                let kick = fork { () }
+                let result = try run(p, consent, .{ options, stop })
+                done.store(true, .Release)
+                kick.join_ok()
+                let seen = server.join_ok()
+                let r = result?
+                std.test.assert_eq("attempts", r.requests + r.failures, 2003u64)
+                std.test.assert_eq("answers", r.requests, seen.whole)
+                assert seen.heads <= 2003
+                let sum = 0u64
+                for s in r.seconds { sum += s.requests + s.failures }
+                std.test.assert_eq("graph", sum, 2003u64)
+            }
+        }
+    }
+}
+
+@timeout(ms: 15000)
+test "several workers never send a per-send value twice, also when connections break" {
+    provide { Fixture, net.r#loop.Tcp } {
+        let listener = door()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let p = prepare(request.send.Job { request: .{ url: "http://127.0.0.1:$port/{{$$randomUUID}}" } })?
+        let consent = p.destination().consent("")?
+        let stop = std.sync.Atomic.new(false)
+        let done = std.sync.Atomic.new(false)
+        let options = Options { count: 3001, connections: 60, workers: 4 }
+        scope {
+            let server = fork { rough(listener, done) }
+            let kick = fork { () }
+            let result = try run(p, consent, .{ options, stop })
+            done.store(true, .Release)
+            kick.join_ok()
+            let seen = server.join_ok()
+            let r = result?
+            std.test.assert_eq("attempts", r.requests + r.failures, 3001u64)
+            std.test.assert_eq("answers", r.requests, seen.whole)
+            let all = Set.new<str>()
+            for text in seen.texts { assert text.starts_with("GET /") && text.contains(" HTTP/1.1\r\n") && all.insert(text.clone()) }
+        }
+    }
+}
