@@ -20,7 +20,7 @@ Call `settle` after dispatch. Hold Send, Close and document switches while `is_b
 
 A row is worked out from what is on the screen and from the records at the moment editing began, never from the steps between. The same text always gives the same records, so undo, redo and Cancel need no memory of their own.
 
-- **Bulk text** exists only for Headers and Query (`widget.table.Edits.Text`). Each line is `Name: value`, and `~ ` in front disables it. A line takes the nearest unused opening record of its name, else the unused opening record at its own place, else a new one. A masked value shows as empty, and empty keeps it. An unreadable line keeps the last good rows and sets `unapplied()`.
+- **Bulk text** exists only for Headers and Query (`widget.table.Edits.Text`). Each line is `Name: value`, and `~ ` in front disables it. A line takes the nearest unused opening record of its name, else the unused opening record at its own place, else a new one. A masked value shows as empty, and empty keeps it as long as the name is the same. An unreadable line keeps the last good rows and sets `unapplied()`.
 - **A cell** that shows what its opening record showed is that record, untouched: a stored secret, no files, or a path that contains the separator. To remove a stored secret, delete its row.
 - **A path value** belongs to a name and its count in the address, as in the second `:id`. It comes back with its slot while the document is open. Only values are typed there (`Edits.Values`).
 
