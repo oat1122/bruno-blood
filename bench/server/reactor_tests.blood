@@ -1,0 +1,164 @@
+namespace bench.server
+
+@timeout(ms: 5000)
+test "poll read dispatch and write reuse the warm connection" {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live } {
+        let listener = listen(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move client)
+        let server = Server { total: std.sync.Atomic.new(0u64), state: std.sync.Mutex.new(initial()), delay: 0, big: [] }
+        defer destroy(move server)
+        let w = Worker { poll: std.sys.Poll.open()?, clients: [], free: [], timers: std.VecDeque.with_capacity(8) }
+        defer close_worker(move w)?
+        accept(mut w, listener, begin)?
+        assert w.clients.len() == 1
+        let events = Vec.with_capacity<std.sys.PollEvent>(std.sys.POLL_BATCH)
+        let response = std.bytes.Bytes.with_capacity(256)
+        for i in 0u64..101 {
+            std.sys.Net.send(client, SAMPLE)?
+            let before = std.perf.heap_allocs()
+            let n = std.sys.Poll.wait(mut w.poll, mut events, .Some(500_000_000))?
+            assert n == 1
+            advance(mut w, server, Event { slot: events[0].token.raw, ready: .Read })?
+            if i > 0 { assert std.perf.heap_allocs() == before }
+            response.clear()
+            while response.len() < FAST.len() {
+                let got = std.sys.Net.recv_upto(client, mut response, 128)?
+                assert got > 0
+            }
+            assert std.bytes.eq(response.view_of(), FAST)
+        }
+        assert server.total.load(.Relaxed) == 101
+    }
+}
+
+@timeout(ms: 5000)
+test "two buffered slow requests each arm their own timer" {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live } {
+        let listener = listen(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?
+        defer std.sys.Net.close_quiet(move client)
+        let server = Server { total: std.sync.Atomic.new(0u64), state: std.sync.Mutex.new(initial()), delay: 20_000_000, big: [] }
+        defer destroy(move server)
+        let w = Worker { poll: std.sys.Poll.open()?, clients: [], free: [], timers: std.VecDeque.with_capacity(8) }
+        defer close_worker(move w)?
+        accept(mut w, listener, begin)?
+        w.clients[0].http.rx.push_str("GET /slow HTTP/1.1\r\n\r\nGET /slow HTTP/1.1\r\n\r\n")
+        assert prepare(server, mut w.clients[0].http) == .Timer
+        std.sys.Poll.deregister(mut w.poll, w.clients[0].http.fd)?
+        advance(mut w, server, Event { slot: 0, ready: .Timer })?
+        assert server.total.load(.Relaxed) == 2
+        assert w.timers.len() == 1
+    }
+}
+
+// connect can return before the kernel has queued the connection for accept.
+priv fn accept_one(mut w: Worker, listener: std.os.Fd) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let open = w.clients.len() - w.free.len()
+    let events = Vec.with_capacity<std.sys.PollEvent>(std.sys.POLL_BATCH)
+    for _ in 0u64..1000 {
+        accept(mut w, listener, begin)?
+        if w.clients.len() - w.free.len() > open { return }
+        let _ = std.sys.Poll.wait(mut w.poll, mut events, .Some(100_000))?
+    }
+    assert false
+}
+
+/// What macOS reports for a peer that reset while still in the accept queue (setsockopt EINVAL).
+priv layer PeerGone: std.sys.Net needs { std.sys.Net } {
+    fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        std.sys.Net.close_quiet(move std.sys.Net.accept_nonblocking(listener)?)
+        fail std.sys.io_of(std.os.EINVAL, "")
+    }
+    ..
+}
+
+@timeout(ms: 5000)
+test "every delayed request in one packet gets its reply" {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?
+        defer std.sys.Net.close_quiet(move client)
+        let server = Server { total: std.sync.Atomic.new(0u64), state: std.sync.Mutex.new(initial()), delay: 1_000_000, big: [] }
+        defer destroy(move server)
+        let w = Worker { poll: std.sys.Poll.open()?, clients: [], free: [], timers: std.VecDeque.with_capacity(8) }
+        defer close_worker(move w)?
+        accept_one(mut w, listener)?
+        std.sys.Net.send(client, "GET /slow HTTP/1.1\r\n\r\nGET /slow HTTP/1.1\r\n\r\nGET /slow HTTP/1.1\r\n\r\n")?
+        let events = Vec.with_capacity<std.sys.PollEvent>(std.sys.POLL_BATCH)
+        for _ in 0u64..50 {
+            let _ = due(mut w, server)?
+            let _ = std.sys.Poll.wait(mut w.poll, mut events, .Some(2_000_000))?
+            for e in events {
+                advance(mut w, server, Event { slot: e.token.raw, ready: if e.writable { .Write } else { .Read } })?
+            }
+        }
+        let response = std.bytes.Bytes.with_capacity(1024)
+        let _ = std.sys.Net.recv_upto(client, mut response, 1024)?
+        assert response.len() == 3 * FAST.len()
+        assert server.total.load(.Relaxed) == 3
+    }
+}
+
+@timeout(ms: 5000)
+test "a client that resets before accept does not stop the worker" {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let gone = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?
+        std.sys.Net.close_quiet(move gone)
+        let w = Worker { poll: std.sys.Poll.open()?, clients: [], free: [], timers: std.VecDeque.with_capacity(8) }
+        defer close_worker(move w)?
+        let stopped = provide { PeerGone } { (try accept(mut w, listener, begin)) is .Err }
+        assert !stopped
+    }
+}
+
+@timeout(ms: 5000)
+test "a slot freed while its reply was pending serves the next client cleanly" {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+        let server = Server { total: std.sync.Atomic.new(0u64), state: std.sync.Mutex.new(initial()), delay: 1_000_000, big: [] }
+        defer destroy(move server)
+        let w = Worker { poll: std.sys.Poll.open()?, clients: [], free: [], timers: std.VecDeque.with_capacity(8) }
+        defer close_worker(move w)?
+        let events = Vec.with_capacity<std.sys.PollEvent>(std.sys.POLL_BATCH)
+        for i in 0u64..20 {
+            {
+                let client = std.sys.Net.connect(addr, .None)?
+                defer std.sys.Net.close_quiet(move client)
+                accept_one(mut w, listener)?
+                std.sys.Net.send(client, "POST /items/a HTTP/1.1\r\nContent-Length: 5\r\n\r\nstale")?
+                let _ = std.sys.Poll.wait(mut w.poll, mut events, .Some(100_000_000))?
+                assert events.len() == 1
+                advance(mut w, server, Event { slot: events[0].token.raw, ready: .Read })?
+                assert w.timers.len() == 1
+            }
+            while w.timers.len() > 0 { let _ = due(mut w, server)? }
+            for _ in 0u64..5 {
+                let _ = std.sys.Poll.wait(mut w.poll, mut events, .Some(1_000_000))?
+                for e in events { advance(mut w, server, Event { slot: e.token.raw, ready: .Read })? }
+            }
+            assert w.clients.len() == 1 && w.free.len() == 1
+            let next = std.sys.Net.connect(addr, .None)?
+            defer std.sys.Net.close_quiet(move next)
+            accept_one(mut w, listener)?
+            std.sys.Net.send(next, "GET /fast HTTP/1.1\r\nConnection: close\r\n\r\n")?
+            let _ = std.sys.Poll.wait(mut w.poll, mut events, .Some(100_000_000))?
+            advance(mut w, server, Event { slot: events[0].token.raw, ready: .Read })?
+            let response = std.bytes.Bytes.with_capacity(256)
+            let _ = std.sys.Net.recv_upto(next, mut response, 256)?
+            assert std.bytes.eq(response.view_of(), FAST)
+            assert w.free.len() == 1
+        }
+    }
+}

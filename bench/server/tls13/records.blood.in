@@ -1,0 +1,82 @@
+namespace bench.server
+
+priv fn receive(server: Server, mut s: Slot) -> Next {
+    if s.handshake.is_some() {
+        if s.rx.is_empty() { return .Read }
+        match negotiate(mut s) {
+            .Waiting => return .Read,
+            .Failed => return .Close,
+            .Established => (),
+        }
+    }
+    if !s.http.rx.is_empty() {
+        let next = prepare(server, mut s.http)
+        if !(next is .Read) { return next }
+    }
+    while !s.rx.is_empty() {
+        let opened = s.sessions[0].open(mut s.rx, mut s.http.rx, mut s.tx) ?? return .Close
+        match opened {
+            .NeedMore => return .Read,
+            .PeerClosed => {
+                s.sessions[0].close_notify_in_place(mut s.tx)
+                return .Close
+            },
+            .Handled => (),
+            .Data => {
+                let next = prepare(server, mut s.http)
+                if !(next is .Read) { return next }
+            },
+        }
+        if !s.tx.is_empty() { return .Read }
+    }
+    .Read
+}
+
+priv fn seal_chunk(mut s: Slot, data: [u8]) -> Next {
+    let start = s.http.sent
+    let end = std.num.min(start + LIMIT, data.len)
+    if s.sessions[0].seal(data[start..end], mut s.tx) is .Err { return .Close }
+    if end < data.len {
+        s.http.sent = end
+        return .Write
+    }
+    s.http.sent = 0
+    if s.http.close {
+        s.sessions[0].close_notify_in_place(mut s.tx)
+        return .Close
+    }
+    .Read
+}
+
+priv fn step(server: Server, mut s: Slot, ready: Next) -> Next needs { std.os.Libc } {
+    let fd = std.os.from_raw(s.http.fd)
+    defer { let _ = std.os.into_raw(move fd) }
+    if ready is .Read {
+        let n = try { s.rx.read_from_fd_upto(fd, WIRE_LIMIT - s.rx.len())? } catch {
+            std.os.Errno { code } if code == std.os.EAGAIN || code == std.os.EINTR => return .Read,
+            std.os.Errno { .. } => return .Close,
+        }
+        if n == 0 { return .Close }
+    }
+    if ready is .Timer { s.resume = .Write }
+    while true {
+        if !s.tx.is_empty() {
+            let result = flush(fd, s.tx.view_of(), mut s.sent)
+            if !(result is .Read) { return result }
+            s.tx.clear()
+            s.sent = 0
+        }
+        if s.resume is .Close | .Timer { return s.resume }
+        if s.resume is .Write {
+            s.resume = match s.http.response {
+                .Large(i) => seal_chunk(mut s, server.big[i].view_of()),
+                _ => seal_chunk(mut s, s.http.tx.view_of()),
+            }
+            if s.resume is .Write { return .Write }
+        } else {
+            s.resume = receive(server, mut s)
+            if s.resume is .Read && s.tx.is_empty() { return .Read }
+        }
+    }
+    .Close
+}

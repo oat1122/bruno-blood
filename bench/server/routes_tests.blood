@@ -1,0 +1,122 @@
+namespace bench.server
+
+priv fn fixture() -> Server {
+    Server { total: std.sync.Atomic.new(0u64), state: std.sync.Mutex.new(initial()), delay: 20_000_000, big: [] }
+}
+
+priv fn request(server: Server, input: str) -> str fails { std.Malformed } {
+    let c = connection(-1)
+    c.rx.push_str(input)
+    let _ = prepare(server, mut c)
+    c.tx.to_str()?
+}
+
+test "complete one request at a time even when fragmented or pipelined" {
+    let server = fixture()
+    defer destroy(move server)
+    let c = connection(-1)
+    c.rx.push_str("POST /items/42 HTTP/1.1\r\nHost: x\r\ncontent-length: 3\r\n\r\n12")
+    assert prepare(server, mut c) == .Read
+    c.rx.push_str("3GET /fast HTTP/1.1\r\nHost: x\r\n\r\nGET /slow HTTP/1.1\r\nConnection: close\r\n\r\n")
+    assert prepare(server, mut c) == .Timer
+    assert c.tx.to_str()?.ends_with("\r\n\r\n123")
+    assert prepare(server, mut c) == .Write
+    assert c.tx.to_str()? == FAST
+    assert !c.close
+    assert prepare(server, mut c) == .Timer
+    assert c.tx.to_str()? == FAST
+    assert c.close && c.rx.is_empty()
+}
+
+test "malformed framing never dispatches the following bytes" {
+    assert parse("GET /fast HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\n") is .Invalid
+    assert parse("POST /counter HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n") is .Invalid
+    assert parse("POST /counter HTTP/1.1\r\nContent-Length: 99999\r\n\r\n") is .Invalid
+    assert parse("GET /fast HTTP/1.1\r") is .More
+}
+
+test "login cookie and bearer are each sufficient for me" {
+    let server = fixture()
+    defer destroy(move server)
+    let login = request(server, "POST /login HTTP/1.1\r\n\r\n")?
+    assert login.contains("Set-Cookie: sid=k2-test;")
+    assert login.ends_with("{\"token\":\"k2-test\"}")
+    assert request(server, "GET /me HTTP/1.1\r\n\r\n")?.contains("401 Unauthorized")
+    assert request(server, "GET /me HTTP/1.1\r\nCookie: xsid=k2-test\r\n\r\n")?.contains("401 Unauthorized")
+    assert request(server, "GET /me HTTP/1.1\r\ncookie: foo=1; sid=k2-test; x=3\r\n\r\n")?.contains("200 OK")
+    assert request(server, "GET /me HTTP/1.1\r\nAuthorization: Bearer k2-test\r\n\r\n")?.contains("200 OK")
+}
+
+test "state survives new connections and resets together" {
+    let server = fixture()
+    defer destroy(move server)
+    let create = "POST /items/a HTTP/1.1\r\nContent-Length: 1\r\n\r\n5"
+    let read = "GET /items/a HTTP/1.1\r\n\r\n"
+    let count = "POST /counter HTTP/1.1\r\n\r\n"
+    let info = "GET /stats HTTP/1.1\r\n\r\n"
+    assert request(server, create)?.contains("201 Created")
+    assert request(server, read)?.ends_with("\r\n\r\n5")
+    assert request(server, "PUT /items/a HTTP/1.1\r\nContent-Length: 1\r\n\r\n6")?.contains("200 OK")
+    assert request(server, read)?.ends_with("\r\n\r\n6")
+    assert request(server, "DELETE /items/a HTTP/1.1\r\n\r\n")? == FAST
+    assert request(server, read)?.contains("404 Not Found")
+    assert request(server, create)?.contains("201 Created")
+    assert request(server, count)?.ends_with("\r\n\r\n1")
+    assert request(server, count)?.ends_with("\r\n\r\n2")
+    let result = request(server, info)?
+    assert result.contains("{\"count\":9,\"order\":[\"POST /items/a\",\"GET /items/a\",\"PUT /items/a\"")
+    assert result.ends_with("\"POST /counter\",\"POST /counter\"]}")
+    assert request(server, "POST /reset HTTP/1.1\r\n\r\n")? == FAST
+    assert request(server, info)?.ends_with("{\"count\":0,\"order\":[]}")
+    assert request(server, count)?.ends_with("\r\n\r\n1")
+    assert request(server, read)?.contains("404 Not Found")
+}
+
+test "large fixtures have exact payload lengths and distinct shapes" {
+    let server = fixture()
+    defer destroy(move server)
+    let c = connection(-1)
+    let paths: Vec<str> = ["/big", "/big-line", "/big-deep"]
+    let shapes: Vec<Shape> = [.Dense, .Line, .Deep]
+    for i in 0u64..3 {
+        c.rx.push_str("GET ${paths[i]} HTTP/1.1\r\n\r\n")
+        assert prepare(server, mut c) == .Write
+        assert c.response == .Large(i)
+        let packet = large(shapes[i])
+        let raw = packet.view_of()
+        let start = std.bytes.find(raw, 0, raw.len, "\r\n\r\n") + 4
+        assert raw.len - start == 50_000_000
+        let data = raw[start..raw.len]
+        if i == 1 {
+            assert data[0] == 34 && data[BIG - 1] == 34
+            assert std.bytes.find_byte(data, 0, BIG, 10) == BIG
+        } else {
+            let depth: u64 = if i == 0 { 1 } else { 512 }
+            for j in 0u64..depth { assert data[j] == 91 && data[BIG - 1 - j] == 93 }
+            assert std.bytes.starts_with(data[depth..BIG], "1,2,3,4,")
+            assert data[BIG - depth - 1] == 48
+        }
+    }
+}
+
+test "warm dispatch reuses buffers for all workload routes" {
+    let server = fixture()
+    defer destroy(move server)
+    let c = connection(-1)
+    let messages: Vec<str> = [
+        SAMPLE, "GET /slow HTTP/1.1\r\n\r\n", "POST /login HTTP/1.1\r\n\r\n",
+        "GET /me HTTP/1.1\r\nCookie: sid=k2-test\r\n\r\n", "POST /counter HTTP/1.1\r\n\r\n",
+        "POST /items/a HTTP/1.1\r\nContent-Length: 1\r\n\r\n5", "GET /items/a HTTP/1.1\r\n\r\n",
+        "PUT /items/a HTTP/1.1\r\nContent-Length: 1\r\n\r\n6", "DELETE /items/a HTTP/1.1\r\n\r\n",
+        "GET /big HTTP/1.1\r\n\r\n", "GET /big-line HTTP/1.1\r\n\r\n", "GET /big-deep HTTP/1.1\r\n\r\n"
+    ]
+    for i in 0u64..101 {
+        let before = std.perf.heap_allocs()
+        for input in messages {
+            c.rx.push_str(input)
+            let next = prepare(server, mut c)
+            assert next is .Write | .Timer
+        }
+        if i > 0 { assert std.perf.heap_allocs() == before }
+    }
+}
