@@ -1,0 +1,141 @@
+namespace net.h1
+
+/// One header field sized so status line, field and blank line hold exactly total metadata bytes before their LFs.
+priv fn block(total: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 200\r\nX:")
+    out.resize(total + 1 - 2, 65)
+    out.push_str("\r\n\r\n")
+    move out
+}
+
+@timeout(ms: 5000)
+test "attack: the 64 KiB metadata limit is exact, for one field and for endless small ones" {
+    let d = Decoder.new(.Head)
+    for total in [65534u64, 65535u64, 65536u64] {
+        d.reset()
+        assert d.feed(block(total)) is .Complete
+    }
+    for total in [65537u64, 65538u64, 70000u64] {
+        d.reset()
+        assert d.feed(block(total)) is .Invalid && d.fault == .HeadersTooLarge
+    }
+    d.reset()
+    assert d.feed("HTTP/1.1 200\r\n") is .More
+    let fed: u64 = 0
+    while d.feed("a:\r\n") is .More { fed += 1; assert fed < 30000 }
+    assert d.fault == .HeadersTooLarge
+}
+
+@timeout(ms: 5000)
+test "attack: endless trailers, endless extensions and a 1xx flood all end in a typed fault" {
+    let d = Decoder.new(.Other)
+    assert d.feed("HTTP/1.1 200\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n") is .More
+    let n: u64 = 0
+    while d.feed("a:\r\n") is .More { n += 1; assert n < 30000 }
+    assert d.fault == .HeadersTooLarge
+    d.reset()
+    assert d.feed("HTTP/1.1 200\r\nTransfer-Encoding: chunked\r\n\r\n1;a") is .More
+    n = 0
+    while d.feed("aaaa") is .More { n += 1; assert n < 30000 }
+    assert d.fault == .HeadersTooLarge
+    d.reset()
+    n = 0
+    while d.feed("HTTP/1.1 100\r\n\r\n") is .More { n += 1; assert n < 100 }
+    assert n == 16 && d.fault == .HeadersTooLarge
+}
+
+test "attack: chunk sizes at and beyond u64 never wrap" {
+    let d = Decoder.new(.Other)
+    let head = "HTTP/1.1 200\r\nTransfer-Encoding: chunked\r\n\r\n"
+    assert d.feed("${head}ffffffffffffffff\r\nx") is .More && d.bytes == 1
+    d.reset()
+    assert d.feed("${head}1\r\nx\r\nffffffffffffffff\r\nx") is .More
+    d.reset()
+    assert d.feed("${head}00000000000000000000002\r\nok\r\n0\r\n\r\n") is .Complete && d.bytes == 2
+    for size in ["10000000000000000", "-1", "+1", "0x1", "1_0", " 1", "", ";a", "1 2"] {
+        d.reset()
+        assert d.feed("$head$size\r\n") is .Invalid && d.fault == .Chunk
+    }
+}
+
+@timeout(ms: 5000)
+test "attack: a silent server and a trickling server both end at the whole budget" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Dns.Live } {
+        let call = Call { timeout_ns: 200_000_000 }
+        let silent = attack([shot(call.clone())], [[Step.Rest(300)]])?
+        let slow = attack([shot(move call)], [[
+            Step.Take(PLAIN.len()), .Give("HTTP/1.1 200\r\nContent-Length: 1000\r\n\r\n"), .Trickle(30)
+        ]])?
+        for f in [move silent, move slow] {
+            assert f.logs[0].outcome.fault is .Some(.Timeout)
+            let t = f.logs[0].outcome.times.total
+            assert t >= 200_000_000 && t < 260_000_000
+        }
+    }
+}
+
+priv fn next_descriptor() -> i32 needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.socket(.V4, .Stream)?
+    let raw = std.os.into_raw(move fd)
+    std.sys.Net.close_quiet(move std.os.from_raw(raw))
+    raw
+}
+
+@timeout(ms: 60000)
+test "attack: 2,000 failed sends leave no descriptor behind" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Dns.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        let bound = try std.sys.Net.local_port(listener)
+        std.sys.Net.close_quiet(move listener)
+        let port = bound?
+        let flags = Flags {}
+        let dns = net.r#loop.Resolver.new()
+        defer dns.release()
+        let client = Client.open(dns, flags.stop)?
+        scope {
+            let worker = fork { dns.serve() }
+            let kick = fork { () }
+            let marks: Vec<i32> = []
+            let wrong: u64 = 0
+            provide { net.r#loop.Tcp } {
+                for i in 0u64..2100 {
+                    let call = Call { host: if i % 4 == 0 { "localhost" } else { "127.0.0.1" } }
+                    let out = fire(mut client, port, shot(move call))
+                    if !(out.outcome.fault is .Some(.Connect)) { wrong += 1 }
+                    if i % 500 == 99 { marks.push(next_descriptor() ?? -1) }
+                }
+            }
+            let closed = provide { net.r#loop.Tcp } { try client.close() }
+            dns.stop()
+            let _ = kick.join()
+            let _ = worker.join()
+            closed?
+            std.test.assert_eq("wrong faults", wrong, 0u64)
+            dbg(marks.clone())
+            assert marks.len() == 5
+            for m in marks { std.test.assert_eq("next descriptor", m, marks[0]) }
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "attack: 500 sends broken after connecting leave no descriptor behind" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Dns.Live } {
+        let before = next_descriptor()?
+        let shots: Vec<Shot> = []
+        let script: Vec<Vec<Step>> = []
+        for i in 0u64..500 {
+            shots.push(shot(Call {}))
+            script.push(match i % 3 {
+                0 => [Step.Take(PLAIN.len())],
+                1 => [Step.Reset],
+                _ => [Step.Take(PLAIN.len()), .Give("garbage\r\n\r\n")],
+            })
+        }
+        let f = attack(shots, script)?
+        for entry in f.logs { assert entry.outcome.fault is .Some && !entry.outcome.retried }
+        std.test.assert_eq("accepted", f.accepted, 500u64)
+        std.test.assert_eq("next descriptor", next_descriptor()?, before)
+    }
+}
