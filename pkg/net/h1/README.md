@@ -1,0 +1,70 @@
+# HTTP/1.1 worker API
+
+## Single exchange
+
+Use `net.h1` and a long-lived `net.r#loop.Resolver`. Run the resolver on a separate worker. Each client has its own poller and keeps one connection, either active or idle. Close it under the same transport layer. The [loopback fixture](fixture_tests.blood) shows the provider, fork and teardown order.
+
+```blood
+Client.open(resolver: view net.r#loop.Resolver, stop: view std.sync.Atomic<bool>) -> Client
+    needs { std.sys.Poll } fails { std.sys.IoError }
+Client.send<S: Stream>(mut c: Client, r: Request, mut stream: S) -> Outcome
+    needs { net.r#loop.Transport }
+Client.close(move c: Client)
+    needs { net.r#loop.Transport, std.sys.Net, std.sys.Poll } fails { std.sys.IoError }
+
+Stream.event(mut s: Self, event: Event) -> bool
+Stream.upload(mut s: Self, mut chunk: std.bytes.Bytes) -> bool
+```
+
+- [Request](request.blood) takes a [pool.Key](../pool/key.blood), method, target, ordered headers, body and two nanosecond budgets. The whole budget includes DNS and any retry. The connect budget covers all candidate addresses. A server that ignores Expect gets one second to respond before upload starts. Set the shared stop flag with release ordering to cancel.
+- Key fields are host, port, scheme, TLS settings, client certificate and proxy. Supply stable, distinct identities for different configurations. TCP rejects HTTPS and proxy routes. TLS and proxy implementations supply their own transport.
+- Outbound header values follow a generated colon and space. Host and framing are filled in when omitted. `Body.Memory` borrows bytes. `Body.Chunks` calls upload on demand until an empty piece. Supply a length for fixed framing or omit it for chunked transfer. A false upload result aborts the send.
+- [Events](events.blood) arrive as Status, Header, Headers, Body and Trailer. Headers marks the blank line for each status including informational replies. Response values include the whitespace after the colon. Event bytes are borrowed until the callback returns. Consume or copy them there. Return false to cancel. The parser bounds metadata at 64 KiB and streams body bytes without accumulating them. It accepts up to 16 interim replies and rejects protocol upgrades.
+- [Outcome](client.blood) includes status, payload length, accepted wire bytes, reuse, retry, timings and an optional fault. A valid 4xx or 5xx is a response. The only automatic retry is one stale idle close before any response byte for an idempotent method with replayable input. A timeout never retries.
+
+## Transport and DNS
+
+The [transport contract](../loop/transport.blood) uses generation-tagged tokens. The first writable signal completes the dial. The TLS layer reports its handshake duration through connected. Poll must re-signal unread input, including buffered plaintext and EOF, and deliver pending events on zero-duration waits. Use the poller's shared `std.sys.WAKE_TOKEN` and drain coalesced completions. Retire stale callbacks on close.
+
+```blood
+net.r#loop.Connections.open(target: std.sys.SocketAddr, capacity: u64) -> Connections
+    needs { std.sys.Poll } fails { std.sys.IoError }
+Connections.capacity(io: Connections) -> u64
+Connections.shutdown(mut io: Connections) needs { std.sys.Poll, std.sys.Net } fails { std.sys.IoError }
+index(id: std.sys.Token) -> u64
+
+Transport.start(mut io: Connections, id: std.sys.Token) -> bool
+Transport.connected(mut io: Connections, id: std.sys.Token) -> Option<u64>
+Transport.poll(mut io: Connections, mut events: Vec<std.sys.PollEvent>, wait_ns: u64) fails { std.sys.IoError }
+Transport.write(mut io: Connections, id: std.sys.Token, src: [u8]) -> Flow
+Transport.read(mut io: Connections, id: std.sys.Token, mut dst: std.bytes.Bytes) -> Flow
+Transport.close(mut io: Connections, id: std.sys.Token)
+
+Resolver.new() -> Resolver
+Resolver.serve(r: Resolver) needs { std.sys.Dns }
+Resolver.submit(r: Resolver, host: str, mut queue: std.sys.Poller) -> std.sync.Channel<Vec<str>> fails { std.sys.IoError }
+Resolver.stop(r: Resolver)
+Resolver.release(move r: Resolver)
+```
+
+`Flow.Bytes(n)` advances by exactly n bytes. `Stopped(n)` accepts that prefix and terminates the write. Wait, Failed and Eof accept zero bytes. Keep no borrowed slices across calls. Answer channels belong to the submitter. Stop the resolver before joining and release it afterward. A late system lookup can finish on the worker after cancellation.
+
+## Load worker
+
+In `net.pool`, pass a prepared Request containing the complete wire bytes, method class, expected final status and decoded length. Set close for an outgoing Connection close. Plan.until is absolute on the `std.perf.now_ns()` clock. Per-connection successes and total errors have optional caps, with zero meaning unlimited. Split the 96 outstanding dial budget across workers. Use Tcp for ordinary sockets, adding Direct on top for a macOS load worker with Libc authority. See the [benchmark](../pool/benchmark.md).
+
+```blood
+run(mut io: net.r#loop.Connections, plan: Plan, stop: std.sync.Atomic<bool>) -> Report
+    needs { net.r#loop.Transport } fails { std.sys.IoError }
+Report.new() -> Report
+Report.merge(mut r: Report, other: Report)
+Histogram.new() -> Histogram
+Histogram.record(mut h: Histogram, ns: u64)
+Histogram.merge(mut h: Histogram, other: Histogram)
+Histogram.percentile(h: Histogram, percent: u64) -> u64
+
+net.h1.Decoder.new(method: Method) -> Decoder
+Decoder.reset(mut d: Decoder)
+Decoder.feed(mut d: Decoder, src: [u8]) -> Progress
+Decoder.finish(mut d: Decoder) -> Progress
+```

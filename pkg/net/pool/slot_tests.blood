@@ -1,0 +1,72 @@
+namespace net.pool
+
+priv layer ShortWrites: net.r#loop.Transport needs { net.r#loop.Transport } {
+    fn write(mut _io: net.r#loop.Connections, _id: std.sys.Token, src: [u8]) -> net.r#loop.Flow {
+        if std.bytes.eq(src, "abcdef") { return .Bytes(2) }
+        if std.bytes.eq(src, "cdef") { return .Wait }
+        .Failed
+    }
+    ..
+}
+
+test "a partial write advances once and WouldBlock preserves the suffix" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let io = net.r#loop.Connections.open(std.sys.SocketAddr.localhost(0), 1)?
+        defer io.shutdown()?
+        let request = Request { wire: "abcdef", status: 200, length: 3 }
+        let s = slot(0, request)
+        begin(mut s, 0)
+        provide { net.r#loop.Tcp, ShortWrites } {
+            assert send(mut s, mut io, request.wire)
+            assert s.sent == 2 && s.state is .Sending
+            assert send(mut s, mut io, request.wire)
+            assert s.sent == 2 && s.state is .Sending
+        }
+    }
+}
+
+priv fn ready(mut io: net.r#loop.Connections) -> std.sys.PollEvent
+    needs { net.r#loop.Transport } fails { std.sys.IoError } {
+    let events = Vec.with_capacity<std.sys.PollEvent>(std.sys.POLL_BATCH)
+    net.r#loop.Transport.poll(mut io, mut events, 500_000_000)?
+    assert events.len() == 1
+    events[0]
+}
+
+@timeout(ms: 3000)
+test "peer FIN while idle retires its slot, stale readiness cannot touch the next dial" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let target = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+        let io = net.r#loop.Connections.open(target, 1)?
+        defer io.shutdown()?
+        let plan = Plan {
+            request: Request { wire: GET, status: 200, length: 3 }
+            connections: 1, batch: 1, until: std.u64.MAX
+        }
+        let w = worker(plan)
+        provide { net.r#loop.Tcp } {
+            launch(mut w, mut io, std.perf.now_ns())
+            let send_event = ready(mut io)?
+            dispatch(mut w, mut io, send_event)
+            let fd = std.sys.Net.accept(listener)?
+            defer std.sys.Net.close_quiet(move fd)
+            assert request_seen(fd)?
+            std.sys.Net.send(fd, OK)?
+            let e = ready(mut io)?
+            assert e.readable
+            assert receive(mut w.slots[0], mut io, mut w.scratch) is .Complete
+            assert park(mut w, 0, std.perf.now_ns())
+            std.sys.Net.shutdown_write(fd)?
+            let fin = ready(mut io)?
+            dispatch(mut w, mut io, fin)
+            assert w.live == 0 && w.report.success == 1 && w.report.errors == 0
+            w.waiting.push_back(0)
+            launch(mut w, mut io, std.perf.now_ns())
+            dispatch(mut w, mut io, fin)
+            assert w.live == 1 && w.slots[0].id != fin.token && w.slots[0].sent == 0
+            cleanup(mut w.slots, mut io)
+        }
+    }
+}
