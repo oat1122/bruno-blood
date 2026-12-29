@@ -1,0 +1,102 @@
+namespace request.auth.basic
+
+/// Authentication failed before dispatch. No credential material is included.
+@derive(Copy, Eq, Show)
+pub enum Error { Credential, Address, Challenge, Unsupported, Entropy, Header, StreamingBody }
+
+/// Apply initial authentication. Digest waits for a 401 challenge.
+pub fn apply(mut w: model.contract.WireRequest, auth: model.Auth, mut s: request.vars.Scope)
+    needs { std.sys.Random, std.sys.Clock } fails { Error } {
+    let value = match auth.mode {
+        .None | .Inherit | .Digest => { return }
+        .Basic => {
+            let user = s.render(auth.basic.username.clone(), .Text)
+            let pass = s.credential(auth.basic.password) ?? { fail .Credential }
+            "Basic ${std.enc.base64_str("$user:$pass", .Standard)}"
+        }
+        .Bearer => {
+            let token = s.credential(auth.bearer) ?? { fail .Credential }
+            "Bearer $token"
+        }
+        .ApiKey => { api_key(mut w, auth.api_key, mut s)?
+            return
+        }
+        .Wsse => {
+            let nonce = std.sys.Random.bytes(16) ?? { fail .Entropy }
+            let stamp = std.time.wall_ns()
+            let time = std.time.format_rfc3339(.{ ns: stamp })
+            let ms = (stamp / 1000000) % 1000
+            let digits = "${1000 + ms}"
+            let created = "${time[..19]}.${digits[1..]}Z"
+            let user = s.render(auth.wsse.username.clone(), .Text)
+            let pass = s.credential(auth.wsse.password) ?? { fail .Credential }
+            let text = wsse(user, pass, .{ nonce: std.enc.hex_str(nonce), created })
+            header(mut w, .{ name: "X-WSSE", value: text })?
+            return
+        }
+        .EdgeGrid => edgegrid(w, auth.edge_grid, mut s)?
+        _ => { fail .Unsupported }
+    }
+    header(mut w, .{ name: "Authorization", value })?
+}
+
+priv struct Token { nonce: str, created: str }
+
+priv fn wsse(user: str, pass: str, token: Token) -> str {
+    let hash = std.crypto.sha1("${token.nonce}${token.created}$pass")
+    let digest = std.enc.base64_str(std.enc.hex_str(hash), .Standard)
+    "UsernameToken Username=\"${escape(user)}\", PasswordDigest=\"$digest\", Nonce=\"${token.nonce}\", Created=\"${token.created}\""
+}
+
+priv fn escape(value: str) -> str { value.replace("\\", "\\\\").replace("\"", "\\\"") }
+
+priv fn header(mut w: model.contract.WireRequest, move field: model.contract.Header) fails { Error } {
+    if field.name.is_empty() || field.name.contains(":") { fail .Header }
+    for text in [field.name.clone(), field.value.clone()] {
+        if text.contains("\r") || text.contains("\n") || text.contains("\0") { fail .Header }
+    }
+    for h in mut w.headers {
+        if std.text.eq_ignore_ascii_case(h.name, field.name) {
+            h.value = move field.value
+            return
+        }
+    }
+    w.headers.push(move field)
+}
+
+priv fn api_key(mut w: model.contract.WireRequest, key: model.ApiKey, mut s: request.vars.Scope) fails { Error } {
+    let name = s.render(key.name.clone(), .Text)
+    if name.is_empty() { return }
+    let value = s.credential(key.value) ?? { fail .Credential }
+    if key.place == .Header { return header(mut w, .{ name, value })? }
+    let url = std.url.parse(w.url) ?? { fail .Address }
+    let out = "${url.origin()}${url.path}"
+    let found = false
+    let query = url.query ?? ""
+    let at: u64 = 0
+    let sep = "?"
+    while at < query.len() {
+        let pair = std.url.next_param(query, mut at) ?? { fail .Address }
+        if pair.key == name && found { continue }
+        out.push(sep)
+        sep = "&"
+        std.url.encode_form(mut out, pair.key)
+        out.push("=")
+        if pair.key == name {
+            std.url.encode_form(mut out, value)
+            found = true
+        } else { std.url.encode_form(mut out, pair.value) }
+    }
+    if !found {
+        out.push(sep)
+        std.url.encode_form(mut out, name)
+        out.push("=")
+        std.url.encode_form(mut out, value)
+    }
+    w.url = move out
+}
+
+priv fn target(url: std.url.Url) -> str {
+    if url.query is .Some(query) && !query.is_empty() { return "${url.path}?$query" }
+    url.path.clone()
+}
