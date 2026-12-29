@@ -1,40 +1,132 @@
 /// The tokens of the app: in memory while it runs, and in the Keychain for the next time.
 namespace request.send
 
-priv fn token_at_hand(hub: Hub, key: model.contract.SecretKey) -> Option<request.auth.oauth2.Token> {
-    hub.board.with { b => if b.tokens.find({ t => t.0 == key }) is .Some(t) { .Some(t.1.clone()) } else { .None } }
+/// What is known of the token with one key. Sends are told apart by their number: a smaller one was asked for earlier.
+priv struct Purse {
+    key: model.contract.SecretKey
+    token: Option<request.auth.oauth2.Token> = .None
+    /// The send that signed in for `token`, also after it was renewed; 0 for one that was in the Keychain before.
+    from: u64 = 0
+    /// The same for the copy that this app put into the Keychain.
+    saved: u64 = 0
+    /// The last send that cleared it. No sign-in from before that comes back.
+    cleared: u64 = 0
 }
 
-priv fn hold_token(hub: Hub, key: model.contract.SecretKey, token: request.auth.oauth2.Token) {
+/// A token and the send that signed in for it.
+priv struct Held { token: request.auth.oauth2.Token, from: u64 }
+
+priv enum Kept {
+    Saved
+    /// Only in memory, because the Keychain refused.
+    Unsaved
+    /// Nowhere, because it was cleared meanwhile.
+    Cleared
+}
+
+priv fn purse_at(mut b: Board, key: model.contract.SecretKey) -> u64 {
+    if b.purses.find_index({ p => p.key == key }) is .Some(i) { return i }
+    b.purses.push(Purse { key: key.clone() })
+    b.purses.len() - 1
+}
+
+priv fn token_at_hand(hub: Hub, key: model.contract.SecretKey) -> Option<request.auth.oauth2.Token> {
     hub.board.with { mut b =>
-        b.tokens.retain { t => t.0 != key }
-        b.tokens.push((key.clone(), token.clone()))
+        let i = purse_at(mut b, key)
+        b.purses[i].token.clone()
     }
 }
 
-/// A Keychain that says no costs only another sign-in.
-priv fn kept_token(post: Post, key: model.contract.SecretKey) -> Option<request.auth.oauth2.Token> needs { model.contract.Secrets } {
-    if token_at_hand(post.hub, key) is .Some(token) { return .Some(token) }
+/// Whether the token was cleared after the send `id` was asked for.
+priv fn outdated(hub: Hub, key: model.contract.SecretKey, id: u64) -> bool {
+    hub.board.with { mut b =>
+        let i = purse_at(mut b, key)
+        id < b.purses[i].cleared
+    }
+}
+
+/// Keeps a token in memory, unless it was cleared since its sign-in.
+priv fn hold_token(hub: Hub, key: model.contract.SecretKey, held: Held) -> bool {
+    hub.board.with { mut b =>
+        let i = purse_at(mut b, key)
+        if held.from < b.purses[i].cleared { return false }
+        b.purses[i].token = .Some(held.token.clone())
+        b.purses[i].from = held.from
+        true
+    }
+}
+
+/// A Keychain that says no costs only another sign-in. After a clear it is not asked: what it has may be from before.
+priv fn kept_token(post: Post, key: model.contract.SecretKey) -> Option<Held> needs { model.contract.Secrets } {
+    let (at_hand, from, cleared) = post.hub.board.with { mut b =>
+        let i = purse_at(mut b, key)
+        (b.purses[i].token.clone(), b.purses[i].from, b.purses[i].cleared)
+    }
+    if move at_hand is .Some(token) { return .Some(Held { token, from }) }
+    if cleared > 0 { return .None }
     leave(post.hub, post.desk)
     let found = try model.contract.Secrets.get(key)
     return_to(post.hub, post.desk)
     let .Ok(.Some(packed)) = found else { return .None }
-    let token = request.auth.oauth2.Token.unpack(packed)?
-    hold_token(post.hub, key, token)
-    .Some(token)
+    let held = Held { token: request.auth.oauth2.Token.unpack(packed)?, from: 0 }
+    if hold_token(post.hub, key, held) { .Some(move held) } else { .None }
 }
 
-priv fn forget_token(post: Post, key: model.contract.SecretKey) needs { model.contract.Secrets } fails { model.contract.Failure } {
-    post.hub.board.with { mut b => b.tokens.retain { t => t.0 != key } }
+/// Keeps a new token in both places. The old one leaves the Keychain first: one that stayed would come back with the next
+/// start of the app.
+priv fn keep_token(post: Post, key: model.contract.SecretKey, held: Held) -> Kept needs { std.sys.Poll, model.contract.Secrets } {
+    if !hold_token(post.hub, key, held) { return .Cleared }
+    let drawer = drawer_of(key)
+    defer pass_turn(post, drawer)
+    let mine = try await_turn(post, drawer)
+    if outdated(post.hub, key, held.from) { return .Cleared }
+    if mine is .Err(_) { return .Unsaved }
+    leave(post.hub, post.desk)
+    let empty = (try model.contract.Secrets.remove(key)) is .Ok(_)
+    let saved = empty && (try model.contract.Secrets.put(key, held.token.pack())) is .Ok(_)
+    return_to(post.hub, post.desk)
+    let late = post.hub.board.with { mut b =>
+        let i = purse_at(mut b, key)
+        if empty { b.purses[i].saved = if saved { held.from } else { 0 } }
+        held.from < b.purses[i].cleared
+    }
+    if late { .Cleared } else if saved { .Saved } else { .Unsaved }
+}
+
+/// Takes the token out of the memory as of the send `id`, and stops who asked for one before that.
+priv fn clear_on(hub: Hub, key: model.contract.SecretKey, id: u64) {
+    let busy = hub.board.with { mut b =>
+        let i = purse_at(mut b, key)
+        b.purses[i].cleared = std.num.max(b.purses[i].cleared, id)
+        if b.purses[i].from < id { b.purses[i].token = .None }
+        let desks = [t.desk for t in b.turns if t.key == key && b.desks[t.desk].running != 0 && b.desks[t.desk].running < id]
+        for desk in desks { hub.lost[desk].store(true, .Release) }
+        desks
+    }
+    for desk in busy { rouse(hub, desk) }
+}
+
+/// Clears the token in both places. One that was signed in for after the send `id` was asked for stays.
+priv fn forget_token(post: Post, key: model.contract.SecretKey, id: u64) needs { std.sys.Poll, model.contract.Secrets }
+    fails { model.contract.Failure } {
+    clear_on(post.hub, key, id)
+    let drawer = drawer_of(key)
+    defer pass_turn(post, drawer)
+    await_turn(post, drawer)?
+    let saved = post.hub.board.with { mut b =>
+        let i = purse_at(mut b, key)
+        b.purses[i].saved
+    }
+    if saved > id { return }
     leave(post.hub, post.desk)
     let gone = try model.contract.Secrets.remove(key)
     return_to(post.hub, post.desk)
-    if gone is .Err(_) { fail unsigned("The Keychain did not let go of the token.") }
+    if gone is .Err(_) {
+        fail unsigned("The Keychain refused, so the token is still stored there. Sends do not use it until the app closes. Clear it again.")
+    }
 }
 
-priv fn keep_token(post: Post, key: model.contract.SecretKey, token: request.auth.oauth2.Token) needs { model.contract.Secrets } {
-    hold_token(post.hub, key, token)
-    leave(post.hub, post.desk)
-    let _ = try model.contract.Secrets.put(key, token.pack())
-    return_to(post.hub, post.desk)
+/// The turn for the copy in the Keychain. Writing and clearing take turns there, so that the last word is the right one.
+priv fn drawer_of(key: model.contract.SecretKey) -> model.contract.SecretKey {
+    model.contract.SecretKey { folder: key.folder.clone(), environment: "keychain", name: key.name.clone() }
 }
