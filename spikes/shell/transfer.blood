@@ -1,0 +1,82 @@
+namespace spike_shell
+
+priv struct Download {
+    bytes: u64 = 0
+    sent: Vec<u64> = []
+}
+
+priv fn serve(fd: std.os.Fd, stop: std.sync.Atomic<bool>)
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    defer std.sys.Net.shutdown_write(fd)?
+    let chunk = Vec.filled(500000, 42u8)
+    for _ in 0..200 {
+        if stop.load(.Acquire) { break }
+        std.sys.Net.send(fd, chunk.view_of())?
+        std.time.sleep(std.time.millis(8))
+    }
+}
+
+priv fn receive(fd: std.os.Fd, notify: std.os.Fd, stop: std.sync.Atomic<bool>) -> Download
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    let result = Download {}
+    let buf = std.bytes.Bytes.with_capacity(65536)
+    while result.bytes < 100_000_000 {
+        buf.clear()
+        let n = std.sys.Net.recv_upto(fd, mut buf, 65536)?
+        if n == 0 && stop.load(.Acquire) { break }
+        assert n > 0 && buf.view_of()[0] == 42
+        result.bytes += n
+        let mb = result.bytes / 1_000_000
+        if mb > result.sent.len() {
+            result.sent.push(std.perf.now_ns())
+            std.sys.Net.send(notify, [mb.to_u8()])?
+        }
+    }
+    result
+}
+
+@derive(Copy) priv struct Frame { progress: u64, end: u64 }
+
+priv fn report(d: Download, frames: Vec<Frame>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let latency = Vec.with_capacity<u64>(frames.len())
+    let previous: u64 = 0
+    let max_gap: u64 = 0
+    for frame in frames {
+        latency.push((frame.end - d.sent[frame.progress - 1]) / 1000)
+        if previous > 0 { max_gap = std.num.max(max_gap, frame.end - previous) }
+        previous = frame.end
+    }
+    latency.sort()
+    let n = latency.len()
+    std.sys.Stdio.write_out("bytes=${d.bytes} wakes=$n submit_us_p95=${latency[(n * 95 - 1) / 100]} submit_us_max=${latency[n-1]} max_gap_us=${max_gap / 1000}\n")?
+}
+
+priv fn transfer(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State, cancel_at: u64)
+    needs { std.sys.Net, std.sys.Unix, std.sys.Clock, std.tasks.Tasks, std.sys.Stdio, ui.WindowHost, Appearance }
+    fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?
+    defer std.sys.Net.close_quiet(move client)
+    let server = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move server)
+    let (reader, writer) = std.sys.Unix.pair_nonblocking()?
+    defer std.sys.Net.close_quiet(move reader)
+    defer std.sys.Net.close_quiet(move writer)
+    let stop = std.sync.Atomic.new(false)
+    s.transfer = true
+    r.invalidate_all()
+    r.set_idle_wait_ms(10000)
+    scope {
+        let sender = fork { serve(server, stop)? }
+        let receiver = fork { receive(client, writer, stop)? }
+        let frames = monitor(mut r, mut s, Watch { fd: reader, cancel_at })
+        stop.store(true, .Release)
+        let received = receiver.join()
+        sender.join()?
+        let result = received?
+        assert s.cancelled == (cancel_at > 0)
+        if s.cancelled { assert result.bytes < 100_000_000 } else { assert result.bytes == 100_000_000 }
+        report(result, frames)?
+    }
+}
