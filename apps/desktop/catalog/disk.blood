@@ -1,0 +1,130 @@
+namespace desktop.catalog
+
+/// Collections on disk. `cache` is a folder of the app for what was learned about files, so a second opening is quick.
+pub layer Catalog.Disk(move cache: str): Catalog needs { model.contract.Files, std.tasks.Tasks } {
+    let known: Shared<Mutex<Map<str, collection.open.Index>>> = Shared.new_mutex(Map.new<str, collection.open.Index>())
+
+    fn load(path: str, action: desktop.workspace.Msg, move ids: model.Ids) -> Result<Collection, str> {
+        let shelf = store.disk.Shelf { folder: cache.clone() }
+        if action is .Import { return .Err("รุ่นนี้ยังนำเข้า Bruno ไม่ได้") }
+        if action is .New {
+            if begin(path) is .Some(problem) { return .Err(problem) }
+        } else if foreign(path) { return .Err("โฟลเดอร์นี้เป็น collection ของ Bruno ให้ใช้ปุ่มนำเข้า Bruno") }
+        let index = known.with_mutex { mut all => all.remove(path) } ?? collection.open.recall(shelf, path)
+        let tree = try { collection.open.scan(path, mut index, [], mut ids)? } catch { e => return .Err(why(e)) }
+        // Only a slower opening next time is lost when this fails.
+        if tree.read > 0 { let _ = try collection.open.remember(shelf, path, index) }
+        known.with_mutex { mut all => all.insert(path.clone(), index) }
+        .Ok(opened(path, tree, mut ids))
+    }
+
+    fn read(folder: str, path: str, move ids: model.Ids) -> Result<Stored, str> { stored("$folder/$path", mut ids) }
+
+    fn write(files: Vec<collection.edit.Replacement>) -> (u64, str) {
+        let (done, stopped) = collection.edit.replace(files)
+        (done, if stopped is .Some(e) { reason(e) } else { "" })
+    }
+
+    fn change(folder: str, move items: Vec<model.Item>, change: Change, opened: Vec<Opened>, move ids: model.Ids) -> Changed {
+        let ours = [doc.clone() for doc in opened if on_disk("$folder/${doc.path}") == .Some(doc.api.clone())]
+        let index = known.with_mutex { mut all => all.remove(folder) } ?? collection.open.Index.empty()
+        let out = perform(folder, mut items, change, mut index, mut ids)
+        known.with_mutex { mut all => all.insert(folder.clone(), index) }
+        for doc in ours {
+            let .Some(i) = index_of(out.items, doc.id) else { continue }
+            let path = out.items[i].path.clone()
+            if on_disk("$folder/$path") is .Some(api) { out.opened.push(Opened { id: doc.id, path, api }) }
+        }
+        out
+    }
+}
+
+priv fn perform(folder: str, mut items: Vec<model.Item>, change: Change, mut index: collection.open.Index, mut ids: model.Ids) -> Changed
+    needs { model.contract.Files, std.tasks.Tasks } {
+    let root = items[0].clone()
+    let problem = ""
+    let added = try { apply(folder, mut items, change)? } catch { e => { problem = reason(e); "" } }
+    let again = rescan(folder, root, items, mut index, mut ids)
+    let made = if again.0.find_index({ item => !added.is_empty() && item.path == added }) is .Some(i) { again.0[i].id } else { model.Id.none() }
+    if made.exists() {
+        let after = if change is .Duplicate(id) { id } else { model.Id.none() }
+        let list = again.0.clone()
+        if (try place_new(folder, mut list, made, after)) is .Err(e) { problem = reason(e) }
+        again = rescan(folder, root, list, mut index, mut ids)
+    }
+    if problem.is_empty() { problem = again.1 }
+    Changed { items: again.0, made, problem }
+}
+
+/// What is on disk now. When the folder itself cannot be read, the old list stays.
+priv fn rescan(folder: str, root: model.Item, items: Vec<model.Item>, mut index: collection.open.Index, mut ids: model.Ids) -> (Vec<model.Item>, str)
+    needs { model.contract.Files, std.tasks.Tasks } {
+    let before = Vec.with_capacity<model.Item>(items.len())
+    for item in items {
+        if item.id == root.id { continue }
+        let parent = if item.parent == root.id { model.Id.none() } else { item.parent }
+        before.push(model.Item { parent, ..item.clone() })
+    }
+    match try collection.open.scan(folder, mut index, before, mut ids) {
+        .Ok(tree) => (under_root(root, tree.items), "")
+        .Err(e) => (items.clone(), why(e))
+    }
+}
+
+priv fn under_root(root: model.Item, items: Vec<model.Item>) -> Vec<model.Item> {
+    let out = Vec.with_capacity<model.Item>(items.len() + 1)
+    out.push(root.clone())
+    for item in items {
+        out.push(model.Item { parent: if item.parent.exists() { item.parent } else { root.id }, ..item.clone() })
+    }
+    out
+}
+
+priv fn opened(folder: str, tree: collection.open.Tree, mut ids: model.Ids) -> Collection needs { model.contract.Files } {
+    let info = model.Collection {}
+    if (try collection.open.load("$folder/collection.api", mut ids)) is .Ok(reading) && reading.document is .Collection(c) { info = c.clone() }
+    info.id = ids.next()
+    let environments: Vec<model.Environment> = []
+    for file in tree.environments {
+        if (try collection.open.load("$folder/${file.path}", mut ids)) is .Ok(reading) && reading.document is .Environment(e) {
+            environments.push(model.Environment { name: file.name.clone(), ..e.clone() })
+        }
+    }
+    let root = model.Item { id: info.id, kind: .Folder, name: tree.name.clone(), path: "", problem: tree.problem.clone() }
+    Collection {
+        expanded: [root.id]
+        items: under_root(root, tree.items)
+        info: desktop.workspace.State {
+            collection: info, folder: folder.clone()
+            environment: if environments.is_empty() { model.Id.none() } else { environments[0].id }
+            environments
+        }
+    }
+}
+
+priv fn stored(path: str, mut ids: model.Ids) -> Result<Stored, str> needs { model.contract.Files } {
+    let reading = try { collection.open.load(path, mut ids)? } catch { p => return .Err(broken(p)) }
+    if !reading.can_save() { return .Err(broken(reading.problems[0])) }
+    if reading.document is .Request(r) { return .Ok(Stored { api: r.source.clone(), lua: r.script.lua_source.clone(), request: r.clone() }) }
+    .Err("ไฟล์นี้ไม่ใช่ request")
+}
+
+priv fn on_disk(path: str) -> Option<str> needs { model.contract.Files } {
+    if (try model.contract.Files.read(path)) is .Ok(bytes) && (try std.bytes.to_str(bytes)) is .Ok(text) { return .Some(text) }
+    .None
+}
+
+priv fn there(path: str) -> bool needs { model.contract.Files } { (try model.contract.Files.info(path)) is .Ok(.Some(_)) }
+
+/// Bruno keeps its settings in one of these.
+priv fn foreign(folder: str) -> bool needs { model.contract.Files } {
+    !there("$folder/collection.api") && (there("$folder/bruno.json") || there("$folder/opencollection.yml"))
+}
+
+/// Makes the folder a collection, unless it is one.
+priv fn begin(folder: str) -> Option<str> needs { model.contract.Files } {
+    if there("$folder/collection.api") || foreign(folder) { return .Some("โฟลเดอร์นี้มี collection อยู่แล้ว ให้เลือกเปิดโฟลเดอร์แทน") }
+    let document: collection.format.Document = .Collection(model.Collection { name: std.path.file_name(folder) ?? "Collection" })
+    if (try collection.edit.save("$folder/collection.api", mut document)) is .Err(e) { return .Some(reason(e)) }
+    .None
+}

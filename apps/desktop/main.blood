@@ -18,7 +18,7 @@ priv layer Disk: desktop.session.Store needs { std.sys.Env, std.sys.Fs } {
 }
 
 priv fn worker(work: std.sync.Channel<desktop.shell.Job>, replies: std.sync.Channel<desktop.shell.Completion>, writer: std.os.Fd)
-    needs { desktop.shell.Catalog, desktop.shell.Sender, std.sys.Net } fails { std.sys.IoError } {
+    needs { desktop.catalog.Catalog, desktop.shell.Sender, std.sys.Net } fails { std.sys.IoError } {
     while (try work.recv()) is .Ok(job) {
         let result = desktop.shell.perform(move job)
         if replies.send(move result) is .Err(_) { return }
@@ -28,7 +28,8 @@ priv fn worker(work: std.sync.Channel<desktop.shell.Job>, replies: std.sync.Chan
 
 @derive(Copy)
 priv struct Queue {
-    work: view std.sync.Channel<desktop.shell.Job>
+    files: view std.sync.Channel<desktop.shell.Job>
+    sends: view std.sync.Channel<desktop.shell.Job>
     replies: view std.sync.Channel<desktop.shell.Completion>
     reader: view std.os.Fd
 }
@@ -56,54 +57,65 @@ priv fn window(mut s: desktop.shell.State, queue: Queue, mut measure: desktop.sh
         let jobs = desktop.shell.jobs(mut s)
         if panel || !jobs.is_empty() { r.invalidate_all(); r.wake_now() }
         for job in move jobs {
-            if queue.work.send(move job) is .Err(_) { return }
+            let to = if job is .Read { .. } { queue.sends } else { queue.files }
+            if to.send(move job) is .Err(_) { return }
         }
     }
 }
 
 priv fn run(mut measure: desktop.shell.Measurement) needs { desktop.shell.Darwin, std.sys.Stdio, ui.WindowHost, desktop.shell.AppKit, desktop.session.Store, desktop.shell.Folders,
-    desktop.shell.Catalog, desktop.shell.Sender, std.tasks.Tasks, std.sys.Net, std.sys.Unix } fails { std.sys.IoError } {
+    desktop.catalog.Catalog, desktop.shell.Sender, std.tasks.Tasks, std.sys.Net, std.sys.Unix } fails { std.sys.IoError } {
     let s = desktop.shell.initial(desktop.session.Store.read())
     s.motion = desktop.shell.preference()
     let (reader, writer) = std.sys.Unix.pair_nonblocking()?
     defer std.sys.Net.close_quiet(move reader)
     defer std.sys.Net.close_quiet(move writer)
-    let work = std.sync.Channel.new<desktop.shell.Job>(0)
-    defer work.release()
+    let files = std.sync.Channel.new<desktop.shell.Job>(0)
+    defer files.release()
+    let sends = std.sync.Channel.new<desktop.shell.Job>(0)
+    defer sends.release()
     let replies = std.sync.Channel.new<desktop.shell.Completion>(0)
     defer replies.release()
     scope {
-        let task = fork { worker(work, replies, writer)? }
-        let outcome = try window(mut s, Queue { work, replies, reader }, mut measure)
+        // Waiting for a server must not hold up opening and saving files.
+        let disk = fork { worker(files, replies, writer)? }
+        let network = fork { worker(sends, replies, writer)? }
+        let outcome = try window(mut s, Queue { files, sends, replies, reader }, mut measure)
         desktop.shell.shutdown(mut s)
-        work.close()
-        task.join()?
+        files.close()
+        sends.close()
+        let ends = (disk.join(), network.join())
+        ends.0?
+        ends.1?
         outcome?
     }
     desktop.session.Store.write(desktop.shell.snapshot(s))?
 }
 
+priv fn report(outcome: Result<(), std.sys.IoError>) -> u8 needs { std.sys.Stdio } {
+    if outcome is .Err(e) {
+        std.sys.Stdio.eprintln("bruno-blood: $e")
+        return 1
+    }
+    0
+}
+
 /// Launch the native desktop client.
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Stdio } {
-    // Demo wiring until collection and request/send are available.
-    provide { ui.WindowHost, desktop.shell.AppKit, desktop.shell.Darwin, desktop.shell.Catalog.Fake,
-        model.contract.Transport.Fake, desktop.shell.Sender.Fake, std.tasks.PoolTasks } {
+    let benchmark = std.sys.Env.arg(0) == .Some("--measure")
+    let measure = desktop.shell.measurement(benchmark)
+    // Sending is a stand-in until request.send is wired in.
+    provide { ui.WindowHost, desktop.shell.AppKit, desktop.shell.Darwin, model.contract.Transport.Fake, desktop.shell.Sender.Fake,
+        std.tasks.PoolTasks } {
         model.contract.TransportControl.reply("", model.contract.answer(201, "{}"))
-        let benchmark = std.sys.Env.arg(0) == .Some("--measure")
-        let measure = desktop.shell.measurement(benchmark)
         if benchmark {
-            provide { desktop.session.Store.Fake, desktop.shell.Folders.Fake(.Some("/demo/orders-api")) } {
-                return match try run(mut measure) {
-                    .Ok(_) => 0
-                    .Err(e) => { std.sys.Stdio.eprintln("bruno-blood: $e"); 1 }
-                }
+            provide { desktop.catalog.Catalog.Fake, desktop.session.Store.Fake, desktop.shell.Folders.Fake(.Some("/demo/orders-api")) } {
+                return report(try run(mut measure))
             }
         }
-        provide { Disk, desktop.shell.Folders.Mac } {
-            match try run(mut measure) {
-                .Ok(_) => 0
-                .Err(e) => { std.sys.Stdio.eprintln("bruno-blood: $e"); 1 }
-            }
+        provide { mac.trash.Files, mac.trash.Finder, store.disk.Disk, desktop.catalog.Catalog.Disk("${directory()}/index"),
+            Disk, desktop.shell.Folders.Mac } {
+            report(try run(mut measure))
         }
     }
 }
