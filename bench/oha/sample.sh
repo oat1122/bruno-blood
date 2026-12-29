@@ -8,7 +8,7 @@ args=(--no-tui --output-format json --http-version 1.1 --disable-compression -w 
 if [[ $url == https:* ]]; then args+=(--cacert "${ca:?}"); fi
 server_clock() {
     local ids=${server_pid:?}
-    if [[ $url == https:* ]]; then
+    if [[ $endpoint == tls1.2 ]]; then
         ids=$ids,$(/usr/bin/pgrep -P "$server_pid" | paste -sd, -)
     fi
     /bin/ps -p "$ids" -o pid=,time= | sort -n
