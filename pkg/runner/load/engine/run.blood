@@ -56,10 +56,12 @@ priv fn worker(p: Prepared, g: Team, lane: Lane)
     let io = net.r#loop.Connections.open(g.addresses[0], size)?
     defer io.shutdown()?
     io.route = .Some(key(p.to))
+    let exhausted = std.sync.Channel.new<std.sys.IoError>(1)
+    defer exhausted.release()
     let schedule = net.pool.Schedule {
         start: w.start, next: g.next, count: if w.warm { 0 } else { g.options.count }, rate: g.options.rate
         source: if p.dynamic.is_some() { .Some(g.source) } else { .None }
-        tls: lane.tls
+        tls: lane.tls, socket_errors: .Some(exhausted)
     }
     let plan = net.pool.Plan {
         connections: size, batch: 96 / workers, until: w.until, deadline: w.deadline, timeout_ns: g.options.timeout_ns
@@ -68,20 +70,25 @@ priv fn worker(p: Prepared, g: Team, lane: Lane)
         schedule: .Some(schedule)
     }
     let local = Local { tally: runner.load.stats.Tally.new() }
-    let report = net.pool.drive(mut io, plan, lane.stop) { samples =>
-        if !w.warm {
-            let now = std.num.min(w.until, std.perf.now_ns())
-            tick(mut local, g, now - w.start)
-            count(mut local, samples)
-        }
-    }?
+    let report = provide { Dials(exhausted) } {
+        net.pool.drive(mut io, plan, lane.stop) { samples =>
+            if !w.warm {
+                let now = std.num.min(w.until, std.perf.now_ns())
+                tick(mut local, g, now - w.start)
+                count(mut local, samples)
+            }
+        }?
+    }
     if !w.warm { finish(local, g, report) }
 }
 
 priv fn stopped(flag: std.sync.Atomic<bool>) -> bool { flag.load(.Acquire) || std.tasks.scope_cancelled() }
 
+priv fn abort_team(stop: std.sync.Atomic<bool>) { stop.store(true, .Release) }
+
 priv fn plain(p: Prepared, g: Team, lane: Lane)
     needs { std.sys.Poll, std.sys.Net } fails { std.sys.IoError } {
+    errdefer abort_team(lane.stop)
     provide { net.r#loop.Tcp } { worker(p, g, lane)? }
 }
 
@@ -90,9 +97,11 @@ priv fn parallel(p: Prepared, g: Team, stop: std.sync.Atomic<bool>, w: Window)
     let n = g.options.workers.to_u64()
     scope {
         let tasks = [fork { plain(p, g, Lane { stop, window: Window { index: i, ..w } })? } for i in 0..n]
-        let failed = false
-        for task in move tasks { if task.join() is .Err(_) { failed = true } }
-        if failed { fail .Network }
+        let failed: Option<Error> = .None
+        for task in move tasks {
+            if task.join() is .Err(e) && failed != .Some(.Sockets) { failed = .Some(network(e)) }
+        }
+        if failed is .Some(e) { fail e }
     }
 }
 
@@ -108,7 +117,7 @@ priv fn phases(p: Prepared, ctl: Control, g: Team) -> model.contract.LoadResult
         let window = Window { start, until, deadline: until, warm }
         if g.options.workers == 1 {
             let lane = Lane { stop: ctl.stop, window, tls: if ctl.tls is .Some(link) { .Some(link.report) } else { .None } }
-            worker(p, g, lane) ?? fail .Network
+            if (try worker(p, g, lane)) is .Err(e) { fail network(e) }
         } else { parallel(p, g, ctl.stop, window)? }
         if !warm {
             let elapsed = std.num.min(std.perf.now_ns(), until) - start
@@ -123,7 +132,8 @@ priv fn phases(p: Prepared, ctl: Control, g: Team) -> model.contract.LoadResult
 pub fn run(p: Prepared, consent: Consent, control: Control) -> model.contract.LoadResult
     needs { net.r#loop.Transport, std.sys.Poll, std.sys.Net, std.sys.Dns, std.tasks.Tasks, std.sys.Clock, std.sys.Random }
     fails { Error } {
-    if key(p.to) != consent.key { fail .Consent }
+    defer { if control.live is .Some(ch) { ch.close() } }
+    if key(p.to) != consent.key || (!p.to.local && !consent.explicit) { fail .Consent }
     let o = control.options
     if (o.count == 0 && o.duration_ns == 0) || o.connections == 0 || o.connections > 65535
         || o.timeout_ns == 0 || o.workers == 0 || o.workers > std.num.min(96, o.connections)

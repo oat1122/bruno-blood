@@ -1,0 +1,108 @@
+namespace runner.load.engine
+
+priv layer Late: net.r#loop.Transport needs { net.r#loop.Transport, std.sys.Clock } {
+    fn poll(mut io: net.r#loop.Connections, mut events: Vec<std.sys.PollEvent>, wait_ns: u64) fails { std.sys.IoError } {
+        std.sys.Clock.sleep(std.time.nanos(4_000_000))
+        net.r#loop.Transport.poll(mut io, mut events, wait_ns)?
+    }
+    ..
+}
+
+priv fn doorman(listener: std.os.Fd, done: std.sync.Atomic<bool>, text: str) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    let seen = 0u64
+    while !done.load(.Acquire) {
+        let .Ok(fd) = try std.sys.Net.accept_nonblocking(listener) else { std.sys.Clock.sleep(std.time.nanos(100_000)); continue }
+        seen += 1
+        let raw = std.os.into_raw(move fd)
+        if !text.is_empty() { say(raw, text) }
+        std.sys.Net.close_quiet(move std.os.from_raw(raw))
+    }
+    seen
+}
+
+priv fn turned_away(text: str) -> (model.contract.LoadResult, u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Dns, std.tasks.Tasks } fails { Error, std.sys.IoError } {
+    let listener = door()?
+    defer std.sys.Net.close_quiet(move listener)
+    let p = fixed(.{ url: "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/" })?
+    let consent = p.destination().consent("")?
+    let stop = std.sync.Atomic.new(false)
+    let done = std.sync.Atomic.new(false)
+    let options = Options { connections: 1, count: 5 }
+    scope {
+        let server = fork { doorman(listener, done, text) }
+        let kick = fork { () }
+        let result = provide { net.r#loop.Tcp, Late } { try run(p, consent, .{ options, stop }) }
+        done.store(true, .Release)
+        kick.join_ok()
+        let seen = server.join_ok()
+        (result?, seen)
+    }
+}
+
+@timeout(ms: 8000)
+test "a connection that was accepted and then closed is not reported as refused" {
+    provide { Fixture } {
+        let (r, seen) = turned_away("")?
+        assert seen == 5 && r.requests == 0 && r.failures == 5
+        std.test.assert_eq("kind", std.text.show(r.failure_kinds[0].kind), std.text.show(model.contract.FailureKind.Closed))
+    }
+}
+
+@timeout(ms: 8000)
+test "an answer from a server that turns connections away at once is an answer" {
+    provide { Fixture } {
+        let (r, seen) = turned_away("HTTP/1.1 503 Busy\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")?
+        assert seen == 5 && r.requests + r.failures == 5
+        std.test.assert_eq("answers", r.requests, 5u64)
+    }
+}
+
+priv fn hasty(listener: std.os.Fd, done: std.sync.Atomic<bool>, text: str) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    let seen = 0u64
+    let kept: Vec<i32> = []
+    while !done.load(.Acquire) {
+        let .Ok(fd) = try std.sys.Net.accept_nonblocking(listener) else { nap(1); continue }
+        nap(5)
+        let data = std.bytes.Bytes.with_capacity(1000)
+        let _ = try std.sys.Net.recv_upto(fd, mut data, 1000)
+        seen += 1
+        let raw = std.os.into_raw(move fd)
+        if text.is_empty() { std.sys.Net.close_quiet(move std.os.from_raw(raw)) } else { say(raw, text); kept.push(raw) }
+    }
+    for raw in kept { std.sys.Net.close_quiet(move std.os.from_raw(raw)) }
+    seen
+}
+
+@timeout(ms: 9000)
+test "a large request that is cut off or answered halfway counts once" {
+    provide { Fixture, net.r#loop.Tcp } {
+        for text in ["", "HTTP/1.1 413 Big\r\nContent-Length: 3\r\n\r\nbig"] {
+            for extra in ["", "{{$$randomUUID}}"] {
+                let listener = door()?
+                defer std.sys.Net.close_quiet(move listener)
+                let port = std.sys.Net.local_port(listener)?
+                let body = std.bytes.Bytes.with_capacity(4_200_000)
+                while body.len() < 4_000_000 { body.push_str("0123456789012345678901234567890123456789") }
+                let j = request.send.Job { request: .{ method: .Post, url: "http://127.0.0.1:$port/$extra", body: .{ mode: .Text, text: body.to_str()? } } }
+                let p = prepare(j)?
+                assert p.bytes.len() > 4_000_000 && p.dynamic.is_some() == !extra.is_empty()
+                let consent = p.destination().consent("")?
+                let stop = std.sync.Atomic.new(false)
+                let done = std.sync.Atomic.new(false)
+                let options = Options { count: 6, connections: 2 }
+                scope {
+                    let server = fork { hasty(listener, done, text) }
+                    let kick = fork { () }
+                    let result = try run(p, consent, .{ options, stop })
+                    done.store(true, .Release)
+                    kick.join_ok()
+                    let seen = server.join_ok()
+                    let r = result?
+                    std.test.assert_eq("answers", r.requests, if text.is_empty() { 0 } else { 6 })
+                    assert r.requests + r.failures == 6 && seen == 6 && r.bytes_sent < 6 * 4_000_000
+                }
+            }
+        }
+    }
+}
