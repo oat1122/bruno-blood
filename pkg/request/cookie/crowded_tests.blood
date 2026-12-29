@@ -1,0 +1,105 @@
+/// A jar that a server fills on purpose: what stays, what it costs, and what plain http can do with it.
+namespace request.cookie
+
+priv fn flood(count: u64, name: str) -> Vec<str> { ["$name$i=1" for i in 0u64..count] }
+
+test "an answer without TLS cannot push a Secure cookie out by number and take its name after that" {
+    let jar = Shelves {}
+    jar.keep(at("https://shop.test/"), ["sid=real; Secure; HttpOnly"], NOW)
+    // The rule holds as long as there is room.
+    jar.keep(at("http://shop.test/"), ["sid=evil"], NOW + 1)
+    assert jar.line(at("https://shop.test/"), NOW + 1) == "sid=real"
+    // One answer with 180 short cookies has less than 3 KB of head.
+    jar.keep(at("http://shop.test/"), flood(180, "x"), NOW + 2)
+    assert ("sid=real stays", jar.all(NOW + 2).any({ c => c.name == "sid" && c.value == "real" })) == ("sid=real stays", true)
+    jar.keep(at("http://shop.test/"), ["sid=evil"], NOW + 3)
+    assert !jar.line(at("https://shop.test/"), NOW + 3).contains("sid=evil")
+}
+
+test "an answer without TLS from a host below cannot plant a cookie in place of a Secure one of the site" {
+    let jar = Shelves {}
+    jar.keep(at("https://shop.test/"), ["__Host-sid=real; Secure; Path=/", "sid=real; Secure; Domain=shop.test"], NOW)
+    jar.keep(at("http://any.shop.test/"), flood(200, "x"), NOW + 1)
+    jar.keep(at("http://any.shop.test/"), ["sid=evil; Domain=shop.test"], NOW + 2)
+    let sent = jar.line(at("https://shop.test/"), NOW + 3)
+    assert ("https gets", sent.contains("sid=evil")) == ("https gets", false)
+}
+
+test "a new cookie that goes to the front does not cost one just used, also at the same moment" {
+    let jar = Shelves {}
+    let home = at("https://a.test/")
+    jar.keep(home, flood(180, "old"), NOW)
+    let _ = jar.line(home, NOW + 5)
+    jar.keep(home, ["new=1"], NOW + 5)
+    assert jar.all(NOW + 5).len() == 180 && jar.line(home, NOW + 5).contains("new=1")
+}
+
+test "cookies of a parent, a host below and its neighbour go where they belong in a full jar" {
+    let jar = Shelves {}
+    for i in 0u64..18 { jar.keep(at("https://s$i.test/"), flood(180, "f"), NOW + 1) }
+    jar.keep(at("https://a.b.shop.co.uk/"), ["up=1; Domain=shop.co.uk", "mid=1; Domain=b.shop.co.uk", "own=1", "no=1; Domain=c.shop.co.uk", "no=1; Domain=co.uk"], NOW + 2)
+    assert jar.count == 18 * 180 + 3
+    assert jar.line(at("https://a.b.shop.co.uk/"), NOW + 3) == "up=1; mid=1; own=1"
+    assert jar.line(at("https://b.shop.co.uk/"), NOW + 3) == "up=1; mid=1" && jar.line(at("https://c.shop.co.uk/"), NOW + 3) == "up=1"
+    assert jar.line(at("https://other.co.uk/"), NOW + 3) == "" && jar.line(at("https://xshop.co.uk/"), NOW + 3) == ""
+    let all: u64 = 0
+    jar.sites.for_each({ _, shelf => all += shelf.len() })
+    assert all == jar.count
+}
+
+test "the count stays right whatever is kept, put, taken away and forgotten" (seed: u64) {
+    let jar = Shelves {}
+    let rng = std.rand.seeded(seed + 77)
+    let hosts: Vec<str> = ["a.test", "x.a.test", "co.uk", "s.co.uk", "me.github.io", "127.0.0.1", "localhost", "a.test.", "b..test", "test"]
+    for step in 0u64..400 {
+        let host = hosts[rng.next() % hosts.len()].clone()
+        let now = NOW + step.to_i64()
+        let scheme = if rng.next() % 2 == 0 { "http" } else { "https" }
+        match rng.next() % 6 {
+            0 | 1 | 2 => jar.keep(at("$scheme://$host/p"), flood(rng.next() % 60, "n${rng.next() % 9}"), now)
+            3 => jar.put(Cookie { name: "p${rng.next() % 50}", domain: host.clone(), secure: rng.next() % 2 == 0, expires: if rng.next() % 3 == 0 { .Some(now + 3) } else { .None } }, now)
+            4 => jar.retain(host, { c => c.name != "n11" })
+            _ => { let _ = jar.line(at("$scheme://$host/p"), now) }
+        }
+        let (all, most) = (0u64, 0u64)
+        jar.sites.for_each({ _, shelf => all += shelf.len(); most = std.num.max(most, shelf.len()) })
+        assert all == jar.count && all <= JAR_LIMIT && most <= SITE_LIMIT
+    }
+}
+
+@timeout(ms: 120000)
+test "with a full jar a hundred sends at once get their header soon" {
+    provide { std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks, Cookies.Memory } {
+        for i in 0u64..19 { Cookies.keep("https://s$i.test/", flood(180, "cookie-with-a-name-")) }
+        assert Cookies.all().len() == 3300
+        let numbers = [n for n in 0u64..100]
+        let began = std.perf.now_ns()
+        let _ = std.tasks.par_map(numbers, { n =>
+            Cookies.keep("https://s${n % 19}.test/", ["fresh$n=1"])
+            Cookies.header("https://s${n % 19}.test/").len()
+        })
+        let ms = (std.perf.now_ns() - began) / 1_000_000
+        assert Cookies.all().len() <= 3300
+        let slowest = 0u64
+        for i in 0u64..200 {
+            let since = std.perf.now_ns()
+            Cookies.keep("https://t$i.test/", flood(180, "n"))
+            let _ = Cookies.header("https://t$i.test/")
+            slowest = std.num.max(slowest, (std.perf.now_ns() - since) / 1000)
+        }
+        // 100 sends together, and the slowest answer with 180 new cookies followed by a header.
+        assert ("$ms ms, $slowest us", ms < 200 && slowest < 20_000) == ("$ms ms, $slowest us", true)
+    }
+}
+
+test "a jar full of Secure cookies keeps all of them whatever an answer without TLS sets, of one site and of all" {
+    let jar = Shelves {}
+    for i in 0u64..19 {
+        jar.keep(at("https://s$i.test/"), ["safe$n=1; Secure" for n in 0u64..180], NOW + i.to_i64())
+    }
+    assert jar.all(NOW + 20).len() == JAR_LIMIT
+    jar.keep(at("http://s18.test/"), flood(400, "x"), NOW + 30)
+    for i in 0u64..40 { jar.keep(at("http://t$i.test/"), flood(180, "x"), NOW + 31) }
+    let left = jar.all(NOW + 40)
+    assert left.len() == JAR_LIMIT && left.all({ c => c.secure })
+}
