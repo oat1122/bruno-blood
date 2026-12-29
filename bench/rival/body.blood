@@ -1,0 +1,101 @@
+namespace bench.rival
+
+priv const FRAMES_ON: str = r#"(() => {
+  window.__frames = [];
+  let last = performance.now();
+  const tick = (now) => { window.__frames.push(now - last); last = now; window.__ticking = requestAnimationFrame(tick); };
+  window.__ticking = requestAnimationFrame(tick);
+  return true;
+})()"#
+
+priv const FRAMES_OFF: str = r#"(() => {
+  cancelAnimationFrame(window.__ticking);
+  const f = window.__frames.slice(1).sort((a, b) => a - b);
+  return { frames: f.length, longest: f[f.length - 1], p95: f[Math.floor(f.length * 0.95)], over33: f.filter((x) => x > 33.4).length };
+})()"#
+
+priv const BODY: str = "document.querySelector('.response-pane .CodeMirror')"
+
+/// V6: ส่งแล้วรอคำเตือนเรื่องขนาด กด View แล้วรอบรรทัดแรก จากนั้นเลื่อน 5 วินาที
+pub fn measure_body(setup: Setup, route: str, run: u64, out: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks }
+    fails { Failure, std.sys.IoError, std.Malformed } {
+    let sample = Sample.new("body", route, run)?
+    let peak = std.path.join(setup.work, "peak")
+    let stopped = std.path.join(setup.work, "stopped")
+    for old in [peak.clone(), stopped.clone()] { if std.sys.Fs.exists(old)? { std.sys.Fs.remove(old)? } }
+    let app = launch(setup)?
+    let done = try {
+        start_guard(setup.work, app.pid, peak)?
+        show_body(mut app, mut sample, setup.collections[0], route)?
+        Option<Failure>.None
+    } catch { e => Option<Failure>.Some(e) }
+    let clean = app.quit()
+    if std.sys.Fs.exists(peak)? { sample.int("peak_bytes", std.num.parse_u64(std.sys.Fs.read_text(peak)?.trim()) ?? 0) }
+    if std.sys.Fs.exists(stopped)? {
+        clean = false
+        sample.note("stopped", std.sys.Fs.read_text(stopped)?.trim())
+    } else if move done is .Some(problem) { fail problem }
+    must_be_unlocked()?
+    sample.int("clean_quit", if clean { 1 } else { 0 })
+    sample.save(out)?
+}
+
+/// ไม่วัดต่อจนกว่าตัวกันจะอ่าน RAM ได้ครั้งแรก
+priv fn start_guard(work: str, pid: u64, peak: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Failure } {
+    let command = std.sys.command("bench/rival/guard.sh")
+    command.args = [work.clone(), "$pid"]
+    try {
+        let _ = start_detached(move command, std.path.join(work, "guard.log"))?
+        for _ in 0..500 {
+            if std.sys.Fs.exists(peak)? { return }
+            pause(20)
+        }
+    } catch {
+        std.sys.IoError { path, kind } => fail Failure { why: "เปิดตัวกัน RAM ไม่ได้: $path $kind" },
+        _ => ?,
+    }
+    fail Failure { why: "ตัวกัน RAM ไม่ทำงาน ดู $work/guard.log" }
+}
+
+priv fn show_body(mut app: App, mut sample: Sample, path: str, route: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Failure } {
+    app.open_request(path, route)?
+    pause(3000)
+    sample.int("before_bytes", memory_of(family_of(app.pid)?)?.sum)
+
+    let view = "document.querySelector('[data-testid=\"large-response-view\"]')"
+    app.cdp.time_next_click("0", "$view && 1", 120000)?
+    app.cdp.click(SEND_BUTTON, 30000)?
+    sample.num("warning_ms", app.cdp.timing(120000)?.painted_ms)
+
+    app.cdp.time_next_click("0", "document.querySelector('.response-pane .CodeMirror-line')?.textContent.trim() && 1", 120000)?
+    app.cdp.click(view, 30000)?
+    sample.num("first_part_ms", app.cdp.timing(120000)?.painted_ms)
+
+    pause(3000)
+    sample.int("shown_bytes", memory_of(family_of(app.pid)?)?.sum)
+    let spot = app.cdp.wait(center_of(BODY), 30000)?
+    sample.json("scroll", app.scroll(spot)?)
+    sample.int("scrolled_bytes", memory_of(family_of(app.pid)?)?.sum)
+    sample.json("window", app.cdp.eval(WINDOW_FACTS, 30000)?)
+}
+
+priv fn App.scroll(mut app: App, spot: std.json.Value) -> std.json.Value
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { Failure } {
+    let x = f64_at(spot, "x") ?? 0.0
+    let y = f64_at(spot, "y") ?? 0.0
+    let position = "$BODY.CodeMirror.getScrollInfo().top"
+    let from = app.cdp.eval(position, 30000)?.as_f64() ?? 0.0
+    let _ = app.cdp.eval(FRAMES_ON, 30000)?
+    let until = std.perf.now_ns() + 5000000000
+    while std.perf.now_ns() < until {
+        let _ = app.cdp.call("Input.dispatchMouseEvent", "{\"type\":\"mouseWheel\",\"x\":$x,\"y\":$y,\"deltaX\":0,\"deltaY\":600}", 60000)?
+        pause(16)
+    }
+    let frames = app.cdp.eval(FRAMES_OFF, 30000)?
+    let to = app.cdp.eval(position, 30000)?.as_f64() ?? 0.0
+    if to <= from { fail Failure { why: "ล้อเมาส์ไม่ได้เลื่อนเนื้อหา: $from ถึง $to" } }
+    frames
+}
