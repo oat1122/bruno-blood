@@ -6,6 +6,9 @@
 
 ```blood
 pub shareable service request.send.Sends {
+    fn begin_keys() -> Option<RunKeys>
+    fn end_keys(handle: RunKeys)
+    fn lookup(key: model.contract.SecretKey, handle: Option<RunKeys>, reply: std.sync.Channel<Result<model.Secret, model.contract.Failure>>)
     fn send(move job: Job) -> model.contract.SendId
     fn next(id: model.contract.SendId) -> Option<model.contract.SendEvent>
     fn cancel(id: model.contract.SendId)
@@ -17,12 +20,20 @@ pub struct request.send.Job {
     layers: Vec<model.contract.VarLayer>    // global and inherited environments, runtime, prompts, process
     workspace: str                          // the workspace folder, which keeps the secrets of a global environment
     secrets: Vec<(model.contract.SecretKey, model.Secret)>  // secrets the caller holds already
+    snapshot: Option<request.cookie.Snapshot> = .None
+    run_keys: Option<request.send.RunKeys> = .None
     send_cookies: bool                      // true
     store_cookies: bool                     // true
 }
+pub struct request.send.Inputs { host: str, uses: Vec<request.vars.Use>, lacking: Vec<model.contract.SecretKey>, invalid: bool }
+pub fn request.send.Job.inputs(job: Job) -> Inputs
+pub fn request.send.references(secret: model.Secret) -> Vec<str>
 pub fn request.send.collect(request: model.Id, id: model.contract.SendId) -> model.contract.SendResult needs { Sends }
 ```
 
+- `inputs` prepares without I/O. `Inputs` gives the destination host, variable uses, missing keys (`lacking`) and an `invalid` flag. Keep the host private. `references` returns just the variable names inside a secret template.
+- The runner asks a Hub worker for one key at a time through `lookup`. The run keeps a sender alive on the reply channel and passes successful values in `Job.secrets`. Closing the channel cancels the wait.
+- With enabled certificates, pass the opaque `RunKeys` handle from `begin_keys` to `lookup` and every job. A redirect can select a certificate for the first time. The workers share those reads with the runner until `end_keys`.
 - `send` and `cancel` never wait, so the UI thread calls them.
 - `next` waits on a worker until there is an event. It gives `None` after the last one. One reader per send. Read to the last event also after `cancel`, because that is when the send is forgotten.
 - Every send has exactly one last event (`is_last()`): `Finished`, `Failed` or `Cancelled`. After `cancel` everything not read yet is dropped and the last event is `Cancelled`, within 50 ms, unless the send had ended before: then its own last event stays.
@@ -72,7 +83,7 @@ fn sender(hub: request.send.Hub) needs {
 
 ## What is hidden
 
-The timeline and the detail of a failure show `<hidden>` in these places. The answer itself (`Headers`, `Body`) is given as it came.
+The timeline and the detail of a failure show `<hidden>` in these places. Ordinary sends give the caller the original answer (`Headers`, `Body`).
 
 - Every secret this send knows, wherever it stands: `scope.secrets`, secret variables, sign-ins that are marked secret, and what they became once their own placeholders were filled in (`scope.filled`).
 - What a sign-in wrote, marked secret or not, by its place: the header of an API key whatever its name, the parameter of an API key in the query, `X-WSSE`, and `Authorization` after its first word. The same text elsewhere is hidden from 8 characters on, because a shorter one is also part of ordinary words and numbers.
@@ -82,7 +93,7 @@ A secret is found as it is, percent-encoded up to three times (also with `+` for
 
 Where a text is cut, because the timeline shows only the start of it or because the connection broke, everything goes that could be the beginning of a secret.
 
-Cookies that servers set stay visible.
+For ordinary sends, cookies that servers set stay visible. A runner job with a snapshot omits intermediate connection, TLS and upload notifications, hides cookie headers and masks echoes of cookies and secrets in response events. The runner still receives the start time and final timings. If the answer needs masking, the worker holds it until it can check across body chunk boundaries. OAuth 2 token exchanges do not use the jar.
 
 ## What decides what
 
@@ -119,9 +130,18 @@ pub shareable service request.cookie.Cookies {
     fn put(cookie: Cookie)                   // also replaces the one with the same name, domain and path
     fn remove(cookie: Cookie)
     fn clear(domain: str)                    // all of them when empty
+    fn snapshot() -> Snapshot
+    fn offer(key: Snapshot, url: str) -> str
+    fn record(key: Snapshot, url: str, lines: Vec<str>)
+    fn changes(key: Snapshot) -> bool
+    fn stale(key: Snapshot) -> bool
+    fn finish(key: Snapshot, decision: Decision)
 }
+pub enum request.cookie.Decision { Merge, Discard }
 pub fn request.cookie.join(own: str, jar: str) -> str
 ```
+
+Create one opaque `Snapshot` per attempt and finish it once in report order. The worker calls `offer` and `record` with the actual URL of each hop. Each view sees its own writes and the jar as it was at launch. The jar saves a site's earlier contents only when that site changes. `changes` helps the runner throttle a busy site. `stale` compares the offers against the latest jar at each original send time, so expiry during a wait alone never requires another send. `Merge` applies the writes with the original expiry times and the usual limits. `Discard` drops them.
 
 `Secure` cookies go to https and to this Mac, and as in RFC 6265bis only those two may set one. Plain http from elsewhere can neither replace nor delete such a cookie, nor set one of the same name that would be sent to the same addresses. A `__Secure-` name needs `Secure`; `__Host-` needs `Secure`, a written `Path=/` and no `Domain`. Upper and lower case count as the same there.
 
