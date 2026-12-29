@@ -1,0 +1,87 @@
+/// `secure key=value...`: the same keep-alive load as `load`, through Secure Transport and one kqueue.
+namespace spike_tls_a
+
+priv struct Lap { link: Secure, reply: Reply }
+
+/// Reads what has come; true when the response ended.
+priv fn Lap.take(mut lap: Lap) -> bool needs { St, Atom } fails { BadTls, BadReply } {
+    loop {
+        let filled = lap.reply.filled
+        let room = lap.reply.room.len()
+        let count: u64 = 0
+        let status = St.read(lap.link.context, mut lap.reply.room[filled..room], mut count)
+        if count > 0 && lap.reply.advance(count)? { return true }
+        if status == WOULD_BLOCK { return false }
+        must("read", status)?
+    }
+}
+
+priv fn Lap.ask(lap: Lap, request: [u8]) needs { St } fails { BadTls } {
+    let count: u64 = 0
+    must("write", St.write(lap.link.context, request, mut count))?
+}
+
+pub fn secure_load(args: [str]) needs { St, Sock, Mac, Meter, std.sys.Stdio, std.sys.Fs } fails { BadTls, BadReply, BadFile, std.sys.IoError, std.Malformed } {
+    let count = number(args, "conns", 50)
+    let seconds = number(args, "seconds", 5)
+    let counting = number(args, "mallocs", 0) != 0
+    if counting { count_mallocs() }
+    let wanted = wanted_from(args)?
+    let port = number(args, "port", 21143).to_u16()
+    let path = option(args, "path", "/1k.txt")
+    let text = "GET $path HTTP/1.1\r\nHost: ${wanted.host}:$port\r\nUser-Agent: s1a\r\nAccept: */*\r\n\r\n"
+    let request: Vec<u8> = []
+    request.push_bytes(std.bytes.of_str(text))
+    let born = Usage.now()
+    let laps: Vec<Lap> = []
+    let kq = Sys.kqueue()
+    let table = Sys.calloc(256, 32)
+    for i in 0..count {
+        let link = try { Secure.open(port, "localhost", wanted.anchors)? } catch {
+            error => { std.sys.Stdio.eprintln("connection $i: $error"); fail move error }
+        }
+        // ident, EVFILT_READ | EV_ADD, udata = index
+        Atom.store(table, link.fd.to_u64(), 0)
+        Atom.store(table + 8, 0x0001FFFF, 0)
+        Atom.store(table + 24, i, 0)
+        let _ = Sys.kevent(kq, table, 1, 0, 0, 0)
+        laps.push(Lap { link, reply: Reply.new(4096) })
+    }
+    let version: i32 = 0
+    let _ = St.version(laps[0].link.context, mut version)
+    let cipher: u16 = 0
+    let _ = St.cipher(laps[0].link.context, mut cipher)
+    std.sys.Stdio.eprintln("secure transport version=$version cipher=0x${hex(cipher)} conns=$count")
+    if number(args, "shake", 0) != 0 { return }
+    for lap in laps { lap.ask(request)? }
+    let done: u64 = 0
+    let first: u64 = 0
+    let before = Usage.now()
+    let warm = true
+    let until = before.at_ns + 1000000000
+    loop {
+        let ready = Sys.kevent(kq, 0, 0, table, 256, 0)
+        for i in 0..ready.to_u64() {
+            let at = Atom.load(table + i * 32 + 24, 0)
+            if laps[at].take()? { done += 1; laps[at].ask(request)? }
+        }
+        if std.perf.now_ns() < until { continue }
+        if !warm { break }
+        warm = false
+        first = done
+        before = Usage.now()
+        until = before.at_ns + seconds * 1000000000
+    }
+    let after = Usage.now()
+    std.sys.Stdio.eprintln("whole_run: requests=$done cpu_us_per_request=${ratio(after.cpu_us - born.cpu_us, done)}")
+    done -= first
+    let elapsed_us = (after.at_ns - before.at_ns) / 1000
+    std.sys.Stdio.eprintln("rps=${done * 1000000 / elapsed_us} requests=$done")
+    std.sys.Stdio.eprintln("cpu_us_per_request=${ratio(after.cpu_us - before.cpu_us, done)} (system ${ratio(after.system_us - before.system_us, done)}) cores=${ratio(after.cpu_us - before.cpu_us, elapsed_us)}")
+    std.sys.Stdio.eprintln("switches_per_request=${ratio(after.switches - before.switches, done)} instructions_per_request=${(after.instructions - before.instructions) / std.num.max(done, 1)}")
+    std.sys.Stdio.eprintln("own_allocs_per_request=${ratio(after.own_allocs - before.own_allocs, done)} mallocs_per_request=${if counting { ratio(heap_calls(before, after) / 2, done) } else { "not counted" }}")
+    std.sys.Stdio.eprintln("peak_rss_mb=${ratio(after.peak, 1048576)} footprint_mb=${ratio(after.footprint, 1048576)} threads=${after.threads} descriptors=${after.descriptors}")
+    for lap in move laps { let Lap { link, .. } = move lap; link.free() }
+    let _ = Sys.close(kq)
+    Sys.free(table)
+}

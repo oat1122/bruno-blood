@@ -1,0 +1,112 @@
+/// One `nw_connection_t`. Its three handlers are built once, so sending and receiving creates no block.
+namespace spike_tls_a
+
+pub const WAITING: u64 = 1
+pub const READY: u64 = 3
+pub const FAILED: u64 = 4
+pub const CANCELLED: u64 = 5
+
+pub struct Conn { slot: u64, raw: u64, on_state: u64, on_received: u64, on_sent: u64 }
+
+@overflow(wrap)
+priv fn packed(error: u64) -> u64 needs { Nw } {
+    if error == 0 { return 0 }
+    Nw.error_domain(error).to_u64() << 32 | (Nw.error_code(error).to_u64() & 0xFFFFFFFF)
+}
+
+/// Starts connecting. Every event of the connection arrives on `lane` marked with `slot`.
+pub fn Conn.open(slot: u64, route: Route, lane: Lane) -> Conn needs { Mac } {
+    let ring = lane.ring
+    let state = Blocks.state() { (code: i32, error: u64) -> () =>
+        ring.push(Event { kind: STATE, slot, value: code.to_u64(), error: packed(error), last: false })
+    }
+    let received = Blocks.received() { (content: u64, _context: u64, last: bool, error: u64) -> () =>
+        if content != 0 { Disp.retain(content) }
+        ring.push(Event { kind: RECEIVED, slot, value: content, error: packed(error), last })
+    }
+    let quiet = route.quiet
+    let sent = Blocks.handle() { (error: u64) -> () =>
+        if error != 0 || !quiet { ring.push(Event { kind: SENT, slot, value: 0, error: packed(error), last: false }) }
+    }
+    let conn = Conn {
+        slot
+        raw: Nw.connection(route.endpoint, route.parameters)
+        on_state: Blocks.keep_state(state)
+        on_received: Blocks.keep_received(received)
+        on_sent: Blocks.keep_handle(sent)
+    }
+    objc.block_release(move state)
+    objc.block_release(move received)
+    objc.block_release(move sent)
+    Nw.set_queue(conn.raw, lane.queue)
+    Nw.on_state(conn.raw, conn.on_state)
+    Nw.start(conn.raw)
+    conn
+}
+
+/// Hands `data` to the framework, once. From here on it counts as sent, whatever a clock says.
+pub fn Conn.send(conn: Conn, data: u64) needs { Nw, Atom } {
+    Nw.send(conn.raw, data, Atom.load(Nw.message_context().raw(), 0), true, conn.on_sent)
+}
+
+pub fn Conn.receive(conn: Conn, room: u32) needs { Nw } { Nw.receive(conn.raw, 1, room, conn.on_received) }
+
+/// `send` of the same bytes and `receive`, in one step. The block is made once and run many times.
+pub fn Conn.pair(conn: Conn, data: u64, room: u32) -> u64 needs { Mac } {
+    let Conn { raw, on_sent, on_received, .. } = conn
+    let context = Atom.load(Nw.message_context().raw(), 0)
+    let block = Blocks.work() { () -> () =>
+        Nw.send(raw, data, context, true, on_sent)
+        Nw.receive(raw, 1, room, on_received)
+    }
+    let kept = Blocks.keep_work(block)
+    objc.block_release(move block)
+    kept
+}
+
+pub fn Conn.cancel(conn: Conn) needs { Nw } { Nw.cancel(conn.raw) }
+
+/// Only after the `cancelled` event.
+pub fn Conn.free(move conn: Conn) needs { Nw, Blocks } {
+    Nw.release(conn.raw)
+    Blocks.drop(conn.on_state)
+    Blocks.drop(conn.on_received)
+    Blocks.drop(conn.on_sent)
+}
+
+/// What the handshake agreed on.
+@derive(Show)
+pub struct Agreed { version: u16, cipher: u16, alpn: str }
+
+pub fn Conn.agreed(conn: Conn) -> Agreed needs { Nw, Sec } {
+    let definition = Nw.tls_definition()
+    defer Nw.release(definition)
+    let metadata = Nw.metadata(conn.raw, definition)
+    if metadata == 0 { return Agreed { version: 0, cipher: 0, alpn: "" } }
+    defer Nw.release(metadata)
+    let sec = Nw.tls_metadata(metadata)
+    defer Sec.release(sec)
+    let alpn = match Sec.protocol(sec) { .Some(name) => name.to_str() ?? "", .None => "" }
+    Agreed { version: Sec.version(sec), cipher: Sec.cipher(sec), alpn }
+}
+
+/// Copies the bytes of a received event into `into`, once, and gives the event's data back.
+/// Answers how many bytes came; the receive never asks for more than the caller has room for.
+pub fn take_bytes(event: Event, mut into: [u8]) -> u64 needs { Disp, Sys } {
+    if event.value == 0 { return 0 }
+    let size = Disp.data_size(event.value)
+    let at: u64 = 0
+    while at < size {
+        let start: u64 = 0
+        let part = Disp.data_region(event.value, at, mut start)
+        let from: u64 = 0
+        let count: u64 = 0
+        let map = Disp.data_map(part, mut from, mut count)
+        Sys.copy(mut into[start..start + count], from, count)
+        Disp.release(map)
+        Disp.release(part)
+        at = start + count
+    }
+    Disp.release(event.value)
+    size
+}

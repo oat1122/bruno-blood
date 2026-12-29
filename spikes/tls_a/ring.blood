@@ -1,0 +1,138 @@
+/// Serial dispatch queues write events, one Blood thread reads them. A writer never allocates, never
+/// locks, and makes one system call only when the reader is asleep.
+namespace spike_tls_a
+
+priv const RELAXED: i32 = 0
+priv const ACQUIRE: i32 = 2
+priv const RELEASE: i32 = 3
+priv const SEQ_CST: i32 = 5
+
+priv const ASLEEP: u64 = 0
+priv const WAKES: u64 = 128
+priv const TRIGGER: u64 = 256
+priv const WOKEN: u64 = 320
+priv const WAIT_FOR: u64 = 384
+priv const BELL_BYTES: u64 = 512
+
+/// The one wake descriptor of a reader: a kqueue holding one `EVFILT_USER` event.
+@derive(Copy)
+pub struct Bell { at: u64, kq: i32 }
+
+@overflow(wrap)
+pub fn Bell.open() -> Bell needs { Atom, Sys } {
+    let at = Sys.calloc(1, BELL_BYTES)
+    let kq = Sys.kqueue()
+    // ident 1, EVFILT_USER, EV_ADD | EV_CLEAR
+    Atom.store(at + TRIGGER, 1, RELAXED)
+    Atom.store(at + TRIGGER + 8, 0x0021FFF6, RELAXED)
+    let _ = Sys.kevent(kq, at + TRIGGER, 1, 0, 0, 0)
+    // NOTE_TRIGGER
+    Atom.store(at + TRIGGER + 8, 0x010000000000FFF6, RELAXED)
+    Bell { at, kq }
+}
+
+pub fn Bell.close(bell: Bell) needs { Sys } {
+    let _ = Sys.close(bell.kq)
+    Sys.free(bell.at)
+}
+
+pub fn Bell.wakes(bell: Bell) -> u64 needs { Atom } { Atom.load(bell.at + WAKES, RELAXED) }
+
+@overflow(wrap)
+priv fn Bell.wake(bell: Bell) needs { Atom, Sys } {
+    if Atom.load(bell.at + ASLEEP, SEQ_CST) != 0 && Atom.exchange(bell.at + ASLEEP, 0, SEQ_CST) != 0 {
+        let _ = Atom.add(bell.at + WAKES, 1, RELAXED)
+        let _ = Sys.kevent(bell.kq, bell.at + TRIGGER, 1, 0, 0, 0)
+    }
+}
+
+/// Sleeps until some ring has an event or `timeout_ns` passes.
+@overflow(wrap)
+pub fn Bell.wait(bell: Bell, lanes: [Lane], timeout_ns: u64) needs { Atom, Sys } {
+    Atom.store(bell.at + ASLEEP, 1, SEQ_CST)
+    for lane in lanes {
+        if Atom.load(lane.ring.at + TAIL, SEQ_CST) != lane.head {
+            Atom.store(bell.at + ASLEEP, 0, SEQ_CST)
+            return
+        }
+    }
+    Atom.store(bell.at + WAIT_FOR, timeout_ns / 1000000000, RELAXED)
+    Atom.store(bell.at + WAIT_FOR + 8, timeout_ns % 1000000000, RELAXED)
+    let _ = Sys.kevent(bell.kq, 0, 0, bell.at + WOKEN, 1, bell.at + WAIT_FOR)
+    Atom.store(bell.at + ASLEEP, 0, SEQ_CST)
+}
+
+pub const STATE: u64 = 1
+pub const RECEIVED: u64 = 2
+pub const SENT: u64 = 3
+
+/// What a callback reported. `value` is the state, or a retained `dispatch_data_t` (0 = none).
+/// `error` packs `domain << 32 | code`, 0 = none.
+@derive(Copy)
+pub struct Event { kind: u64, slot: u64, value: u64, error: u64, last: bool }
+
+priv const TAIL: u64 = 0
+priv const HEAD: u64 = 128
+priv const LOST: u64 = 256
+priv const RECORDS: u64 = 384
+
+/// The writer's side of one ring: exactly one serial queue may push.
+@derive(Copy)
+pub struct Ring { at: u64, mask: u64, bell: Bell }
+
+@overflow(wrap)
+pub fn Ring.push(ring: Ring, event: Event) needs { Atom, Sys } {
+    let tail = Atom.load(ring.at + TAIL, RELAXED)
+    if tail - Atom.load(ring.at + HEAD, ACQUIRE) > ring.mask {
+        let _ = Atom.add(ring.at + LOST, 1, RELAXED)
+        return
+    }
+    let record = ring.at + RECORDS + (tail & ring.mask) * 32
+    let last: u64 = if event.last { 256 } else { 0 }
+    Atom.store(record, event.kind | last, RELAXED)
+    Atom.store(record + 8, event.slot, RELAXED)
+    Atom.store(record + 16, event.value, RELAXED)
+    Atom.store(record + 24, event.error, RELAXED)
+    Atom.store(ring.at + TAIL, tail + 1, SEQ_CST)
+    ring.bell.wake()
+}
+
+/// The reader's side: a ring, the serial queue that fills it, and how far we have read.
+pub struct Lane { ring: Ring, queue: u64, head: u64, tail: u64 }
+
+/// `room` is a power of two, at least 8 per connection: one connection never has more events
+/// waiting than one receive, one send and its few state changes.
+@overflow(wrap)
+pub fn Lane.open(bell: Bell, room: u64) -> Lane needs { Disp, Sys } {
+    let at = Sys.calloc(1, RECORDS + room * 32)
+    Lane { ring: Ring { at, mask: room - 1, bell }, queue: Disp.queue(c"spike.tls.a", 0), head: 0, tail: 0 }
+}
+
+@overflow(wrap)
+pub fn Lane.next(mut lane: Lane) -> Option<Event> needs { Atom } {
+    if lane.head == lane.tail {
+        Atom.store(lane.ring.at + HEAD, lane.head, RELEASE)
+        lane.tail = Atom.load(lane.ring.at + TAIL, ACQUIRE)
+        if lane.head == lane.tail { return .None }
+    }
+    let record = lane.ring.at + RECORDS + (lane.head & lane.ring.mask) * 32
+    let word = Atom.load(record, RELAXED)
+    let event = Event {
+        kind: word & 255
+        slot: Atom.load(record + 8, RELAXED)
+        value: Atom.load(record + 16, RELAXED)
+        error: Atom.load(record + 24, RELAXED)
+        last: word & 256 != 0
+    }
+    lane.head += 1
+    .Some(event)
+}
+
+pub fn Lane.lost(lane: Lane) -> u64 needs { Atom } { Atom.load(lane.ring.at + LOST, RELAXED) }
+
+/// Every connection of the lane must have reached `cancelled` first.
+pub fn Lane.close(move lane: Lane) needs { Disp, Sys } {
+    Disp.sync(lane.queue, 0, Disp.nothing())
+    Disp.release(lane.queue)
+    Sys.free(lane.ring.at)
+}
