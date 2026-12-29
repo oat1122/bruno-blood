@@ -1,0 +1,97 @@
+/// What waiting costs a client that is woken for a cancel, and what still ends its wait.
+namespace net.h1
+
+/// Counts how often the client goes to sleep.
+priv layer Counted(sleeps: view std.sync.Mutex<u64>): net.r#loop.Transport needs { net.r#loop.Transport } {
+    fn poll(mut io: net.r#loop.Connections, mut events: Vec<std.sys.PollEvent>, wait_ns: u64) fails { std.sys.IoError } {
+        if wait_ns > 0 { sleeps.with { mut n => n += 1 } }
+        net.r#loop.Transport.poll(mut io, mut events, wait_ns)?
+    }
+    ..
+}
+
+priv struct Rest { outcome: Outcome, sleeps: u64 }
+
+/// Sends to a server that takes the connection and stays silent, and cancels after 300 ms.
+priv fn silent(woken: bool, timeout_ns: u64) -> Rest
+    needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.sys.Clock } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let stop = std.sync.Atomic.new(false)
+    let dns = net.r#loop.Resolver.new()
+    defer dns.release()
+    let client = Client.open(dns, stop)?
+    let handle: Option<std.sys.Waker> = if woken { .Some(client.waker()?) } else { .None }
+    let sleeps = std.sync.Mutex.new(0u64)
+    let outcome = scope {
+        let killer = fork {
+            pause(300)
+            stop.store(true, .Release)
+            if handle is .Some(waker) { waker.wake() }
+        }
+        let got = provide { net.r#loop.Tcp, Counted(sleeps) } {
+            let log = issue(mut client, port, Call { timeout_ns })
+            let _ = try client.close()
+            log.outcome.clone()
+        }
+        let _ = killer.join()
+        got
+    }
+    match move handle { .Some(waker) => waker.release(), .None => () }
+    Rest { outcome, sleeps: std.sync.Mutex.into_inner(move sleeps) }
+}
+
+@timeout(ms: 5000)
+test "a client with a waker sleeps until it is woken, one without looks every 10 ms, and both stop at once" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        for woken in [true, false] {
+            let rest = silent(woken, 3_000_000_000)?
+            assert rest.outcome.fault is .Some(.Cancelled)
+            assert rest.outcome.times.total >= 290_000_000 && rest.outcome.times.total < 350_000_000
+            assert if woken { rest.sleeps <= 4 } else { rest.sleeps >= 10 }
+        }
+    }
+}
+
+@timeout(ms: 5000)
+test "the time limit ends the sleep of a client with a waker" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let rest = silent(true, 100_000_000)?
+        assert rest.outcome.fault is .Some(.Timeout)
+        assert rest.outcome.times.total >= 100_000_000 && rest.outcome.times.total < 150_000_000
+        assert rest.sleeps <= 4
+    }
+}
+
+@timeout(ms: 5000)
+test "a wake without a stop flag changes nothing in an exchange" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+        let stop = std.sync.Atomic.new(false)
+        let dns = net.r#loop.Resolver.new()
+        defer dns.release()
+        let client = Client.open(dns, stop)?
+        let waker = client.waker()?
+        defer waker.release()
+        waker.wake()
+        scope {
+            let server = fork { serve(listener, [[Turn { delay_ms: 60 }, Turn { delay_ms: 60 }]], stop) }
+            let late = fork { pause(30); waker.wake() }
+            let logs = provide { net.r#loop.Tcp } {
+                let first = issue(mut client, port, Call {})
+                waker.wake()
+                let second = issue(mut client, port, Call {})
+                let _ = try client.close()
+                [first, second]
+            }
+            let _ = late.join()
+            assert server.join() is .Ok(true)
+            assert logs[0].outcome.fault is .None && logs[1].outcome.fault is .None
+            assert logs[1].outcome.reused && std.bytes.eq(logs[1].body, "ok")
+        }
+    }
+}

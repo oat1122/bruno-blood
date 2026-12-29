@@ -11,12 +11,13 @@ Client.send<S: Stream>(mut c: Client, r: Request, mut stream: S) -> Outcome
     needs { net.r#loop.Transport }
 Client.close(move c: Client)
     needs { net.r#loop.Transport, std.sys.Net, std.sys.Poll } fails { std.sys.IoError }
+Client.waker(mut c: Client) -> std.sys.Waker fails { std.sys.IoError }
 
 Stream.event(mut s: Self, event: Event) -> bool
 Stream.upload(mut s: Self, mut chunk: std.bytes.Bytes) -> bool
 ```
 
-- [Request](request.blood) takes a [pool.Key](../pool/key.blood), method, target, ordered headers, body and two nanosecond budgets. The whole budget includes DNS and any retry. After DNS, all attempts share one connect deadline. The client alternates address families starting with the first result, launches the next attempt after 250 ms or on failure, and keeps earlier attempts open. The first successful connection wins. Cancellation and timeout close all pending attempts. Set the shared stop flag with release ordering to cancel.
+- [Request](request.blood) takes a [pool.Key](../pool/key.blood), method, target, ordered headers, body and two nanosecond budgets. The whole budget includes DNS and any retry. After DNS, all attempts share one connect deadline. The client alternates address families starting with the first result, launches the next attempt after 250 ms or on failure, and keeps earlier attempts open. The first successful connection wins. Cancellation and timeout close all pending attempts. Set the shared stop flag with release ordering to cancel. A client that gave a `waker` sleeps until something happens or a time limit ends, so wake it after setting the flag; `wake` works from any thread. One that gave none looks at the flag every 10 ms. Release the waker once nobody can cancel any more.
 - Key fields are host, port, scheme, TLS settings, client certificate and proxy. Supply stable, distinct identities for different configurations. TCP rejects HTTPS and proxy routes. TLS and proxy implementations supply their own transport.
 - Outbound header values follow a generated colon and space. Host and framing are filled in when omitted. `Body.Memory` borrows bytes. `Body.Chunks` calls upload on demand until an empty piece. Supply a length for fixed framing or omit it for chunked transfer. A false upload result aborts the send.
 - A server that ignores Expect gets one second to respond before upload starts. Uploads continue while a 2xx response streams in. After a write failure the client checks for buffered response bytes.
