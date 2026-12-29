@@ -19,6 +19,8 @@ priv struct Document {
     outside: Option<desktop.catalog.Outside> = .None
     /// The save under way started by itself, so only a problem is worth a word.
     quiet: bool = false
+    /// The person gave up the edits until this one, so they no longer save themselves.
+    given_up: Option<u64> = .None
     pasted: Option<Pasted> = .None
 }
 
@@ -81,50 +83,52 @@ priv fn save(mut s: State, id: model.Id) -> str {
     if s.documents[i].saving { s.documents[i].again = true; return "" }
     if s.changing { s.documents[i].held = true; return "" }
     let whole = contents(s.documents[i])
-    if !collection.format.take_secrets(mut whole.clone(), "", []).is_empty() {
-        s.documents[i].saving = true
-        s.pending.push(.Keep {
-            id, folder: s.workspace.folder.clone(), path: s.tabs.opened[at].path.clone(), file: move whole
-        })
-        return ""
-    }
-    let api = try { collection.format.write(whole)? } catch {
+    let named = whole.clone()
+    let typed = !collection.format.take_secrets(mut named, "", []).is_empty()
+    let api = try { collection.format.write(named)? } catch {
         collection.format.WriteError.Unsaved(name) => return "ยังไม่ได้เก็บรหัส $name ใน Keychain"
         collection.format.WriteError.Broken(p) => return "ไฟล์ผิดรูปแบบที่บรรทัด ${p.line}"
         collection.format.WriteError.Unwritable(what) => return "บันทึกไม่ได้: $what"
     }
-    collection.format.settle(mut whole, api.clone())
-    adopt(mut s.documents[i], move whole)
-    s.documents[i].editor.document.script.lua_source = s.documents[i].editor.document.script.lua.clone()
-    let doc = s.documents[i]
-    let path = "${s.workspace.folder}/${s.tabs.opened[at].path}"
-    let files: Vec<collection.edit.Replacement> = []
-    if api != doc.api { files.push(.{ path: path.clone(), was: doc.api.clone(), text: api }) }
-    if doc.editor.document.script.lua != doc.lua {
-        files.push(.{ path: collection.open.script_path(path), was: doc.lua.clone(), text: doc.editor.document.script.lua.clone() })
-    }
-    let edits = doc.edits
+    let edits = s.documents[i].edits
+    let place = s.tabs.opened[at].path.clone()
+    let path = "${s.workspace.folder}/$place"
+    let script = s.documents[i].editor.document.script.lua.clone()
+    let scripts: Vec<collection.edit.Replacement> = []
+    if script != s.documents[i].lua { scripts.push(.{ path: collection.open.script_path(path), was: s.documents[i].lua.clone(), text: script.clone() }) }
     s.documents[i].saving = true
+    if typed {
+        s.pending.push(.Keep { id, edits, folder: s.workspace.folder.clone(), path: place, file: move whole, was: s.documents[i].api.clone(), others: scripts })
+        return ""
+    }
+    collection.format.settle(mut named, api.clone())
+    adopt(mut s.documents[i], move named)
+    s.documents[i].editor.document.script.lua_source = script
+    let files: Vec<collection.edit.Replacement> = []
+    if api != s.documents[i].api { files.push(.{ path, was: s.documents[i].api.clone(), text: api }) }
+    files.append_move(move scripts)
     s.pending.push(.Save { id, edits, files })
     ""
 }
 
-/// The typed secrets are in the Keychain: the request keeps their names, and goes to its file.
-priv fn kept(mut s: State, id: model.Id, path: str, move done: desktop.catalog.Kept, mut c: ui.Cmds<Msg>) {
-    let .Some(i) = document(s, id) else { return }
-    s.documents[i].saving = false
-    // Also when there was a problem, because the Keychain may have some of them by now.
-    replaced(mut s.documents[i], done.replaced)
-    let problem = done.problem.clone()
-    if problem.is_empty() {
-        let whole = contents(s.documents[i])
-        let found = collection.format.take_secrets(mut whole, path, done.taken)
-        // One that was typed over in the meantime goes to the Keychain first.
-        let current = found.all { new => done.secrets.any({ old => old.name == new.name && old.value == new.value }) }
-        if current { adopt(mut s.documents[i], move whole) }
-        problem = save(mut s, id)
+/// A file with typed secrets was saved, or nothing changed. The request goes on with the names of the secrets.
+priv fn kept(mut s: State, id: model.Id, edits: u64, path: str, move done: desktop.catalog.Kept, mut c: ui.Cmds<Msg>) {
+    if document(s, id) is .Some(i) {
+        replaced(mut s.documents[i], done.replaced)
+        if done.problem.is_empty() || done.written > 0 { name_secrets(mut s.documents[i], path, done, edits == s.documents[i].edits) }
     }
-    if !problem.is_empty() { s.documents[i].closing = .None; c.send(.Notice(.Show(.Error(problem)))) }
+    saved(mut s, id, edits, done.files, done.written, done.problem, mut c)
+}
+
+/// `same`: nothing was edited since the file was made.
+priv fn name_secrets(mut doc: Document, path: str, done: desktop.catalog.Kept, same: bool) {
+    let whole = contents(doc)
+    let found = collection.format.take_secrets(mut whole, path, done.taken)
+    // One that was typed over in the meantime waits for the next save, with the others.
+    if found.any({ new => !done.secrets.any({ old => old.name == new.name && old.value == new.value }) }) { return }
+    if same { collection.format.settle(mut whole, done.api.clone()) }
+    adopt(mut doc, move whole)
+    if same { doc.editor.document.script.lua_source = doc.editor.document.script.lua.clone() }
 }
 
 priv const UNREAD: str = "มีบรรทัดที่ยังอ่านไม่ได้ในช่อง Bulk edit แก้หรือกดยกเลิกในช่องนั้นก่อน"
@@ -159,6 +163,8 @@ priv fn saved(mut s: State, id: model.Id, edits: u64, files: Vec<collection.edit
             s.documents[i].again = false
             if problem.is_empty() { let _ = save(mut s, id) }
         }
+        // What was typed while the disk was busy is due as well.
+        if problem.is_empty() && s.save_at.is_none() { save_later(mut s) }
     }
     if document(s, id) is .Some(i) && s.documents[i].closing == .Some(edits) {
         s.documents[i].closing = .None
@@ -227,6 +233,7 @@ priv fn give_up(mut s: State) {
         s.documents[i].held = false
         s.documents[i].again = false
         s.documents[i].closing = .None
+        s.documents[i].given_up = .Some(s.documents[i].edits)
     }
 }
 
