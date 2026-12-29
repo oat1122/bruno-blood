@@ -1,0 +1,99 @@
+namespace desktop
+
+@derive(Copy) priv struct Flight {
+    work: view std.sync.Channel<desktop.load.Job>
+    replies: view std.sync.Channel<desktop.shell.Completion>
+    stop: view std.sync.Atomic<bool>
+}
+
+priv fn enqueue(f: Flight, move job: desktop.load.Job) needs { std.r#test.Asserts } {
+    brake(f.stop, job is .Halt)
+    assert f.work.send(move job) is .Ok(_)
+}
+
+priv fn next_load(f: Flight) -> desktop.load.Done needs { std.r#test.Asserts } {
+    let .Ok(.Tested(done)) = f.replies.recv_timeout(3_000_000_000) else {
+        assert false
+        return .Refused { run: 0, problem: "missing" }
+    }
+    move done
+}
+
+priv fn exercise(f: Flight, port: u16)
+    needs { std.sys.Fs, std.r#test.Asserts } fails { runner.load.engine.Error } {
+    let url = "http://127.0.0.1:$port"
+    let target = runner.load.engine.fixed(.{ url: "http://demo@localhost:$port" })?
+    let one = runner.load.engine.Options { connections: 1, count: 1, timeout_ns: 50_000_000 }
+    enqueue(f, .Fire { run: 1, target, confirmed: "localhost:0", options: one })
+    assert next_load(f) is .Refused { run: 1, .. }
+    let p = runner.load.engine.fixed(.{ url: url.clone() })?
+    let busy = runner.load.engine.Options { connections: 1, duration_ns: 5_000_000_000 }
+    enqueue(f, .Fire { run: 2, target: p.clone(), confirmed: "", options: busy })
+    assert next_load(f) is .Progress { run: 2, result: r } && r.seconds.len() == 1
+    let before = std.perf.now_ns()
+    enqueue(f, .Halt)
+    assert next_load(f) is .Ended { run: 2, result: r } && r.stopped
+    assert std.perf.now_ns() - before < 200_000_000
+    enqueue(f, .Halt)
+    enqueue(f, .Fire { run: 3, target: p.clone(), confirmed: "", options: one })
+    assert next_load(f) is .Ended { run: 3, result: r } && !r.stopped && r.failures == 1
+    enqueue(f, .Fire { run: 4, target: p, confirmed: "", options: busy })
+    assert next_load(f) is .Progress { run: 4, .. }
+}
+
+@timeout(ms: 12000)
+test "loader refuses a port mismatch stops after progress resets and exits on window close" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, std.os.Libc } {
+        provide { std.Unsafe } { provide { mac.tls.System } {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            let (reader, writer) = std.sys.Unix.pair_nonblocking()?
+            defer std.sys.Net.close_quiet(move reader)
+            defer std.sys.Net.close_quiet(move writer)
+            let work = std.sync.Channel.new<desktop.load.Job>(0)
+            defer work.release()
+            let replies = std.sync.Channel.new<desktop.shell.Completion>(0)
+            defer replies.release()
+            let stop = std.sync.Atomic.new(false)
+            let f = Flight { work, stop, replies }
+            scope {
+                let task = fork { loader(work, stop, replies, writer) }
+                let outcome = try exercise(f, port)
+                stop.store(true, .Release)
+                work.close()
+                task.join_ok()
+                outcome?
+                assert next_load(f) is .Ended { run: 4, result: r } && r.stopped
+                assert replies.try_recv() is .Err(.Empty)
+            }
+        } }
+    }
+}
+
+test "shutdown with Aim and a stopped Fire queued returns without a send" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, std.os.Libc } {
+        provide { std.Unsafe } { provide { mac.tls.System } {
+            let (reader, writer) = std.sys.Unix.pair_nonblocking()?
+            defer std.sys.Net.close_quiet(move reader)
+            defer std.sys.Net.close_quiet(move writer)
+            let work = std.sync.Channel.new<desktop.load.Job>(0)
+            defer work.release()
+            let replies = std.sync.Channel.new<desktop.shell.Completion>(0)
+            defer replies.release()
+            let stop = std.sync.Atomic.new(false)
+            let f = Flight { work, stop, replies }
+            let url = "http://localhost:8088"
+            let request = model.Request { id: model.Id.none(), name: "sample", url: url.clone() }
+            enqueue(f, .Aim { run: 5, job: .{ request } })
+            let target = runner.load.engine.fixed(.{ url: url.clone() })?
+            enqueue(f, .Fire { run: 6, target, confirmed: "", options: .{ connections: 1, count: 1 } })
+            stop.store(true, .Release)
+            work.close()
+            loader(work, stop, replies, writer)
+            assert next_load(f) is .Aimed { run: 5, .. }
+            assert next_load(f) is .Ended { run: 6, result: r } && r.stopped && r.requests + r.failures == 0
+            assert replies.try_recv() is .Err(.Empty)
+        } }
+    }
+}

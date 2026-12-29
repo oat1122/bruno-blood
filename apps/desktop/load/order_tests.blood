@@ -1,0 +1,127 @@
+namespace desktop.load
+
+priv struct Expected {
+    phase: Phase = .Idle
+    run: u64 = 0
+    last: u64 = 0
+    shown: u64 = 0
+    authority: str = ""
+    open: bool = true
+}
+
+@derive(Copy) priv struct Step { event: u64, run: u64, progress: u64 }
+
+priv fn action(mut m: Expected, step: Step) -> str {
+    let live = m.phase is .Running | .Stopping
+    match step.event {
+        0 | 1 if m.phase is .Idle => { m.last += 1; m.run = m.last; m.phase = .Aiming }
+        2 if m.phase is .Asking => { m.phase = .Running; m.shown = 0; return "fire ${m.run} '${m.authority}'" }
+        3 | 4 if m.phase is .Running => { m.phase = .Stopping; return "halt" }
+        3 | 4 if !live => { m.phase = .Idle; m.run = 0; m.open = step.event != 4 }
+        5 | 6 if step.run == m.run && m.phase is .Aiming => {
+            if step.event == 5 { m.phase = .Running; m.shown = 0; return "fire ${m.run} ''" }
+            m.phase = .Asking
+            m.authority = "localhost:${8000 + step.run}"
+        }
+        7 if step.run == m.run && live => m.shown = std.num.max(m.shown, step.progress)
+        8 if step.run == m.run && live => { m.phase = .Idle; m.run = 0; m.shown = 9 }
+        9 if step.run == m.run && (live || m.phase is .Aiming) => {
+            if live { m.shown = 0 }
+            m.run = 0
+            m.phase = .Idle
+        }
+        _ => {}
+    }
+    ""
+}
+
+priv fn advance(mut s: State, step: Step, serial: u64) needs { std.sys.Fs } fails { runner.load.engine.Error } {
+    let run = step.run
+    match step.event {
+        0 | 1 => { if on(mut s, .Start) is .Start { s.run = serial } }
+        2 => { let _ = on(mut s, .Agree(s.run)) }
+        3 => { let _ = on(mut s, .Stop) }
+        4 => { let _ = on(mut s, .Close) }
+        5 | 6 => {
+            let user = if step.event == 5 { "" } else { "demo@" }
+            let target = runner.load.engine.fixed(.{ url: "http://${user}localhost:${8000 + run}" })?
+            finish(mut s, .Aimed { run, target })
+        }
+        7 => finish(mut s, .Progress { run, result: .{ duration: step.progress * 1_000_000_000, requests: step.progress } })
+        8 => finish(mut s, .Ended { run, result: .{ duration: 9_000_000_000, requests: 9 } })
+        9 => finish(mut s, .Refused { run, problem: explain(.Sockets) })
+        10 => { let _ = on(mut s, .Back) }
+        11 => { let _ = on(mut s, .Until(if step.progress == 1 { .Count } else { .Time })) }
+        12 => put(mut s, .Connections, "2")
+        _ => { let _ = on(mut s, .Point(if step.progress == 1 { .None } else { .Some(4) })) }
+    }
+}
+
+test "random controls and reordered completions follow the active run only" {
+    provide { std.sys.SystemFs } {
+        let mismatches = 0u64
+        let visited = [false for _ in 0..14]
+        for seed in 0u64..64 {
+            let r = std.rand.seeded(seed)
+            let s = initial()
+            let m = Expected {}
+            begin(mut s, sample(0))
+            for _ in 0..256 {
+                let step = Step { event: r.below(14), run: if m.last > 1 && r.below(3) == 0 { m.last - 1 } else { std.num.max(1, m.last) }, progress: 1 + r.below(3) }
+                visited[step.event] = true
+                let expected = action(mut m, step)
+                advance(mut s, step, m.last)?
+                for job in s.pending {
+                    if job is .Fire { target, confirmed, options, .. } {
+                        assert options.count > 0 || options.duration_ns > 0
+                        assert target.destination().local || (step.event == 2 && confirmed == target.destination().authority())
+                    }
+                }
+                let sent = handed(mut s)
+                let shown = if s.result is .Some(data) { data.requests } else { 0u64 }
+                if sent != expected || m.open != s.open || m.phase != s.phase || m.shown != shown || (m.run != 0 && s.run != m.run) {
+                    mismatches += 1
+                    s = initial()
+                    m = Expected { last: m.last }
+                    begin(mut s, sample(0))
+                }
+                if !m.open { begin(mut s, sample(0)); m.open = true }
+            }
+            let _ = on(mut s, .Close)
+            if s.phase is .Stopping { finish(mut s, .Ended { run: s.run, result: .{ stopped: true } }); let _ = on(mut s, .Close) }
+            assert !s.open && s.phase is .Idle
+        }
+        assert visited.all({ b => b })
+        assert mismatches == 0
+    }
+}
+
+test "a delayed first update cannot roll back the second" {
+    provide { std.sys.SystemFs } {
+        let s = aimed("http://localhost:8081")?
+        let _ = jobs(mut s)
+        for n in [2u64, 1] {
+            finish(mut s, .Progress { run: 7, result: result([second(1, 1) for _ in 0..n], n * 1_000_000_000) })
+        }
+        assert s.result is .Some(r) && r.requests == 2
+    }
+}
+
+test "a late refusal cannot turn a final result into an error" {
+    provide { std.sys.SystemFs } {
+        let s = aimed("http://localhost:8081")?
+        let _ = jobs(mut s)
+        finish(mut s, .Ended { run: 7, result: result([second(3, 1)], 1_000_000_000) })
+        finish(mut s, .Refused { run: 7, problem: explain(.Network) })
+        assert s.problem.is_empty()
+    }
+}
+
+test "an end before approval cannot dismiss the question or publish results" {
+    provide { std.sys.SystemFs } {
+        let s = aimed("http://demo@localhost:8011")?
+        assert s.phase is .Asking
+        finish(mut s, .Ended { run: 7, result: .{ requests: 99 } })
+        assert s.phase is .Asking && s.result.is_none() && jobs(mut s).is_empty()
+    }
+}
