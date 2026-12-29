@@ -112,7 +112,8 @@ pub fn replace(files: Vec<Replacement>) -> (u64, Option<Error>) needs { model.co
 pub fn replace_then(files: Vec<Replacement>, last: () -> bool) -> (u64, Option<Error>) needs { model.contract.Files }
 pub fn obstacle(files: Vec<Replacement>) -> Option<Error> needs { model.contract.Files }
 pub fn create(folder: str, mut document: collection.format.Document) -> str needs { model.contract.Files } fails { Error }
-pub fn create_with(folder: str, mut document: collection.format.Document, fill: (str) -> Result<(), Error>) -> str
+pub fn place_for(folder: str, document: collection.format.Document) -> str needs { model.contract.Files } fails { Error }
+pub fn create_at(path: str, mut document: collection.format.Document, fill: (str) -> Result<(), Error>)
     needs { model.contract.Files } fails { Error }
 pub fn rename(path: str, name: str, file: str) -> str needs { model.contract.Files } fails { Error }
 pub fn move_into(path: str, folder: str) -> str needs { model.contract.Files } fails { Error }
@@ -128,7 +129,9 @@ pub fn file_name(name: str) -> str
 - Every function does all of its change or nothing. When the app dies in between, `open` undoes it the next time, or finishes
   it when something was replaced or deleted already: the app keeps no old text, as that could be a password. It does so in
   the folder itself, wherever that is reached from, and never in another one that has its path since.
-- `create_with` is `create` for a collection with content. `fill` gets the folder under a hidden name.
+- `create_at` is `create` for a collection with content, at the path that `place_for` answered. `fill` gets the folder under a
+  hidden name. In between, ask the Keychain what it has for that path: an older collection there may have left something.
+  When another program takes the path meanwhile, `create_at` fails and nothing stays behind.
 - `Changed` means another program made, changed or deleted the file since it was read. Nothing was written; ask the user.
 - A password that belongs to a file is replaced in the `last` of `replace_then`: when the Keychain refuses it, the files go
   back and the answer is `(0, .None)`. `obstacle` says beforehand what would stop them.
