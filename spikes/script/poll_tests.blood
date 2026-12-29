@@ -1,0 +1,65 @@
+namespace spike_script
+
+priv layer ReviewHost(move signal: std.sync.Shared<std.sync.Latch>): lua_fork.Host needs { std.tasks.Tasks } {
+    let ready: std.sync.Shared<std.sync.Latch> = move signal
+    defer release_latch(move ready)
+    fn call(name: str, _args: [lua_fork.Value]) -> Vec<lua_fork.Value> fails { lua_fork.Error } {
+        if name == "wait" {
+            ready.with { l => l.count_down() }
+            std.tasks.sleep(std.time.millis(3000)) catch { _ =>
+                fail lua_fork.Error { kind: .Limit, message: "script cancelled" }
+            }
+            return []
+        }
+        fail lua_fork.Error.host("bad call")
+    }
+    fn print(_line: str) { ready.with { l => l.count_down() } }
+    fn cancelled() -> bool { std.tasks.scope_cancelled() }
+}
+
+priv fn interrupt(source: str) -> str needs { std.tasks.Tasks, std.sys.Stdio } fails { lua_fork.Error, std.sys.IoError } {
+    let limits = lua_fork.Limits { max_steps: 50_000_000 }
+    let chunk = lua_fork.compile(source, limits, "run.lua")?
+    let ready = std.sync.Shared.new(std.sync.Latch.new(1))
+    defer release_latch(move ready)
+    let (started, from, ended, message) = scope {
+        let token = std.tasks.scope_token()
+        let task = fork {
+            let msg = provide { ReviewHost(ready.share()) } {
+                try {
+                    let vm = lua_fork.Vm.with_limits(limits)?
+                    vm.register_fn("wait")?
+                    let _ = vm.run_with_host(chunk)?
+                    "returned"
+                } catch { e => "${e.kind} ${e.message}" }
+            }
+            (std.perf.now_ns(), move msg)
+        }
+        let started = ready.with { l => l.wait_timeout(std.time.millis(1000)) }
+        let _ = try std.tasks.sleep(std.time.millis(10))
+        let from = std.perf.now_ns()
+        std.tasks.CancelToken.cancel(token)
+        let (ended, msg) = std.tasks.Task.join_ok(move task)
+        (started, from, ended, move msg)
+    }
+    if !started || ended < from { return "not active at cancel: $message" }
+    let us = (ended - from) / 1000
+    std.sys.Stdio.write_out("$source | $us us | $message\n")?
+    if us >= 50000 { return "late: $message" }
+    message
+}
+
+test "loop and host" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        for src in ["print(1) while true do end", "pcall(wait)"] {
+            assert interrupt(src)? == "ErrorKind.Limit run.lua:1: script cancelled"
+        }
+    }
+}
+
+test "pattern" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let src = "local s=('a'):rep(3000) print(1) s:find(('a*'):rep(8)..'b')"
+        assert interrupt(src)? == "ErrorKind.Limit run.lua:1: script cancelled"
+    }
+}

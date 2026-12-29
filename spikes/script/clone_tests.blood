@@ -1,0 +1,85 @@
+namespace spike_script
+
+priv const EXTRAS: str = r#"
+local counter = 0
+function count() counter = counter + 1 return counter end
+local k = {}
+weak = setmetatable({[k] = {n = 42}}, {__mode = "kv"})
+function first() return weak[k].n end
+saved = expect(true).to
+"#
+
+test "clone boundaries" {
+    let probes: Vec<(str, str)> = [
+        ("assert(coroutine == nil) coroutine={yield=print}", "assert(coroutine==nil)"),
+        ("assert(load==nil and loadstring==nil) load=error loadstring=error", "assert(load==nil and loadstring==nil)"),
+        ("assert(debug==nil) debug={getupvalue=print}", "assert(debug==nil)"),
+        ("assert(count()==1 and count()==2)", "assert(count()==1)"),
+        ("saved.Not.False()", "saved.True()"),
+        ("res.json().a.x = 9", "assert(res.body.a.x == 2)"),
+        ("rawset(bru.null, 'bad', 1)", "assert(next(bru.null)==nil and getmetatable(bru.null)=='null')"),
+        ("getmetatable('literal').__tostring=function() return 'bad' end", "assert(getmetatable('literal').__tostring==nil)"),
+        ("local k,v=next(weak) v.n=0 collectgarbage()", "assert(first()==42)"),
+        ("getmetatable(expect(2)).__index=nil", "expect(2).to.equal(2)"),
+        ("getmetatable(res).__index=nil", "assert(res.status==200)"),
+        ("string.sub=nil bru.array=nil expect=nil", "expect(('xy'):sub(1,1)).to.equal('x') assert(bru.array())"),
+        ("setmetatable(_G,{__index=function() return 123 end})", "assert(unknown==nil)"),
+    ]
+    provide { std.tasks.PoolTasks, Wire.Off } {
+        let lib = Library.new()?
+        let _ = lib.template.eval(EXTRAS)?
+        let env = Env.new()
+        defer Env.close(move env)
+        for (a, b) in probes {
+            lib.add("a", a)?
+            lib.add("b", b)?
+            let dirty = describe(run_script(lib, env, "a", 0, reply(r#"{"a":{"x":1}}"#)))
+            let clean = describe(run_script(lib, env, "b", 0, reply(r#"{"a":{"x":2}}"#)))
+            assert "$a => $dirty$clean" == "$a => "
+        }
+    }
+}
+
+priv layer Wire.Meet(move signal: std.sync.Shared<std.sync.Latch>): Wire {
+    let gate: std.sync.Shared<std.sync.Latch> = move signal
+    defer release_latch(move gate)
+    fn send(_call: Call) -> Reply fails { lua.Error } {
+        let both = gate.with { l =>
+            l.count_down()
+            l.wait_timeout(std.time.millis(1000))
+        }
+        if !both { fail lua.Error.host("no overlap") }
+        reply("{}")
+    }
+}
+
+test "two clones overlap after mutation" {
+    let lib = Library.new()?
+    lib.add("both", r#"
+local id = res.json().id
+rawset(bru.null, 'id', id)
+getmetatable("").id = id
+getmetatable(expect(1)).id = id
+global = id
+bru.sendRequest("http://127.0.0.1:1/")
+assert(bru.null.id==id and global==id and getmetatable("").id==id)
+assert(getmetatable(expect(2)).id==id and res.json().id==id)
+"#)?
+    provide { std.tasks.PoolTasks } {
+        let gate = std.sync.Shared.new(std.sync.Latch.new(2))
+        defer std.sync.Shared.release(move gate)
+        let got = std.tasks.run_workers(2) { i =>
+            provide { Wire.Meet(gate.share()) } {
+                let env = Env.new()
+                defer Env.close(move env)
+                describe(run_script(lib, env, "both", 0, reply("{\"id\":$i}")))
+            }
+        }
+        for value in got { assert value == "" }
+        assert gate.with { l => l.try_wait() }
+    }
+}
+
+priv fn release_latch(move signal: std.sync.Shared<std.sync.Latch>) {
+    std.sync.Shared.release(move signal)
+}
