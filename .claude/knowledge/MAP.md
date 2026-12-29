@@ -9,3 +9,5 @@
 - [TLS ของ macOS](macos-network-framework.md) — หน้าต่างถามรหัส proxy, state `waiting`, เปิดหลายเส้นช้า
 - [ไฟล์ PAC](macos-pac.md) — `SOCKS5` หายไป, `CFNetworkAgent` กิน CPU
 - [เข้ารหัสและ Keychain](macos-crypto-keychain.md) — `SIGBUS` ตอนเซ็น, `SecItemAdd` ได้ `100001`, ชื่อบัญชีทับกัน
+- [package `lua`](lua-package.md) — ลูปไม่หยุดเมื่อยกเลิก, error ไม่บอกบรรทัด, เลขใหญ่เพี้ยน
+- [หน้าต่างของ `ui`](ui-window.md) — RAM 80 MB หลังวาด, ลากแล้วผิดแถว, `CAP_FILE_DROP`
