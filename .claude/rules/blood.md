@@ -22,6 +22,10 @@ paths:
 - ส่งค่าแบบแก้ได้/ย้ายต้องเขียนที่จุดเรียก: `f(mut x)`, `f(move x)`
 - ไม่มี import → เขียน path เต็ม `std.json.decode` · ไม่มี `dyn` → ใช้ `enum`, `<T: Trait>` หรือ `service`
 - key ที่มาจากข้างนอกใช้ `std.SecureMap` ไม่ใช้ `Map`
+- เรียกคำสั่งระบบที่รับ path ถี่ ๆ ใช้ `@ptr path: [u8]` ปิดท้ายด้วย 0 ไม่ใช้ `std.ffi.CStr` ซึ่งเพิ่ม 3 คำสั่งระบบต่อหนึ่ง path
+- `Vec.pop` กับ `Vec.insert` เป็นแบบล้มเหลวได้ ต้องมี `try` หรือ `?` · ต่อ Vec ด้วย `append_move(move b)` หรือ `append_copy(b)`
+- `??` ใช้กับ `Option` เท่านั้น ผลที่ล้มเหลวได้ใช้ `try { f()? } catch { _ => ค่าแทน }`
+- field `priv` ใน `pub struct` ทำให้ package อื่นเขียน `ชื่อ {}` ไม่ได้
 
 ## UI
 - หน้าจอ = `draw(state, mut v)` วาดอย่างเดียว + `on(mut state, msg, cmds)` แก้ state อย่างเดียว
