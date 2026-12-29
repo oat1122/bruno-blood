@@ -1,0 +1,89 @@
+namespace runner.batch
+
+priv bundle Trial = { std.sys.Clock.Fixed, std.tasks.PoolTasks, request.cookie.Cookies.Memory, Stub, Steps.Checks }
+
+test "empty collection and stop before running return the exact report count" {
+    provide { Trial } {
+        let empty = example(list([]), Options {})
+        assert empty.log.states == [.Idle, .Running, .Done]
+        assert empty.log.rows.is_empty() && empty.summary.overlap_percent == 0.0
+        let stop = Stop.new()
+        defer stop.release()
+        stop.cancel()
+        let out = execute(list(["a", "b"]), Options { rounds: 2 }, stop)
+        assert out.log.states == [.Idle, .Running, .Stopping, .Done]
+        assert out.summary.skipped == 4 && out.log.running.is_empty()
+        assert out.log.reasons == ["cancelled", "cancelled", "cancelled", "cancelled"]
+    }
+}
+
+test "prompts answered through layers run, gRPC WebSocket and unanswered prompts explain skipped results" {
+    provide { Trial } {
+        let suite = list(["{{?a}}", "{{?b}}", "g", "w"])
+        suite.entries[2].request.kind = .Grpc
+        suite.entries[3].request.kind = .WebSocket
+        let out = example(suite, Options { layers: [.{ level: .Prompt, variables: [.{ name: "?b", value: "ok" }] }] })
+        assert out.summary.skipped == 3 && out.summary.passed == 1
+        assert out.log.reasons[0].contains("?a") && out.log.reasons[2].contains("gRPC") && out.log.reasons[3].contains("WebSocket")
+        assert out.log.rows[1].outcome is .Answered(a) && a.url.ends_with("/ok")
+    }
+}
+
+test "a capture precedes its checks, local values stay local, the last writer wins and rows change per round" {
+    provide { Trial } {
+        let suite = list(["one", "two", "{{token}}/{{row}}/{{local}}"])
+        suite.entries[0].request.post_vars = [.{ name: "token", value: "res.status" }]
+        suite.entries[1].request.post_vars = [.{ name: "token", value: "res.body.key" }, .{ name: "local", value: "res.status", local: true }]
+        suite.entries[1].request.assertions = [.{ expression: "res.body.key", value: "{{token}}" }, .{ expression: "local", value: "200" }]
+        let out = example(suite, Options { rounds: 2, rows: [[.{ name: "row", value: "x" }], [.{ name: "row", value: "y" }]] })
+        assert out.summary.passed == 6 && out.summary.assertions == 4
+        assert out.log.rows[2].outcome is .Answered(a) && a.url.ends_with("/42/x/{{local}}")
+        assert out.log.rows[5].outcome is .Answered(b) && b.url.ends_with("/42/y/{{local}}")
+        assert out.log.waits.contains(.Variable(suite.entries[1].request.id))
+    }
+}
+
+test "bail after the failing assertion sends nothing later, timing disables overlap from there on" {
+    provide { Trial } {
+        let suite = list(["a", "b", "fail", "c", "d"])
+        suite.entries[2].request.assertions = [.{ expression: "res.status", value: "200" }]
+        let out = example(suite, Options { bail: true })
+        assert out.summary.failed == 1 && out.summary.skipped == 2 && out.summary.serial is .Some(.Bail)
+        assert out.log.running.len() == 3 && out.summary.overlapped == 0 && out.log.reasons[4] == "bail"
+        suite.entries[2].request.assertions = [.{ expression: "res.responseTime", value: "0" }]
+        let timed = example(suite, Options {})
+        assert timed.summary.passed == 5 && timed.summary.serial is .Some(.ResponseTime)
+        assert timed.summary.overlapped == 2 && timed.summary.overlap_percent == 40.0
+        let broken = example(list(["closed", "a"]), Options { bail: true })
+        assert broken.summary.errors == 1 && broken.summary.skipped == 1
+    }
+}
+
+test "failure beside others retries once, remembers only recovered sends, never retries an unsafe method" {
+    provide { Trial } {
+        let suite = list(["flaky", "fail", "closed", "write"])
+        for row in mut suite.entries { row.request.assertions = [.{ expression: "res.status", value: "200" }] }
+        suite.entries[3].request.method = .Post
+        suite.entries[3].request.parallel = .Together
+        suite.entries[3].request.assertions[0].value = "201"
+        let out = example(suite, Options {})
+        assert out.summary.retried == 3 && out.summary.alone == [suite.entries[0].request.id]
+        assert out.summary.passed == 1 && out.summary.failed == 2 && out.summary.errors == 1
+        assert out.log.running.len() == 7 && out.log.rows.len() == 4
+        let next = example(suite, Options { alone: out.summary.alone.clone() })
+        assert next.summary.overlapped == 3
+    }
+}
+
+test "actual worker times exclude queued sends and barriers prevent overlap on both sides" {
+    provide { Trial } {
+        let suite = list(["first", "queued", "post", "last"])
+        suite.entries[2].request.method = .Post
+        let out = example(suite, Options {})
+        assert out.summary.overlapped == 0 && out.log.waits.contains(.Barrier)
+        let hosts = list(["a", "b", "c"])
+        hosts.entries[1].request.url = "http://localhost/b"
+        let split = example(hosts, Options { per_host: 1 })
+        assert split.summary.overlapped == 2 && split.log.waits.contains(.Host)
+    }
+}

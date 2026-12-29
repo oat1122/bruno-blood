@@ -1,0 +1,111 @@
+namespace runner.batch
+
+@derive(Copy)
+priv struct Run {
+    suite: view runner.plan.Suite
+    options: view Options
+    stop: view Stop
+    rounds: u32
+}
+
+priv struct State {
+    summary: Summary
+    book: Ledger = ledger(0)
+    round: u32 = 0
+    index: u64 = 0
+    jumps: u64 = 0
+    sent: bool = false
+}
+
+priv struct Attempt {
+    at: Place
+    job: request.send.Job
+    needs: runner.plan.Needs
+    reason: str = ""
+    before: model.contract.ScriptOutcome = model.contract.ScriptOutcome {}
+    result: Option<model.contract.SendResult> = .None
+    cookie: str = ""
+    overlap: bool = false
+    deferred: bool = false
+}
+
+priv fn place(run: Run, round: u32, index: u64) -> Place {
+    .{ request: run.suite.entries[index].request.id, round, index }
+}
+
+priv fn step(run: Run, at: Place) -> Step {
+    Step { at, path: run.suite.entries[at.index].path, rounds: run.rounds, stop: run.stop }
+}
+
+priv fn candidate(run: Run, s: State, index: u64) -> Attempt needs { Steps } {
+    let at = place(run, s.round, index)
+    let job = run.suite.job(index, s.summary.layers)
+    shadow(mut job, s.summary.changes)
+    let reason = run.suite.entries[index].problem.clone()
+    if job.request.kind is .Grpc { reason = "gRPC is not supported in collection runs" }
+    if job.request.kind is .WebSocket { reason = "WebSocket is not supported in collection runs" }
+    let needs = if reason.is_empty() { runner.plan.inspect(job, Steps.access(job)) }
+        else { runner.plan.Needs { access: runner.plan.Access {} } }
+    Attempt { at, job: move job, needs: move needs, reason: move reason }
+}
+
+priv fn separate(a: Attempt, s: Summary) -> bool {
+    !s.serial.is_none() || !a.needs.together || a.needs.access.opaque || a.needs.timed || s.alone.contains(a.at.request)
+}
+
+priv fn waits(wave: Vec<Attempt>, a: Attempt, run: Run) -> Option<Wait> {
+    if a.needs.unknown { return .Some(.Barrier) }
+    let active = 0u32
+    for i in 0..wave.len() {
+        let prior = wave[wave.len() - 1 - i]
+        if a.needs.waits_for(prior.needs.access) { return .Some(.Variable(prior.at.request)) }
+        if a.needs.host == prior.needs.host { active += 1 }
+    }
+    if active >= std.num.max(1u32, run.options.per_host) { .Some(.Host) } else { .None }
+}
+
+priv fn prepare(mut a: Attempt, run: Run, mut s: State) needs { Steps } {
+    if !a.reason.is_empty() { return }
+    if !a.needs.prompt.is_empty() && !a.needs.access.opaque {
+        a.reason = "Missing prompt ${a.needs.prompt}"
+        return
+    }
+    a.before = Steps.before(mut a.job, step(run, a.at))
+    script_tests(mut a.before, .PreRequest)
+    if !a.before.changes.is_empty() {
+        remember(mut s.summary, a.before.changes)
+        shadow(mut a.job, a.before.changes)
+        apply(mut a.job.layers, a.before.changes)
+    }
+    if a.before.skip { a.reason = "skipRequest" }
+    if a.before.stop { a.reason = "stopExecution" }
+    if a.needs.access.opaque {
+        a.needs = runner.plan.inspect(a.job, a.needs.access.clone())
+        if !a.needs.prompt.is_empty() { a.reason = "Missing prompt ${a.needs.prompt}" }
+    }
+    if a.before.error is .Some(err) {
+        a.result = .Some(.{ request: a.at.request, outcome: .Failed(.{ kind: .InvalidRequest, detail: err.message.clone() }) })
+    }
+}
+
+priv fn choose(run: Run, mut s: State) -> Vec<Attempt> needs { Steps, Reports } {
+    let wave: Vec<Attempt> = []
+    let limit = std.num.min(s.index + 96, run.suite.entries.len())
+    for i in s.index..limit {
+        if run.stop.requested() { break }
+        let a = candidate(run, s, i)
+        let solo = separate(a, s.summary)
+        if !wave.is_empty() {
+            if solo { Reports.emit(.Waiting { at: a.at, why: .Barrier }); break }
+            if waits(wave, a, run) is .Some(why) { Reports.emit(.Waiting { at: a.at, why }); break }
+        }
+        if s.summary.serial.is_none() {
+            if a.needs.timed { s.summary.serial = .Some(.ResponseTime) }
+            else if a.needs.access.opaque { s.summary.serial = .Some(.OpaqueStep) }
+        }
+        prepare(mut a, run, mut s)
+        wave.push(move a)
+        if solo { break }
+    }
+    wave
+}

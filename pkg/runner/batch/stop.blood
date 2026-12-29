@@ -1,0 +1,66 @@
+namespace runner.batch
+
+pub struct Stop {
+    priv raised: std.sync.Atomic<bool>
+    priv inbox: std.sync.Channel<Message>
+}
+
+pub fn Stop.new() -> Stop { Stop { raised: std.sync.Atomic.new(false), inbox: std.sync.Channel.new<Message>(0) } }
+
+pub fn Stop.release(move stop: Stop) {
+    let Stop { inbox, .. } = move stop
+    inbox.release()
+}
+
+pub fn Stop.cancel(stop: Stop) {
+    stop.raised.store(true, .Release)
+    let _ = stop.inbox.try_send(.Stop)
+}
+
+pub fn Stop.requested(stop: Stop) -> bool { stop.raised.load(.Acquire) }
+
+priv enum Message {
+    Stop
+    Collected { slot: u64, result: model.contract.SendResult, time: Interval }
+}
+
+@derive(Copy)
+priv struct Interval { start: u64 = 0, finish: u64 = 0 }
+
+priv struct Clock {
+    start: std.sync.Atomic<u64>
+    duration: std.sync.Atomic<u64>
+}
+
+// The hub can queue a send. Measure its worker interval, excluding time in that queue.
+priv layer Timed(clock: Clock): request.send.Sends needs { request.send.Sends } {
+    fn send(move job: request.send.Job) -> model.contract.SendId { request.send.Sends.send(move job) }
+    fn cancel(id: model.contract.SendId) { request.send.Sends.cancel(id) }
+    fn timeline(id: model.contract.SendId) -> model.contract.Timeline { request.send.Sends.timeline(id) }
+    fn next(id: model.contract.SendId) -> Option<model.contract.SendEvent> {
+        let event = request.send.Sends.next(id)
+        match event {
+            .Some(.Started { at }) => clock.start.store(at, .Release)
+            .Some(.Finished { timing, .. }) => clock.duration.store(timing.total, .Release)
+            .Some(.Failed { timing, .. }) => clock.duration.store(timing.total, .Release)
+            .Some(.Cancelled { timing }) => clock.duration.store(timing.total, .Release)
+            _ => {}
+        }
+        move event
+    }
+}
+
+@derive(Copy)
+priv struct Ticket { slot: u64, at: Place, id: model.contract.SendId }
+
+priv fn measure(clock: Clock, ticket: Ticket) -> model.contract.SendResult needs { request.send.Sends } {
+    provide { Timed(clock) } { request.send.collect(ticket.at.request, ticket.id) }
+}
+
+priv fn watch(stop: Stop, ticket: Ticket) needs { request.send.Sends } {
+    let clock = Clock { start: std.sync.Atomic.new(0u64), duration: std.sync.Atomic.new(0u64) }
+    let result = measure(clock, ticket)
+    let start = clock.start.load(.Acquire)
+    let time = Interval { start, finish: start.saturating_add(clock.duration.load(.Acquire)) }
+    let _ = stop.inbox.send(.Collected { slot: ticket.slot, result: move result, time })
+}

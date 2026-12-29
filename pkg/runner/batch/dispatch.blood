@@ -1,0 +1,93 @@
+namespace runner.batch
+
+priv struct Finished {
+    slot: u64
+    result: model.contract.SendResult
+    time: Interval
+    overlap: bool = false
+}
+
+priv fn beside(mut done: Vec<Finished>, move item: Finished) {
+    for prior in mut done {
+        if item.time.start > 0 && prior.time.start > 0 && prior.time.finish > item.time.start && item.time.finish > prior.time.start {
+            prior.overlap = true
+            item.overlap = true
+        }
+    }
+    done.push(move item)
+}
+
+priv fn drain(stop: Stop, tickets: Vec<Ticket>, mut s: State) -> Vec<Finished> needs { request.send.Sends, std.tasks.Tasks, Reports } {
+    let done: Vec<Finished> = []
+    scope {
+        let readers = [fork { watch(stop, tickets[i]) } for i in 0..tickets.len()]
+        let cancelling = false
+        while done.len() < tickets.len() {
+            if stop.requested() && !cancelling {
+                cancelling = true
+                for t in tickets { request.send.Sends.cancel(t.id) }
+                end(mut s, "cancelled")
+            }
+            let .Ok(message) = try stop.inbox.recv() else { break }
+            if move message is .Collected { slot, result, time } {
+                if tickets.len() > 1 && tickets.find_index({ t => t.slot == slot }) is .Some(i) {
+                    Reports.emit(.Waiting { at: tickets[i].at, why: .Ordered })
+                }
+                beside(mut done, Finished { slot, result: move result, time })
+            }
+        }
+        for reader in move readers { reader.join_ok() }
+    }
+    done
+}
+
+priv fn launch(mut a: Attempt, slot: u64) -> Ticket needs { request.send.Sends, Reports, request.cookie.Cookies } {
+    let job = a.job.clone()
+    if a.deferred {
+        if job.send_cookies { a.cookie = offered(a.needs) }
+        job.store_cookies = false
+    }
+    let id = request.send.Sends.send(move job)
+    Reports.emit(.Running(a.at))
+    Ticket { slot, at: a.at, id }
+}
+
+priv fn dispatch(mut wave: Vec<Attempt>, run: Run, mut s: State) needs {
+    request.send.Sends, Reports, std.tasks.Tasks, request.cookie.Cookies
+} {
+    let tickets: Vec<Ticket> = []
+    let many = wave.len() > 1
+    for i in 0..wave.len() {
+        if !wave[i].reason.is_empty() || wave[i].result.is_some() { continue }
+        if s.sent && run.options.delay_ms > 0 && !run.stop.requested() {
+            Reports.emit(.Waiting { at: wave[i].at, why: .Delay })
+            let _ = run.stop.inbox.recv_timeout(run.options.delay_ms.to_u64() * 1_000_000)
+        }
+        if run.stop.requested() { break }
+        wave[i].deferred = many
+        assert advance_run(mut s.book, .Launch(wave[i].at.index))
+        tickets.push(launch(mut wave[i], i))
+        s.sent = true
+    }
+    if tickets.is_empty() { return }
+    let done = drain(run.stop, tickets, mut s)
+    for f in move done {
+        wave[f.slot].result = .Some(move f.result)
+        assert advance_run(mut s.book, .Receive(wave[f.slot].at.index))
+        wave[f.slot].overlap = f.overlap
+    }
+}
+
+priv fn again(mut a: Attempt, run: Run, mut s: State) needs {
+    request.send.Sends, Reports, std.tasks.Tasks, request.cookie.Cookies
+} {
+    if run.stop.requested() { return }
+    a.deferred = false
+    a.result = .None
+    assert advance_run(mut s.book, .Launch(a.at.index))
+    let tickets: Vec<Ticket> = [launch(mut a, 0)]
+    for f in move drain(run.stop, tickets, mut s) {
+        a.result = .Some(move f.result)
+        assert advance_run(mut s.book, .Receive(a.at.index))
+    }
+}

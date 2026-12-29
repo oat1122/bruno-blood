@@ -1,0 +1,78 @@
+namespace runner.batch
+
+priv layer Sink: Reports {
+    fn emit(move _event: Event) {}
+}
+
+priv fn serve_hub(hub: request.send.Hub) needs {
+    std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, model.contract.Secrets, request.cookie.Cookies
+} {
+    let link = request.send.Link.new()
+    defer link.release()
+    provide { net.r#loop.Tcp } { assert (try request.send.work(hub, link)) is .Ok(_) }
+}
+
+priv fn direct(suite: runner.plan.Suite) -> u64 needs { request.send.Sends, std.tasks.Tasks } {
+    let start = std.perf.now_ns()
+    let index = 0u64
+    while index < suite.entries.len() {
+        let ids: Vec<model.contract.SendId> = []
+        for i in index..std.num.min(index + 16, suite.entries.len()) {
+            ids.push(request.send.Sends.send(suite.job(i, [])))
+        }
+        scope {
+            let readers = [fork { request.send.collect(suite.entries[index + i].request.id, ids[i]) } for i in 0..ids.len()]
+            for reader in move readers {
+                let row = reader.join_ok()
+                assert row.outcome is .Answered(r) && r.head.status == 200 && r.body.len() == 11
+            }
+        }
+        index += ids.len()
+    }
+    std.perf.now_ns() - start
+}
+
+priv fn sample(hub: request.send.Hub, suite: runner.plan.Suite, mode: str)
+    needs { request.cookie.Cookies, std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError } {
+    provide { request.send.Sends.Live(hub), Steps.Checks, Sink } {
+        let stop = Stop.new()
+        defer stop.release()
+        let allocs = std.perf.heap_allocs()
+        if mode == "direct" {
+            let ns = direct(suite)
+            std.sys.Stdio.write_out("direct ns=$ns count=1000 coordinator_allocs=${std.perf.heap_allocs() - allocs}\n")?
+        } else {
+            let result = run(suite, Options {}, stop)
+            assert result.passed == 1000 && result.assertions == 2000 && result.retried == 0
+            std.sys.Stdio.write_out("batch ns=${result.elapsed_ns} count=${result.passed} overlapped=${result.overlapped} coordinator_allocs=${std.perf.heap_allocs() - allocs}\n")?
+        }
+    }
+}
+
+pub fn main() needs {
+    std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns
+} fails { std.sys.IoError } {
+    let mode = std.sys.Env.arg(0) ?? "batch"
+    let ids = model.Ids.new()
+    let suite = runner.plan.Suite {}
+    for i in 0u64..1000 {
+        let req = model.Request {
+            id: ids.next(), name: "request $i", url: "http://127.0.0.1:18080/slow"
+            assertions: [.{ expression: "res.status", value: "200" }, .{ expression: "res.body.ok", value: "true" }]
+        }
+        suite.entries.push(.{ request: move req })
+    }
+    provide { std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let hub = request.send.Hub.new(16)
+        defer hub.release()
+        scope {
+            let names = fork { request.send.resolve(hub) }
+            let workers = [fork { serve_hub(hub) } for _ in 0u64..16]
+            let measured = try sample(hub, suite, mode)
+            hub.stop()
+            for worker in move workers { worker.join_ok() }
+            names.join_ok()
+            measured?
+        }
+    }
+}
