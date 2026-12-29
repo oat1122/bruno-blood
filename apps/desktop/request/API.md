@@ -16,6 +16,31 @@ settle<M>(mut s: State, mut sh: ui.Window, mut scene: ui.Scene<M>, scope: ui.Id)
 
 Call `settle` after dispatch. Hold Send, Close and document switches while `is_behind()` is true. Each valid bulk revision sets `Turn.changed`. Cancel restores the original records and reports the reversal. An invalid line keeps the last good records and sets `unapplied()` even in another section. Include that signal when asking whether to discard an open request.
 
+## Bulk editing
+
+Each line uses `Name: value`. The prefix `~ ` disables a row. The edit decides which record a line belongs to, never its name (`widget.table.Owners`):
+
+- Lines before and after the changed stretch keep their record. In the stretch, line k keeps the record of line k when it has as many lines as before. Otherwise a line that equals an old one takes its record, the first and the last line keep theirs when they still begin or end with the same letter, and the rest are new. When one line becomes several, its first part keeps the record.
+- A record keeps all that the text does not show: type, description, operator, place, kind, secret and origin.
+- Undo and redo bring back the records that belonged to that exact text, up to 16 MB of them. A line that is typed again by hand is a new line.
+- A line that cannot be read keeps its record, and the request keeps the last good rows until it can. `unapplied()` is true meanwhile.
+- Cancel puts back the records of the moment the editor was opened. It leaves external changes in place if the draft never applied a revision.
+
+A row with a masked value shows its name and an empty value. What is typed there replaces the value and stays masked. Empty again means what was there before; clear such a value in its cell. A stored variable becomes `Unsaved`, never readable text.
+
+Tab moves from the text to Apply and Shift-Tab moves to Cancel. Both buttons return focus to Bulk edit.
+
+The path table has no bulk editor. It sets `widget.table.State.fixed: bool`: the address decides which rows there are, and only values are typed. The slots of the address keep value and description by the rules above. The file binds its rows to slots by name when it is opened. A row of the file without a slot does not show and stays in the document. One name is one value: an empty row does not show beside another slot of the same name.
+
+`Layout.help: str` is the line that says how to write a row. For a multipart Files value it shows that paths are separated with ` ␞ ` (space, U+241E, space): `Report v1.2, final.pdf ␞ /tmp/b.png` denotes two paths. A comma is part of a path. The separator is reserved in the field and in bulk text. The file table has one path on each line.
+
+The request and environment editors keep a separate map of removed variables per draft. Clear it when replacing the sheet.
+
+```blood
+desktop.variables.store(mut vars: Vec<model.Variable>, mut grid: widget.table.State, mut ids: model.Ids,
+    mut by_id: Map<u64, model.Variable>, edited: Option<u64>)
+```
+
 The split is in `desktop.request`. The left and right callbacks receive their own dimensions in points.
 
 ```blood
@@ -57,7 +82,7 @@ settle<M>(mut s: State, mut sh: ui.Window, mut scene: ui.Scene<M>, scope: ui.Id)
     needs { ui.WindowHost, widget.editor.core.rows.Shape }
 ```
 
-`widget.overlay.Msg.Scroll { parent: Option<u64>, offset: f32 }` carries a menu wheel offset. `widget.theme.Theme.variable: ui.Color` supplies the resolved variable colour separately from the main button hover background.
+`widget.overlay.Msg.Scroll { parent: Option<u64>, offset: f32 }` carries a menu wheel offset. The `widget.theme.Theme` colour fields `hover`, `selection`, and `chosen` are each `ui.Color`. They style the hovered primary button, selected editor text, and selected rows respectively. `variable` supplies the resolved variable colour.
 
 In `widget.highlight`, each of `xml()`, `html()`, `graphql()` and `lua()` returns `widget.editor.core.tint.Grammar`.
 

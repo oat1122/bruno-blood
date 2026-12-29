@@ -1,7 +1,5 @@
 namespace widget.table
 
-priv fn protected(s: State) -> bool { s.rows.find_index { r => r.secret }.is_some() }
-
 priv fn text_msg(move m: widget.editor.core.Msg) -> Msg { .Text(move m) }
 
 /// The bulk editor has events waiting for its next window turn.
@@ -15,16 +13,55 @@ pub fn State.changed(s: State) -> bool { s.changed }
 
 /// Refresh a bulk table from another input without overwriting an invalid draft.
 pub fn State.refresh(mut s: State, move rows: Vec<Row>) {
+    if s.bulk { adopt(mut s); keep(mut s) }
     s.rows = move rows
     if !s.bulk || s.unapplied() || s.is_behind() { return }
-    s.text.set_text(lines(s.rows))
+    let text = written(mut s)
+    s.text.set_text(text)
     s.applied = s.text.revision()
 }
 
+/// The rows as text. A masked value stays behind, for as long as nothing is typed in its place.
+priv fn written(mut s: State) -> str {
+    let ids: Vec<u64> = []
+    for r in s.rows {
+        ids.push(r.id)
+        if r.secret && !r.value.is_empty() { s.veiled.insert(r.id, r.value.clone()) }
+    }
+    ids.push(0)
+    let text = lines(s.rows)
+    s.owners.reset(text.clone(), std.hash.wyhash(text, 0), move ids)
+    text
+}
+
+priv fn keep(mut s: State) { for r in move std.mem.take(mut s.rows) { s.kept.insert(r.id, move r) } }
+
+/// Lines that were new have a record since the last change was handed out.
+priv fn adopt(mut s: State) {
+    let places = std.mem.take(mut s.places)
+    if places.len() != s.rows.len() { return }
+    let ids = [r.id for r in s.rows]
+    s.owners.claim(places, ids)
+}
+
 priv fn apply_text(mut s: State) -> bool {
+    adopt(mut s)
+    let text = s.text.text()
     let rows: Vec<Row> = []
-    s.invalid = parse(s.text.text(), s.rows, mut rows)
-    if s.invalid != 0 { return false }
+    let places: Vec<u64> = []
+    s.invalid = read_lines(text, mut rows, mut places)
+    let key = std.hash.wyhash(text, 0)
+    s.owners.turn(move text, key, s.text.selection().head)
+    if s.unapplied() { return false }
+    keep(mut s)
+    for i in 0..rows.len() {
+        let id = s.owners.lines()[places[i]]
+        let .Some(old) = s.kept.remove(id) else { continue }
+        let value = if rows[i].value.is_empty() { s.veiled.get(id) ?? "" } else { std.mem.take(mut rows[i].value) }
+        rows[i] = Row { enabled: rows[i].enabled, name: std.mem.take(mut rows[i].name), value, ..move old }
+    }
+    s.places = move places
+    s.wrote = true
     s.rows = move rows
     s.applied = s.text.revision()
     true
@@ -32,19 +69,25 @@ priv fn apply_text(mut s: State) -> bool {
 
 priv fn finish(mut s: State) {
     let rows = move s.rows
-    s = State { rows }
+    let scope = s.scope
+    s = State { rows, scope }
 }
 
 priv fn bulk_event(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) -> bool {
     match move msg {
         .Bulk => {
-            if s.bulk || protected(s) { return false }
+            if s.bulk { return false }
             s.before = s.rows.clone()
             s.bulk = true
-            s.text = widget.editor.core.State.new(lines(s.rows))
+            s.text = widget.editor.core.State.new(written(mut s))
+            c.focus(widget.editor.core.focus_id(s.scope.child("bulk")))
         }
         .Text(m) => {
             if !s.bulk { return false }
+            if m is .Key { key: .Tab, mods } {
+                c.focus(s.scope.child("tools").child(if mods.shift { "cancel" } else { "apply" }))
+                return false
+            }
             let child = ui.Cmds.new<widget.editor.core.Msg>()
             widget.editor.core.on(mut s.text, move m, mut child)
             child.drain { move e => c.push(e.map(text_msg)) }
@@ -53,13 +96,15 @@ priv fn bulk_event(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) -> bool {
             if !s.bulk { return false }
             if s.is_behind() { s.closing = true; return false }
             if s.text.revision() != s.applied && !apply_text(mut s) { return false }
+            c.focus(s.scope.child("tools").child("bulk"))
             finish(mut s)
             return true
         }
         .Cancel => {
             if !s.bulk { return false }
-            let changed = s.applied != 0
-            s.rows = std.mem.take(mut s.before)
+            let changed = s.wrote
+            if changed { s.rows = std.mem.take(mut s.before) }
+            c.focus(s.scope.child("tools").child("bulk"))
             finish(mut s)
             return changed
         }
@@ -72,12 +117,17 @@ priv fn bulk_event(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) -> bool {
 pub fn settle<M>(mut s: State, mut sh: ui.Window, mut scene: ui.Scene<M>, scope: ui.Id) -> bool needs { ui.WindowHost, widget.editor.core.rows.Shape } {
     s.scope = scope
     s.changed = false
+    if std.mem.take(mut s.return_focus) {
+        let target = scope.child("tools").child("bulk")
+        if scene.rect_of(target).is_some() && scene.eph.focus_to(target) { scene.invalidate() }
+    }
     if !s.bulk { return false }
     let rev = s.text.revision()
     let again = widget.editor.core.settle(mut s.text, widget.editor.core.tint.plain(), mut sh, mut scene, scope.child("bulk"))
     let changed = s.text.revision() != rev && apply_text(mut s)
     if !s.is_behind() && std.mem.take(mut s.closing) && !s.unapplied() {
         finish(mut s)
+        s.return_focus = true
         scene.invalidate()
     }
     s.changed = changed
