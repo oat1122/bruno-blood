@@ -27,6 +27,7 @@
 | ตรวจ assertion และเก็บตัวแปรจากคำตอบ | [checking.blood](checking.blood) |
 | วางคำสั่ง cURL ในช่อง URL | [pasting.blood](pasting.blood) |
 | ถามค่าก่อนส่ง (`{{?ชื่อ}}`) | [asking.blood](asking.blood) |
+| เปิดหน้ายิงโหลด และเตรียม request ให้มัน | [load.blood](load.blood), [../load/](../load/) |
 | หน้าตั้งค่า และการบันทึกเอง | [settings.blood](settings.blood) |
 | เมนู: คลิกขวาและรายการเลือก, แถบเมนูของ macOS | [menu.blood](menu.blood), [bar.blood](bar.blood) |
 | ปุ่มลัด | [shortcuts.blood](shortcuts.blood) |
