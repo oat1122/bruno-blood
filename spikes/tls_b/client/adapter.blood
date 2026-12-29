@@ -1,0 +1,129 @@
+namespace spike_tls_b
+
+@derive(Copy)
+priv struct Wire { ring: Ring, conn: u64, cap: http.TlsMintCap }
+
+priv fn rejected() -> http.ClientError {
+    http.ClientError.Request {
+        method: .Get, url: "",
+        kind: .Tls { kind: .Protocol, detail: "single verified stream only" }
+    }
+}
+
+priv fn require_stream(w: Wire, s: http.TlsStream) fails { http.ClientError } {
+    let .Some((slot, gen)) = http.TlsStream.parts(w.cap, s) else { fail rejected() }
+    if slot != 0 || gen != 1 { fail rejected() }
+}
+
+priv fn await_io(w: Wire, kind: i32, timeout: Option<u64>) -> Option<Event>
+    needs { Mac } fails { http.ClientError } {
+    let .Some(e) = next_event(w.ring, std.u64.saturating_add(std.perf.now_ns(), timeout ?? std.u64.MAX)) else { return .None }
+    if e.kind != kind || e.error != 0 {
+        if e.kind == BYTES && e.data != 0 { Mac.drop(e.data) }
+        fail rejected()
+    }
+    .Some(e)
+}
+
+priv fn wire_hooks(w: Wire) -> Hooks needs { Mac } { hooks(w.ring, 0) }
+
+priv fn idle() -> std.sync.Atomic<i32> { std.sync.Atomic.new<i32>(0) }
+
+priv layer One(move w: Wire): http.Tls needs { Mac, objc.BlockRuntime } {
+    let pending: std.sync.Atomic<i32> = idle()
+    let h: Hooks = wire_hooks(w)
+    defer release_hooks(move h)
+
+    fn connect(_token: u64, _cfg: http.TlsConnectConfig) -> http.TlsOpened fails { http.ClientError } {
+        fail rejected()
+    }
+
+    fn connect_start(_token: u64, _cfg: http.TlsConnectConfig) -> http.TlsStream fails { http.ClientError } {
+        fail rejected()
+    }
+
+    fn handshake_within(s: http.TlsStream, _ns: Option<u64>) -> Option<http.TlsAlpn> fails { http.ClientError } {
+        require_stream(w, s)?
+        .Some(.None)
+    }
+
+    fn peer_info(s: http.TlsStream) -> http.TlsPeerInfo fails { http.ClientError } {
+        require_stream(w, s)?
+        http.TlsPeerInfo { server_name: "127.0.0.1", alpn: .None }
+    }
+
+    fn write_some_within(s: http.TlsStream, data: [u8], ns: Option<u64>) -> Option<u64> fails { http.ClientError } {
+        require_stream(w, s)?
+        let op = pending.load(.Acquire)
+        if op == SENT {
+            if await_io(w, SENT, ns)? is .None { return .None }
+            pending.store(0, .Release)
+        } else if op != 0 { fail rejected() }
+        if data.len() == 0 { return .Some(0) }
+        if ns is .Some(0) { return .None }
+        let payload = Mac.data(data, data.len(), 0, 0)
+        defer Mac.drop(payload)
+        Mac.send(w.conn, payload, w.ring.context, true, h.sent)
+        pending.store(SENT, .Release)
+        // Acceptance is final. Only a subsequent empty flush can time out now.
+        .Some(data.len())
+    }
+
+    fn read_within(s: http.TlsStream, limit: u64, ns: Option<u64>) -> Option<Vec<u8>> fails { http.ClientError } {
+        require_stream(w, s)?
+        let op = pending.load(.Acquire)
+        if limit == 0 || op == CLOSED { return .Some([]) }
+        if op == 0 {
+            Mac.recv(w.conn, 1, std.num.min(limit, 65536u64).to_u32(), h.received)
+            pending.store(BYTES, .Release)
+        } else if op != BYTES { fail rejected() }
+        let .Some(e) = await_io(w, BYTES, ns)? else { return .None }
+        pending.store(if e.extra == 1 { CLOSED } else { 0 }, .Release)
+        let n = if e.data == 0 { 0u64 } else { Mac.size(e.data) }
+        if n > limit {
+            Mac.drop(e.data)
+            fail rejected()
+        }
+        let buf = Vec.filled<u8>(n, 0)
+        let _ = copy_in(e.data, mut buf)
+        .Some(buf)
+    }
+
+    fn close(move s: http.TlsStream) {
+        if http.TlsStream.unpack(w.cap, move s) is .Some(_) {
+            pending.store(CLOSED, .Release)
+        }
+    }
+}
+
+priv fn stream_request(w: Wire) -> u8
+    needs { Mac, objc.BlockRuntime, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio }
+    fails { http.ClientError } {
+    provide { One(move w.clone()) } {
+        let stream = http.TlsStream.mint(w.cap, 0, 1)
+        let request = http.ClientRequest.get("https://127.0.0.1:54832/")
+        let response = http.HttpStream.open_tls(move stream, request, http.StreamConfig.default())?
+        defer http.HttpStream.close(move response)
+        let status = response.status()
+        let tls = response.is_tls()
+        let bytes = 0u64
+        while response.next_chunk()? is .Some(chunk) { bytes += chunk.len() }
+        std.sys.Stdio.eprintln("HttpStream.open_tls status=$status tls=$tls body=$bytes")
+        if status == 200 && tls && bytes > 0 { 0 } else { 1 }
+    }
+}
+
+priv fn slow(w: Wire) -> u8 needs { Mac, objc.BlockRuntime, std.sys.Stdio } fails { http.ClientError } {
+    provide { One(move w.clone()) } {
+        let s = http.TlsStream.mint(w.cap, 0, 1)
+        defer http.Tls.close(move s)
+        let req = std.bytes.Bytes.with_capacity(8388800)
+        req.push_str("POST /once HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 8388608\r\n\r\n")
+        req.push_bytes(Vec.filled<u8>(8388608, 120))
+        let .Some(n) = http.Tls.write_some_within(s, req, .Some(1000000000))? else { return 1 }
+        let timed = http.Tls.write_some_within(s, "", .Some(1000000))? is .None
+        let drained = http.Tls.write_some_within(s, "", .Some(5000000000))? is .Some(0)
+        std.sys.Stdio.eprintln("accepted=$n flush_timeout=$timed drained=$drained")
+        if n == req.len() && timed && drained { 0 } else { 1 }
+    }
+}

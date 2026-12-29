@@ -1,0 +1,144 @@
+namespace spike_tls_b
+
+priv extern service Invoke {
+    @indirect fn complete(fp: u64, block: u64, ok: bool)
+}
+
+@derive(Copy, Eq)
+priv enum Policy { Off, System, Anchor, Wrong }
+
+@derive(Copy)
+priv struct Settings {
+    policy: Policy = .Off
+    ca: u64 = 0
+    identity: u64 = 0
+    h2: bool = false
+    proxy: u64 = 0
+}
+
+priv fn cf_blob(bytes: [u8]) -> u64 needs { Mac } {
+    assert bytes.len() > 0
+    Mac.cf_data(0, bytes, bytes.len().to_i64())
+}
+
+priv fn anchor(bytes: [u8]) -> u64 needs { Mac } {
+    let der = cf_blob(bytes)
+    defer Mac.cf_drop(der)
+    let cert = Mac.cert(0, der)
+    assert cert != 0
+    cert
+}
+
+priv fn check_key(der: [u8]) -> u8 needs { Mac, std.sys.Stdio } {
+    let cert = anchor(der)
+    defer Mac.cf_drop(cert)
+    let pubkey = Mac.public_key(cert)
+    assert pubkey != 0
+    defer Mac.cf_drop(pubkey)
+    let attrs = Mac.attributes(pubkey)
+    assert attrs != 0
+    defer Mac.cf_drop(attrs)
+    let label = word(Mac.fingerprint().raw())
+    let fp = Mac.get(attrs, label)
+    assert fp != 0
+    let keys = [word(Mac.item_class().raw()), label]
+    let values = [word(Mac.key_class().raw()), fp]
+    let query = Mac.dictionary(0, keys, values, 2, Mac.keys().raw(), Mac.values().raw())
+    defer Mac.cf_drop(query)
+    let result = Mac.find(query, 0)
+    std.sys.Stdio.eprintln("keychain fixture public-key hash SecItemCopyMatching=$result")
+    if result == -25300 { 0 } else { 1 }
+}
+
+priv fn identity(bytes: [u8]) -> u64 needs { Mac, std.sys.Stdio } {
+    let data = cf_blob(bytes)
+    defer Mac.cf_drop(data)
+    let password = Mac.cf_text(0, c"fixture", 0x08000100)
+    defer Mac.cf_drop(password)
+    let flag = word(Mac.memory_only().raw())
+    let yes = word(Mac.yes().raw())
+    assert flag != 0 && yes != 0
+    let opts = Mac.dictionary(0, [flag, word(Mac.password().raw())], [yes, password], 2, Mac.keys().raw(), Mac.values().raw())
+    defer Mac.cf_drop(opts)
+    assert Mac.get(opts, flag) == yes
+    let items = 0u64
+    let status = Mac.pfx(data, opts, mut items)
+    std.sys.Stdio.eprintln("SecPKCS12Import memoryOnly=true status=$status")
+    assert status == 0 && items != 0
+    defer Mac.cf_drop(items)
+    let id = Mac.get(Mac.at(items, 0), word(Mac.identity_key().raw()))
+    assert id != 0
+    Mac.identity(id)
+}
+
+priv fn host(policy: Policy) -> std.ffi.CStr {
+    if policy == .Wrong { c"wrong.invalid" } else { c"127.0.0.1" }
+}
+
+priv fn verify_peer(trust: u64, cfg: Settings) -> i64 needs { Mac } {
+    let t = Mac.trust(trust)
+    if t == 0 { return -1 }
+    defer Mac.cf_drop(t)
+    let name = Mac.cf_text(0, host(cfg.policy), 0x08000100)
+    defer Mac.cf_drop(name)
+    let policy = Mac.policy(true, name)
+    defer Mac.cf_drop(policy)
+    if Mac.policies(t, policy) != 0 || Mac.offline(t, false) != 0 { return -2 }
+    if cfg.policy != .System {
+        if cfg.ca == 0 { return -3 }
+        let list = Mac.array(0, [cfg.ca], 1, 0)
+        defer Mac.cf_drop(list)
+        if Mac.anchors(t, list) != 0 || Mac.only(t, true) != 0 { return -4 }
+    }
+    let err = 0u64
+    if Mac.evaluate(t, mut err) { return 0 }
+    if err == 0 { return -5 }
+    defer Mac.cf_drop(err)
+    Mac.cf_error(err)
+}
+
+priv fn finish_verify(e: Event, ok: bool) needs { Mac, Invoke } {
+    // Apple LP64 Block_literal_1.invoke follows isa, flags and reserved.
+    Invoke.complete(word(e.extra + 16), e.extra, ok)
+    Mac.unhold(e.extra)
+    Mac.sec_release(e.data)
+}
+
+priv fn verify_callback(r: Ring, o: u64) needs { Mac, objc.BlockRuntime } {
+    let verify = Mac.verifier { _, trust, complete =>
+        post(r, Event { kind: VERIFY, data: Mac.sec_retain(trust), extra: Mac.hold(complete) })
+    }
+    defer objc.block_release(move verify)
+    Mac.verify(o, verify, r.queue)
+}
+
+priv fn attach_proxy(params: u64, port: u64) needs { Mac } {
+    let ep = endpoint(port)
+    defer Mac.release(ep)
+    let proxy = Mac.proxy(ep, 0)
+    assert proxy != 0
+    defer Mac.release(proxy)
+    let ctx = Mac.privacy(c"tls-b")
+    defer Mac.release(ctx)
+    Mac.match_domain(proxy, c"127.0.0.1")
+    Mac.failover(proxy, false)
+    Mac.attach(ctx, proxy)
+    Mac.apply(params, ctx)
+}
+
+priv fn parameters(r: Ring, cfg: Settings) -> u64 needs { Mac, objc.BlockRuntime } {
+    let tls = Mac.config { options =>
+        let o = Mac.options(options)
+        Mac.server(o, host(cfg.policy))
+        if cfg.h2 { Mac.offer(o, c"h2") }
+        if cfg.identity != 0 { Mac.local(o, cfg.identity) }
+        if cfg.policy == .Off { Mac.required(o, false) } else { verify_callback(r, o) }
+        Mac.sec_release(o)
+    }
+    defer objc.block_release(move tls)
+    let tcp = Mac.config { options => Mac.no_delay(options, true) }
+    defer objc.block_release(move tcp)
+    let params = Mac.parameters(tls, tcp)
+    if cfg.proxy != 0 { attach_proxy(params, cfg.proxy) }
+    params
+}

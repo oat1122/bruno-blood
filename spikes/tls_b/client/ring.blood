@@ -1,0 +1,90 @@
+namespace spike_tls_b
+
+@derive(Copy)
+@repr(C)
+priv struct PollFd { fd: i32, events: i16 = 1, returned: i16 = 0 }
+
+priv const READY: i32 = 3
+priv const FAILED: i32 = 4
+priv const CLOSED: i32 = 5
+priv const SENT: i32 = 6
+priv const BYTES: i32 = 7
+priv const VERIFY: i32 = 8
+
+@derive(Copy)
+@repr(C)
+priv struct Event {
+    slot: u64 = 0
+    kind: i32 = 0
+    error: i32 = 0
+    data: u64 = 0
+    extra: u64 = 0
+}
+
+@derive(Copy)
+priv struct Ring { base: u64, reader: i32, writer: i32, queue: u64, context: u64, mask: u64 }
+
+@c_fn("s1b_barrier")
+priv fn barrier(_p: u64) {}
+
+priv fn new_ring(width: u64) -> Ring needs { Mac } {
+    let pair = [0i32, 0i32]
+    assert Mac.pipe(mut pair) == 0
+    assert width > 0 && width <= 500
+    let capacity = 8u64
+    while capacity < width * 8 { capacity *= 2 }
+    let base = Mac.alloc(1, 384 + capacity * 32)
+    assert base != 0
+    Ring { base, mask: capacity - 1, reader: pair[0], writer: pair[1], queue: Mac.queue(c"spike.tls.b", 0), context: word(Mac.context().raw()) }
+}
+
+priv fn destroy(r: Ring) needs { Mac } {
+    Mac.sync(r.queue, 0, Mac.barrier())
+    assert Mac.add(0, r.base) == Mac.add(0, r.base + 128)
+    Mac.drop(r.queue)
+    let _ = Mac.close(r.writer)
+    let _ = Mac.close(r.reader)
+    Mac.free(r.base)
+}
+
+priv fn record(r: Ring, pos: i64) -> u64 { r.base + 384 + (pos.to_u64() & r.mask) * 32 }
+
+// One serial producer. At most one send and receive per slot, plus terminal states.
+priv fn post(r: Ring, event: Event) needs { Mac } {
+    let tail = Mac.add(0, r.base)
+    assert tail - Mac.add(0, r.base + 128) <= r.mask.to_i64()
+    let _ = Mac.store(record(r, tail), event, 32)
+    let _ = Mac.add(1, r.base)
+    if Mac.cas(1, 0, r.base + 256) {
+        assert Mac.wake(r.writer, "!", 1) == 1
+    }
+}
+
+priv fn take(r: Ring) -> Option<Event> needs { Mac } {
+    let head = Mac.add(0, r.base + 128)
+    if head == Mac.add(0, r.base) { return .None }
+    let event = Event {}
+    let _ = Mac.fetch(mut event, record(r, head), 32)
+    let _ = Mac.add(1, r.base + 128)
+    .Some(event)
+}
+
+priv fn next_event(r: Ring, until: u64) -> Option<Event> needs { Mac } {
+    while true {
+        if take(r) is .Some(e) { return .Some(e) }
+        let now = std.perf.now_ns()
+        if now >= until { return .None }
+        let ms = 1 + std.num.min(9999u64, (until - now - 1) / 1000000)
+        let fd = PollFd { fd: r.reader }
+        assert Mac.cas(0, 1, r.base + 256)
+        if Mac.add(0, r.base) == Mac.add(0, r.base + 128) {
+            let _ = Mac.poll(mut fd, 1, ms.to_i32())
+        }
+        // If the producer won disarming, it owes exactly one wake byte even on timeout.
+        if !Mac.cas(1, 0, r.base + 256) {
+            let byte = [0u8]
+            assert Mac.drain(r.reader, mut byte, 1) == 1
+        }
+    }
+    .None
+}

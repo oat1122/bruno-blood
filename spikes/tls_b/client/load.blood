@@ -1,0 +1,148 @@
+namespace spike_tls_b
+
+priv const REQUEST: str = "GET /ok HTTP/1.1\r\nHost: 127.0.0.1:54833\r\nUser-Agent: s1b\r\nAccept: */*\r\n\r\n"
+
+priv struct Reply {
+    storage: Vec<u8>
+    used: u64 = 0
+}
+
+priv fn reply() -> Reply { Reply { storage: Vec.filled<u8>(2048, 0) } }
+
+priv fn complete(mut rep: Reply, n: u64) -> bool {
+    rep.used += n
+    if rep.used < 19 { return false }
+    let b = rep.storage.view_of()[0..rep.used]
+    assert std.bytes.starts_with(b, "HTTP/1.1 200 ")
+    if !std.bytes.ends_with(b, "\r\n\r\nB!\n") {
+        assert rep.used < rep.storage.len()
+        return false
+    }
+    assert std.bytes.find(b, 0, b.len(), "\r\nContent-Length: 3\r\n") < b.len()
+    rep.used = 0
+    true
+}
+
+@derive(Copy)
+priv struct Load {
+    start: u64
+    stop: u64
+    count: u64 = 0
+    initial: u64 = 0
+    before: u64 = 0
+    active: u64
+    version: u16 = 0
+}
+
+priv fn load_start(width: u64, seconds: u64) -> Load {
+    assert width > 0 && width <= 500 && seconds >= 2 && seconds <= 30
+    let start = std.perf.now_ns()
+    Load { start, stop: start + seconds * 1000000000, active: width }
+}
+
+priv fn another(mut m: Load) -> bool {
+    m.count += 1
+    let now = std.perf.now_ns()
+    if m.initial == 0 && now >= m.start + 1000000000 {
+        m.initial = m.count
+        m.before = std.perf.heap_allocs()
+    }
+    if now < m.stop { return true }
+    m.active -= 1
+    false
+}
+
+priv fn report(m: Load) needs { std.sys.Stdio } {
+    let ns = std.perf.now_ns() - m.start
+    let allocs = std.perf.heap_allocs() - m.before
+    assert m.count > m.initial && m.initial > 0 && m.active == 0
+    std.sys.Stdio.eprintln("ok=${m.count} ns=$ns tls=${m.version} allocs=$allocs warm_n=${m.count - m.initial}")
+}
+
+priv struct Lane {
+    conn: u64
+    rep: Reply
+    sent: bool = false
+    received: bool = false
+}
+
+@derive(Copy)
+priv struct Request { data: u64, context: u64 }
+
+priv fn launch(mut lane: Lane, h: Hooks, req: Request) needs { Mac } {
+    lane.sent = false
+    lane.received = false
+    Mac.send(lane.conn, req.data, req.context, true, h.sent)
+    Mac.recv(lane.conn, 1, lane.rep.storage.len().to_u32(), h.received)
+}
+
+priv fn progress(mut lane: Lane, h: Hooks, e: Event) -> bool needs { Mac } {
+    if e.kind == SENT { lane.sent = true }
+    if e.kind == BYTES {
+        let end = lane.rep.storage.len()
+        let at = lane.rep.used
+        let n = copy_in(e.data, mut lane.rep.storage.slice_mut(at, end))
+        assert n > 0 && e.extra == 0
+        lane.received = complete(mut lane.rep, n)
+        if !lane.received { Mac.recv(lane.conn, 1, (end - lane.rep.used).to_u32(), h.received) }
+    }
+    lane.sent && lane.received
+}
+
+priv fn drain(r: Ring, lanes: Vec<Lane>) needs { Mac } {
+    for lane in lanes { Mac.cancel(lane.conn) }
+    let count = 0u64
+    let deadline = std.perf.now_ns() + 10000000000
+    while count < lanes.len() {
+        let .Some(e) = next_event(r, deadline) else {
+            assert false
+            break
+        }
+        if e.kind == BYTES && e.data != 0 { Mac.drop(e.data) }
+        if e.kind == CLOSED {
+            Mac.release(lanes[e.slot].conn)
+            count += 1
+        }
+    }
+}
+
+priv fn load(width: u64, seconds: u64) -> u8 needs { Mac, objc.BlockRuntime, std.sys.Stdio } {
+    let r = new_ring(width)
+    defer destroy(r)
+    let p = parameters(r, Settings {})
+    defer Mac.release(p)
+    let ep = endpoint(54833)
+    defer Mac.release(ep)
+    let req = Request { data: Mac.data(REQUEST, REQUEST.len(), 0, 0), context: r.context }
+    defer Mac.drop(req.data)
+    let all = Vec.new_linear<Hooks>()
+    let lanes = Vec.with_capacity<Lane>(width)
+    let m = load_start(width, seconds)
+    for i in 0..width {
+        all.push_linear(hooks(r, i))
+        let c = Mac.create(ep, p)
+        lanes.push(Lane { conn: c, rep: reply() })
+        dial(r, i, c)
+    }
+    defer { Vec.drain_with(move all) { move h => release_hooks(move h) } }
+    defer drain(r, lanes)
+    while m.active > 0 {
+        let .Some(e) = next_event(r, m.stop + 10000000000) else { return 2 }
+        if e.error != 0 || e.kind == FAILED || e.kind == 1 {
+            std.sys.Stdio.eprintln("load slot=${e.slot} state=${e.kind} error=${e.error}")
+            if e.kind == BYTES && e.data != 0 { Mac.drop(e.data) }
+            return 3
+        }
+        let i = e.slot
+        if e.kind == READY {
+            let (version, _) = protocol(lanes[i].conn)
+            assert version == 0x0304
+            m.version = version
+            launch(mut lanes[i], all[i], req)
+        } else if progress(mut lanes[i], all[i], e) && another(mut m) {
+            launch(mut lanes[i], all[i], req)
+        }
+    }
+    report(m)
+    0
+}

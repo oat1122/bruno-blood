@@ -1,0 +1,73 @@
+namespace spike_tls_b
+
+priv fn version_name(version: u16) -> str {
+    match version { 0x0303 => "0x0303", 0x0304 => "0x0304", _ => "unexpected" }
+}
+
+priv fn probe(w: Wire, cfg: Settings, mode: str) -> u8
+    needs { Mac, Invoke, objc.BlockRuntime, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { http.ClientError } {
+    let expected: i64 = match mode {
+        "unknown" => -25318
+        "wrong" => -67602
+        "expired" => -67818
+        _ => 0
+    }
+    let trust = if cfg.policy == .Off { 0i64 } else { 1i64 }
+    let until = std.perf.now_ns() + 5000000000
+    while next_event(w.ring, until) is .Some(e) {
+        if e.kind == VERIFY {
+            trust = verify_peer(e.data, cfg)
+            finish_verify(e, trust == 0)
+        } else if e.kind == READY {
+            if trust != 0 || expected != 0 { return 1 }
+            let (v, h2) = protocol(w.conn)
+            std.sys.Stdio.eprintln("$mode trust=$trust tls=${version_name(v)} h2=$h2")
+            if v != (if mode == "tls12" { 0x0303u16 } else { 0x0304u16 }) || h2 != cfg.h2 { return 1 }
+            if cfg.h2 { return 0 }
+            if mode == "adapter" { return stream_request(w)? }
+            if mode == "slow" { return slow(w)? }
+            return get(w, mode)
+        } else {
+            std.sys.Stdio.eprintln("$mode trust=$trust state=${e.kind} nw_error=${e.error} ready=false sent=0")
+            if expected != 0 && expected == trust && (e.kind == FAILED || e.kind == 1) && e.error == -9808 { return 0 }
+            if mode == "no-id" && trust == 0 && e.error != 0 { return 0 }
+            return 1
+        }
+    }
+    std.sys.Stdio.eprintln("$mode handshake timeout")
+    1
+}
+
+priv fn get(w: Wire, mode: str) -> u8 needs { Mac, objc.BlockRuntime, std.sys.Stdio } {
+    let h = hooks(w.ring, 0)
+    defer release_hooks(move h)
+    let req = "GET / HTTP/1.1\r\nHost: 127.0.0.1:54832\r\nConnection: close\r\n\r\n"
+    let data = Mac.data(req, req.len(), 0, 0)
+    Mac.send(w.conn, data, w.ring.context, true, h.sent)
+    Mac.drop(data)
+    Mac.recv(w.conn, 1, 16384, h.received)
+    let until = std.perf.now_ns() + 5000000000
+    let buf = Vec.filled<u8>(16384, 0)
+    let pos = 0u64
+    while next_event(w.ring, until) is .Some(e) {
+        if e.kind == BYTES {
+            let n = copy_in(e.data, mut buf.slice_mut(pos, 16384))
+            pos += n
+            if pos >= 15 {
+                let status = std.text.from_utf8_slice(buf.view_of()[0..15]) ?? ""
+                std.sys.Stdio.eprintln("GET / $status")
+                return if status == "HTTP/1.0 200 ok" && mode != "no-id" { 0 } else { 1 }
+            }
+            if n != 0 && e.error == 0 && e.extra == 0 {
+                Mac.recv(w.conn, 1, (16384 - pos).to_u32(), h.received)
+                continue
+            }
+        }
+        if e.kind != SENT || e.error != 0 {
+            std.sys.Stdio.eprintln("GET refused nw_error=${e.error} response=$pos")
+            return if mode == "no-id" && pos == 0 { 0 } else { 1 }
+        }
+    }
+    1
+}

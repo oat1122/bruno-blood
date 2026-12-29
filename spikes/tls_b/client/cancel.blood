@@ -1,0 +1,89 @@
+namespace spike_tls_b
+
+@derive(Copy)
+priv struct Snapshot {
+    fds: i32
+    threads: u32
+    rss: u64
+    heap: u64
+}
+
+priv fn snapshot(n: u64) -> Snapshot needs { Stats, std.sys.Stdio } {
+    let _ = Stats.pause(200000)
+    let fds = [0u32; 8192]
+    let info = [0u32; 24]
+    let heap = [0u64; 4]
+    let bytes = Stats.info(Stats.pid(), 1, 0, mut fds, 32768)
+    let size = Stats.info(Stats.pid(), 4, 0, mut info, 96)
+    Stats.heap(0, mut heap)
+    let rss = info[2].to_u64() + (info[3].to_u64() << 32)
+    let out = Snapshot { fds: bytes / 8, threads: info[21], rss, heap: heap[1] }
+    std.sys.Stdio.eprintln("cancel=$n fds=${out.fds} threads=${out.threads} rss=$rss heap=${out.heap}")
+    if bytes <= 0 || size != 96 { std.sys.Stdio.eprintln("proc_pidinfo bytes=$bytes size=$size") }
+    out
+}
+
+@derive(Copy)
+priv struct Origin { params: u64, ep: u64 }
+
+priv fn cancel_one(r: Ring, origin: Origin, h: Hooks) -> bool needs { Mac, objc.BlockRuntime, std.sys.Stdio } {
+    let c = Mac.create(origin.ep, origin.params)
+    dial(r, 0, c)
+    let until = std.perf.now_ns() + 5000000000
+    let first = next_event(r, until) ?? Event {}
+    let ready = first.kind == READY
+    if !ready { std.sys.Stdio.eprintln("cancel ready state=${first.kind} error=${first.error}") }
+    if ready { Mac.recv(c, 1, 4096, h.received) }
+    Mac.force(c)
+    let interrupted = false
+    while next_event(r, until) is .Some(e) {
+        if e.kind == BYTES {
+            if e.data != 0 { Mac.drop(e.data) }
+            interrupted = e.error != 0
+            if !interrupted { std.sys.Stdio.eprintln("pending receive done=${e.extra} error=${e.error}") }
+        }
+        if e.kind == CLOSED {
+            Mac.release(c)
+            return ready && interrupted
+        }
+    }
+    assert false
+    false
+}
+
+priv fn cancellations() -> u8 needs { Mac, Stats, objc.BlockRuntime, std.sys.Stdio } {
+    let r = new_ring(1)
+    defer destroy(r)
+    let origin = Origin { params: parameters(r, Settings {}), ep: endpoint(54832) }
+    defer Mac.release(origin.params)
+    defer Mac.release(origin.ep)
+    let h = hooks(r, 0)
+    defer release_hooks(move h)
+    let limit = std.perf.now_ns() + 120000000000
+    for i in 0..250 {
+        if std.perf.now_ns() >= limit || !cancel_one(r, origin, h) {
+            std.sys.Stdio.eprintln("warm-up cancel failed at $i")
+            return 1
+        }
+    }
+    let start = snapshot(0)
+    let changed = false
+    for batch in 0..2 {
+        for n in 1..=1000 {
+            if std.perf.now_ns() >= limit || !cancel_one(r, origin, h) {
+                std.sys.Stdio.eprintln("cancel interrupted read missing at $n")
+                return 1
+            }
+            if n % 250 == 0 && n < 1000 { let _ = snapshot(batch * 1000 + n) }
+        }
+        let end = snapshot((batch + 1) * 1000)
+        std.sys.Stdio.eprintln("batch=$batch cancelled=1000 interrupted_reads=1000 closed=1000")
+        if start.fds <= 0 || start.threads == 0 || start.rss == 0 { return 2 }
+        if end.fds > start.fds || end.threads > start.threads || end.rss > start.rss || end.heap > start.heap {
+            changed = true
+        }
+        start = end
+    }
+    if changed { return 3 }
+    0
+}

@@ -1,0 +1,100 @@
+namespace spike_tls_b
+
+priv const AGAIN: i32 = -9803
+priv const AUTH_DONE: i32 = -9841
+
+priv extern service ST {
+    fn socket(family: i32, kind: i32, protocol: i32) -> i32 = "socket"
+    fn connect(fd: i32, @ptr addr: [u8], n: u32) -> i32 = "connect"
+    fn set(fd: i32, level: i32, name: i32, @ptr value: [i32], n: u32) -> i32 = "setsockopt"
+    fn recv(fd: i32, p: u64, n: u64, flags: i32) -> i64 fails { std.os.Errno } = "recv"
+    fn send(fd: i32, p: u64, n: u64, flags: i32) -> i64 fails { std.os.Errno } = "send"
+    fn save(@ptr value: [u64], p: u64, n: u64) = "bcopy"
+    @c_symbol("s1b_read") fn reader() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>
+    @c_symbol("s1b_write") fn writer() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>
+    fn create(a: u64, side: i32, kind: i32) -> u64 = "SSLCreateContext"
+    fn io(c: u64, rd: std.ffi.CFn<fn(u64, u64, u64) -> i32>, wr: std.ffi.CFn<fn(u64, u64, u64) -> i32>) -> i32 = "SSLSetIOFuncs"
+    fn bind(c: u64, fd: u64) -> i32 = "SSLSetConnection"
+    fn session(c: u64, option: i32, value: bool) -> i32 = "SSLSetSessionOption"
+    fn maximum(c: u64, v: i32) -> i32 = "SSLSetProtocolVersionMax"
+    fn handshake(c: u64) -> i32 = "SSLHandshake"
+    fn negotiated(c: u64, mut version: i32) -> i32 = "SSLGetNegotiatedProtocolVersion"
+    fn write(c: u64, @ptr data: [u8], n: u64, mut sent: u64) -> i32 = "SSLWrite"
+    fn read(c: u64, @ptr mut data: [u8], n: u64, mut got: u64) -> i32 = "SSLRead"
+    fn poll(@ptr mut fds: [PollFd], count: u32, ms: i32) -> i32 = "poll"
+    fn close(c: u64) -> i32 = "SSLClose"
+}
+
+priv fn transfer(length: u64, want: u64, actual: i64) -> i32 needs { ST } {
+    let n = if actual > 0 { actual.to_u64() } else { 0u64 }
+    ST.save([n], length, 8)
+    if actual == 0 || actual == -1 { return -9806 }
+    if n == want { 0 } else { AGAIN }
+}
+
+@c_fn("s1b_read")
+priv fn socket_read(fd: u64, buf: u64, len: u64) -> i32 {
+    provide { Mac, ST } {
+        let want = word(len)
+        let n = try { ST.recv(fd.to_i32(), buf, want, 0x80)? } catch {
+            std.os.Errno { code } => if code == std.os.EAGAIN || code == std.os.EINTR { -2i64 } else { -1i64 }
+        }
+        transfer(len, want, n)
+    }
+}
+
+@c_fn("s1b_write")
+priv fn socket_write(fd: u64, buf: u64, len: u64) -> i32 {
+    provide { Mac, ST } {
+        let want = word(len)
+        transfer(len, want, ST.send(fd.to_i32(), buf, want, 0x80000) ?? -1i64)
+    }
+}
+
+priv struct Transport {
+    fd: i32
+    ctx: u64
+    version: u16 = 0
+    rep: Reply
+}
+
+priv fn transport(port: u16) -> Transport needs { ST } {
+    let fd = ST.socket(2, 1, 0)
+    assert fd > 0
+    let addr: [u8; 16] = [16, 2, (port >> 8).to_u8(), port.to_u8(), 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]
+    assert ST.set(fd, 6, 1, [1i32], 4) == 0
+    assert ST.set(fd, 0xffff, 0x1005, [5i32, 0, 0, 0], 16) == 0
+    assert ST.connect(fd, addr, 16) == 0
+    let ctx = ST.create(0, 1, 0)
+    assert ctx != 0 && ST.io(ctx, ST.reader(), ST.writer()) == 0
+    assert ST.bind(ctx, fd.to_u64()) == 0
+    assert ST.session(ctx, 0, true) == 0
+    Transport { fd, ctx, rep: reply() }
+}
+
+priv fn dispose(t: Transport) needs { Mac, ST } {
+    let _ = ST.close(t.ctx)
+    Mac.cf_drop(t.ctx)
+    let _ = Mac.close(t.fd)
+}
+
+priv fn advance(mut t: Transport) -> i32 needs { ST } {
+    let code = ST.handshake(t.ctx)
+    if code == AUTH_DONE { code = ST.handshake(t.ctx) }
+    if code != 0 { return code }
+    let v = 0i32
+    assert ST.negotiated(t.ctx, mut v) == 0
+    t.version = match v { 8 => 0x0303, 10 => 0x0304, _ => 0 }
+    0
+}
+
+priv fn st_probe() -> u8 needs { Mac, ST, std.sys.Stdio } {
+    let t = transport(54832)
+    defer dispose(t)
+    let max13 = ST.maximum(t.ctx, 10)
+    let code = advance(mut t)
+    let fd = PollFd { fd: t.fd }
+    while code == AGAIN && Mac.poll(mut fd, 1, 3000) > 0 { code = advance(mut t) }
+    std.sys.Stdio.eprintln("SecureTransport setMax13=$max13 handshake=$code tls=${version_name(t.version)}")
+    if code == 0 && t.version != 0 { 0 } else { 1 }
+}
