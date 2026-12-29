@@ -1,0 +1,94 @@
+namespace runner.load.engine
+
+priv layer Scarce: std.sys.Net needs { std.sys.Net } {
+    let dials: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        if dials.fetch_add(1, .Relaxed) >= 3 { fail std.sys.io_of(std.os.EMFILE, "") }
+        std.sys.Net.connect_start(addr)?
+    }
+    ..
+}
+
+@timeout(ms: 8000)
+test "requests that never left because this Mac could not open a socket are not failures of the server" {
+    provide { Fixture, Scarce, net.r#loop.Tcp } {
+        let listener = door()?
+        defer std.sys.Net.close_quiet(move listener)
+        let p = fixed(.{ url: "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/" })?
+        let consent = p.destination().consent("")?
+        let stop = std.sync.Atomic.new(false)
+        let done = std.sync.Atomic.new(false)
+        let options = Options { count: 100, connections: 9 }
+        scope {
+            let server = fork { rough(listener, done) }
+            let kick = fork { () }
+            let result = try run(p, consent, .{ options, stop })
+            done.store(true, .Release)
+            kick.join_ok()
+            let seen = server.join_ok()
+            if result is .Err(e) { assert e is .Sockets; return }
+            let r = result?
+            std.test.assert_eq("blamed on the server", r.failure_kinds.any({ k => k.kind == .Unreachable }), false)
+            assert seen.heads + 10 > r.requests + r.failures
+        }
+    }
+}
+
+priv layer Shortage(code: i32): std.sys.Net needs { std.sys.Net } {
+    fn connect_start(_addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        fail std.sys.io_of(code, "")
+    }
+    ..
+}
+
+test "socket exhaustion stops a run before any server failure is counted" {
+    for code in [std.os.EADDRNOTAVAIL, std.os.ENFILE, std.os.ENOBUFS, std.os.EMFILE] {
+        provide { Fixture, Shortage(code), net.r#loop.Tcp } {
+            let p = fixed(.{ url: "http://localhost/" })?
+            let permission = p.destination().consent("")?
+            for workers in [1u32, 3] {
+                let stop = std.sync.Atomic.new(false)
+                let opts = Options { count: 9, connections: 3, workers }
+                let live = std.sync.Channel.new<model.contract.LoadResult>(2)
+                defer live.release()
+                let result = try run(p, permission, .{ options: opts, stop, live: .Some(live) })
+                assert live.is_closed() && live.try_recv() is .Err(.Closed)
+                assert result is .Err(.Sockets)
+            }
+        }
+    }
+}
+
+priv layer LostPort: std.sys.Net needs { std.sys.Net } {
+    fn connect_finish(_fd: std.os.Fd) fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.EADDRNOTAVAIL, "")
+    }
+    ..
+}
+
+test "a local port lost while finishing a dial also stops warmup" {
+    provide { Fixture, LostPort, net.r#loop.Tcp } {
+        let listener = door()?
+        defer std.sys.Net.close_quiet(move listener)
+        let p = fixed(.{ url: "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/" })?
+        let stop = std.sync.Atomic.new(false)
+        let opts = Options { count: 1, connections: 1, warmup_ns: 50_000_000, timeout_ns: 100_000_000 }
+        assert (try run(p, p.destination().consent("")?, .{ options: opts, stop })) is .Err(.Sockets)
+    }
+}
+
+test "local socket errors from the TLS connection do not become server failures" {
+    provide { Fixture, net.r#loop.Tcp } {
+        let p = fixed(.{ url: "https://127.0.0.1/" })?
+        let permission = p.destination().consent("")?
+        let opts = Options { count: 1, connections: 1 }
+        let stop = std.sync.Atomic.new(false)
+        let link = request.send.Link.new()
+        defer link.release()
+        for detail in ["127.0.0.1:443: error 49 of the system.", "127.0.0.1:443: Too many open files"] {
+            let failure = model.contract.Failure { kind: .Unreachable, phase: .Connect, detail: detail.clone() }
+            let _ = link.report.try_send(.Failed { failure, timing: model.contract.Timing {} })
+            assert (try run(p, permission, .{ options: opts, stop, tls: .Some(link) })) is .Err(.Sockets)
+        }
+    }
+}

@@ -1,6 +1,6 @@
 namespace cli.load
 
-priv const USAGE: str = "วิธีใช้ bruno-blood load FILE.api [--env NAME] [--var NAME=VALUE]... (-n COUNT | -d TIME) [-c CONNECTIONS] [--rate R] [--warmup TIME] [--timeout TIME] [--json FILE|-] [--p95 TIME] [--p99 TIME] [--min-rate R] [--max-failures PERCENT] [--yes HOST:PORT]\nระบุเวลาเป็น ns, us, ms, s, m หรือ h เช่น 250ms หรือ 10s"
+priv const USAGE: str = "วิธีใช้ bruno-blood load FILE.api [--env NAME] [--var NAME=VALUE]... (-n COUNT | -d TIME) [-c CONNECTIONS] [--rate R] [--warmup TIME] [--timeout TIME] [--json FILE|-] [--p95 TIME] [--p99 TIME] [--min-rate R] [--max-failures PERCENT] [--yes HOST:PORT]\nระบุเวลาเป็น ns, us, ms, s, m หรือ h เช่น 250ms หรือ 10s\nกด Ctrl-C ครั้งแรกเพื่อหยุดและรับรายงาน กดครั้งที่สองเพื่อออกทันที"
 
 priv fn problem(e: runner.load.engine.Error) -> str {
     match e {
@@ -15,6 +15,7 @@ priv fn problem(e: runner.load.engine.Error) -> str {
         .Limits => "จำนวนการเชื่อมต่อ จำนวนคำขอ หรือเวลาไม่ถูกต้อง"
         .Resolve => "หาที่อยู่ของเครื่องปลายทางไม่พบ"
         .Network => "เปิดระบบเชื่อมต่อไม่ได้"
+        .Sockets => "เครื่องนี้เปิดซ็อกเก็ตหรือจัดสรรพอร์ตไม่ได้ ลองลด -c"
         .Collection => "อ่านคำขอไม่ได้ ตรวจสอบไฟล์ .api และ collection.api ในโฟลเดอร์แม่"
         .Environment => "ไม่พบชุดตัวแปรที่เลือก หรืออ่านไฟล์ไม่ได้"
     }
@@ -37,15 +38,17 @@ priv fn confirm(to: runner.load.engine.Target, args: Args) -> runner.load.engine
 }
 
 priv fn watch(ready: std.sync.Channel<bool>, stop: std.sync.Atomic<bool>, done: std.sync.Atomic<bool>)
-    needs { std.sys.Signals } fails { std.sys.IoError } {
+    needs { std.sys.Signals, std.os.Libc } fails { std.sys.IoError } {
     defer ready.close()
     let watcher = std.sys.Signals.open([.Int])?
     defer watcher.close()?
     let _ = ready.try_send(true)
+    let interrupted = false
     while !done.load(.Acquire) {
         if std.sys.Signals.wait(watcher, .Some(10_000_000))? is .Some(.Int) {
+            if interrupted { std.os.exit(130) }
+            interrupted = true
             stop.store(true, .Release)
-            break
         }
     }
 }
@@ -70,30 +73,40 @@ priv fn load(move a: Args) -> u8 needs { std.sys.Stdio, std.sys.Fs, model.contra
     let job = runner.load.engine.job(path, a.env, std.mem.take(mut a.vars))?
     let p = runner.load.engine.prepare(job)?
     let consent = confirm(p.destination(), a)?
+    if (try check_json(a.json)) is .Err(_) {
+        std.sys.Stdio.eprintln("เขียนไฟล์ --json ไม่ได้ ตรวจสอบพาธและสิทธิ์เขียน")
+        return 3
+    }
     let stop = std.sync.Atomic.new(false)
     let done = std.sync.Atomic.new(false)
     let ready = std.sync.Channel.new<bool>(1)
     defer ready.release()
-    let r = scope {
+    scope {
         let signal = fork { watch(ready, stop, done)? }
         let kick = fork { () }
         let result: Result<model.contract.LoadResult, runner.load.engine.Error> = if ready.recv() ?? false {
             try send(p, consent, .{ options: a.options, stop })
         } else { .Err(.Network) }
+        let code = if result is .Ok(r) { output(p, a, r) } else { 3u8 }
         done.store(true, .Release)
         kick.join_ok()
         signal.join()?
-        result?
+        if result is .Err(e) { fail e }
+        code
     }
-    output(p, a, r)?
 }
 
 /// Execute load, returning 0 on success, 1 on a missed condition, 2 on misuse or 3 on startup failure.
 pub fn execute(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, model.contract.Files, model.contract.Secrets,
-    std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, std.tasks.Tasks, mac.tls.System, std.os.Libc, std.sys.Signals } {
+    std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, std.tasks.Tasks, mac.tls.System, std.os.Libc, std.sys.Signals, mac.limits.Limits } {
     let .Some(a) = parse(args) else { std.sys.Stdio.eprintln(USAGE); return 2 }
+    let limit = mac.limits.raise_open_files(10240)
+    if a.options.connections.to_u64() >= limit {
+        std.sys.Stdio.eprintln("เปิดการเชื่อมต่อ ${a.options.connections} สายไม่ได้ เครื่องนี้เปิดไฟล์ได้ $limit ไฟล์พร้อมกัน ลองลด -c")
+        return 3
+    }
     try { load(move a)? } catch {
-        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("เปิดตัวรับสัญญาณหรือเขียนรายงานไม่ได้"); 3 }
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("เปิดตัวรับสัญญาณไม่ได้"); 3 }
         e => {
             std.sys.Stdio.eprintln(problem(e))
             if e is .Consent | .Limits { 2 } else { 3 }
