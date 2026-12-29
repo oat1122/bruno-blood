@@ -15,11 +15,9 @@ for ((i=0; i<40; i++)); do
 done
 if curl --noproxy '*' -s --max-time 1 "$base/stats" >/dev/null; then echo "port 18080 มี server อื่นอยู่" >&2; exit 1; fi
 
-guard=
 bench/server/.blood/server 4 $([[ $mode == immediate ]] && echo immediate) &
 server=$!
 cleanup() {
-    [[ -z $guard ]] || kill "$guard" 2>/dev/null || :
     kill "$server" 2>/dev/null || :
     wait "$server" 2>/dev/null || :
 }
@@ -31,11 +29,6 @@ for ((i=0; i<100; i++)); do
     sleep .1
 done
 
-rm -f "$work/stopped" "$work/peak"
-if [[ $1 == body ]]; then
-    bench/rival/guard.sh "$work" &
-    guard=$!
-fi
 code=0
 build/rival-bench "$@" --work "$work" || code=$?
 curl --noproxy '*' -sf --max-time 5 "$base/stats" > "$work/stats.json"
