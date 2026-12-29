@@ -18,7 +18,7 @@ sample() {
     control POST 18080/reset >/dev/null
     data=$(/usr/bin/time -l "$base/${client}" "$1" "$delay" 2>"$base/rss") || { cat "$base/rss" >&2; exit 1; }
     case "$1" in
-        steady|mixed) test "$(control GET 18099/stats)" = 1000 ;;
+        steady|mixed|outlier) test "$(control GET 18099/stats)" = 1000 ;;
         *) test "$(control GET 18080/stats)" = '{"count":1000,"order":[]}' ;;
     esac
     rss=$(awk '/maximum resident set size/{print $1}' "$base/rss")
@@ -35,7 +35,8 @@ for delay in 20 0; do
     kill -0 "$one"
     kill -0 "$two"
     for trial in 1 2 3; do
-        for kind in plain bearer mixed steady jar; do
+        for kind in plain bearer mixed steady jar outlier; do
+            if [ "$kind" = outlier ] && [ "$delay" != 20 ]; then continue; fi
             for client in "$@"; do sample "$kind"; done
         done
     done
