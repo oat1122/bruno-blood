@@ -21,7 +21,9 @@
 | รับ `Msg`, ถามก่อนทิ้งงาน | [update.blood](update.blood) |
 | วาด | [view.blood](view.blood), [frame.blood](frame.blood) |
 | เชื่อมกับ `ui`, เวลาของโมชั่น, รูปเคอร์เซอร์ | [host.blood](host.blood) |
-| เปิด บันทึก และจัดไฟล์ | [documents.blood](documents.blood), [jobs.blood](jobs.blood) |
+| เปิดและบันทึก | [documents.blood](documents.blood), [jobs.blood](jobs.blood) |
+| เปลี่ยนต้นไม้ไฟล์ | [tree.blood](tree.blood) |
+| สิ่งที่ user สั่งไว้ระหว่างที่ดิสก์ยังทำงาน | [order.blood](order.blood) |
 | ไฟล์ที่ถูกแก้จากนอกแอป | [outside.blood](outside.blood) |
 | ส่งและรับผล | [sender.blood](sender.blood), [route.blood](route.blood) |
 | ตรวจ assertion และเก็บตัวแปรจากคำตอบ | [checking.blood](checking.blood) |
@@ -38,7 +40,9 @@
 ## กฎที่ต้องรักษา
 
 - งานที่ user แก้ไว้ต้องไม่หายเงียบ: ทุกทางที่ปิดหรือแทนที่ต้องผ่าน `guard_close` และการเปลี่ยนจากนอกแอปต้องผ่าน `outside.blood`
-- การเปลี่ยนต้นไม้ไฟล์ทำทีละอย่าง ที่มาระหว่างนั้นรอใน `waiting`
+- งานที่เขียนไฟล์หรือ Keychain ของ collection ต้องผ่าน `write` ซึ่งนับไว้ใน `writing` ระหว่างนั้นการบันทึก ส่ง รัน และเปลี่ยนต้นไม้ที่สั่งเพิ่มรอตามลำดับใน `wishes`
+- การบันทึกที่ user สั่งเองใช้เนื้อหา ณ ตอนกด (`Draft`) ที่พิมพ์ต่อจากนั้นไม่ติดไปด้วย และมีแต่ user ที่ยกเลิกได้
+- request ที่ส่งต้องได้ชื่อกับรหัสชุดเดียวกัน จึงเตรียมหลังงานเขียนก่อนหน้าเสร็จ และถือรหัสไปเอง (`Catalog.secrets`)
 - ผลที่กลับมาช้าต้องเทียบเลขรอบก่อนใช้ (`revision`, `load_revision`, `run` ของแท็บ)
 - ผลตรวจของคำตอบใช้ได้เมื่อ `run` ใหม่กว่า `settled` ของแท็บเท่านั้น กดยกเลิกหรือปิดแท็บแล้วตัวแปรต้องไม่เปลี่ยน
 - การบันทึกเองหยุดรอระหว่างที่มีคำถามบนจอ และเลื่อนเวลาออกทุกครั้งที่แก้ต่อ

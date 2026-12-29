@@ -1,0 +1,160 @@
+// What the person asks for while the disk is at work. It is done in the order it was asked for, with what the window held then.
+namespace desktop.shell
+
+/// What a tab held when the person asked to save it.
+priv struct Draft { id: model.Id, file: collection.format.Document, lua: str, edits: u64 }
+
+priv enum Wish {
+    Save(Draft)
+    Send { from: Run, job: request.send.Job }
+    Change(desktop.catalog.Change)
+    Environments(Vec<desktop.catalog.EnvironmentEdit>)
+    /// An event of the page that runs a folder, from Start on.
+    Run(desktop.runner.Msg)
+}
+
+priv fn draft_of(doc: Document) -> Draft {
+    Draft { id: doc.editor.document.id, file: contents(doc), lua: doc.editor.document.script.lua.clone(), edits: doc.edits }
+}
+
+/// Gives a worker something that writes files or secrets of the collection.
+priv fn write(mut s: State, move job: Job) {
+    s.writing += 1
+    s.pending.push(move job)
+}
+
+/// Whether the disk and the Keychain may be between two states that belong together, now or before the next thing is done.
+priv fn is_writing(s: State) -> bool { s.writing != 0 || !s.wishes.is_empty() }
+
+/// Whether the files of a tab can be written now. Files are saved beside each other, but each only once at a time.
+priv fn is_free(s: State, id: model.Id) -> bool {
+    !s.changing && !s.documents.any({ doc => doc.saving && doc.editor.document.id == id })
+}
+
+/// Whether the person asked to save the tab and it is not under way yet.
+priv fn waits_to_save(s: State, id: model.Id) -> bool { s.wishes.any({ wish => wish is .Save(draft) && draft.id == id }) }
+
+/// Puts a save behind what was asked for before it. Of several saves of one file the last counts, but a send in between is
+/// meant to go out with the one before it.
+priv fn save_in_turn(mut s: State, move draft: Draft) {
+    let at = s.wishes.len()
+    while at > 0 {
+        at -= 1
+        if s.wishes[at] is .Send { .. } | .Run(_) { break }
+        if s.wishes[at] is .Save(before) && before.id == draft.id { let _ = try s.wishes.remove(at) }
+    }
+    s.wishes.push(.Save(move draft))
+}
+
+/// Does what waited, as far as the disk allows.
+priv fn go_on(mut s: State, mut c: ui.Cmds<Msg>) {
+    while is_next_due(s) {
+        let wish = s.wishes.remove(0) catch { std.NotFound {} => return }
+        grant(mut s, move wish, mut c)
+    }
+    if !s.wishes.is_empty() || s.changing { return }
+    // Nobody asked for the saves that are left, so the clock decides again: there may be newer edits by now, or a question on screen.
+    let late = false
+    for doc in mut s.documents { if doc.held { doc.held = false; doc.quiet = false; late = true } }
+    if late && s.save_at.is_none() { s.save_at = .Some(s.now) }
+}
+
+priv fn is_next_due(s: State) -> bool {
+    if s.wishes.is_empty() { return false }
+    if s.wishes[0] is .Save(draft) { is_free(s, draft.id) } else { s.writing == 0 }
+}
+
+priv fn grant(mut s: State, move wish: Wish, mut c: ui.Cmds<Msg>) {
+    match move wish {
+        .Save(draft) => {
+            let (id, edits) = (draft.id, draft.edits)
+            if document(s, id) is .Some(i) { s.documents[i].again = false; s.documents[i].held = false }
+            let problem = write_out(mut s, move draft)
+            if !problem.is_empty() { saved(mut s, id, edits, [], 0, problem, mut c) }
+        }
+        .Send { from, job } => {
+            // What was saved meanwhile was asked for before this, so it is meant.
+            job.context.collection = s.workspace.collection.clone()
+            job.context.environment = environment_called(s, job.context.environment.name)
+            // The time spent waiting is not the server's.
+            if running(s, from).is_some() { await_reply(mut s, from.tab, job) }
+            look_up(mut s, from, move job)
+        }
+        .Change(what) => begin_change(mut s, what)
+        .Environments(edits) => write_environments(mut s, move edits)
+        .Run(msg) => runner_event(mut s, move msg, mut c)
+    }
+}
+
+/// Whether an event of the page that runs a folder has to wait: Start for what is being written, and what follows for Start.
+priv fn waits_to_run(s: State, msg: desktop.runner.Msg) -> bool {
+    s.wishes.any({ wish => wish is .Run(_) }) || msg is .Start && is_writing(s)
+}
+
+/// Forgets the waiting saves of a tab that hold nothing newer than `edits`.
+priv fn forget_saves(mut s: State, id: model.Id, edits: u64) {
+    s.wishes.retain { wish => !(wish is .Save(draft) && draft.id == id && draft.edits <= edits) }
+    if waits_to_save(s, id) { return }
+    if document(s, id) is .Some(i) { s.documents[i].again = false; s.documents[i].held = false }
+}
+
+/// The person gave up every edit, so no save that waits may still write one.
+priv fn give_up(mut s: State) {
+    s.save_at = .None
+    s.wishes.retain { wish => !(wish is .Save(_)) }
+    for doc in mut s.documents {
+        doc.held = false
+        doc.again = false
+        doc.closing = .None
+        doc.given_up = .Some(doc.edits)
+    }
+}
+
+/// The Keychain has something else now under the names of `old`. What still waits means what it had when it was asked for.
+priv fn give_back(mut s: State, old: Vec<collection.format.NewSecret>) {
+    if old.is_empty() { return }
+    for wish in move std.mem.take(mut s.wishes) {
+        s.wishes.push(match move wish {
+            .Save(draft) => {
+                collection.format.give_back(mut draft.file, old)
+                .Save(move draft)
+            }
+            .Send { from, job } => {
+                let file: collection.format.Document = .Request(job.request.clone())
+                collection.format.give_back(mut file, old)
+                if move file is .Request(r) { job.request = move r }
+                .Send { from, job: move job }
+            }
+            other => move other
+        })
+    }
+}
+
+/// Waiting saves follow the tree like their tabs: `id` got a name there, and any of them may have another place.
+priv fn follow_tree(mut s: State, id: model.Id) {
+    for wish in move std.mem.take(mut s.wishes) {
+        s.wishes.push(match move wish {
+            .Save(draft) => {
+                if document(s, draft.id) is .Some(i) { draft.file = placed(move draft.file, s.documents[i].editor.document, draft.id == id) }
+                .Save(move draft)
+            }
+            other => move other
+        })
+    }
+}
+
+priv fn placed(move file: collection.format.Document, now: model.Request, named: bool) -> collection.format.Document {
+    match move file {
+        .Request(r) => {
+            r.seq = now.seq
+            if named { r.name = now.name.clone() }
+            .Request(move r)
+        }
+        .Folder(f) => {
+            f.seq = now.seq
+            if named { f.name = now.name.clone() }
+            .Folder(move f)
+        }
+        other => move other
+    }
+}
