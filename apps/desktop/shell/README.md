@@ -24,6 +24,8 @@
 | เปิด บันทึก และจัดไฟล์ | [documents.blood](documents.blood), [jobs.blood](jobs.blood) |
 | ไฟล์ที่ถูกแก้จากนอกแอป | [outside.blood](outside.blood) |
 | ส่งและรับผล | [sender.blood](sender.blood), [route.blood](route.blood) |
+| ตรวจ assertion และเก็บตัวแปรจากคำตอบ | [checking.blood](checking.blood) |
+| วางคำสั่ง cURL ในช่อง URL | [pasting.blood](pasting.blood) |
 | เมนู: คลิกขวาและรายการเลือก, แถบเมนูของ macOS | [menu.blood](menu.blood), [bar.blood](bar.blood) |
 | ปุ่มลัด | [shortcuts.blood](shortcuts.blood) |
 | วัดเวลา RAM และ CPU (`--measure`) | [measure.blood](measure.blood) |
