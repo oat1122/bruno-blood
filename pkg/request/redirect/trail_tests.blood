@@ -1,0 +1,111 @@
+namespace request.redirect
+
+priv fn asking(method: model.Method, url: str) -> model.contract.WireRequest {
+    model.contract.WireRequest {
+        method: method.clone(), url: url.clone(), body: .Whole(.Bytes(std.bytes.of_str("{}")))
+        headers: [
+            .{ name: "Content-Type", value: "application/json" }, .{ name: "Authorization", value: "Bearer t" }
+            .{ name: "Cookie", value: "a=1" }, .{ name: "X-Amz-Date", value: "now" }, .{ name: "X-Team-Key", value: "k" }
+            .{ name: "Host", value: "other.test" }, .{ name: "Accept", value: "*/*" }
+        ]
+    }
+}
+
+priv fn moved(status: u16, to: str) -> model.contract.ResponseHead {
+    model.contract.ResponseHead { status, headers: [.{ name: "location", value: to.clone() }] }
+}
+
+priv struct Leg { status: u16, to: str }
+
+priv fn go(move trail: Trail, mut request: model.contract.WireRequest, leg: Leg) {
+    trail.follow(mut request, moved(leg.status, leg.to), leg.to)
+}
+
+priv fn names(request: model.contract.WireRequest) -> str {
+    let out = ""
+    for h in request.headers { out.push("${h.name} ") }
+    out
+}
+
+test "only the five redirect codes with an address lead on" {
+    let trail = Trail { left: 5 }
+    let request = asking(.Get, "http://a.test/one")
+    for status in [301u16, 302, 303, 307, 308] { assert trail.turn(request, moved(status, "/two")) == .Go("http://a.test/two") }
+    for status in [200u16, 201, 300, 304, 305, 306, 401] { assert trail.turn(request, moved(status, "/two")) == .Stay }
+    assert trail.turn(request, model.contract.ResponseHead { status: 302 }) == .Stay
+    assert trail.turn(request, moved(302, "  ")) == .Stay
+}
+
+test "an address is read from where the request was" {
+    let trail = Trail { left: 5 }
+    let request = asking(.Get, "http://user:pw@a.test:8080/api/v1/list?page=1")
+    for (named, to) in [
+        ("next", "http://a.test:8080/api/v1/next"), ("../v2/list?x=1#top", "http://a.test:8080/api/v2/list?x=1")
+        ("?page=2", "http://a.test:8080/api/v1/list?page=2"), ("//b.test/x", "http://b.test/x"), ("https://c.test", "https://c.test/")
+        ("/a b", "http://a.test:8080/a%20b"), (" /trim ", "http://a.test:8080/trim")
+    ] { assert trail.turn(request, moved(302, named)) == .Go(to.clone()) }
+    for bad in ["ftp://a.test/x", "javascript:alert(1)", "file:///etc/hosts", "http://"] {
+        assert trail.turn(request, moved(302, bad)) == .Refuse(.BadAddress)
+    }
+}
+
+test "301, 302 and 303 become GET without a body, 307 and 308 repeat the request" {
+    for status in [301u16, 302, 303] {
+        for method in [model.Method.Post, .Put, .Delete, .Custom("PURGE")] {
+            let request = asking(method, "http://a.test/one")
+            go(Trail { left: 5 }, mut request, .{ status: status, to: "http://a.test/two" })
+            assert request.method is .Get && request.body is .Empty && request.url == "http://a.test/two"
+            assert names(request) == "Authorization Cookie X-Amz-Date X-Team-Key Host Accept "
+        }
+        let head = asking(.Head, "http://a.test/one")
+        go(Trail { left: 5 }, mut head, .{ status: status, to: "http://a.test/two" })
+        assert head.method is .Head
+    }
+    for status in [307u16, 308] {
+        let request = asking(.Post, "http://a.test/one")
+        go(Trail { left: 5 }, mut request, .{ status: status, to: "http://a.test/two" })
+        assert request.method is .Post && request.body is .Whole(.Bytes(_)) && names(request).starts_with("Content-Type ")
+    }
+}
+
+test "another site gets no sign-in, cookie, secret header or signature" {
+    let to = "http://a.test:81/two"
+    let request = asking(.Post, "http://user:pw@a.test/one")
+    go(Trail { left: 5, private_headers: ["x-team-key"] }, mut request, .{ status: 307, to: to.clone() })
+    assert names(request) == "Content-Type Accept " && request.url == to
+    let allowed = asking(.Post, "http://user:pw@a.test/one")
+    go(Trail { left: 5, private_headers: ["x-team-key"], forward_auth: true }, mut allowed, .{ status: 307, to: to.clone() })
+    assert names(allowed) == "Content-Type Authorization Cookie X-Team-Key Accept " && allowed.url == to
+    let secure = asking(.Post, "http://a.test/one")
+    go(Trail { left: 5 }, mut secure, .{ status: 307, to: "https://a.test/one" })
+    assert !names(secure).contains("Authorization")
+}
+
+test "a sign-in written into the address stays with its site" {
+    let request = asking(.Get, "http://user:pw@a.test/one")
+    go(Trail { left: 5 }, mut request, .{ status: 302, to: "http://a.test/two" })
+    assert request.url == "http://user:pw@a.test/two"
+}
+
+test "the limit and a circle end the way" {
+    let trail = Trail { left: 2 }
+    let request = asking(.Get, "http://a.test/one")
+    assert trail.turn(request, moved(302, "/one")) == .Refuse(.Circle)
+    trail.follow(mut request, moved(302, "/two"), "http://a.test/two")
+    assert trail.turn(request, moved(302, "/one#again")) == .Refuse(.Circle)
+    assert trail.turn(request, moved(302, "/three")) == .Go("http://a.test/three")
+    trail.follow(mut request, moved(302, "/three"), "http://a.test/three")
+    assert trail.turn(request, moved(302, "/four")) == .Refuse(.TooMany)
+}
+
+test "going back is fine after a new cookie or with another method" {
+    let trail = Trail { left: 5 }
+    let request = asking(.Post, "http://a.test/login")
+    assert trail.turn(request, moved(303, "/login")) == .Go("http://a.test/login")
+    let head = moved(302, "/login")
+    head.headers.push(.{ name: "Set-Cookie", value: "s=1" })
+    let page = asking(.Get, "http://a.test/login")
+    assert trail.turn(page, head) == .Go("http://a.test/login")
+    trail.follow(mut page, head, "http://a.test/login")
+    assert trail.turn(page, moved(302, "/login")) == .Refuse(.Circle)
+}

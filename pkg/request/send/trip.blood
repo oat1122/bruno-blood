@@ -1,0 +1,96 @@
+namespace request.send
+
+/// A send on its way from one exchange to the next.
+priv struct Trip {
+    request: model.contract.WireRequest
+    /// With the variables of every level, for what is filled in later.
+    scope: request.vars.Scope
+    mask: Mask
+    /// The transport options without a client certificate, which depends on the address.
+    options: model.contract.WireOptions
+    /// Where the send started. A sign-in is only given there, unless the person allows more.
+    origin: str
+    trail: Option<request.redirect.Trail> = .None
+    hops: u64 = 0
+    exchanges: Vec<model.contract.Exchange> = []
+    timing: model.contract.Timing = model.contract.Timing {}
+}
+
+/// Fills in a request: variables, secrets, sign-in, body and headers.
+priv fn depart(job: Job) -> Trip needs { std.sys.Random, std.sys.Clock, model.contract.Secrets } fails { model.contract.Failure } {
+    let auth = request.prepare.effective(job.request, job.context).to_owned()
+    possible(job, auth.mode)?
+    let scope = request.vars.Scope {
+        layers: job.layers.clone(), folder: job.context.root.clone(), workspace: job.workspace.clone()
+        secrets: job.secrets.clone(), unlock: opened
+    }
+    for value in sensitives(auth) { if value is .Stored(name) { fetch(mut scope, .{ folder: scope.folder.clone(), name: name.clone() })? } }
+    loop {
+        let made = try request.prepare.wire(job.request, job.context, mut scope)
+        // A secret is only asked for when something uses it, so what was missing is fetched and filled in again.
+        let keys = std.mem.take(mut scope.lacking)
+        if !keys.is_empty() {
+            for key in keys { fetch(mut scope, key)? }
+            continue
+        }
+        let ready = match move made {
+            .Ok(ready) => move ready
+            .Err(e) => { fail unready(e) }
+        }
+        scope.layers = levels(job)
+        if job.context.collection.config.proxy.mode is .Off { ready.options.proxy = "" }
+        let mask = mask_of(scope, auth)
+        let trail = trail_of(job, ready, mask)
+        return Trip {
+            options: ready.options.clone(), origin: ready.url.clone(), request: move ready, scope: move scope
+            mask: move mask, trail: move trail
+        }
+    }
+}
+
+priv fn possible(job: Job, mode: model.AuthMode) fails { model.contract.Failure } {
+    let gap = match mode {
+        .Oauth2 => "B15: signing in with OAuth 2.0"
+        .AwsV4 => "B13: signing for AWS"
+        .Oauth1 => "B13: signing with OAuth 1.0"
+        .Ntlm => "B14: signing in with NTLM"
+        _ => ""
+    }
+    if job.request.kind is .Grpc { gap = "B20: calling gRPC" }
+    if job.request.kind is .WebSocket { gap = "B21: opening a WebSocket" }
+    if !gap.is_empty() { fail refuse("$gap is not built yet.") }
+    if job.context.collection.config.proxy.mode is .Custom {
+        fail model.contract.Failure { kind: .Proxy, detail: "B16: sending through the proxy of a collection is not built yet." }
+    }
+}
+
+/// Every level of variables, the weakest first.
+priv fn levels(job: Job) -> Vec<model.contract.VarLayer> {
+    let out = job.layers.clone()
+    let context = job.context
+    out.push(.{ level: .Collection, variables: context.collection.defaults.pre_vars.clone() })
+    out.push(.{ level: .Environment, name: context.environment.name.clone(), variables: context.environment.variables.clone() })
+    for f in context.folders { out.push(.{ level: .Folder, name: f.name.clone(), variables: f.defaults.pre_vars.clone() }) }
+    out.push(.{ level: .Request, variables: job.request.pre_vars.clone() })
+    out
+}
+
+priv fn trail_of(job: Job, ready: model.contract.WireRequest, mask: Mask) -> Option<request.redirect.Trail> {
+    let settings = job.request.settings
+    if !settings.follow_redirects { return .None }
+    let secret = [h.name.clone() for h in ready.headers if touches(mask, h.value)]
+    .Some(request.redirect.Trail.new(settings.max_redirects, settings.forward_auth, move secret))
+}
+
+priv fn unready(e: request.prepare.Error) -> model.contract.Failure {
+    match e {
+        .Address => refuse("The address is empty or cannot be read.")
+        .Header => refuse("A header has a name or a value that cannot be sent.")
+        .Graphql => refuse("The GraphQL variables are not valid JSON.")
+        .File => model.contract.Failure { kind: .MissingFile, detail: "The body needs a file, but none is chosen." }
+        .Multipart => refuse("A part of the form has a name or a type that cannot be sent.")
+        .Protocol => refuse("This kind of request is not sent over HTTP.")
+        .Auth => refuse("The sign-in is not filled in, or it cannot be used with this body.")
+        .Entropy => refuse("This Mac gave no random numbers.")
+    }
+}

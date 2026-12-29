@@ -1,0 +1,115 @@
+namespace request.send
+
+priv fn asking(s: Stage, path: str) -> model.Request { model.Request { url: "http://127.0.0.1:${s.port}$path" } }
+
+priv fn whole_send(s: Stage, move job: Job) -> model.contract.SendResult {
+    provide { Sends.Live(s.hub) } {
+        let id = Sends.send(move job)
+        collect(model.Id.none(), id)
+    }
+}
+
+/// Every event of a send, and its timeline.
+priv fn whole_events(s: Stage, move job: Job) -> (Vec<model.contract.SendEvent>, model.contract.Timeline) {
+    provide { Sends.Live(s.hub) } {
+        let id = Sends.send(move job)
+        let events: Vec<model.contract.SendEvent> = []
+        while Sends.next(id) is .Some(event) { events.push(move event) }
+        let timeline = Sends.timeline(id)
+        (move events, move timeline)
+    }
+}
+
+priv fn answer_of(r: model.contract.SendResult) -> model.contract.Response {
+    match r.outcome {
+        .Answered(response) => response.clone()
+        _ => model.contract.Response { head: model.contract.ResponseHead { status: 0 } }
+    }
+}
+
+priv fn failure_of(r: model.contract.SendResult) -> model.contract.Failure {
+    if r.outcome is .Failed(f) { return f.clone() }
+    model.contract.Failure { kind: .Cancelled, detail: "it did not fail" }
+}
+
+priv fn reply(status: str, headers: str, body: str) -> Vec<Act> {
+    [.Say("HTTP/1.1 $status\r\n${headers}Content-Length: ${body.len()}\r\n\r\n$body")]
+}
+
+priv fn variable(name: str, value: str) -> model.Variable { model.Variable { name: name.clone(), value: value.clone() } }
+
+test "a whole send fills in the request and gives the answer with its timeline" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let heard = stage(1, Script { connections: [[reply("200 OK", "X-One: 1\r\nX-One: 2\r\n", "hello")]] }, { s =>
+            let request = asking(s, "/{{place}}")
+            request.method = .Post
+            request.headers = [model.Pair { name: "X-Team", value: "{{team}}" }]
+            request.body = model.Body { mode: .Json, json: "{\"a\": {{number}}}" }
+            let context = request.prepare.Context {
+                environment: model.Environment { name: "local", variables: [variable("place", "home"), variable("number", "7")] }
+            }
+            let layers: Vec<model.contract.VarLayer> = [.{ level: .Runtime, variables: [variable("team", "blue")] }]
+            let done = whole_send(s, Job { request, context, layers })
+            let got = answer_of(done)
+            assert got.head.status == 200 && got.head.header("x-one") == .Some("1") && got.body == std.bytes.of_str("hello")
+            assert got.url == "http://127.0.0.1:${s.port}/home" && got.wire_size == 5 && got.timing.total > 0
+            assert done.timeline.exchanges.len() == 1
+            let only = done.timeline.exchanges[0]
+            assert only.cause is .Request && only.started > 1_700_000_000_000 && only.body.is_empty() && only.body_size == 5
+            assert only.sent.body == std.bytes.of_str("{\"a\": 7}") && only.sent.body_size == 8
+            assert only.sent.headers.any { h => h.name == "Host" && h.value == "127.0.0.1:${s.port}" }
+            assert only.log.any { l => l.kind is .Connect }
+        })?
+        assert heard[0].starts_with("POST /home HTTP/1.1\r\n") && heard[0].ends_with("{\"a\": 7}")
+        assert heard[0].contains("X-Team: blue\r\n")
+    }
+}
+
+test "redirects are followed with cookies of every hop and one end" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let script = Script { connections: [[
+            reply("302 Found", "Location: /two\r\nSet-Cookie: a=1\r\n", "go on")
+            reply("307 Temporary Redirect", "Location: three?x=1\r\nSet-Cookie: b=2\r\n", ""), reply("200 OK", "", "done")
+        ]] }
+        let heard = stage(1, script, { s =>
+            let first = asking(s, "/one")
+            first.method = .Post
+            first.headers = [model.Pair { name: "Cookie", value: "own=0; a=old" }]
+            first.body = model.Body { mode: .Text, text: "body" }
+            let (events, timeline) = whole_events(s, Job { request: first })
+            assert events.count({ e => e is .Headers(_) }) == 1 && events.count({ e => e is .Started { .. } }) == 1
+            assert body_of(events) == "done" && endings(events) == 1 && last(events) is .Finished { .. }
+            let hops = timeline.exchanges
+            assert hops.len() == 3 && hops[0].body == std.bytes.of_str("go on")
+            assert hops[0].cause is .Request && hops[1].cause is .Redirect
+            assert hops[2].sent.url.ends_with("/three?x=1") && hops[2].sent.body.is_empty()
+            assert last(events) is .Finished { timing, .. } && timing.total >= hops[0].timing.total + hops[2].timing.total
+            assert request.cookie.Cookies.all().len() == 2
+        })?
+        assert heard.len() == 3
+        assert heard[0].starts_with("POST /one") && heard[0].contains("\r\nCookie: own=0; a=old\r\n")
+        assert heard[1].starts_with("GET /two") && heard[1].contains("\r\nCookie: a=1\r\n") && !heard[1].contains("Content-Type")
+        assert heard[2].starts_with("GET /three?x=1") && heard[2].contains("\r\nCookie: a=1; b=2\r\n")
+    }
+}
+
+test "a redirect is the answer when it is not followed or the limit is reached" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let away = "Location: /next\r\n"
+        let on = "Location: /last\r\n"
+        let script = Script { connections: [[reply("302 Found", away, "a"), reply("302 Found", away, "b"), reply("302 Found", on, "c")]] }
+        let heard = stage(1, script, { s =>
+            let still = asking(s, "/")
+            still.settings.follow_redirects = false
+            let first = whole_send(s, Job { request: still })
+            assert answer_of(first).head.status == 302 && answer_of(first).body == std.bytes.of_str("a")
+            let once = asking(s, "/")
+            once.settings.max_redirects = 1
+            let second = whole_send(s, Job { request: once })
+            assert answer_of(second).head.status == 302 && answer_of(second).body == std.bytes.of_str("c")
+            assert second.timeline.exchanges.len() == 2
+            assert second.timeline.exchanges[1].log.any { l => l.text.contains("limit of redirects") }
+        })?
+        assert heard.len() == 3
+    }
+}

@@ -1,0 +1,162 @@
+namespace request.send
+
+priv const SOON: u64 = 50_000_000
+
+/// A network where every connection attempt hangs.
+priv layer Stuck: net.r#loop.Transport needs { net.r#loop.Transport } {
+    fn start(mut _io: net.r#loop.Connections, _id: std.sys.Token) -> bool { true }
+    ..
+}
+
+/// A name server that takes its time.
+priv layer Slow: std.sys.Dns needs { std.sys.Clock } {
+    fn resolve(_host: str) -> Vec<str> {
+        std.sys.Clock.sleep(std.time.Duration { ns: 300_000_000 })
+        ["127.0.0.1"]
+    }
+}
+
+test "a cancel ends a send within 50 ms while it waits for the answer" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let _ = stage(1, Script { connections: [[[.Hang]]] }, { s =>
+            let (rest, took) = cancel_at(s, get(s, "/"), { e => e is .RequestSent { .. } })
+            assert rest.len() == 1
+            assert rest[0] is .Cancelled { timing } && timing.total > 0
+            assert took < SOON
+        })?
+    }
+}
+
+test "a cancel ends a send within 50 ms in the middle of a body" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let half = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhalf"
+        let _ = stage(1, Script { connections: [[[.Say(half), .Hang]]] }, { s =>
+            let (rest, took) = cancel_at(s, get(s, "/"), { e => e is .Body(_) })
+            assert rest.len() == 1 && rest[0] is .Cancelled { .. }
+            assert took < SOON
+        })?
+    }
+}
+
+test "a cancel ends a send that no worker has taken yet and the next one still runs" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let heard = stage(1, Script { connections: [[[.Pause(100), .Say(OK)], [.Say(OK)]]] }, { s =>
+            let first = begin_on(s.hub, "", .Exchange(get(s, "/first")))
+            let second = begin_on(s.hub, "", .Exchange(get(s, "/second")))
+            let third = begin_on(s.hub, "", .Exchange(get(s, "/third")))
+            let began = std.perf.now_ns()
+            cancel_on(s.hub, second)
+            let rest = follow(s.hub, second)
+            assert rest.len() == 1 && rest[0] is .Cancelled { .. }
+            assert std.perf.now_ns() - began < SOON
+            assert last(follow(s.hub, first)) is .Finished { .. }
+            assert last(follow(s.hub, third)) is .Finished { .. }
+        })?
+        assert heard.len() == 2 && heard[1].starts_with("GET /third")
+    }
+}
+
+test "a cancel after the end changes nothing and a finished send has no more events" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let _ = stage(1, once(OK), { s =>
+            let id = begin_on(s.hub, "", .Exchange(get(s, "/")))
+            let all = follow(s.hub, id)
+            cancel_on(s.hub, id)
+            assert endings(all) == 1 && last(all) is .Finished { .. }
+            assert next_on(s.hub, id) is .None
+            assert next_on(s.hub, model.contract.SendId.from_number(99)) is .None
+        })?
+    }
+}
+
+test "stopping the hub ends every send" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let _ = stage(1, Script { connections: [[[.Hang]]] }, { s =>
+            let running = begin_on(s.hub, "", .Exchange(get(s, "/")))
+            let waiting = begin_on(s.hub, "", .Exchange(get(s, "/")))
+            while next_on(s.hub, running) is .Some(event) { if event is .RequestSent { .. } { break } }
+            s.hub.stop()
+            assert last(follow(s.hub, running)) is .Cancelled { .. }
+            assert last(follow(s.hub, waiting)) is .Cancelled { .. }
+            let late = begin_on(s.hub, "", .Exchange(get(s, "/")))
+            assert last(follow(s.hub, late)) is .Cancelled { .. }
+        })?
+    }
+}
+
+priv fn stuck_staff(hub: Hub) needs {
+    std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks
+    model.contract.Secrets, request.cookie.Cookies
+} {
+    let link = Link.new()
+    defer link.release()
+    provide { net.r#loop.Tcp, Stuck } { let _ = try work(hub, link) }
+}
+
+test "a cancel ends a send within 50 ms while it connects" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let hub = Hub.new(1)
+        defer hub.release()
+        scope {
+            let names = fork { resolve(hub) }
+            let worker = fork { stuck_staff(hub) }
+            let id = begin_on(hub, "", .Exchange(model.contract.WireRequest { method: .Get, url: "http://127.0.0.1:9/" }))
+            nap(30)
+            let began = std.perf.now_ns()
+            cancel_on(hub, id)
+            let all = follow(hub, id)
+            assert std.perf.now_ns() - began < SOON
+            assert endings(all) == 1 && last(all) is .Cancelled { .. }
+            hub.stop()
+            names.join_ok()
+            worker.join_ok()
+        }
+    }
+}
+
+test "a cancel ends a send within 50 ms while the name is looked up" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let hub = Hub.new(1)
+        defer hub.release()
+        scope {
+            let names = fork { provide { Slow } { resolve(hub) } }
+            let worker = fork { staff(hub) }
+            let id = begin_on(hub, "", .Exchange(model.contract.WireRequest { method: .Get, url: "http://slow.test:9/" }))
+            nap(30)
+            let began = std.perf.now_ns()
+            cancel_on(hub, id)
+            let all = follow(hub, id)
+            assert std.perf.now_ns() - began < SOON
+            assert endings(all) == 1 && last(all) is .Cancelled { .. }
+            hub.stop()
+            names.join_ok()
+            worker.join_ok()
+        }
+    }
+}
+
+test "a cancel ends an upload that the server does not read" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let hub = Hub.new(1)
+        defer hub.release()
+        scope {
+            let names = fork { resolve(hub) }
+            let worker = fork { staff(hub) }
+            let body = model.contract.WireBody.Whole(.Bytes(Vec.filled<u8>(20_000_000, 97u8)))
+            let request = model.contract.WireRequest { method: .Post, url: "http://127.0.0.1:$port/", body }
+            let id = begin_on(hub, "", .Exchange(move request))
+            nap(60)
+            let began = std.perf.now_ns()
+            cancel_on(hub, id)
+            let all = follow(hub, id)
+            assert std.perf.now_ns() - began < SOON
+            assert endings(all) == 1 && last(all) is .Cancelled { .. }
+            hub.stop()
+            names.join_ok()
+            worker.join_ok()
+        }
+    }
+}

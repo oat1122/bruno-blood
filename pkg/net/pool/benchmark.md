@@ -1,33 +1,47 @@
-# B5 against S7 on 2026-12-29
+# B5-fix against S7 on 2026-12-29
 
 Release Blood 0.0.26, 50 connections, one client worker and four S7 server workers. Each pair used GET /fast on IPv4 loopback, three seconds plus drain and the same histogram. S7's harness warmed the fixture for one second and alternated AB and BA ten times. It rejected client/server count mismatches, errors, nonzero warm allocations, cancellations and additional dials.
 
-The harness labels S7 as v1 and B5 as v2. B5 used the Direct layer over Tcp. The benchmark entry provides Libc. Tcp alone works with the current desktop grants. A separate test run exercised the Direct layer in an isolated workspace with the same tests.
+The harness labels S7 as v1 and B5-fix as v2. B5 used the Direct layer over Tcp. The benchmark entry provides Libc. Tcp alone works with the current desktop grants.
 
 ## Output
 
 ```text
 | Conns | Client | Workers | Runs | Req/s | CPU µs/req | Switches | Peak MB | p50 µs | p99 µs | Client cores | Server cores |
 |---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 50 | v1 | 1 | 10 | 392522 [386721–398328] | 2.534 [2.502–2.572] | 1311 [1194–2064] | 1.917 [1.917–1.917] | 111.9 [111.1–113.2] | 267.3 [240.6–286.7] | 0.99 [0.99–1] | 1.64 [1.55–1.66] |
-| 50 | v2 | 1 | 10 | 383674 [377635–389348] | 2.591 [2.56–2.637] | 1497.5 [1208–2313] | 1.917 [1.917–1.917] | 67.6 [67.1–67.6] | 152.6 [140.3–179.2] | 0.99 [0.99–1] | 1.58 [1.49–1.66] |
+| 50 | v1 | 1 | 10 | 397517 [392941–412814] | 2.506 [2.414–2.536] | 1358.5 [920–1677] | 1.917 [1.917–1.917] | 111.6 [107–112.6] | 264.2 [225.3–282.6] | 1 [0.99–1] | 1.59 [1.37–1.66] |
+| 50 | v2 | 1 | 10 | 390629 [385313–403535] | 2.547 [2.47–2.587] | 1429 [1001–2486] | 1.917 [1.917–1.917] | 66.6 [66–67.1] | 146.4 [97.8–166.9] | 0.99 [0.99–1] | 1.53 [1.45–1.65] |
 
 | Conns | Ratio | Workers | Req/s | CPU/req | Peak | V8 |
 |---:|---|---|---:|---:|---:|---|
-| 50 | v2/v1 | 1/1 | 0.977 | 1.022 | 1 | – |
+| 50 | v2/v1 | 1/1 | 0.983 | 1.017 | 1 | – |
 
-{"client":"v1","runs":10,"success":11767724,"server":11767724,"warm":11766715,"allocs":0,"errors":0,"timeouts":0,"cancelled":0}
-{"client":"v2","runs":10,"success":11504607,"server":11504607,"warm":11503604,"allocs":0,"errors":0,"timeouts":0,"cancelled":0}
+{"client":"v1","runs":10,"success":11978730,"server":11978730,"warm":11977727,"allocs":0,"errors":0,"timeouts":0,"cancelled":0}
+{"client":"v2","runs":10,"success":11757126,"server":11757126,"warm":11756124,"allocs":0,"errors":0,"timeouts":0,"cancelled":0}
 ```
 
-The median throughput difference was 2.25%. Latency starts at the actual send or dial. B5 holds a finished slot until a level-triggered poll has checked for excess bytes and FIN. The time parked between requests therefore affects throughput but falls outside the latency histogram.
+The median throughput difference was 1.73%. Latency starts at the actual send or dial. B5 holds a finished slot until a level-triggered poll has checked for excess bytes and FIN. The time parked between requests therefore affects throughput but falls outside the latency histogram.
 
-A separate fixed-count profile used 10,000 requests per slot, 500,000 per process, with `tools/blood.sh profile --bin`, three measured runs and `--no-checksum` for varying timing fields. S7 is the baseline because the base net package had no sender. Both clients reported 130 whole-process allocations and zero buffer copies. The profile returned 2 for an instruction increase. The reuse checks and dispatch bookkeeping are additional work in B5. The profile does not isolate their individual costs.
+A separate fixed-count profile used 10,000 requests per slot, 500,000 per process, with `tools/blood.sh profile --bin`, three measured runs and `--no-checksum` for varying timing fields. S7 is the baseline because the base net package had no sender. Both clients reported 130 whole-process allocations and zero buffer copies. The profile returned 2 for an instruction increase. B5 performs extra checks for safe reuse and handles incoming responses during writes. The profile does not isolate their individual costs. The three fixed-count runs had a median wall time of 1,318.47 ms for B5 and 1,250.03 ms for S7, a 5.47% increase.
 
 ```text
-COMPARE (/Volumes/SSD1TB/program-files/ME/_worktrees/bruno-blood/bruno-blood-b5/pkg/net/pool/.blood/profiles/baseline.json): SLOWER — insns regressed
-  pmu: insns +2.42%  cycles +5.51%  ipc -0.07  br-miss n/a
-  run: wall +2.07% [1.00..1.03] mad=0.4% (+25.96ms)  size +16B  allocs +0  ck=skipped
+http://127.0.0.1:18080 workers=4 delay_ns=20000000
+profile /Volumes/SSD1TB/program-files/ME/_worktrees/bruno-blood/bruno-blood-b5/pkg/net/pool/.blood/fix.Uo04C8/fixed/client  cpu=apple-arm64  mode=bin  def=70739629  std=none (ok)
+run (med of 3 +1w): wall 1250.03ms  rss 2.7MiB  text 378.4KiB  stripped 473.1KiB  load 3.69/10
+pmu: insns 11.954B  cycles 5.123B  ipc 2.33  br-miss n/a  l1d n/a  dtlb n/a  llc n/a
+stalls & mem: fe n/a  be n/a  stlf n/a  allocs 130  buf-copies 0  regime=COMPUTE_BOUND
+
+FINDINGS: 0 (0 objects clean)
+SAVED: /Volumes/SSD1TB/program-files/ME/_worktrees/bruno-blood/bruno-blood-b5/pkg/net/pool/.blood/fix.Uo04C8/fixed/baseline.json
+profile /Volumes/SSD1TB/program-files/ME/_worktrees/bruno-blood/bruno-blood-b5/pkg/net/pool/.blood/fix.Uo04C8/fixed/client  cpu=apple-arm64  mode=bin  def=f28e7877  std=none (ok)
+run (med of 3 +1w): wall 1318.47ms  rss 2.7MiB  text 384.2KiB  stripped 473.1KiB  load 3.71/10
+pmu: insns 12.203B  cycles 4.922B  ipc 2.48  br-miss n/a  l1d n/a  dtlb n/a  llc n/a
+stalls & mem: fe n/a  be n/a  stlf n/a  allocs 130  buf-copies 0  regime=COMPUTE_BOUND
+
+FINDINGS: 0 (0 objects clean)
+COMPARE (/Volumes/SSD1TB/program-files/ME/_worktrees/bruno-blood/bruno-blood-b5/pkg/net/pool/.blood/fix.Uo04C8/fixed/baseline.json): MIXED — insns regressed while cycles/wall improved (advisory)
+  pmu: insns +2.08%  cycles -3.92%  ipc +0.15  br-miss n/a
+  run: wall +5.47% [1.02..1.07] mad=1.4% (+68.44ms)  size +16B  allocs +0  ck=skipped
 ```
 
 ## Reproduce the alternating run

@@ -1,0 +1,173 @@
+namespace mac.tls
+
+/// Bytes that differ from place to place, so that a lost or doubled piece shows.
+priv fn pattern(size: u64) -> Vec<u8> {
+    let out = Vec.filled<u8>(size, 0)
+    let state: u64 = 88172645463325252
+    for i in 0u64..size {
+        state = state ^ (state << 13)
+        state = state ^ (state >> 7)
+        state = state ^ (state << 17)
+        out[i] = 97 + (state % 26).to_u8()
+    }
+    out
+}
+
+priv fn first_piece(hub: request.send.Hub, id: model.contract.SendId) {
+    provide { request.send.Exchanges(hub) } {
+        while model.contract.Transport.next(id) is .Some(event) { if event is .Body(_) { return } }
+    }
+}
+
+priv fn put_file(path: str, body: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let whole: Vec<u8> = []
+    whole.push_bytes("HTTP/1.1 200 OK\r\nContent-Length: ${body.len}\r\n\r\n")
+    whole.push_bytes(body)
+    std.sys.Fs.write(path, whole)?
+}
+
+test "a large answer arrives whole" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, std.Unsafe } {
+        provide { System } {
+            let dir = std.r#test.TempDir.new()?
+            defer { let _ = try dir.close() }
+            let d = dir.path()
+            let body = pattern(20_000_000)
+            put_file("$d/large", body)?
+            authority(d, "ca")?
+            issue(d, Leaf { name: "server" })?
+            for version in ["-tls1_2", "-tls1_3"] {
+                let server = serve(d, "server", "$version -HTTP")?
+                defer stop(move server)
+                stage({ hub =>
+                    let events = send(hub, get("https://127.0.0.1:${server.port}/large", .{ ca_path: "$d/ca.pem" }))
+                    assert last(events) is .Finished { wire_size, .. } && wire_size == body.len()
+                    let got: Vec<u8> = []
+                    for event in events { if event is .Body(data) { got.append_move(data.clone()) } }
+                    assert std.crypto.sha256(got) == std.crypto.sha256(body)
+                })
+            }
+        }
+    }
+}
+
+test "a large body leaves whole and only once" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, std.Unsafe } {
+        provide { System } {
+            let dir = std.r#test.TempDir.new()?
+            defer { let _ = try dir.close() }
+            let d = dir.path()
+            let body = pattern(3_000_000)
+            std.sys.Fs.write("$d/body", body)?
+            authority(d, "ca")?
+            issue(d, Leaf { name: "server" })?
+            let server = serve(d, "server", "-tls1_3")?
+            defer stop(move server)
+            stage({ hub =>
+                for from_file in [false, true] {
+                    let wire = get("https://127.0.0.1:${server.port}/$from_file", .{ ca_path: "$d/ca.pem" })
+                    wire.method = .Post
+                    wire.body = if from_file { .Whole(.File("$d/body")) } else { .Whole(.Bytes(body.clone())) }
+                    let id = begin(hub, move wire)
+                    let said = std.bytes.Bytes.new()
+                    let start = 0u64
+                    for _ in 0u64..500 {
+                        let _ = try server.child.read_stdout_within(mut said, 20_000_000)
+                        start = std.bytes.find(said.view_of(), 0, said.len(), "\r\n\r\n") + 4
+                        if start < said.len() && said.len() - start >= body.len() { break }
+                    }
+                    assert std.bytes.find(said.view_of(), 0, said.len(), "POST /$from_file HTTP/1.1\r\n") < said.len()
+                    assert said.len() - start == body.len()
+                    assert std.crypto.sha256(said.view_of()[start..]) == std.crypto.sha256(body)
+                    let _ = try server.child.write_all(std.bytes.of_str(OK))
+                    let events = follow(hub, id)
+                    assert last(events) is .Finished { .. } && body_of(events) == "ok"
+                }
+            })
+        }
+    }
+}
+
+test "a cancel ends a download within 50 ms and the next send works" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, std.Unsafe } {
+        provide { System } {
+            let dir = std.r#test.TempDir.new()?
+            defer { let _ = try dir.close() }
+            let d = dir.path()
+            authority(d, "ca")?
+            issue(d, Leaf { name: "server" })?
+            let server = serve(d, "server", "-tls1_3")?
+            defer stop(move server)
+            let url = "https://127.0.0.1:${server.port}/"
+            stage({ hub =>
+                let id = begin(hub, get("${url}long", .{ ca_path: "$d/ca.pem" }))
+                assert heard(mut server, "GET /long") != ""
+                let _ = try server.child.write_all(std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\nhalf"))
+                first_piece(hub, id)
+                let since = std.perf.now_ns()
+                cancel(hub, id)
+                let rest = follow(hub, id)
+                assert rest.len() == 1 && rest[0] is .Cancelled { .. }
+                assert std.perf.now_ns() - since < SOON
+                let next = begin(hub, get("${url}next", .{ ca_path: "$d/ca.pem" }))
+                assert heard(mut server, "GET /next") != ""
+                let _ = try server.child.write_all(std.bytes.of_str(OK))
+                assert last(follow(hub, next)) is .Finished { .. }
+            })
+        }
+    }
+}
+
+test "an answer that stops too early is an error, and one without a length ends with its connection" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, std.Unsafe } {
+        provide { System } {
+            let dir = std.r#test.TempDir.new()?
+            defer { let _ = try dir.close() }
+            let d = dir.path()
+            std.sys.Fs.write("$d/short", std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhalf"))?
+            std.sys.Fs.write("$d/open", std.bytes.of_str("HTTP/1.1 200 OK\r\n\r\nall there is"))?
+            authority(d, "ca")?
+            issue(d, Leaf { name: "server" })?
+            let server = serve(d, "server", "-HTTP")?
+            defer stop(move server)
+            stage({ hub =>
+                let url = "https://127.0.0.1:${server.port}/"
+                let short = send(hub, get("${url}short", .{ ca_path: "$d/ca.pem" }))
+                assert reason(short) is .Some(f) && f.kind is .Closed && f.phase == .Receive
+                let open = send(hub, get("${url}open", .{ ca_path: "$d/ca.pem" }))
+                assert last(open) is .Finished { .. } && body_of(open) == "all there is"
+            })
+        }
+    }
+}
+
+/// Descriptors this program has open.
+priv fn open_files() -> u64 needs { std.sys.Fs } { (std.sys.Fs.list("/dev/fd") ?? []).len() }
+
+test "no descriptor stays behind, whether a connection was used, refused or given up" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, std.Unsafe } {
+        provide { System } {
+            let dir = std.r#test.TempDir.new()?
+            defer { let _ = try dir.close() }
+            let d = dir.path()
+            std.sys.Fs.write("$d/ok", std.bytes.of_str(OK))?
+            authority(d, "ca")?
+            issue(d, Leaf { name: "server" })?
+            let server = serve(d, "server", "-HTTP")?
+            defer stop(move server)
+            let counts: Vec<u64> = []
+            for _ in 0u64..4 {
+                let _ = beside("", { silent => stage({ hub =>
+                    let url = "https://127.0.0.1:${server.port}/ok"
+                    for _ in 0u64..10 {
+                        assert last(send(hub, get(url, .{ ca_path: "$d/ca.pem" }))) is .Finished { .. }
+                        assert reason(send(hub, get(url, .{}))) is .Some(_)
+                        assert reason(send(hub, get("https://127.0.0.1:$silent/", .{ timeout_ms: 20 }))) is .Some(_)
+                    }
+                }) })?
+                counts.push(open_files())
+            }
+            assert counts[3] <= counts[1]
+        }
+    }
+}

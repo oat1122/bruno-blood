@@ -1,0 +1,108 @@
+namespace net.h1
+
+priv const POST_HEAD: str = "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+priv const EARLY: str = "HTTP/1.1 413 Too Large\r\nConnection: close\r\nContent-Length: 3\r\n\r\nbig"
+
+priv fn port_digits(chunked: bool, n: u64) -> u64 {
+    // Host carries a five digit port, then the framing line and blank line.
+    let framing = if chunked { "Transfer-Encoding: chunked\r\n\r\n".len() } else { "Content-Length: $n\r\n\r\n".len() }
+    POST_HEAD.len() + 6 + framing
+}
+
+priv fn plain(port: u16) -> (bool, std.bytes.Bytes) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, "abcdefgh")?
+    pause(60)
+    let refused = (try std.sys.Net.send(fd, "ijkl")) is .Err
+    let rx = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv_upto(fd, mut rx, 65536)?
+    (refused, move rx)
+}
+
+@timeout(ms: 5000)
+test "attack: control, a plain socket still reads the 413 after the server closed on it" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+        let flags = Flags {}
+        scope {
+            let server = fork { host(listener, [[Step.Take(4), .Rest(10), .Give(EARLY)]], flags) }
+            let kick = fork { () }
+            let seen = try plain(port)
+            let _ = kick.join()
+            let _ = server.join()
+            let (refused, bytes) = seen?
+            assert refused
+            assert std.bytes.eq(bytes, EARLY)
+        }
+    }
+}
+
+@timeout(ms: 5000)
+test "attack: early 413 then close, request bytes left unread, the response is delivered" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Dns.Live } {
+        let call = Call { method: "POST", body: .Chunks, pieces: ["aaaaaaaa", "bbbb", "cccc", "dddd"] }
+        let f = attack([Shot { call, spin_ms: 40 }], [[Step.Take(20), .Give(EARLY)]])?
+        dbg(f.logs[0].outcome.fault)
+        std.test.assert_eq("status", f.logs[0].outcome.status, 413u16)
+        assert f.logs[0].outcome.fault is .None && std.bytes.eq(f.logs[0].body, "big")
+    }
+}
+
+@timeout(ms: 5000)
+test "attack: early 413 then close, everything sent so far was read, the response is delivered" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Dns.Live } {
+        let call = Call { method: "POST", body: .Chunks, pieces: ["aaaaaaaa", "bbbb", "cccc", "dddd"] }
+        let head = port_digits(true, 0) + "8\r\naaaaaaaa\r\n".len()
+        let f = attack([Shot { call, spin_ms: 40 }], [[Step.Take(head), .Give(EARLY)]])?
+        dbg(f.logs[0].outcome.fault)
+        std.test.assert_eq("status", f.logs[0].outcome.status, 413u16)
+        assert f.logs[0].outcome.fault is .None && std.bytes.eq(f.logs[0].body, "big")
+    }
+}
+
+@timeout(ms: 5000)
+test "attack: an echo server that answers 200 before the upload ends still gets the rest" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Dns.Live } {
+        let call = Call { method: "POST", body: .Chunks, pieces: ["abc", "de"], timeout_ns: 700_000_000 }
+        let first = port_digits(true, 0) + "3\r\nabc\r\n".len()
+        let f = attack([Shot { call, spin_ms: 40 }], [[
+            Step.Take(first), .Give("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n")
+            .Take("2\r\nde\r\n0\r\n\r\n".len()), .Give("2\r\nde\r\n0\r\n\r\n")
+        ]])?
+        dbg(f.logs[0].outcome.fault)
+        assert f.logs[0].outcome.fault is .None
+        assert f.logs[0].sent == 2 && std.bytes.eq(f.logs[0].body, "abcde")
+    }
+}
+
+@timeout(ms: 8000)
+test "attack: a 4 MB memory body to a server that streams its 200 while reading" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Dns.Live } {
+        let big = std.bytes.Bytes.new()
+        big.resize(4_194_304, 97)
+        let call = Call { method: "POST", body: .Memory(big), timeout_ns: 1_500_000_000 }
+        let total = port_digits(false, 4_194_304) + 4_194_304
+        let f = attack([shot(move call)], [[
+            Step.Take(65536), .Give("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n")
+            .Take(total - 65536), .Give("0\r\n\r\n")
+        ]])?
+        dbg(f.logs[0].outcome.fault)
+        assert f.logs[0].outcome.fault is .None && f.logs[0].outcome.accepted == total
+    }
+}
+
+@timeout(ms: 5000)
+test "attack: cancelling while the upload callback runs drops the piece it returns" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Dns.Live } {
+        let call = Call { method: "POST", body: .Chunks, pieces: ["abc", "de"] }
+        let first = port_digits(true, 0) + "3\r\nabc\r\n".len()
+        let f = attack([Shot { call, spin_ms: 60 }], [[Step.Take(first), .Cancel, .Drain]])?
+        assert f.logs[0].outcome.fault is .Some(.Cancelled)
+        assert f.logs[0].sent == 2
+        std.test.assert_eq("accepted", f.logs[0].outcome.accepted, first)
+    }
+}

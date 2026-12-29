@@ -1,0 +1,165 @@
+namespace request.send
+
+priv const OK: str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+
+/// One thing the local server does after it has read a request. `PORT` in a text becomes its own port.
+priv enum Act { Say(str), Raw(Vec<u8>), Pause(i64), Hang }
+
+/// What the server does for each request of each connection, in the order they arrive.
+priv struct Script { connections: Vec<Vec<Vec<Act>>> }
+
+@derive(Copy)
+priv struct Stage { hub: view Hub, port: u16 }
+
+priv fn nap(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.Duration { ns: ms * 1_000_000 }) }
+
+priv fn once(reply: str) -> Script { Script { connections: [[[.Say(reply.clone())]]] } }
+
+/// Reads one whole request, its body included.
+priv fn hear(fd: std.os.Fd) -> Option<Vec<u8>> needs { std.sys.Net } {
+    let rx = std.bytes.Bytes.new()
+    loop {
+        let data = rx.view_of()
+        let head = std.bytes.find(data, 0, data.len, "\r\n\r\n") + 4
+        if head <= data.len && data.len - head >= announced(data[..head]) { return .Some(data.to_vec()) }
+        match try std.sys.Net.recv_upto(fd, mut rx, 65536) {
+            .Ok(n) if n > 0 => {}
+            _ => return if rx.is_empty() { .None } else { .Some(rx.view_of().to_vec()) }
+        }
+    }
+}
+
+priv fn announced(head: [u8]) -> u64 {
+    for h in written(head) {
+        if std.text.eq_ignore_ascii_case(h.name, "content-length") { return std.num.parse_u64(h.value) ?? 0 }
+    }
+    0
+}
+
+priv fn perform(fd: std.os.Fd, acts: Vec<Act>) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    for act in acts {
+        match act {
+            .Say(text) => std.sys.Net.send(fd, text.replace("PORT", "${std.sys.Net.local_port(fd)?}"))?
+            .Raw(data) => std.sys.Net.send(fd, data)?
+            .Pause(ms) => nap(ms)
+            .Hang => { let _ = hear(fd) }
+        }
+    }
+}
+
+/// What the forks of the server share.
+@derive(Copy)
+priv struct Door {
+    listener: view std.os.Fd
+    log: view std.sync.Channel<Vec<u8>>
+    /// The connection the script expects next.
+    turn: view std.sync.Atomic<u64>
+    over: view std.sync.Atomic<bool>
+}
+
+priv fn count(n: std.sync.Atomic<u64>) -> u64 { n.load(.Acquire) }
+
+priv fn add_one(n: std.sync.Atomic<u64>) { let _ = n.fetch_add(1, .AcqRel) }
+
+priv fn attend(door: Door, index: u64, turns: Vec<Vec<Act>>) needs { std.sys.Net, std.sys.Clock } {
+    while !raised(door.over) {
+        if count(door.turn) == index && (try std.sys.Net.accept_nonblocking(door.listener)) is .Ok(fd) {
+            add_one(door.turn)
+            defer std.sys.Net.close_quiet(move fd)
+            let _ = try std.sys.Net.set_nonblocking(fd, false)
+            for acts in turns {
+                let .Some(request) = hear(fd) else { return }
+                let _ = door.log.send(move request)
+                if (try perform(fd, acts)) is .Err(_) { return }
+            }
+            return
+        }
+        nap(1)
+    }
+}
+
+priv fn staff(hub: Hub) needs {
+    std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks
+    model.contract.Secrets, request.cookie.Cookies
+} {
+    let link = Link.new()
+    defer link.release()
+    provide { net.r#loop.Tcp } { let _ = try work(hub, link) }
+}
+
+/// Runs `act` with `workers` workers and the scripted server. Gives the requests the server heard.
+@inline
+priv fn stage(workers: u64, script: Script, act: |Stage| -> ()) -> Vec<str> needs {
+    std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.tasks.Tasks
+    model.contract.Secrets, request.cookie.Cookies
+} fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let port = std.sys.Net.local_port(listener)?
+    let log = std.sync.Channel.new<Vec<u8>>(64)
+    defer log.release()
+    let over = std.sync.Atomic.new(false)
+    let turn = std.sync.Atomic.new(0u64)
+    let door = Door { listener, log, turn, over }
+    let hub = Hub.new(workers)
+    defer hub.release()
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        tasks.push(fork { resolve(hub) })
+        for i in 0u64..script.connections.len() { tasks.push(fork { attend(door, i, script.connections[i]) }) }
+        for _ in 0u64..workers { tasks.push(fork { staff(hub) }) }
+        act(Stage { hub, port })
+        over.store(true, .Release)
+        hub.stop()
+        tasks.drain_with { move t => t.join_ok() }
+    }
+    let heard: Vec<str> = []
+    while log.try_recv() is .Ok(request) { heard.push(std.text.from_utf8_lossy(request)) }
+    heard
+}
+
+priv fn get(s: Stage, path: str) -> model.contract.WireRequest {
+    model.contract.WireRequest { method: .Get, url: "http://127.0.0.1:${s.port}$path" }
+}
+
+priv fn follow(hub: Hub, id: model.contract.SendId) -> Vec<model.contract.SendEvent> {
+    let out: Vec<model.contract.SendEvent> = []
+    while next_on(hub, id) is .Some(event) { out.push(move event) }
+    out
+}
+
+priv fn send(s: Stage, move request: model.contract.WireRequest) -> Vec<model.contract.SendEvent> {
+    let place = place_of(request.url)
+    follow(s.hub, begin_on(s.hub, move place, .Exchange(move request)))
+}
+
+priv fn last(events: Vec<model.contract.SendEvent>) -> model.contract.SendEvent { events[events.len() - 1].clone() }
+
+/// Why a send failed, `None` when it ended in another way.
+priv fn reason(events: Vec<model.contract.SendEvent>) -> Option<(model.contract.FailureKind, model.contract.Phase)> {
+    if last(events) is .Failed { failure, .. } { return .Some((failure.kind, failure.phase)) }
+    .None
+}
+
+/// How many events end a send. Every send has exactly one, and it comes last.
+priv fn endings(events: Vec<model.contract.SendEvent>) -> u64 { events.count { e => e.is_last() } }
+
+priv fn body_of(events: Vec<model.contract.SendEvent>) -> str {
+    let out: Vec<u8> = []
+    for event in events { if event is .Body(data) { out.append_move(data.clone()) } }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Reads events until one satisfies `until`, cancels, and gives what came after with the time it took.
+@inline
+priv fn cancel_at(s: Stage, move request: model.contract.WireRequest, until: |model.contract.SendEvent| -> bool)
+    -> (Vec<model.contract.SendEvent>, u64) {
+    let place = place_of(request.url)
+    let id = begin_on(s.hub, move place, .Exchange(move request))
+    while next_on(s.hub, id) is .Some(event) { if until(event) { break } }
+    let began = std.perf.now_ns()
+    cancel_on(s.hub, id)
+    let rest = follow(s.hub, id)
+    (move rest, std.perf.now_ns() - began)
+}

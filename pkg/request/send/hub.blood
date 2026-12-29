@@ -1,0 +1,105 @@
+namespace request.send
+
+/// The meeting point of those who send and the workers that do it. Make one per app and share it by view.
+pub struct Hub {
+    priv board: std.sync.Mutex<Board>
+    priv bells: Vec<std.sync.Channel<()>>
+    priv stops: Vec<std.sync.Atomic<bool>>
+    priv names: net.r#loop.Resolver
+    priv taken: std.sync.Atomic<u64>
+}
+
+/// A hub for up to `workers` sends at the same moment.
+pub fn Hub.new(workers: u64) -> Hub {
+    let bells = Vec.new_linear<std.sync.Channel<()>>()
+    let stops: Vec<std.sync.Atomic<bool>> = []
+    for _ in 0u64..workers {
+        bells.push(std.sync.Channel.new<()>(1))
+        stops.push(std.sync.Atomic.new(false))
+    }
+    Hub {
+        board: std.sync.Mutex.new(open_board(workers)), bells: move bells, stops: move stops
+        names: net.r#loop.Resolver.new(), taken: std.sync.Atomic.new(0u64)
+    }
+}
+
+/// Cancels every send and lets the workers and name lookups return. Sends started later end at once.
+pub fn Hub.stop(hub: Hub) {
+    let _ = hub.board.with { mut b =>
+        for desk in shut(mut b) { hub.stops[desk].store(true, .Release) }
+    }
+    hub.bells.for_each { bell => bell.close() }
+    hub.names.stop()
+}
+
+/// Frees the hub after every worker has returned.
+pub fn Hub.release(move hub: Hub) {
+    let Hub { board, bells, names, .. } = move hub
+    scrap(std.sync.Mutex.into_inner(move board))
+    bells.drain_with { move bell => bell.release() }
+    names.release()
+}
+
+priv fn begin_on(hub: Hub, move place: str, move work: Work) -> model.contract.SendId {
+    let (id, desk) = hub.board.with { mut b => enter(mut b, move place, move work) }
+    if desk is .Some(i) { let _ = hub.bells[i].try_send(()) }
+    model.contract.SendId.from_number(id)
+}
+
+priv fn next_on(hub: Hub, id: model.contract.SendId) -> Option<model.contract.SendEvent> {
+    loop {
+        let taken = hub.board.with { mut b => take(mut b, id.number()) }
+        match move taken {
+            .Event(event) => return .Some(move event)
+            .Gone => return .None
+            .Wait(bell) => {
+                bell.recv() ?? ()
+                bell.release()
+            }
+        }
+    }
+}
+
+priv fn cancel_on(hub: Hub, id: model.contract.SendId) {
+    hub.board.with { mut b =>
+        if withdraw(mut b, id.number()) is .Some(desk) { hub.stops[desk].store(true, .Release) }
+    }
+}
+
+priv fn timeline_on(hub: Hub, id: model.contract.SendId) -> model.contract.Timeline {
+    hub.board.with { mut b => fetch_timeline(mut b, id.number()) }
+}
+
+priv fn report(hub: Hub, id: u64, move event: model.contract.SendEvent) {
+    hub.board.with { mut b => deliver(mut b, id, move event) }
+}
+
+/// The end of a whole send. Its timeline is there before anyone can see the last event.
+priv fn finish(hub: Hub, id: u64, move timeline: model.contract.Timeline, move event: model.contract.SendEvent) {
+    hub.board.with { mut b =>
+        store(mut b, id, move timeline)
+        deliver(mut b, id, move event)
+    }
+}
+
+/// One look for work. After `Wait` the worker sleeps on its bell.
+priv fn look(hub: Hub, desk: u64) -> Claim {
+    hub.board.with { mut b =>
+        let next = pick(mut b, desk)
+        if next is .Run(_) { hub.stops[desk].store(false, .Release) }
+        move next
+    }
+}
+
+/// The next send for a worker. Waits until there is one, `None` when the hub has stopped.
+priv fn claim(hub: Hub, desk: u64) -> Option<Order> {
+    loop {
+        match look(hub, desk) {
+            .Run(order) => return .Some(move order)
+            .Leave => return .None
+            .Wait => { let _ = hub.bells[desk].recv() ?? () }
+        }
+    }
+}
+
+priv fn free(hub: Hub, desk: u64) { hub.board.with { mut b => vacate(mut b, desk) } }

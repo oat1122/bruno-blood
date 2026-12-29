@@ -1,0 +1,175 @@
+namespace request.send
+
+/// One exchange to make on this worker.
+@derive(Copy)
+priv struct Step {
+    request: view model.contract.WireRequest
+    /// The headers of the request with the cookies of the moment.
+    headers: view Vec<model.contract.Header>
+    id: u64
+    /// Decides which answers lead to another address; without it every answer is shown.
+    trail: Option<view request.redirect.Trail> = .None
+    /// Whether a Digest challenge will be answered.
+    sign_in: bool = false
+}
+
+/// How one exchange went.
+priv struct Passage {
+    url: str = ""
+    /// The headers as they were written, or as asked for when nothing was.
+    asked: Vec<model.contract.Header> = []
+    asked_size: u64 = 0
+    head: Option<model.contract.ResponseHead> = .None
+    turn: request.redirect.Turn = .Stay
+    challenged: bool = false
+    /// Only of an answer nobody has been shown.
+    body: Vec<u8> = []
+    size: u64 = 0
+    wire_size: u64 = 0
+    trailers: Vec<model.contract.Header> = []
+    failure: Option<model.contract.Failure> = .None
+    timing: model.contract.Timing = model.contract.Timing {}
+    log: Vec<model.contract.LogLine> = []
+}
+
+priv fn exchange(mut c: net.h1.Client, post: Post, step: Step) -> Passage
+    needs { net.r#loop.Transport, std.sys.Net, std.sys.Poll, std.sys.Fs, std.tasks.Tasks } {
+    let began = std.perf.now_ns()
+    let out = Passage { url: step.request.url.clone(), asked: step.headers.to_owned() }
+    post.trace.with { mut t => begin(mut t, step.id) }
+    if (try pass(mut c, post, step, mut out)) is .Err(failure) { out.failure = .Some(failure) }
+    out.timing.total = std.perf.now_ns() - began
+    out
+}
+
+priv fn supported(options: model.contract.WireOptions) fails { model.contract.Failure } {
+    if !options.proxy.is_empty() {
+        fail model.contract.Failure { kind: .Proxy, detail: "B16: sending through a proxy is not built yet." }
+    }
+    if options.version == .Http2 { fail refuse("B17: sending only over HTTP/2 is not built yet.") }
+}
+
+priv fn pass(mut c: net.h1.Client, post: Post, step: Step, mut out: Passage)
+    needs { net.r#loop.Transport, std.sys.Net, std.sys.Poll, std.sys.Fs, std.tasks.Tasks } fails { model.contract.Failure } {
+    supported(step.request.options)?
+    let to = address(step.request.url, step.request.options)?
+    out.url = to.text.clone()
+    let body = if step.request.body is .Whole(.Bytes(_)) { Load {} } else { load(step.request.body)? }
+    let memory: [u8] = if step.request.body is .Whole(.Bytes(data)) { data }
+        else if body.pieces.len() == 1 && body.pieces[0] is .Bytes(data) { data } else { "" }
+    out.asked_size = if body.from_disk { body.size } else { memory.len }
+    let length = "${out.asked_size}"
+    let login = if to.login.is_empty() { "" } else { "Basic ${std.enc.base64_str(to.login, .Standard)}" }
+    let headers = lines(step.headers, login)
+    if body.from_disk && !has(step.headers, "transfer-encoding") && !has(step.headers, "content-length") {
+        headers.push(net.h1.Header { name: "Content-Length", value: length })
+    }
+    let limit = if step.request.options.timeout_ms == 0 { std.u64.MAX }
+        else { step.request.options.timeout_ms.saturating_mul(1_000_000) }
+    let request = net.h1.Request {
+        key: to.key.clone(), method: step.request.method.text().to_owned(), target: to.target.clone(), headers
+        body: if body.from_disk { .Chunks } else if step.request.body is .Empty { .Empty } else { .Memory(memory) }
+        connect_ns: std.u64.MAX, timeout_ns: limit
+    }
+    post.link.options.with { mut o => o = step.request.options.clone() }
+    while post.link.report.try_recv() is .Ok(_) {}
+    post.trace.with { mut t =>
+        t.phase = .Resolve
+        t.body = out.asked_size
+        t.secure = to.key.scheme == .Https
+    }
+    let pieces = std.sync.Channel.new<Vec<u8>>(4)
+    defer pieces.release()
+    let heard = std.sync.Mutex.new(Answer {})
+    let ear = Ear {
+        post, answer: heard, step, pieces: if body.from_disk { .Some(pieces) } else { .None }
+        deadline: std.u64.checked_add(std.perf.now_ns(), limit) ?? std.u64.MAX
+    }
+    let unread: Option<model.contract.Failure> = .None
+    let outcome = net.h1.Outcome {}
+    if body.from_disk {
+        scope {
+            let reader = fork { read_ahead(body, pieces) }
+            outcome = provide { Tap(post) } { c.send(request, mut ear) }
+            pieces.close()
+            unread = reader.join_ok()
+        }
+    } else {
+        outcome = provide { Tap(post) } { c.send(request, mut ear) }
+    }
+    let end = std.perf.now_ns()
+    let deadline = ear.deadline
+    let answer = std.sync.Mutex.into_inner(move heard)
+    if outcome.fault is .None { close_body(mut answer, post, outcome.bytes) }
+    out.failure = verdict(post, outcome, answer.failure, unread)
+    if outcome.fault is .Some(.Upload) && end >= deadline && !stopped(post) {
+        out.failure = .Some(explain(.Timeout, .Send))
+    }
+    measured(mut out, post, outcome, end)
+    out.head = if answer.complete { .Some(move answer.head) } else { .None }
+    out.turn = move answer.turn
+    out.challenged = answer.challenged
+    out.body = move answer.body
+    out.size = answer.size
+    out.trailers = move answer.trailers
+}
+
+/// The most precise reason why the exchange broke, if it did.
+priv fn verdict(post: Post, outcome: net.h1.Outcome, undecoded: Option<model.contract.Failure>, unread: Option<model.contract.Failure>)
+    -> Option<model.contract.Failure> needs { std.sys.Net, std.sys.Poll } {
+    let .Some(fault) = outcome.fault else { return undecoded.clone() }
+    let (phase, target, secure) = post.trace.with { mut t => (t.phase, t.target, t.secure) }
+    if stopped(post) { return .Some(explain(.Cancelled, phase)) }
+    if undecoded is .Some(_) { return undecoded.clone() }
+    if unread is .Some(_) { return unread.clone() }
+    let late = fault is .Timeout | .ConnectTimeout && phase == .Connect
+    if late || fault is .Connect | .Transport | .Poll | .Disconnected {
+        if reported(post, late) is .Some(why) { return .Some(why) }
+    }
+    if !(fault is .Connect) { return .Some(explain(fault, phase)) }
+    if secure {
+        return .Some(model.contract.Failure { kind: .Tls(.Handshake), phase: .Tls, detail: "No TLS layer took the connection." })
+    }
+    .Some(unreachable(target, post.hub.stops[post.desk]))
+}
+
+/// What the TLS layer said. A host can have several addresses: one that spoke TLS tells more than one that
+/// refused the connection. Attempts given up on in their handshake count only when the time was over.
+priv fn reported(post: Post, late: bool) -> Option<model.contract.Failure> {
+    let why: Option<model.contract.Failure> = .None
+    while post.link.report.try_recv() is .Ok(event) {
+        let .Failed { failure, .. } = event else { continue }
+        if late != (failure.kind is .Timeout && failure.phase == .Tls) { continue }
+        if !(why is .Some(known) && known.kind is .Tls(_)) { why = .Some(failure.clone()) }
+    }
+    why
+}
+
+priv fn measured(mut out: Passage, post: Post, outcome: net.h1.Outcome, end: u64) {
+    out.wire_size = outcome.bytes
+    let times = outcome.times
+    post.trace.with { mut t =>
+        out.timing = model.contract.Timing {
+            resolve: times.resolve, connect: times.connect, tls: times.tls
+            send: span(t.sending_since, t.sent_at), wait: span(t.sent_at, t.first_at), receive: span(t.first_at, end)
+        }
+        if !t.asked.is_empty() { out.asked = written(t.asked.view_of()) }
+        out.log = lines_of(t, outcome)
+    }
+}
+
+priv fn span(from: u64, to: u64) -> u64 { if from == 0 || to < from { 0 } else { to - from } }
+
+priv fn lines(headers: Vec<model.contract.Header>, login: str) -> Vec<net.h1.Header> {
+    let out: Vec<net.h1.Header> = []
+    for h in headers {
+        if !login.is_empty() && std.text.eq_ignore_ascii_case(h.name, "authorization") { continue }
+        out.push(net.h1.Header { name: h.name, value: h.value })
+    }
+    if !login.is_empty() { out.push(net.h1.Header { name: "Authorization", value: login }) }
+    out
+}
+
+priv fn has(headers: Vec<model.contract.Header>, name: str) -> bool {
+    headers.any { h => std.text.eq_ignore_ascii_case(h.name, name) }
+}

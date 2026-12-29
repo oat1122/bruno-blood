@@ -1,0 +1,118 @@
+namespace request.send
+
+/// Does a whole send. Gives its timeline and its last event; the others were reported on the way.
+priv fn whole(mut c: net.h1.Client, post: Post, id: u64, job: Job) -> (model.contract.Timeline, model.contract.SendEvent) needs {
+    net.r#loop.Transport, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks
+    model.contract.Secrets, request.cookie.Cookies
+} {
+    let began = std.perf.now_ns()
+    let trip = match try depart(job) {
+        .Ok(ready) => move ready
+        .Err(failure) => {
+            let timing = model.contract.Timing { total: std.perf.now_ns() - began }
+            return (model.contract.Timeline {}, .Failed { failure, timing })
+        }
+    }
+    let leg = Leg { post, id, job }
+    loop {
+        let done = visit(mut c, mut trip, leg)
+        if done.failure is .None && done.turn is .Go(to) && done.head is .Some(head) && trip.trail is .Some(trail) {
+            let next = trail.clone()
+            next.follow(mut trip.request, head, to)
+            trip.trail = .Some(move next)
+            trip.hops += 1
+            continue
+        }
+        trip.timing.total = std.perf.now_ns() - began
+        done.failure = done.failure.clone().map { move f => masked_failure(trip.mask, f) }
+        return (model.contract.Timeline { exchanges: move trip.exchanges }, finale(move done, trip.timing))
+    }
+}
+
+/// What stays the same during a whole send.
+@derive(Copy)
+priv struct Leg { post: Post, id: u64, job: view Job }
+
+/// Asks one address, and once more with a sign-in if the server wants one and there is one.
+priv fn visit(mut c: net.h1.Client, mut trip: Trip, leg: Leg) -> Passage needs {
+    net.r#loop.Transport, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks
+    model.contract.Secrets, request.cookie.Cookies
+} {
+    let auth = request.prepare.effective(leg.job.request, leg.job.context)
+    let near = leg.job.request.settings.forward_auth || request.redirect.same_site(trip.request.url, trip.origin)
+    let sign_in = auth.mode is .Digest && near && !has(trip.request.headers, "authorization")
+    let cause = if trip.hops == 0 { model.contract.Cause.Request } else { model.contract.Cause.Redirect }
+    let started = std.time.wall_ns() / 1_000_000
+    let done = ask(mut c, mut trip, leg, sign_in)
+    let signed = done.challenged && done.failure is .None && done.head is .Some(head) && sign(mut trip, auth.digest, head)
+    if done.challenged && done.failure is .None && !signed { replay(leg.post, mut done) }
+    note(mut trip, done, cause, started)
+    if !signed { return done }
+    started = std.time.wall_ns() / 1_000_000
+    done = ask(mut c, mut trip, leg, false)
+    note(mut trip, done, .SignIn, started)
+    trip.request.headers.retain { h => !std.text.eq_ignore_ascii_case(h.name, "authorization") }
+    done
+}
+
+/// One exchange with the certificate and the cookies its address gets.
+priv fn ask(mut c: net.h1.Client, mut trip: Trip, leg: Leg, sign_in: bool) -> Passage needs {
+    net.r#loop.Transport, std.sys.Poll, std.sys.Net, std.sys.Fs, std.tasks.Tasks, model.contract.Secrets, request.cookie.Cookies
+} {
+    let url = trip.request.url.clone()
+    let options = trip.options.clone()
+    if !request.redirect.same_site(url, trip.origin) {
+        options.certificate = .None
+        options.passphrase = model.Secret.new("")
+    }
+    let choice = Choice { url, root: leg.job.context.root, certificates: leg.job.context.collection.config.certificates }
+    let offered = try offer(mut options, choice, mut trip.scope)
+    learn(mut trip.mask, trip.scope)
+    if move offered is .Err(failure) { return Passage { url, failure: .Some(failure) } }
+    trip.request.options = move options
+    let jar = if leg.job.send_cookies { request.cookie.Cookies.header(url) } else { "" }
+    let headers = with_cookies(trip.request.headers, jar, trip.hops == 0)
+    let trail: Option<view request.redirect.Trail> = if trip.trail is .Some(t) { .Some(t) } else { .None }
+    let done = exchange(mut c, leg.post, Step { request: trip.request, headers, id: leg.id, trail, sign_in })
+    if leg.job.store_cookies && done.head is .Some(head) {
+        let lines = [h.value.clone() for h in head.headers if std.text.eq_ignore_ascii_case(h.name, "set-cookie")]
+        if !lines.is_empty() { request.cookie.Cookies.keep(url, lines) }
+    }
+    done
+}
+
+/// After a redirect the jar alone decides, because the person wrote a cookie for the first address.
+priv fn with_cookies(headers: Vec<model.contract.Header>, jar: str, first: bool) -> Vec<model.contract.Header> {
+    let out = headers.clone()
+    if jar.is_empty() { return out }
+    for h in mut out {
+        if !std.text.eq_ignore_ascii_case(h.name, "cookie") { continue }
+        h.value = if first { request.cookie.join(h.value, jar) } else { jar.clone() }
+        return out
+    }
+    out.push(.{ name: "Cookie", value: jar.clone() })
+    out
+}
+
+/// Adds the answer to a Digest challenge. False when this sender cannot give one.
+priv fn sign(mut trip: Trip, login: model.Login, head: model.contract.ResponseHead) -> bool needs { std.sys.Random } {
+    let .Some(asked) = challenge(head) else { return false }
+    let config = request.auth.basic.Digest { login: login.clone(), scope: trip.scope.clone() }
+    let only = model.contract.ResponseHead { status: head.status, headers: [asked.to_owned()] }
+    (try request.auth.basic.digest(mut trip.request, only, mut config)) is .Ok(true)
+}
+
+/// Shows an answer that was held back.
+priv fn replay(post: Post, mut done: Passage) {
+    if done.head is .Some(head) { tell(post, .Headers(head.clone())) }
+    let body = std.mem.take(mut done.body)
+    if !body.is_empty() { tell(post, .Body(move body)) }
+}
+
+priv fn finale(move done: Passage, timing: model.contract.Timing) -> model.contract.SendEvent {
+    match move done.failure {
+        .Some(failure) if failure.kind is .Cancelled => .Cancelled { timing }
+        .Some(failure) => .Failed { failure, timing }
+        .None => .Finished { timing, wire_size: done.wire_size, trailers: move done.trailers }
+    }
+}

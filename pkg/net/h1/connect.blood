@@ -23,25 +23,93 @@ priv fn addresses(mut c: Client, k: net.pool.Key) -> Vec<std.sys.SocketAddr>
     }
 }
 
-priv fn dial(mut c: Client, address: std.sys.SocketAddr, until: u64) -> bool
-    needs { net.r#loop.Transport } fails { Fault } {
-    check_time(c)?
-    if std.perf.now_ns() >= until { fail .ConnectTimeout }
-    c.id.raw += 65536
+@derive(Copy)
+priv struct Race {
+    v4: u64 = 0
+    v6: u64 = 0
+    active: u64 = 0
+    next: u64 = 0
+    launch: u64 = 0
+}
+
+priv fn candidate(mut race: Race, targets: [std.sys.SocketAddr]) -> std.sys.SocketAddr {
+    while race.v4 < targets.len && targets[race.v4] is .V6 { race.v4 += 1 }
+    while race.v6 < targets.len && targets[race.v6] is .V4 { race.v6 += 1 }
+    let prefer_v6 = (targets[0] is .V6) == (race.next % 2 == 0)
+    race.next += 1
+    if race.v4 == targets.len || (prefer_v6 && race.v6 < targets.len) {
+        race.v6 += 1
+        return targets[race.v6 - 1]
+    }
+    race.v4 += 1
+    targets[race.v4 - 1]
+}
+
+priv fn start_attempt(mut c: Client, mut race: Race, address: std.sys.SocketAddr)
+    needs { net.r#loop.Transport } {
+    let slot: u64 = 0
+    while c.pending[slot] != 0 { slot += 1 }
+    c.generation += 65536
+    let id = std.sys.Token { raw: c.generation + slot }
     c.io.target = address
-    if !net.r#loop.Transport.start(mut c.io, c.id) { return false }
-    c.live = true
+    if net.r#loop.Transport.start(mut c.io, id) {
+        c.pending[slot] = id.raw
+        race.active += 1
+        race.launch = limit(std.perf.now_ns(), 250_000_000)
+    }
+}
+
+priv fn close_pending(mut c: Client) needs { net.r#loop.Transport } {
+    for i in 0u64..c.pending.len() {
+        let raw: u64 = c.pending[i]
+        if raw != 0 {
+            net.r#loop.Transport.close(mut c.io, std.sys.Token { raw })
+            c.pending[i] = 0
+        }
+    }
+}
+
+priv fn ready_attempt(mut c: Client, mut race: Race, e: std.sys.PollEvent) -> bool
+    needs { net.r#loop.Transport } {
+    let i = net.r#loop.index(e.token)
+    if i >= c.pending.len() || e.token.raw == 0 || c.pending[i] != e.token.raw { return false }
+    if !e.error && !e.hangup {
+        if !e.writable { return false }
+        if net.r#loop.Transport.connected(mut c.io, e.token) is .Some(tls) {
+            c.pending[i] = 0
+            c.id = e.token
+            c.live = true
+            c.result.times.tls = tls
+            return true
+        }
+    }
+    net.r#loop.Transport.close(mut c.io, e.token)
+    c.pending[i] = 0
+    race.active -= 1
+    race.launch = 0
+    false
+}
+
+priv fn dial(mut c: Client, targets: [std.sys.SocketAddr], until: u64)
+    needs { net.r#loop.Transport } fails { Fault } {
+    let race = Race {}
+    defer close_pending(mut c)
     loop {
-        poll(mut c, until)?
+        check_time(c)?
+        let now = std.perf.now_ns()
+        if now >= until { fail .ConnectTimeout }
+        let more = race.next < targets.len && race.active < c.pending.len()
+        if more && now >= race.launch {
+            let address = candidate(mut race, targets)
+            start_attempt(mut c, mut race, address)
+            continue
+        }
+        if race.active == 0 { fail .Connect }
+        poll(mut c, if more { std.num.min(until, race.launch) } else { until })?
         if std.perf.now_ns() >= until { fail .ConnectTimeout }
-        for e in c.events {
-            if e.token != c.id { continue }
-            if e.error || e.hangup { return false }
-            if e.writable {
-                let .Some(tls) = net.r#loop.Transport.connected(mut c.io, c.id) else { return false }
-                c.result.times.tls = tls
-                return true
-            }
+        for i in 0u64..c.events.len() {
+            let e: std.sys.PollEvent = c.events[i]
+            if ready_attempt(mut c, mut race, e) { return }
         }
     }
 }
@@ -53,13 +121,8 @@ priv fn connect(mut c: Client, r: Request) needs { net.r#loop.Transport } fails 
     let begin = std.perf.now_ns()
     c.result.times.resolve = begin - started
     let targets = resolution?
-    let until = limit(begin, r.connect_ns)
-    for address in targets {
-        let connected = try dial(mut c, address, until)
-        let elapsed = std.perf.now_ns() - begin
-        c.result.times.connect = elapsed - std.num.min(c.result.times.tls, elapsed)
-        if connected? { return }
-        disconnect(mut c)
-    }
-    fail .Connect
+    let connected = try dial(mut c, targets, limit(begin, r.connect_ns))
+    let elapsed = std.perf.now_ns() - begin
+    c.result.times.connect = elapsed - std.num.min(c.result.times.tls, elapsed)
+    connected?
 }

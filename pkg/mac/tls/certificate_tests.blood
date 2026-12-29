@@ -1,0 +1,176 @@
+namespace mac.tls
+
+priv const CLIENT: str = "extendedKeyUsage=clientAuth"
+priv const RSA: str = "rsa:2048"
+priv const ASKS: str = "-Verify 2 -CAfile ca.pem -verify_return_error -HTTP"
+
+/// Sends one request with this client certificate, given as `cert key` or as one PKCS#12 file.
+priv fn shown(dir: str, port: u16, files: str, passphrase: str) -> Option<model.contract.Failure> needs {
+    System, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.tasks.Tasks
+    model.contract.Secrets, request.cookie.Cookies
+} {
+    let options = model.contract.WireOptions { ca_path: "$dir/ca.pem", passphrase: model.Secret.new(passphrase.clone()) }
+    let parts = [p.clone() for p in files.split(" ")]
+    if parts.len() == 2 {
+        options.certificate = .Some(.Pem { cert: "$dir/${parts[0]}", key: "$dir/${parts[1]}" })
+    } else if !files.is_empty() { options.certificate = .Some(.Pfx { path: "$dir/$files" }) }
+    let why: Option<model.contract.Failure> = .None
+    stage({ hub => why = reason(send(hub, get("https://127.0.0.1:$port/ok", options))) })
+    why
+}
+
+/// What went wrong with each of `files`, and that they all were accepted.
+priv fn all_accepted(dir: str, version: str, files: Vec<(str, str)>) needs {
+    System, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.Process, std.tasks.Tasks
+    model.contract.Secrets, request.cookie.Cookies
+} fails { std.sys.IoError } {
+    let server = serve(dir, "server", "$version $ASKS")?
+    defer stop(move server)
+    for (name, passphrase) in files {
+        if shown(dir, server.port, name, passphrase) is .Some(why) {
+            fail std.sys.IoError { kind: .Invalid, path: "$version $name: ${why.detail}" }
+        }
+    }
+}
+
+priv fn material(dir: str) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write("$dir/ok", std.bytes.of_str(OK))?
+    authority(dir, "ca")?
+    issue(dir, Leaf { name: "server" })?
+    issue(dir, Leaf { name: "me", use: CLIENT })?
+    issue(dir, Leaf { name: "rsa", use: CLIENT, key: RSA })?
+}
+
+test "a client certificate from PEM files is shown to a server that asks for it" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, std.Unsafe } {
+        provide { System } {
+            let dir = std.r#test.TempDir.new()?
+            defer { let _ = try dir.close() }
+            let d = dir.path()
+            material(d)?
+            issue(d, Leaf { name: "mid", use: CLIENT, key: "ec -pkeyopt ec_paramgen_curve:P-384" })?
+            issue(d, Leaf { name: "link", use: "basicConstraints=critical,CA:TRUE" })?
+            issue(d, Leaf { name: "far", use: CLIENT, ca: "link" })?
+            std.sys.Fs.write("$d/chain.pem", std.bytes.of_str("${std.sys.Fs.read_text("$d/far.pem")?}${std.sys.Fs.read_text("$d/link.pem")?}"))?
+            openssl(d, "rsa -in rsa.key -traditional -out rsa-old.key")?
+            openssl(d, "ec -in me.key -out me-old.key")?
+            openssl(d, "ec -in me.key -no_public -out me-short.key")?
+            openssl(d, "pkcs8 -topk8 -in me.key -out me-locked.key -passout pass:made-up")?
+            openssl(d, "pkcs8 -topk8 -in rsa.key -out rsa-locked.key -passout pass:made-up")?
+            openssl(d, "pkcs8 -topk8 -in me.key -out me-des.key -passout pass:made-up -v2 des3 -v2prf hmacWithSHA1")?
+            openssl(d, "pkcs8 -topk8 -in me.key -out me-512.key -passout pass:made-up -v2 aes-192-cbc -v2prf hmacWithSHA512 -iter 100000")?
+            openssl(d, "rsa -in rsa.key -traditional -aes256 -out rsa-old-locked.key -passout pass:made-up")?
+            openssl(d, "ec -in me.key -des3 -out me-old-locked.key -passout pass:made-up")?
+            for version in ["-tls1_2", "-tls1_3"] {
+                all_accepted(d, version, [
+                    ("me.pem me.key", ""), ("me.pem me-old.key", ""), ("me.pem me-short.key", ""), ("rsa.pem rsa.key", "")
+                    ("rsa.pem rsa-old.key", ""), ("mid.pem mid.key", ""), ("chain.pem far.key", ""), ("me.pem me-locked.key", "made-up")
+                    ("rsa.pem rsa-locked.key", "made-up"), ("me.pem me-des.key", "made-up"), ("me.pem me-512.key", "made-up")
+                    ("rsa.pem rsa-old-locked.key", "made-up"), ("me.pem me-old-locked.key", "made-up")
+                ])?
+            }
+        }
+    }
+}
+
+test "a client certificate from a PKCS#12 file is shown to a server that asks for it" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, std.Unsafe } {
+        provide { System } {
+            let dir = std.r#test.TempDir.new()?
+            defer { let _ = try dir.close() }
+            let d = dir.path()
+            material(d)?
+            openssl(d, "pkcs12 -export -in me.pem -inkey me.key -out me.pfx -passout pass:made-up")?
+            openssl(d, "pkcs12 -export -in rsa.pem -inkey rsa.key -certfile ca.pem -out rsa.pfx -passout pass:made-up")?
+            openssl(d, "pkcs12 -export -in rsa.pem -inkey rsa.key -out old.pfx -passout pass:made-up -certpbe PBE-SHA1-3DES -keypbe PBE-SHA1-3DES -macalg SHA1")?
+            for version in ["-tls1_2", "-tls1_3"] {
+                all_accepted(d, version, [("me.pfx", "made-up"), ("rsa.pfx", "made-up"), ("old.pfx", "made-up")])?
+            }
+        }
+    }
+}
+
+test "a client certificate that cannot be used says what is wrong with it" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, std.Unsafe } {
+        provide { System } {
+            let dir = std.r#test.TempDir.new()?
+            defer { let _ = try dir.close() }
+            let d = dir.path()
+            material(d)?
+            openssl(d, "pkcs8 -topk8 -in me.key -out locked.key -passout pass:made-up")?
+            openssl(d, "pkcs8 -topk8 -in me.key -out odd.key -passout pass:made-up -scrypt")?
+            openssl(d, "rsa -in rsa.key -traditional -aes256 -out old.key -passout pass:made-up")?
+            openssl(d, "pkcs12 -export -in me.pem -inkey me.key -out me.pfx -passout pass:made-up")?
+            openssl(d, "pkcs12 -export -in me.pem -nokeys -out bare.pfx -passout pass:made-up")?
+            openssl(d, "genpkey -algorithm ed25519 -out strange.key")?
+            let server = serve(d, "server", ASKS)?
+            defer stop(move server)
+            for (files, passphrase, want) in [
+                ("me.pem locked.key", "", "This file needs a passphrase."), ("me.pem locked.key", "wrong", "The passphrase does not open this file.")
+                ("rsa.pem old.key", "wrong", "The passphrase does not open this file."), ("me.pem odd.key", "made-up", "locked in a way that cannot be opened")
+                ("me.pem rsa.key", "", "does not belong to the client certificate"), ("me.key me.key", "", "No certificate was found")
+                ("me.pem me.pem", "", "No private key was found"), ("me.pem strange.key", "", "Only RSA keys and keys on the curves")
+                ("me.pfx", "", "This file needs a passphrase"), ("me.pfx", "wrong", "The passphrase does not open this file.")
+                ("bare.pfx", "made-up", "No certificate with its private key"), ("me.pem", "", "This is no PKCS#12 file")
+            ] {
+                let why = shown(d, server.port, files, passphrase)
+                assert why is .Some(f) && f.kind is .InvalidRequest && f.phase == .Prepare && f.detail.contains(want)
+            }
+            for files in ["me.pem gone.key", "gone.pem me.key", "gone.pfx"] {
+                let why = shown(d, server.port, files, "")
+                assert why is .Some(f) && f.kind is .MissingFile && f.phase == .Prepare && f.detail.contains("/gone.")
+            }
+        }
+    }
+}
+
+test "a server that wants a client certificate and gets none or a wrong one is named" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, std.Unsafe } {
+        provide { System } {
+            let dir = std.r#test.TempDir.new()?
+            defer { let _ = try dir.close() }
+            let d = dir.path()
+            material(d)?
+            authority(d, "stranger")?
+            issue(d, Leaf { name: "foreign", use: CLIENT, ca: "stranger" })?
+            for version in ["-tls1_2", "-tls1_3"] {
+                let server = serve(d, "server", "$version $ASKS")?
+                defer stop(move server)
+                for _ in 0u64..5 {
+                    let none = shown(d, server.port, "", "")
+                    assert none is .Some(f) && f.kind is .Tls(.NeedsCertificate) && f.phase == .Tls
+                    let wrong = shown(d, server.port, "foreign.pem foreign.key", "")
+                    assert wrong is .Some(f) && f.kind is .Tls(.Handshake) && f.detail.starts_with("The server did not accept the client certificate")
+                }
+            }
+        }
+    }
+}
+
+test "every certificate of a chain is sent once" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, std.Unsafe } {
+        provide { System } {
+            let dir = std.r#test.TempDir.new()?
+            defer { let _ = try dir.close() }
+            let d = dir.path()
+            material(d)?
+            issue(d, Leaf { name: "link", use: "basicConstraints=critical,CA:TRUE" })?
+            issue(d, Leaf { name: "far", use: CLIENT, ca: "link" })?
+            std.sys.Fs.write("$d/chain.pem", std.bytes.of_str("${std.sys.Fs.read_text("$d/far.pem")?}${std.sys.Fs.read_text("$d/link.pem")?}"))?
+            openssl(d, "pkcs12 -export -in far.pem -inkey far.key -certfile link.pem -out far.pfx -passout pass:made-up")?
+            // The head of a TLS 1.2 Certificate message, then every certificate behind its length.
+            let size: u64 = 7
+            for name in ["far", "link"] {
+                openssl(d, "x509 -in $name.pem -outform DER -out $name.der")?
+                size += 3 + std.sys.Fs.read("$d/$name.der")?.len()
+            }
+            let server = serve(d, "server", "-tls1_2 -msg $ASKS")?
+            defer stop(move server)
+            for files in ["chain.pem far.key", "far.pfx"] {
+                assert shown(d, server.port, files, "made-up") is .None
+                let mark = "Handshake [length ${std.enc.hex_str([(size / 256).to_u8(), (size % 256).to_u8()])}], Certificate"
+                assert heard(mut server, mark) != ""
+            }
+        }
+    }
+}

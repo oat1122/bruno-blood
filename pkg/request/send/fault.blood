@@ -1,0 +1,62 @@
+namespace request.send
+
+/// Names a fault of the HTTP layer the way the screen explains it.
+priv fn explain(fault: net.h1.Fault, phase: model.contract.Phase) -> model.contract.Failure {
+    let (kind, at, detail): (model.contract.FailureKind, model.contract.Phase, str) = match fault {
+        .Request => (.InvalidRequest, .Prepare, "The method, the address or a header has a character that cannot be sent.")
+        .Resolve => (.Resolve, .Resolve, "No address was found for the host.")
+        .Connect => (.Unreachable, .Connect, "No connection could be made.")
+        .ConnectTimeout | .Timeout => (.Timeout, phase, "The time limit of the request is over.")
+        .Cancelled => (.Cancelled, phase, "")
+        .Disconnected => (.Closed, phase, "The connection was closed before the answer was complete.")
+        .Transport | .Poll => (.Closed, phase, "The connection broke.")
+        .Upload => (.Closed, .Send, "The body could not be sent completely.")
+        .Status => (.Protocol, .Receive, "The answer does not start like HTTP.")
+        .Header => (.Protocol, .Receive, "The answer has a broken header.")
+        .HeadersTooLarge => (.Protocol, .Receive, "The headers of the answer are larger than 64 KB.")
+        .Length => (.Protocol, .Receive, "The answer has a broken or repeated Content-Length.")
+        .Framing => (.Protocol, .Receive, "The answer does not say clearly where it ends.")
+        .Chunk => (.Protocol, .Receive, "A chunk of the answer is broken.")
+        .Surplus => (.Protocol, .Receive, "The server sent more than it announced.")
+    }
+    model.contract.Failure { kind, phase: at, detail }
+}
+
+priv const REFUSED: i32 = 61
+
+/// Asks once more why `target` could not be reached, because the connection layer does not say.
+priv fn unreachable(target: Option<std.sys.SocketAddr>, stop: std.sync.Atomic<bool>) -> model.contract.Failure
+    needs { std.sys.Net, std.sys.Poll } {
+    let .Some(address) = target else { return explain(.Connect, .Connect) }
+    let text = address.text()
+    match try knock(address, stop) {
+        .Err(e) if e.kind is .Other { code } && code == REFUSED => model.contract.Failure {
+            kind: .Refused, phase: .Connect, detail: "Nothing listens at $text."
+        }
+        .Err(e) => model.contract.Failure { kind: .Unreachable, phase: .Connect, detail: "$text: ${e.kind.message()}" }
+        .Ok(_) => model.contract.Failure { kind: .Refused, phase: .Connect, detail: "$text did not take the connection." }
+    }
+}
+
+priv fn knock(address: std.sys.SocketAddr, stop: std.sync.Atomic<bool>) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let fd = match std.sys.Net.connect_start(address)? {
+        .Connected { fd } => {
+            std.sys.Net.close_quiet(move fd)
+            return
+        }
+        .InProgress { fd } => move fd
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let queue = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut queue) }
+    std.sys.Poll.register(mut queue, fd.borrow().raw_fd(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Writable))?
+    let events: Vec<std.sys.PollEvent> = []
+    for _ in 0u64..25 {
+        if raised(stop) { break }
+        if std.sys.Poll.wait(mut queue, mut events, .Some(10_000_000))? > 0 {
+            std.sys.Net.connect_finish(fd)?
+            return
+        }
+    }
+    fail std.sys.IoError { kind: .TimedOut, path: "" }
+}

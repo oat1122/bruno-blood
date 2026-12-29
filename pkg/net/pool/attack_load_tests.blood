@@ -1,0 +1,111 @@
+namespace net.pool
+
+@derive(Copy)
+priv enum Peer { Silent, Announced, Refuse, Echo }
+
+priv const BIG: u64 = 4_194_304
+
+priv fn swallow(fd: std.os.Fd, n: u64) -> bool needs { std.sys.Net } {
+    let rx = std.bytes.Bytes.with_capacity(65536)
+    let left: u64 = n
+    while left > 0 {
+        rx.clear()
+        match try std.sys.Net.recv_upto(fd, mut rx, std.num.min(left, 65536)) {
+            .Ok(got) if got > 0 => { left -= got },
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Accept until done, closing every connection after one exchange.
+priv fn closing(listener: std.os.Fd, peer: Peer, done: std.sync.Atomic<bool>) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    let seen: u64 = 0
+    while !done.load(.Acquire) {
+        let .Ok(fd) = try std.sys.Net.accept_nonblocking(listener) else { pause(1); continue }
+        defer std.sys.Net.close_quiet(move fd)
+        let _ = try std.sys.Net.set_nonblocking(fd, false)
+        match peer {
+            .Silent | .Announced => {
+                if !swallow(fd, GET.len()) { continue }
+                seen += 1
+                let _ = try std.sys.Net.send(fd, if peer is .Silent { OK } else { "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 3\r\n\r\nabc" })
+            },
+            .Refuse => {
+                if !swallow(fd, 1000) { continue }
+                seen += 1
+                let _ = try std.sys.Net.send(fd, "HTTP/1.1 413 Big\r\nContent-Length: 3\r\n\r\nbig")
+                pause(300)
+            },
+            .Echo => {
+                if !swallow(fd, 65536) { continue }
+                seen += 1
+                let _ = try std.sys.Net.send(fd, "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\na")
+                if swallow(fd, BIG - 65536) { let _ = try std.sys.Net.send(fd, "bc") }
+            },
+        }
+    }
+    seen
+}
+
+@derive(Copy)
+priv struct Storm { peer: Peer, connections: u64 = 1, each: u64 = 1, timeout_ms: u64 = 1000, max_errors: u64 = 0, run_ms: u64 = 8000 }
+
+priv fn storm(s: Storm, wire: [u8]) -> (Report, u64)
+    needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.sys.Clock } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let io = net.r#loop.Connections.open(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), s.connections)?
+    defer io.shutdown()?
+    let stop = std.sync.Atomic.new(false)
+    let done = std.sync.Atomic.new(false)
+    let plan = Plan {
+        request: Request { wire, status: 200, length: 3 }
+        connections: s.connections, batch: 32, until: std.perf.now_ns() + s.run_ms * 1_000_000
+        max_errors: s.max_errors, timeout_ns: s.timeout_ms * 1_000_000, per_connection: s.each
+    }
+    scope {
+        let server = fork { closing(listener, s.peer, done) }
+        let kick = fork { () }
+        let result = provide { net.r#loop.Tcp } { try run(mut io, plan, stop) }
+        done.store(true, .Release)
+        let _ = kick.join()
+        let joined = server.join()
+        (result?, if joined is .Ok(n) { n } else { 0u64 })
+    }
+}
+
+@timeout(ms: 20000)
+test "attack: every connection closed by the server, with and without a Connection header" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        for peer in [Peer.Announced, Peer.Silent] {
+            let (r, seen) = storm(Storm { peer, connections: 20, each: 50 }, GET)?
+            dbg("ok ${r.success} err ${r.errors} disc ${r.disconnects} dials ${r.dials} allocs ${r.allocs} seen $seen")
+            assert r.success == 1000 && r.timeouts == 0 && r.connect_errors == 0
+            assert r.errors == r.disconnects && r.cancelled == 0 && r.allocs == 0
+            assert seen == 1000
+        }
+    }
+}
+
+@timeout(ms: 8000)
+test "attack: an early 413 to a large load request is a status error, not a timeout" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let wire = std.bytes.Bytes.new()
+        wire.resize(BIG, 97)
+        let (r, _) = storm(Storm { peer: .Refuse, timeout_ms: 200, max_errors: 1 }, wire)?
+        dbg((r.status_errors, r.timeouts, r.disconnects))
+        assert r.errors == 1 && r.status_errors == 1
+    }
+}
+
+@timeout(ms: 8000)
+test "attack: a server that starts its 200 before a large load request ends still succeeds" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let wire = std.bytes.Bytes.new()
+        wire.resize(BIG, 97)
+        let (r, _) = storm(Storm { peer: .Echo, timeout_ms: 1500, max_errors: 1 }, wire)?
+        assert r.success == 1 && r.errors == 0
+    }
+}
