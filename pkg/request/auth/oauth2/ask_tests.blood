@@ -1,0 +1,89 @@
+namespace request.auth.oauth2
+
+priv fn open_test(value: model.Sensitive) -> Option<str> {
+    if value is .Unsaved(secret) { .Some(secret.open().to_owned()) } else { .None }
+}
+
+priv fn some_scope() -> request.vars.Scope {
+    request.vars.Scope { unlock: open_test, layers: [
+        .{ level: .Environment, variables: [.{ name: "host", value: "https://id.test" }, .{ name: "me", value: "app" }] }
+    ] }
+}
+
+priv fn config(grant: model.Oauth2Grant) -> model.Oauth2 {
+    model.Oauth2 {
+        grant, token_url: "{{host}}/token", authorization_url: "{{host}}/login?audience=a%20b", client_id: "{{me}}"
+        client_secret: .Unsaved(model.Secret.new("p&s")), username: "ann", password: .Unsaved(model.Secret.new(" word "))
+        scope: "read write"
+    }
+}
+
+priv fn body_of(w: model.contract.WireRequest) -> str {
+    let .Whole(.Bytes(raw)) = w.body else { return "" }
+    std.text.from_utf8_lossy(raw)
+}
+
+priv fn head_of(w: model.contract.WireRequest, name: str) -> str {
+    if w.headers.find({ h => h.name == name }) is .Some(h) { h.value.clone() } else { "" }
+}
+
+test "client credentials go into the body or into a header" {
+    let c = config(.ClientCredentials)
+    let w = ask(plan(c, mut some_scope())?, .Client, .{})?
+    assert w.method == .Post && w.url == "https://id.test/token"
+    assert body_of(w) == "grant_type=client_credentials&client_id=app&client_secret=p%26s&scope=read+write"
+    assert head_of(w, "Content-Type") == "application/x-www-form-urlencoded" && head_of(w, "Authorization").is_empty()
+    c.credentials = .BasicHeader
+    w = ask(plan(c, mut some_scope())?, .Client, .{})?
+    assert body_of(w) == "grant_type=client_credentials&scope=read+write" && head_of(w, "Authorization") == "Basic YXBwOnAmcw=="
+}
+
+test "the password grant keeps the spaces of a password" {
+    let w = ask(plan(config(.Password), mut some_scope())?, .Password, .{})?
+    assert body_of(w) == "grant_type=password&username=ann&password=+word+&client_id=app&client_secret=p%26s&scope=read+write"
+}
+
+test "a renewal goes to its own address, or to the token URL when there is none" {
+    let c = config(.ClientCredentials)
+    assert ask(plan(c, mut some_scope())?, .Refresh("old"), .{})?.url == "https://id.test/token"
+    c.refresh_url = "{{host}}/renew"
+    let w = ask(plan(c, mut some_scope())?, .Refresh("old"), .{})?
+    assert w.url == "https://id.test/renew"
+    assert body_of(w) == "grant_type=refresh_token&refresh_token=old&client_id=app&client_secret=p%26s"
+}
+
+test "extra parameters go where they are meant to, replace what is there, and stay with their own call" {
+    let c = config(.ClientCredentials)
+    c.token_url = "{{host}}/token?v=1#top"
+    c.token_extras = [
+        .{ name: "tenant", value: "{{me}}", place: .Header }, .{ name: "region", value: "a b", place: .Query }
+        .{ name: "scope", value: "all", place: .Body }, .{ name: "off", value: "x", place: .Body, enabled: false }, .{ value: "nameless" }
+    ]
+    let w = ask(plan(c, mut some_scope())?, .Client, .{})?
+    assert w.url == "https://id.test/token?v=1&region=a+b" && head_of(w, "tenant") == "app"
+    assert body_of(w) == "grant_type=client_credentials&client_id=app&client_secret=p%26s&scope=all"
+    let again = ask(plan(c, mut some_scope())?, .Refresh("old"), .{})?
+    assert again.url == "https://id.test/token?v=1" && head_of(again, "tenant").is_empty()
+    c.token_extras = [.{ name: "tenant", value: "a\r\nX-Evil: 1", place: .Header }]
+    assert (try ask(plan(c, mut some_scope())?, .Client, .{})) is .Err(_)
+}
+
+test "a sign-in that is not filled in says what is missing" {
+    let cases: Vec<(model.Oauth2, str)> = []
+    cases.push((model.Oauth2 { token_url: "", ..config(.ClientCredentials) }, "token URL"))
+    cases.push((model.Oauth2 { token_url: "{{nobody}}/token", ..config(.ClientCredentials) }, "token URL"))
+    cases.push((model.Oauth2 { token_url: "ftp://id.test/token", ..config(.ClientCredentials) }, "token URL"))
+    cases.push((model.Oauth2 { client_id: " ", ..config(.ClientCredentials) }, "client ID"))
+    cases.push((model.Oauth2 { username: "", ..config(.Password) }, "username"))
+    cases.push((model.Oauth2 { password: .Plain(""), ..config(.Password) }, "password"))
+    cases.push((model.Oauth2 { password: .Stored("lost"), ..config(.Password) }, "password"))
+    cases.push((model.Oauth2 { authorization_url: "", ..config(.AuthorizationCode) }, "authorization URL"))
+    cases.push((model.Oauth2 { authorization_url: "id.test/login", ..config(.Implicit) }, "authorization URL"))
+    for one in cases {
+        let .Err(no) = try plan(one.0, mut some_scope()) else { assert false; return }
+        assert no.cause is .Setup && no.detail.contains(one.1)
+    }
+    let quiet = config(.Implicit)
+    quiet.token_url = ""
+    assert plan(quiet, mut some_scope())?.redirect == HOME
+}
