@@ -1,0 +1,86 @@
+namespace request.send
+
+priv fn sender(hub: Hub) needs {
+    std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks
+    model.contract.Secrets, request.cookie.Cookies
+} fails { std.sys.IoError } {
+    let link = Link.new()
+    defer link.release()
+    provide { net.r#loop.Tcp } { work(hub, link)? }
+}
+
+/// Passes the events of one send on, and wakes the window after each through its socket.
+priv fn follower(id: model.contract.SendId, out: std.sync.Channel<model.contract.SendEvent>, bell: std.os.Fd)
+    needs { Sends, std.sys.Net } fails { std.sys.IoError } {
+    while Sends.next(id) is .Some(event) {
+        if out.send(move event) is .Err(_) { return }
+        std.sys.Net.send(bell, [1u8])?
+    }
+}
+
+/// The window: sleeps in the kernel until the socket is readable. Gives the events and how often it woke.
+priv fn watch(ear: std.os.Fd, inbox: std.sync.Channel<model.contract.SendEvent>) -> (Vec<model.contract.SendEvent>, u64)
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let queue = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut queue) }
+    std.sys.Poll.register(mut queue, ear.borrow().raw_fd(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let seen: Vec<model.contract.SendEvent> = []
+    let woke: u64 = 0
+    let ready: Vec<std.sys.PollEvent> = []
+    while seen.is_empty() || !seen[seen.len() - 1].is_last() {
+        let _ = std.sys.Poll.wait(mut queue, mut ready, .Some(5_000_000_000))?
+        woke += 1
+        let rung = std.bytes.Bytes.new()
+        let _ = try std.sys.Net.recv_upto(ear, mut rung, 64)
+        while inbox.try_recv() is .Ok(event) { seen.push(move event) }
+    }
+    (move seen, woke)
+}
+
+priv fn window(port: u16) -> (Vec<model.contract.SendEvent>, u64) needs { Sends, std.sys.Net, std.sys.Unix, std.sys.Poll, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    let (ear, bell) = std.sys.Unix.pair_nonblocking()?
+    defer std.sys.Net.close_quiet(move ear)
+    defer std.sys.Net.close_quiet(move bell)
+    let inbox = std.sync.Channel.new<model.contract.SendEvent>(64)
+    defer inbox.release()
+    let id = Sends.send(Job { request: model.Request { url: "http://127.0.0.1:$port/" } })
+    scope {
+        let reading = fork { follower(id, inbox, bell)? }
+        let result = try watch(ear, inbox)
+        reading.join()?
+        result?
+    }
+}
+
+/// What `main` does around its window.
+priv fn app(hub: Hub, port: u16) -> (Vec<model.contract.SendEvent>, u64) needs {
+    std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.Unix, std.tasks.Tasks
+    model.contract.Secrets, request.cookie.Cookies
+} fails { std.sys.IoError } {
+    scope {
+        let names = fork { resolve(hub) }
+        let one = fork { sender(hub)? }
+        let two = fork { sender(hub)? }
+        let result = provide { Sends.Live(hub) } { try window(port) }
+        hub.stop()
+        names.join_ok()
+        let ends = (one.join(), two.join())
+        ends.0?
+        ends.1?
+        result?
+    }
+}
+
+test "the window sleeps until something happens, as the API description says" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let slow: Vec<Act> = [.Pause(300), .Say("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n"), .Pause(300), .Say("ok")]
+        let _ = stage(0, Script { connections: [[slow]] }, { s =>
+            let hub = Hub.new(2)
+            defer hub.release()
+            let (seen, woke) = app(hub, s.port) ?? ([], 0)
+            assert !seen.is_empty() && last(seen) is .Finished { .. } && body_of(seen) == "ok" && endings(seen) == 1
+            assert woke <= seen.len()
+        })?
+    }
+}
