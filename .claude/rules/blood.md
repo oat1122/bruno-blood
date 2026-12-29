@@ -27,10 +27,21 @@ paths:
 - closure ที่รับมาเป็น parameter ใช้หลัง `scope { }` หรือหลังรายการ `[fork … for …]` ใน scope เดียวกันไม่ได้ (`UseUninit` ตอนเทสต์หรือ build ทั้งที่ `check` ผ่าน) ให้แยก `scope` เป็นฟังก์ชันของตัวเอง
 - `??` ใช้กับ `Option` เท่านั้น ผลที่ล้มเหลวได้ใช้ `try { f()? } catch { _ => ค่าแทน }`
 - field `priv` ใน `pub struct` ทำให้ package อื่นเขียน `ชื่อ {}` ไม่ได้
+- `priv fn Type.method` เรียกได้เฉพาะในไฟล์เดียวกัน ใช้ข้ามไฟล์ให้เขียนเป็นฟังก์ชัน `priv fn ชื่อ(s: Type)`
+- `.X if y is .Some(z)` ใน `match` ไม่ผูกชื่อ `z` → เขียน `if` ก่อน `match`
+- เก็บ closure ที่จับตัวแปรไว้ใน `let` ไม่ได้ · closure ที่ยืม style ส่งเป็น argument ไม่ได้ ให้ส่งข้อมูลแทน
+- ไม่มี type alias (ใช้ `struct`) · `x??` ซ้อนไม่ได้ · คืนค่าแบบ `mut` ไม่ได้ · `std.mem.replace` แทน `take` เมื่อไม่มี Default
+- `assert` ไม่รับข้อความท้าย · ชื่อฟังก์ชันซ้ำใน namespace เดียวกันไม่ได้ รวมไฟล์เทสต์
+- เทสต์ใน `pkg/request/send` ที่ `assert` ล้มภายใน `stage { }` จะค้างจนหมดเวลา ให้คืนค่าออกมาก่อนแล้วค่อย `assert`
+- เทสต์ความเร็วต้องรันแบบ `--release`
 
 ## UI
 - หน้าจอ = `draw(state, mut v)` วาดอย่างเดียว + `on(mut state, msg, cmds)` แก้ state อย่างเดียว
 - `v.paint_text` กับ `v.paint_rect` วาดลง node ล่าสุด จึงต้องเรียกก่อนประกาศลูกตัวแรก ไม่งั้นไปโผล่ในลูกและถูกตัดหาย
+- `v.paint_text` วาดบน `v.rect` ไม่ได้ ต้องอยู่ใน `v.row` หรือ `v.col`
+- `v.scope(...)` ไม่สร้าง node: `widget.form.holds` และ `scene.rect_of` ต้องใช้ id ของ row หรือ col จริง
+- ลำดับของปุ่ม: `v.on_key` ของช่องที่ถือโฟกัส → `v.on_input` → ช่องข้อความ → `v.key` ซึ่งไม่ทำงานเมื่อมี dialog บัง · ปุ่มคู่ ⌘ ผ่านแถบเมนูก่อนเสมอ
+- เทสต์ที่เรียก `on(...)` ตรง ๆ ต้อง `scene.invalidate()` ก่อนวาดใหม่
 - ใช้ key เดิมทุกเฟรม ไม่งั้น focus และ animation หาย · `ui.StyleId` อยู่ได้เฟรมเดียว เก็บ `ui.Style` แทน
 - เทสต์หน้าจอไม่ต้องเปิดหน้าต่าง: `ui.Scene.open` + `ui.FakeShell {}` + `ui.OutlineText {}`
 
