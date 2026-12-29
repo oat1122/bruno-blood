@@ -1,0 +1,161 @@
+namespace script.js
+
+fn Reader.statement(mut r: Reader) -> StmtId fails { Syntax } {
+    let outer = r.sink()?
+    let at = r.tok.at
+    let kind = r.statement_kind(at)?
+    let id = r.stmt(at, move kind)?
+    r.rise(outer)
+    id
+}
+
+/// The one statement that `if` and the loops hold. Declarations that need a block are none.
+fn Reader.inner_statement(mut r: Reader) -> StmtId fails { Syntax } {
+    let declares = r.tok.kind is .Class | .Const || r.tok.kind == .Let && r.next_byte() == '['
+    if declares { fail r.expected("a statement, or `{ }` around this declaration") }
+    r.statement()?
+}
+
+/// The byte after the token and the blanks and comments behind it; 0 at the end. Takes nothing.
+fn Reader.next_byte(r: Reader) -> u8 { r.byte(r.peek().0) }
+
+/// Where the token after this one starts, and whether a line break is before it. Stops at a comment that has no end.
+fn Reader.peek(r: Reader) -> (u64, bool) {
+    let at = r.tok.end
+    let fresh = false
+    while at < r.b.len() {
+        let c = r.b[at]
+        if c == '\n' || c == '\r' { fresh = true; at += 1; continue }
+        if c == ' ' || c == '\t' || c == 11 || c == 12 { at += 1; continue }
+        if c == '/' && r.byte(at + 1) == '/' { at = line_comment_end(r.b, at); continue }
+        if c == '/' && r.byte(at + 1) == '*' {
+            let .Some((end, breaks)) = block_comment_end(r.b, at) else { break }
+            fresh = fresh || breaks
+            at = end
+            continue
+        }
+        let (size, breaks) = wide_blank(r.b, at)
+        if size == 0 { break }
+        fresh = fresh || breaks
+        at += size
+    }
+    (at, fresh)
+}
+
+/// Whether the next token is the word on the same line.
+fn Reader.word_follows(r: Reader, word: str) -> bool {
+    let (at, fresh) = r.peek()
+    !fresh && r.word_at(at, word)
+}
+
+fn Reader.word_at(r: Reader, at: u64, word: str) -> bool {
+    let end = at + word.len()
+    end <= r.b.len() && std.bytes.eq(r.b[at..end], word) && !is_word_byte(r.byte(end)) && r.byte(end) < 0x80
+}
+
+fn Reader.statement_kind(mut r: Reader, at: u64) -> Stmt fails { Syntax } {
+    match r.tok.kind {
+        .OpenBrace => return .Block { body: r.block("a block")? }
+        .Semicolon => { r.advance()?; return .Empty }
+        .Var => return r.declaration(.Var)?
+        .Const => return r.declaration(.Const)?
+        .Let => if r.starts_let() { return r.declaration(.Let)? }
+        .If => return r.if_statement()?
+        .For => return r.for_statement()?
+        .While => return r.while_statement()?
+        .Do => return r.do_statement()?
+        .Switch => return r.switch_statement()?
+        .Try => return r.try_statement()?
+        .Break | .Continue => return r.jump()?
+        .Return => {
+            r.advance()?
+            let value: Option<ExprId> = if r.ends_here() { .None } else { .Some(r.expression()?) }
+            r.semicolon()?
+            return .Return { value }
+        }
+        .Throw => {
+            r.advance()?
+            if r.tok.fresh { fail r.expected("what to throw on the same line") }
+            let value = r.expression()?
+            r.semicolon()?
+            return .Throw { value }
+        }
+        .With => {
+            r.advance()?
+            let object = r.condition("with")?
+            return .With { object, body: r.inner_statement()? }
+        }
+        .Debugger => { r.advance()?; r.semicolon()?; return .Debugger }
+        .Function => return .Function { function: Box.new(r.function(FunctionHead { at, is_statement: true })?) }
+        .Class => return .Class { class: Box.new(r.class(true)?) }
+        .Async => if r.word_follows("function") {
+            r.advance()?
+            return .Function { function: Box.new(r.function(FunctionHead { at, is_async: true, is_statement: true })?) }
+        }
+        .Import => { let next = r.next_byte(); if next != '(' && next != '.' { return r.import_statement()? } }
+        .Export => return r.export_statement()?
+        .CloseBrace | .End | .Else | .Case | .Default | .Catch | .Finally => { fail r.expected("a statement") }
+        _ => {}
+    }
+    if r.at_name() && r.next_byte() == ':' { return r.label()? }
+    let value = r.expression()?
+    r.semicolon()?
+    .Expr { value }
+}
+
+/// Whether a statement ends before the token, so nothing more belongs to it.
+fn Reader.ends_here(r: Reader) -> bool { r.tok.fresh || r.tok.kind is .Semicolon | .CloseBrace | .End }
+
+/// `(a)` after `if`, `while` and the like.
+fn Reader.condition(mut r: Reader, after: str) -> ExprId fails { Syntax } {
+    let start = r.tok.at
+    if r.tok.kind != .OpenParen { fail r.expected("`(` after `$after`") }
+    r.advance()?
+    let value = r.expression()?
+    r.close(.CloseParen, ")", start)?
+    value
+}
+
+fn Reader.label(mut r: Reader) -> Stmt fails { Syntax } {
+    let chained = r.after_label == r.tok.at
+    let name = r.new_name("a label")?
+    for i in r.around.labels..r.labels.len() {
+        if r.labels[i].name == name.text { fail r.fault(name.place.at, "expected a new name, but the label `${name.text}` is already around this") }
+    }
+    r.advance()?
+    r.after_label = r.tok.at
+    r.labels.push(Label { name: name.text.clone(), of_loop: false, chained })
+    if r.tok.kind is .For | .While | .Do {
+        // In `a: b: for` both names belong to the loop.
+        let i = r.labels.len()
+        while i > 0 {
+            i -= 1
+            r.labels[i].of_loop = true
+            if !r.labels[i].chained { break }
+        }
+    }
+    let body = r.inner_statement()?
+    r.labels.truncate(r.labels.len() - 1)
+    .Label { name, body }
+}
+
+fn Reader.jump(mut r: Reader) -> Stmt fails { Syntax } {
+    let at = r.tok.at
+    let goes_on = r.tok.kind == .Continue
+    r.advance()?
+    if !r.tok.fresh && r.at_name() {
+        let name = r.new_name("a label")?
+        let known = false
+        for i in r.around.labels..r.labels.len() {
+            known = known || r.labels[i].name == name.text && (r.labels[i].of_loop || !goes_on)
+        }
+        if !known { fail r.fault(name.place.at, "expected the label of a ${if goes_on { "loop" } else { "statement" }} around this, but found `${name.text}`") }
+        r.semicolon()?
+        return if goes_on { .Continue { label: .Some(name) } } else { .Break { label: .Some(name) } }
+    }
+    if r.around.loops == 0 && (goes_on || r.around.switches == 0) {
+        fail r.fault(at, if goes_on { "expected `continue` only inside a loop" } else { "expected `break` only inside a loop or `switch`" })
+    }
+    r.semicolon()?
+    if goes_on { .Continue { label: .None } } else { .Break { label: .None } }
+}
