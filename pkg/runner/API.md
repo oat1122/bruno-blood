@@ -13,6 +13,7 @@ let summary = runner.batch.run(suite, options, stop)
 - `runner.plan.Selection {}` เลือกทั้งหมด กำหนด `folders` หรือ `requests` ด้วยรายการ `model.Id` ตามลำดับที่เลือก เริ่มต้น `recursive: true`
 - `places(items: Vec<model.Item>, chosen: Selection) -> Vec<u64>` คืนตำแหน่งเดียวกับที่ `load` เลือก เรียงตาม `model.Item.order` ในแต่ละโฟลเดอร์ รวมเลขทศนิยม ยกเว้นเมื่อระบุลำดับใน `requests` ไม่อ่านไฟล์
 - `inspect(job: request.send.Job, move access: Access) -> Needs` รวมตัวแปรที่อ่านจากคำขอ การลงชื่อเข้าใช้ ใบรับรอง และการตรวจคำตอบ ใช้ `Needs.waits_for(n: Needs, earlier: Access) -> bool` ดูว่าต้องรอผู้เขียนค่าหรือไม่ OAuth 2 รอทุกตัวก่อนหน้า
+- `Needs.lacking: Vec<model.contract.SecretKey>` บอกคีย์ที่ยังขาด ตัวรันเปิดแต่ละคีย์ครั้งเดียวต่อการรัน รวมทุกแถวและการส่งซ้ำ เก็บผลแยกตามโฟลเดอร์ ชื่อสภาพแวดล้อม และชื่อคีย์ ส่งค่าผ่าน `Job.secrets` แล้วตรวจชื่อตัวแปรที่ซ้อนอยู่ข้างในอีกครั้ง ถ้าเปิดไม่ได้จะรอผู้เขียนตัวแปรก่อนหน้าแล้วรายงาน `MissingSecret` เฉพาะคำขอที่ใช้คีย์นั้น
 - `Suite.job(s: Suite, index: u64, layers: Vec<model.contract.VarLayer>) -> request.send.Job` สร้างสำเนาครบสำหรับผู้เรียกที่ต้องใช้ทุกค่า ตัวรันปกติใช้ดัชนีร่วมทั้งรอบแล้วส่งเฉพาะค่าที่ต้องอ่าน
 - `include` ต้องมีอย่างน้อยหนึ่ง tag ถ้าระบุ ส่วน `exclude` ตัดออกเสมอ นับ tag ของโฟลเดอร์แม่ด้วย
 - แก้ `suite.entries[i].request` จากแท็บที่ยังไม่บันทึกได้ก่อนรัน ตั้ง `suite.workspace`, `send_cookies`, `store_cookies` ตามค่าของแอป
@@ -20,6 +21,7 @@ let summary = runner.batch.run(suite, options, stop)
 - `layers` รับ `Vec<model.contract.VarLayer>` รวมคำตอบ prompt ชื่อขึ้นต้นด้วย ? ส่วน `rows` รับ `Vec<Vec<model.Variable>>` หนึ่งแถวต่อรอบ
 - จำนวนรอบใช้ค่ามากกว่าระหว่าง rounds กับจำนวนแถว ค่าในแถวใช้เฉพาะรอบนั้น ค่าที่ได้จากคำตอบอยู่ต่อ
 - รันบนงานเบื้องหลัง ใช้ `std.tasks.PoolTasks`, `request.send.Sends.Live(hub)` และ `request.cookie.Cookies` ตัวเดียวกับ worker ของ hub
+- ทุกครั้งที่ส่งใช้ `Job.snapshot` แยกกัน รวมการเปลี่ยน cookie จาก redirect และการลงชื่อเข้าใช้เมื่อถึงคิวรายงาน ถ้า cookie ที่ต้องส่งเปลี่ยนไปจะทิ้งผลแล้วส่งคำขอที่ปลอดภัยซ้ำเดี่ยว ๆ การหมดอายุระหว่างรออย่างเดียวไม่ทำให้ส่งซ้ำ การยกเลิกทิ้ง cookie ของคำตอบที่ถูกยกเลิก
 - ให้ `runner.batch.Steps.Checks` เก็บตัวแปรแล้วทำ assertion เมื่อเพิ่มสคริปต์ให้แทนด้วย layer ของ `Steps` ที่บอกชื่อที่อ่านและเขียนผ่าน `access`
 - `Access.checks_only: bool` ให้ `Steps.Checks` ตรวจคำตอบบนงานที่รับข้อมูล สคริปต์ที่ต้องเรียก `Steps.after` ใช้ค่าเริ่มต้น `false`
 - ระบุ `opaque` เมื่อไม่รู้ชื่อ เปลี่ยน cookie ส่งเอง หรือควบคุมลำดับ ใช้ `step.stop.requested()` ตรวจการยกเลิกในสคริปต์

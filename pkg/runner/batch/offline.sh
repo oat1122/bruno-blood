@@ -26,6 +26,7 @@ case ${1:-test} in
     model) "$root/tools/blood.sh" test pkg/runner/batch/lifecycle_tests.blood --release --show-output ;;
     test) "$root/tools/blood.sh" test pkg/runner --release --show-output ;;
     check|lint) "$root/tools/blood.sh" "$1" pkg/runner ;;
+    delay) "$root/tools/blood.sh" build runner.delay.main --opt 3 -o "$base/.blood/delay" ;;
     build) "$root/tools/blood.sh" build runner.batch.main --opt 3 -o "$base/.blood/client" ;;
     *) exit 2 ;;
 esac
