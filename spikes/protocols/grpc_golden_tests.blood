@@ -1,0 +1,194 @@
+namespace spike_protocols
+
+/// Two ends of one loopback TCP connection in one thread: write the peer's bytes first, then read.
+priv fn pair() -> (Wire, Wire) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?
+    let mine = Wire { socket: .Some(http.Socket.from_fd(move fd)?) }
+    errdefer mine.close()
+    let fd2 = std.sys.Net.accept(listener)?
+    let other = Wire { socket: .Some(http.Socket.from_fd(move fd2)?) }
+    (move mine, move other)
+}
+
+priv struct Seen { code: Option<grpc.Code>, message: str, values: u64, fault: str, spent_ms: u64 }
+
+/// Runs the spike's own `pull` against bytes that a gRPC server would send for stream 1.
+priv fn answer_with(peer: std.bytes.Bytes, timeout_ms: u64) -> Seen
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError, Fault, http.H2Error, grpc.Status } {
+    let (mine, other) = pair()?
+    defer mine.close()
+    defer other.close()
+    let first = std.bytes.Bytes.new()
+    put_frame(mut first, 4, 0, 0, b"")
+    first.push_bytes(peer.view_of())
+    other.write(first.view_of())?
+    let s = session(.Client)
+    let call = start_call(mut s, "/local.Echo/Unary", grpc.CallOptions.default().with_timeout_ms(timeout_ms))?
+    send_message(mut s, call, note(7, "x"))?
+    end_send(mut s, mut call)?
+    let from = std.perf.now_ns()
+    let values: u64 = 0
+    let fault = ""
+    loop {
+        let more: Result<Option<Vec<u8>>, str> = try { .Ok(pull(mut s, mut mine, mut call)?) } catch {
+            Fault { why } => .Err("fault: $why"),
+            http.H2Error { stream, code } => .Err("h2 $stream $code"),
+            grpc.Status { code, message, .. } => .Err("status $code $message"),
+        }
+        match move more {
+            .Ok(.Some(_)) => values += 1,
+            .Ok(.None) => break,
+            .Err(why) => { fault = why.clone(); break }
+        }
+    }
+    let end = call.terminal_status()
+    let code: Option<grpc.Code> = .None
+    let message = ""
+    if end is .Some(st) { code = .Some(st.code); message = st.message.clone() }
+    Seen { code, message, values, fault, spent_ms: (std.perf.now_ns() - from) / 1000000 }
+}
+
+priv const THAI_WIRE: str = "%E0%B8%AA%E0%B8%A7%E0%B8%B1%E0%B8%AA%E0%B8%94%E0%B8%B5 100%"
+
+priv fn head() -> std.bytes.Bytes {
+    let block = std.bytes.Bytes.new()
+    put_field(mut block, ":status", "200")
+    put_field(mut block, "content-type", "application/grpc")
+    block
+}
+
+priv fn finish(mut peer: std.bytes.Bytes, status: str, message: str) {
+    let block = std.bytes.Bytes.new()
+    put_field(mut block, "grpc-status", status)
+    if message.len() > 0 { put_field(mut block, "grpc-message", message) }
+    put_frame(mut peer, 1, 5, 1, block.view_of())
+}
+
+test "golden grpc: gzip message made by /usr/bin/gzip, flag without grpc-encoding, unknown flag" {
+    let zipped = raw("010000001e1f8b0800000000000003cb48cdc9c95748afca2c0000196ad2df0a000000")?
+    let out: Vec<Vec<u8>> = []
+    let d = grpc.Deframer.new(.Gzip, grpc.EnvelopeLimits {})
+    d.feed(zipped, mut out)?
+    d.finish()?
+    assert out.len() == 1 && std.bytes.eq(out[0], "hello gzip")
+    let plain = grpc.Deframer.new(.Identity, grpc.EnvelopeLimits {})
+    let r = try plain.feed(zipped, mut out)
+    assert r is .Err(e) && e.code is .Internal
+    let odd = grpc.Deframer.new(.Gzip, grpc.EnvelopeLimits {})
+    let two = raw("0200000000")?
+    let q = try odd.feed(two, mut out)
+    assert q is .Err(e) && e.code is .Internal
+}
+
+test "golden grpc: two messages in one DATA, and one message cut into single bytes" {
+    let bytes = raw("0000000002616100000000000000000003626262")?
+    let want: Vec<Vec<u8>> = [b"aa", b"", b"bbb"]
+    let out: Vec<Vec<u8>> = []
+    let d = grpc.Deframer.new(.Identity, grpc.EnvelopeLimits {})
+    d.feed(bytes, mut out)?
+    assert out == want
+    out.clear()
+    for i in 0u64..bytes.len() { d.feed(bytes[i..i + 1], mut out)? }
+    d.finish()?
+    assert out == want
+    d.feed(raw("00000000")?, mut out)?
+    assert (try d.finish()) is .Err(_)
+}
+
+test "golden grpc: package reads a trailers-only error with a Thai percent-encoded message" {
+    let fields: Vec<http.H2Field> = [http.H2Field.new(":status", "200"), http.H2Field.new("content-type", "application/grpc"),
+        http.H2Field.new("grpc-status", "5"), http.H2Field.new("grpc-message", THAI_WIRE)]
+    let only = grpc.parse_trailers_only(fields)?
+    let st = only.trailers.status.clone() ?? fail Fault { why: "status" }
+    assert st.code is .NotFound && st.message == "สวัสดี 100%"
+}
+
+test "limits grpc: the 4 MiB message limit is ours to set" {
+    let big = Vec.filled<u8>(5242880, 'm')
+    assert (try grpc.frame_message(big, .Identity, grpc.EnvelopeLimits {})) is .Err(_)
+    let limits = grpc.EnvelopeLimits { max_recv_message_bytes: 8388608, max_send_message_bytes: 8388608 }
+    let wire = grpc.frame_message(big, .Identity, limits)?
+    let out: Vec<Vec<u8>> = []
+    let d = grpc.Deframer.new(.Identity, limits)
+    d.feed(wire, mut out)?
+    assert out.len() == 1 && out[0].len() == 5242880
+}
+
+test "attack grpc: details whose code differs from grpc-status do not hide the real status" {
+    // google.rpc.Status { code: 13 } in base64 next to grpc-status 3.
+    let fields: Vec<http.H2Field> = [http.H2Field.new("grpc-status", "3"), http.H2Field.new("grpc-message", "bad id"),
+        http.H2Field.new("grpc-status-details-bin", "CA0")]
+    let r = try grpc.parse_trailers(fields)
+    assert r is .Ok(t) && t.status is .Some(st) && st.code is .InvalidArgument && st.message == "bad id"
+}
+
+test "spike grpc: good reply over plain h2c passes through pull" {
+    provide { http.TlsNone, std.sys.Host } {
+        let peer = std.bytes.Bytes.new()
+        put_frame(mut peer, 1, 4, 1, head().view_of())
+        put_frame(mut peer, 0, 0, 1, raw("000000000161000000000162")?)
+        finish(mut peer, "0", "")
+        let seen = answer_with(peer, 2000)?
+        assert seen.fault == "" && seen.values == 2 && seen.code == .Some(.Ok)
+    }
+}
+
+test "spike grpc: trailers-only error reaches the user with its own status" {
+    provide { http.TlsNone, std.sys.Host } {
+        let block = head()
+        put_field(mut block, "grpc-status", "12")
+        put_field(mut block, "grpc-message", THAI_WIRE)
+        let peer = std.bytes.Bytes.new()
+        put_frame(mut peer, 1, 5, 1, block.view_of())
+        let seen = answer_with(peer, 2000)?
+        assert seen.fault == ""
+        assert seen.code == .Some(.Unimplemented) && seen.message == "สวัสดี 100%"
+    }
+}
+
+test "spike grpc: a 503 page from a proxy ends the call at once as Unavailable" {
+    provide { http.TlsNone, std.sys.Host } {
+        let block = std.bytes.Bytes.new()
+        put_field(mut block, ":status", "503")
+        put_field(mut block, "content-type", "text/html")
+        let peer = std.bytes.Bytes.new()
+        put_frame(mut peer, 1, 4, 1, block.view_of())
+        put_frame(mut peer, 0, 1, 1, "<h1>down</h1>")
+        let seen = answer_with(peer, 300)?
+        assert seen.fault == ""
+        assert seen.code == .Some(.Unavailable)
+    }
+}
+
+test "spike grpc: a 100 ms deadline on a silent plain TCP server ends in DeadlineExceeded on time" {
+    provide { http.TlsNone, std.sys.Host } {
+        let seen = answer_with(std.bytes.Bytes.new(), 100)?
+        assert seen.fault == ""
+        assert seen.code == .Some(.DeadlineExceeded) && seen.spent_ms < 2000
+    }
+}
+
+test "spike h2: one malformed response does not take the other streams down" {
+    provide { http.TlsNone, std.sys.Host } {
+        let (mine, other) = pair()?
+        defer mine.close()
+        defer other.close()
+        let s = session(.Client)
+        let a = s.h2.open_stream(get_fields("/a"), true, mut s.tx)?
+        let b = s.h2.open_stream(get_fields("/b"), true, mut s.tx)?
+        s.flush(mut mine)?
+        let bad = std.bytes.Bytes.new()
+        put_field(mut bad, ":status", "200")
+        put_field(mut bad, "X-Upper", "1")
+        let peer = std.bytes.Bytes.new()
+        put_frame(mut peer, 4, 0, 0, b"")
+        put_frame(mut peer, 1, 5, a, bad.view_of())
+        put_frame(mut peer, 1, 5, b, [0x88u8])
+        other.write(peer.view_of())?
+        let r: Option<http.H2StreamEvent> = try s.next(mut mine)
+        assert r is .Some(.Headers { stream, .. }) && stream == b
+    }
+}

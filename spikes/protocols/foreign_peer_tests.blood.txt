@@ -1,0 +1,272 @@
+namespace spike_protocols
+
+/// Peers that share no code with Blood: curl (nghttp2), Apache mod_http2 (nghttp2) and Python's socket module.
+/// Apache must already listen on 127.0.0.1:18480 (h2c) and :18443 (TLS). Certificates and scripts live in DIR.
+priv const DIR: str = "/private/tmp/claude-501/s/018080665777/scratchpad/s5r"
+
+/// Starts `script` in the background; it leaves `<tag>.done` with its exit code behind.
+priv fn shell(tag: str, script: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "cd $DIR && rm -f $tag.done $tag.port $tag.log; ( ( $script ); echo $? > $tag.tmp; mv $tag.tmp $tag.done ) </dev/null >/dev/null 2>&1 &")
+    let _ = std.sys.Process.run(cmd)?
+}
+
+priv fn await_text(name: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let end = std.perf.now_ns() + 8000000000
+    while std.perf.now_ns() < end {
+        let text = std.sys.Fs.read_text("$DIR/$name") ?? ""
+        if text.len() > 0 { return text }
+        std.sys.Clock.sleep(std.time.nanos(20000000u64))
+    }
+    fail Fault { why: "no $name" }
+}
+
+priv fn plain(port: u16) -> Wire needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    Wire { socket: .Some(http.Socket.from_fd(move fd)?) }
+}
+
+priv fn secure(port: u64) -> Wire needs { http.Tls } fails { http.ClientError } {
+    let t = http.Tls.connect_start(port, http.TlsConnectConfig { server_name: "localhost", alpn_h2: true })?
+    errdefer http.Tls.close(move t)
+    assert http.Tls.handshake_within(t, .Some(8000000000))? == .Some(.H2)
+    Wire { apple: .Some(move t) }
+}
+
+priv struct Reply { status: str = "", head: str = "", len: u64 = 0, done: bool = false }
+
+priv fn small_client() -> Session {
+    let tx = std.bytes.Bytes.new()
+    let cfg = http.H2Config.streaming()
+    cfg.initial_stream_window = 20000
+    cfg.connection_window = 65535
+    let h2 = http.H2Conn.open(.Client, cfg, mut tx)
+    Session { h2, tx, rx: std.bytes.Bytes.new() }
+}
+
+priv fn all_fields(fields: Vec<http.H2Field>) -> str {
+    let out = ""
+    for f in fields {
+        if f.value.len() > 100 { out.push("${std.text.from_utf8_lossy(f.name.view_of())}#${f.value.len()}|") }
+        else { out.push("${std.text.from_utf8_lossy(f.name.view_of())}=${std.text.from_utf8_lossy(f.value.view_of())}|") }
+    }
+    out
+}
+
+/// Five requests on one connection: two rounds so that nghttp2 refers to its dynamic table, a 1 MB download
+/// through a 20,000-byte window, a 1 MB upload through Apache's 65,535-byte window, big header lists both ways.
+priv fn apache_round(mut wire: Wire, scheme: str) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Fault, http.H2Error } {
+    let s = small_client()
+    let replies: Vec<Reply> = []
+    for round in 0u64..3 {
+        let ids: Vec<u32> = []
+        for path in ["/big.txt", "/cgi/echo.sh?7000", "/cgi/echo.sh?3", "/missing"] {
+            let post = path.starts_with("/cgi")
+            let fields: Vec<http.H2Field> = [http.H2Field.new(":method", if post { "POST" } else { "GET" }), http.H2Field.new(":scheme", scheme),
+                http.H2Field.new(":authority", "localhost"), http.H2Field.new(":path", path)]
+            if path.ends_with("7000") { fields.push(http.H2Field.new("x-big", std.text.from_utf8_lossy(Vec.filled<u8>(20000, 'q')))) }
+            let id = s.h2.open_stream(move fields, !post, mut s.tx)?
+            ids.push(id)
+            if post { s.h2.send_data(id, Vec.filled<u8>(if path.ends_with("7000") { 1000000 } else { 5 }, 'u'), true, mut s.tx)? }
+        }
+        replies.clear()
+        for _ in 0u64..4 { replies.push(Reply {}) }
+        let open: u64 = 4
+        while open > 0 {
+            let e = s.next(mut wire)?
+            let slot: u64 = 0
+            let ended = false
+            match e {
+                .Headers { stream, headers, end_stream } => {
+                    slot = ((stream - ids[0]) / 2).to_u64()
+                    replies[slot].status = http.h2_text(headers, ":status") ?? ""
+                    replies[slot].head = all_fields(headers)
+                    ended = end_stream
+                }
+                .Data { stream, bytes, end_stream } => { slot = ((stream - ids[0]) / 2).to_u64(); replies[slot].len += bytes.len(); ended = end_stream }
+                _ => fail Fault { why: "unexpected Apache event in round $round" }
+            }
+            if ended { assert !replies[slot].done; replies[slot].done = true; open -= 1 }
+        }
+        assert replies[0].status == "200" && replies[0].len == 1000000
+        assert replies[1].status == "200" && replies[1].head.contains("x-got=1000000|x-big-len=20000|x-out-1#7000|x-out-2#7000|x-out-3#7000|x-out-4#7000|")
+        assert replies[2].head.contains("x-got=5|x-big-len=0|x-out-1=rrr|") && replies[2].head.contains("set-cookie=a=1|set-cookie=b=2|")
+        assert replies[3].status == "404"
+    }
+    assert s.h2.active() == 0
+}
+
+test "foreign h2: Apache over plain TCP, three rounds of four requests on one connection" {
+    provide { http.TlsNone, std.sys.Host } {
+        let wire = plain(18480)?
+        defer wire.close()
+        apache_round(mut wire, "http")?
+    }
+}
+
+test "foreign h2: Apache over Network.framework TLS with ALPN h2" {
+    provide { std.Unsafe, std.sys.Host } {
+        provide { spike_protocols.mac.Mac, spike_protocols.mac.Call } {
+            let anchors = spike_protocols.mac.anchors_from_der(std.sys.Fs.read("$DIR/ca.der")?)?
+            defer spike_protocols.mac.Cf.release(anchors)
+            provide { spike_protocols.mac.AppleTls(anchors) } {
+                let wire = secure(18443)?
+                defer wire.close()
+                apache_round(mut wire, "https")?
+            }
+        }
+    }
+}
+
+test "foreign h2: curl uploads 300 kB, sends 20 kB of headers and reads 300 kB and trailers on one connection" {
+    provide { http.TlsNone, std.sys.Host } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        shell("curl", "sh curl.sh $port")?
+        let fd = std.sys.Net.accept(listener)?
+        let wire = Wire { socket: .Some(http.Socket.from_fd(move fd)?) }
+        defer wire.close()
+        let tx = std.bytes.Bytes.new()
+        let cfg = http.H2Config { mode: .Streaming, max_send_body: 1000000, max_send_buffered: 1000000 }
+        let h2 = http.H2Conn.open(.Server, cfg, mut tx)
+        let s = Session { h2, tx, rx: std.bytes.Bytes.new() }
+        let got: u64 = 0
+        for n in 1u64..4 {
+            got = 0
+            loop {
+                let e = s.next(mut wire)?
+                if e is .Headers { headers, .. } {
+                    assert (http.h2_text(headers, ":path") ?? "") == "/$n" && (http.h2_text(headers, "x-big") ?? "").len() == 20000
+                }
+                if e is .Data { stream, bytes, end_stream } {
+                    got += bytes.len()
+                    if end_stream {
+                        s.h2.send_headers(stream, [http.H2Field.new(":status", "200"), http.H2Field.new("x-n", "$n")], false, mut s.tx)?
+                        s.h2.send_data(stream, Vec.filled<u8>(300000, 'd'), false, mut s.tx)?
+                        s.h2.send_trailers(stream, [http.H2Field.new("x-end", "t$n")], mut s.tx)?
+                        break
+                    }
+                }
+            }
+            assert got == 300000
+        }
+        // Keep serving window updates until curl has everything and hangs up.
+        let r: Option<http.H2StreamEvent> = try s.next(mut wire)
+        assert r is .None
+        assert await_text("curl.done")? == "0\n"
+        assert std.sys.Fs.read_text("$DIR/c.log")? == "2 200 1 300000|2 200 0 300000|2 200 0 300000|"
+        let heads = std.sys.Fs.read_text("$DIR/c.head")?
+        for n in 1u64..4 { assert heads.contains("x-n: $n\r\n") && heads.contains("x-end: t$n\r\n") }
+    }
+}
+
+priv fn python_ws(mode: str) -> Wire
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.sys.Nonzero, Fault } {
+    shell(mode, "/usr/bin/python3 ws_peer.py $mode $mode")?
+    let port = std.num.parse_u64(await_text("$mode.port")?) ?? fail Fault { why: "port" }
+    plain(port.to_u16())?
+}
+
+test "foreign ws: the spike's client against a Python peer" {
+    provide { http.TlsNone, std.sys.Host } {
+        let wire = python_ws("good")?
+        defer wire.close()
+        drive_ws(mut wire, Mode { name: "wss", alpn: .None })?
+        assert await_text("good.done")? == "0\n"
+        assert std.sys.Fs.read_text("$DIR/good.log")? == "81:68656c6c6f|82:00ff|89:70726f6265|8a:70696e67|82:10485760|88:03e8627965"
+    }
+}
+
+test "spike ws: a protocol error is answered with Close 1002 before the connection ends" {
+    provide { http.TlsNone, std.sys.Host } {
+        let wire = python_ws("bad")?
+        let r: Option<()> = try drive_ws(mut wire, Mode { name: "wss", alpn: .None })
+        wire.close()
+        assert r is .None
+        assert await_text("bad.done")? == "0\n"
+        let log = std.sys.Fs.read_text("$DIR/bad.log")?
+        assert log.contains("88:03ea")
+    }
+}
+
+priv fn hand_made_exchange(linger_ms: u64) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { http.ClientError, http.H2Error, Fault } {
+    let wire = secure(18444)?
+    defer wire.close()
+    let s = session(.Client)
+    let _ = s.h2.open_stream(get_fields("/"), true, mut s.tx)?
+    s.flush(mut wire)?
+    assert s.next(mut wire)? is .Headers { headers, .. } && all_fields(headers) == ":status=200|x-from=openssl|"
+    assert s.next(mut wire)? is .Data { bytes, .. } && std.bytes.eq(bytes, "hi")
+    assert s.next(mut wire)? is .Trailers { trailers, .. } && all_fields(trailers) == "x-end=yes|"
+    s.flush(mut wire)?
+    std.sys.Clock.sleep(std.time.nanos(linger_ms * 1000000))
+}
+
+test "foreign h2: openssl s_server replays hand-made frames; Network.framework client answers with the right bytes" {
+    provide { std.Unsafe, std.sys.Host } {
+        let peer = std.bytes.Bytes.new()
+        put_frame(mut peer, 4, 0, 0, b"")
+        put_frame(mut peer, 6, 0, 0, b"pingpong")
+        let block = std.bytes.Bytes.new()
+        put_field(mut block, ":status", "200")
+        put_field(mut block, "x-from", "openssl")
+        // Padded HEADERS split over CONTINUATION, then padded DATA, then trailers.
+        let first = std.bytes.Bytes.new()
+        first.push_byte(3)
+        first.push_bytes(block.view_of()[0..6])
+        first.push_bytes([0u8; 3])
+        put_frame(mut peer, 1, 8, 1, first.view_of())
+        put_frame(mut peer, 9, 4, 1, block.view_of()[6..block.len()])
+        put_frame(mut peer, 0, 8, 1, raw("0268690000")?)
+        let last = std.bytes.Bytes.new()
+        put_field(mut last, "x-end", "yes")
+        put_frame(mut peer, 1, 5, 1, last.view_of())
+        std.sys.Fs.write("$DIR/frames.bin", peer.into_vec())?
+        provide { spike_protocols.mac.Mac, spike_protocols.mac.Call } {
+            let anchors = spike_protocols.mac.anchors_from_der(std.sys.Fs.read("$DIR/ca.der")?)?
+            defer spike_protocols.mac.Cf.release(anchors)
+            provide { spike_protocols.mac.AppleTls(anchors) } {
+                shell("ossl", "(cat frames.bin; sleep 3) | /opt/homebrew/bin/openssl s_server -accept 127.0.0.1:18444 -naccept 1 -cert server.pem -key server.key -alpn h2 -quiet > seen.bin 2> seen.err")?
+                std.sys.Clock.sleep(std.time.nanos(700000000u64))
+                hand_made_exchange(300)?
+                let _ = await_text("ossl.done")?
+                let seen = std.sys.Fs.read("$DIR/seen.bin")?
+                assert std.bytes.starts_with(seen, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+                let kinds = ""
+                let at: u64 = 24
+                while at + 9 <= seen.len() {
+                    let n = (seen[at].to_u64() << 16) | (seen[at + 1].to_u64() << 8) | seen[at + 2].to_u64()
+                    kinds.push("${seen[at + 3]}/${seen[at + 4]}/${std.bytes.load_u32_be(seen, at + 5)} ")
+                    if seen[at + 3] == 6 { assert std.bytes.eq(seen[at + 9..at + 9 + n], "pingpong") }
+                    at += 9 + n
+                }
+                assert at == seen.len()
+                // SETTINGS, connection window, HEADERS, then SETTINGS ACK and PING ACK.
+                assert kinds.starts_with("4/0/0 8/0/0 1/5/1 4/1/0 6/1/0 ")
+            }
+        }
+    }
+}
+
+test "spike tls: 64 bytes written just before close reach the server" {
+    provide { std.Unsafe, std.sys.Host } {
+        provide { spike_protocols.mac.Mac, spike_protocols.mac.Call } {
+            let anchors = spike_protocols.mac.anchors_from_der(std.sys.Fs.read("$DIR/ca.der")?)?
+            defer spike_protocols.mac.Cf.release(anchors)
+            provide { spike_protocols.mac.AppleTls(anchors) } {
+                shell("last", "/usr/bin/python3 last_server.py")?
+                let port = std.num.parse_u64(await_text("last.port")?)?
+                for _ in 0u64..5 {
+                    let wire = secure(port)?
+                    defer wire.close()
+                    wire.write(Vec.filled<u8>(64, 'L'))?
+                }
+                assert await_text("last.done")? == "0\n"
+                assert std.sys.Fs.read_text("$DIR/last.log")? == "64/eof 64/eof 64/eof 64/eof 64/eof"
+            }
+        }
+    }
+}

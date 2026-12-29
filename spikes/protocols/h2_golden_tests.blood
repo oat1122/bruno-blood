@@ -1,0 +1,291 @@
+namespace spike_protocols
+
+pub fn raw(wire: str) -> Vec<u8> fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    let _ = out.push_hex_decoded(wire)?
+    out.into_vec()
+}
+
+/// One frame by hand from RFC 9113 section 4.1. No package encoder is involved.
+pub fn put_frame(mut out: std.bytes.Bytes, kind: u8, flags: u8, id: u32, body: [u8]) {
+    let n = body.len()
+    out.push_byte(((n >> 16) & 255).to_u8())
+    out.push_byte(((n >> 8) & 255).to_u8())
+    out.push_byte((n & 255).to_u8())
+    out.push_byte(kind)
+    out.push_byte(flags)
+    out.push_u32_be(id)
+    out.push_bytes(body)
+}
+
+/// Literal field without indexing, no Huffman (RFC 7541 section 6.2.2).
+pub fn put_field(mut out: std.bytes.Bytes, name: str, value: str) {
+    assert name.len() < 127 && value.len() < 127
+    out.push_byte(0)
+    out.push_byte(name.len().to_u8())
+    out.push_str(name)
+    out.push_byte(value.len().to_u8())
+    out.push_str(value)
+}
+
+pub fn put_u32(mut out: std.bytes.Bytes, kind: u8, id: u32, value: u32) {
+    let body = std.bytes.Bytes.new()
+    body.push_u32_be(value)
+    put_frame(mut out, kind, 0, id, body.view_of())
+}
+
+pub fn get_fields(path: str) -> Vec<http.H2Field> {
+    [http.H2Field.new(":method", "GET"), http.H2Field.new(":scheme", "http"),
+     http.H2Field.new(":authority", "localhost"), http.H2Field.new(":path", path)]
+}
+
+pub fn post_fields(path: str) -> Vec<http.H2Field> {
+    [http.H2Field.new(":method", "POST"), http.H2Field.new(":scheme", "http"),
+     http.H2Field.new(":authority", "localhost"), http.H2Field.new(":path", path)]
+}
+
+/// Client past the handshake: the peer sent an empty SETTINGS and acknowledged ours.
+priv fn ready(cfg: http.H2Config, settings: [u8]) -> Session fails { http.H2Error } {
+    let tx = std.bytes.Bytes.new()
+    let h2 = http.H2Conn.open(.Client, cfg, mut tx)
+    let s = Session { h2, tx, rx: std.bytes.Bytes.new() }
+    let peer = std.bytes.Bytes.new()
+    put_frame(mut peer, 4, 0, 0, settings)
+    put_frame(mut peer, 4, 1, 0, b"")
+    let at: u64 = 0
+    assert s.h2.receive_stream(peer.view_of(), mut at, mut s.tx)? is .None
+    s.tx.clear()
+    s
+}
+
+priv fn event(mut s: Session, peer: std.bytes.Bytes, mut at: u64) -> Option<http.H2StreamEvent> fails { http.H2Error } {
+    s.h2.receive_stream(peer.view_of(), mut at, mut s.tx)?
+}
+
+priv fn line(fields: Vec<http.H2Field>) -> str {
+    let out = ""
+    for f in fields {
+        out.push(std.text.from_utf8_lossy(f.name.view_of()))
+        out.push("=")
+        out.push(std.text.from_utf8_lossy(f.value.view_of()))
+        out.push("|")
+    }
+    out
+}
+
+test "golden h2: preface, SETTINGS and acknowledgement byte by byte" {
+    let tx = std.bytes.Bytes.new()
+    let c = http.H2Conn.open(.Client, http.H2Config.streaming(), mut tx)
+    let magic = raw("505249202a20485454502f322e300d0a0d0a534d0d0a0d0a")?
+    let v: Vec<u8> = []
+    v.push_bytes(tx.view_of())
+    assert std.bytes.eq(v[0..24], magic)
+    assert v[24] == 0 && v[25] == 0 && v[27] == 4 && v[28] == 0
+    assert std.bytes.load_u32_be(v, 29) == 0 && v[26] % 6 == 0
+    tx.clear()
+    let peer = std.bytes.Bytes.new()
+    put_frame(mut peer, 4, 0, 0, raw("000300000064")?)
+    let at: u64 = 0
+    assert c.receive_stream(peer.view_of(), mut at, mut tx)? is .None
+    assert std.bytes.eq(tx.view_of(), raw("000000040100000000")?)
+}
+
+test "golden h2: RFC 7541 C.6 responses share a 256-byte dynamic table over three streams" {
+    let s = ready(http.H2Config.streaming(), b"")?
+    for path in ["/1", "/2", "/3"] { let _ = s.h2.open_stream(get_fields(path), true, mut s.tx)? }
+    let peer = std.bytes.Bytes.new()
+    // The first block is prefixed with "dynamic table size update 256" because C.6 assumes that size.
+    put_frame(mut peer, 1, 5, 1, raw("3fe101488264025885aec3771a4b6196d07abe941054d444a8200595040b8166e082a62d1bff6e919d29ad171863c78f0b97c8e9ae82ae43d3")?)
+    put_frame(mut peer, 1, 5, 3, raw("4883640effc1c0bf")?)
+    put_frame(mut peer, 1, 5, 5, raw("88c16196d07abe941054d444a8200595040b8166e084a62d1bffc05a839bd9ab77ad94e7821dd7f2e6c7b335dfdfcd5b3960d5af27087f3672c1ab270fb5291f9587316065c003ed4ee5b1063d5007")?)
+    let rest = "cache-control=private|date=Mon, 21 Oct 2013 20:13:21 GMT|location=https://www.example.com|"
+    let last = ":status=200|cache-control=private|date=Mon, 21 Oct 2013 20:13:22 GMT|location=https://www.example.com|content-encoding=gzip|set-cookie=foo=ASDJKHQKBZXOQWEOPIUAXQWEOIU; max-age=3600; version=1|"
+    let at: u64 = 0
+    for want in [":status=302|$rest", ":status=307|$rest", last] {
+        let .Some(e) = event(mut s, peer, mut at)? else { assert false; return }
+        assert e is .Headers { headers, end_stream: true, .. } && line(headers) == want
+    }
+}
+
+test "golden h2: CONTINUATION in three parts fed one byte at a time; another frame between parts is fatal" {
+    let s = ready(http.H2Config.streaming(), b"")?
+    let id = s.h2.open_stream(get_fields("/"), true, mut s.tx)?
+    let block = std.bytes.Bytes.new()
+    put_field(mut block, ":status", "200")
+    put_field(mut block, "x-one", "1")
+    put_field(mut block, "x-two", "2")
+    let b = block.view_of()
+    let peer = std.bytes.Bytes.new()
+    put_frame(mut peer, 1, 1, id, b[0..5])
+    put_frame(mut peer, 9, 0, id, b[5..20])
+    put_frame(mut peer, 9, 4, id, b[20..b.len()])
+    let seen = ""
+    for i in 0u64..peer.len() {
+        let at: u64 = 0
+        if s.h2.receive_stream(peer.view_of()[i..i + 1], mut at, mut s.tx)? is .Some(e) {
+            if e is .Headers { headers, end_stream, .. } { assert end_stream; seen.push(line(headers)) }
+        }
+    }
+    assert seen == ":status=200|x-one=1|x-two=2|"
+    let bad = ready(http.H2Config.streaming(), b"")?
+    let id2 = bad.h2.open_stream(get_fields("/"), true, mut bad.tx)?
+    let broken = std.bytes.Bytes.new()
+    put_frame(mut broken, 1, 1, id2, b[0..5])
+    put_frame(mut broken, 6, 0, 0, b"12345678")
+    let at: u64 = 0
+    let r = try event(mut bad, broken, mut at)
+    assert r is .Err(e) && e.stream == 0 && e.code is .Protocol
+}
+
+/// Adds up DATA payloads that the client put on the wire, reading the frame headers by hand.
+priv fn sent_data(tx: std.bytes.Bytes, mut ended: bool) -> u64 {
+    let v = tx.view_of()
+    let at: u64 = 0
+    let total: u64 = 0
+    while at + 9 <= v.len() {
+        let n = (v[at].to_u64() << 16) | (v[at + 1].to_u64() << 8) | v[at + 2].to_u64()
+        if v[at + 3] == 0 { total += n; if v[at + 4] & 1 == 1 { ended = true } }
+        at += 9 + n
+    }
+    assert at == v.len()
+    total
+}
+
+test "golden h2: a body larger than a 10-byte window waits for WINDOW_UPDATE and ends once" {
+    let s = ready(http.H2Config.streaming(), raw("00040000000a")?)?
+    let id = s.h2.open_stream(post_fields("/up"), false, mut s.tx)?
+    s.tx.clear()
+    let ended = false
+    s.h2.send_data(id, "abcdefghijklmnopqrstuvwxy", true, mut s.tx)?
+    assert sent_data(s.tx, mut ended) == 10 && !ended
+    s.tx.clear()
+    let peer = std.bytes.Bytes.new()
+    put_u32(mut peer, 8, id, 7)
+    let at: u64 = 0
+    assert event(mut s, peer, mut at)? is .None
+    assert sent_data(s.tx, mut ended) == 7 && !ended
+    s.tx.clear()
+    // A connection-level update alone must not release a stream that has no credit.
+    peer.clear()
+    put_u32(mut peer, 8, 0, 1000)
+    at = 0
+    assert event(mut s, peer, mut at)? is .None
+    assert sent_data(s.tx, mut ended) == 0
+    s.tx.clear()
+    peer.clear()
+    put_u32(mut peer, 8, id, 100)
+    at = 0
+    assert event(mut s, peer, mut at)? is .None
+    assert sent_data(s.tx, mut ended) == 8 && ended
+}
+
+test "golden h2: a peer that overruns the advertised 100-byte window gets FLOW_CONTROL_ERROR" {
+    let cfg = http.H2Config { mode: .Streaming, initial_stream_window: 100 }
+    let s = ready(cfg, b"")?
+    let id = s.h2.open_stream(get_fields("/"), true, mut s.tx)?
+    let peer = std.bytes.Bytes.new()
+    put_frame(mut peer, 1, 4, id, [0x88u8])
+    put_frame(mut peer, 0, 0, id, Vec.filled<u8>(100, 'a'))
+    put_frame(mut peer, 0, 0, id, "b")
+    let at: u64 = 0
+    assert event(mut s, peer, mut at)? is .Some(.Headers { .. })
+    assert event(mut s, peer, mut at)? is .Some(.Data { bytes, .. }) && bytes.len() == 100
+    let r = try event(mut s, peer, mut at)
+    assert r is .Err(e) && e.stream == id && e.code is .FlowControl
+}
+
+test "golden h2: RST_STREAM keeps its code and leaves the other stream alive" {
+    let s = ready(http.H2Config.streaming(), b"")?
+    let a = s.h2.open_stream(get_fields("/a"), true, mut s.tx)?
+    let b = s.h2.open_stream(get_fields("/b"), true, mut s.tx)?
+    let peer = std.bytes.Bytes.new()
+    put_u32(mut peer, 3, a, 0xdeadbeefu32)
+    put_frame(mut peer, 1, 5, b, [0x88u8])
+    let at: u64 = 0
+    assert event(mut s, peer, mut at)? is .Some(.Reset { stream, code }) && stream == a && code == 0xdeadbeefu32
+    assert event(mut s, peer, mut at)? is .Some(.Headers { stream, .. }) && stream == b
+}
+
+test "golden h2: GOAWAY below open streams drops them silently and names only the last id" {
+    let s = ready(http.H2Config.streaming(), b"")?
+    for path in ["/1", "/2", "/3"] { let _ = s.h2.open_stream(get_fields(path), true, mut s.tx)? }
+    let body = std.bytes.Bytes.new()
+    body.push_u32_be(1)
+    body.push_u32_be(0)
+    let peer = std.bytes.Bytes.new()
+    put_frame(mut peer, 7, 0, 0, body.view_of())
+    put_frame(mut peer, 1, 5, 1, [0x88u8])
+    let at: u64 = 0
+    assert event(mut s, peer, mut at)? is .Some(.GoAway { last: 1, code: 0 })
+    assert s.h2.active() == 1
+    assert event(mut s, peer, mut at)? is .Some(.Headers { stream: 1, end_stream: true, .. })
+    assert event(mut s, peer, mut at)? is .None
+    assert (try s.h2.open_stream(get_fields("/4"), true, mut s.tx)) is .Err(_)
+}
+
+test "attack h2: a 204 with content-length 0 still reaches the user" {
+    let s = ready(http.H2Config.streaming(), b"")?
+    let id = s.h2.open_stream(get_fields("/"), true, mut s.tx)?
+    let block = std.bytes.Bytes.new()
+    put_field(mut block, ":status", "204")
+    put_field(mut block, "content-length", "0")
+    let peer = std.bytes.Bytes.new()
+    put_frame(mut peer, 1, 5, id, block.view_of())
+    let at: u64 = 0
+    let r = try event(mut s, peer, mut at)
+    assert r is .Ok(.Some(.Headers { .. }))
+}
+
+test "attack h2: 600 keepalive PINGs on a quiet stream do not kill the connection" {
+    let s = ready(http.H2Config.streaming(), b"")?
+    let id = s.h2.open_stream(get_fields("/slow"), true, mut s.tx)?
+    let peer = std.bytes.Bytes.new()
+    for _ in 0u64..600 { put_frame(mut peer, 6, 0, 0, b"12345678") }
+    put_frame(mut peer, 1, 5, id, [0x88u8])
+    let at: u64 = 0
+    let r = try event(mut s, peer, mut at)
+    assert r is .Ok(.Some(.Headers { .. }))
+}
+
+test "attack h2: window updates that follow a 10 MiB upload do not kill the connection" {
+    // SETTINGS_INITIAL_WINDOW_SIZE 32 MiB, then the same again for the connection.
+    let s = ready(http.H2Config.streaming(), raw("000402000000")?)?
+    let peer = std.bytes.Bytes.new()
+    put_u32(mut peer, 8, 0, 33554432)
+    let at: u64 = 0
+    assert event(mut s, peer, mut at)? is .None
+    let id = s.h2.open_stream(post_fields("/up"), false, mut s.tx)?
+    let part = Vec.filled<u8>(1048576, 'u')
+    for i in 0u64..10 { s.h2.send_data(id, part, i == 9, mut s.tx)?; s.tx.clear() }
+    peer.clear()
+    // One update per 16 KiB frame read, as many servers send.
+    for _ in 0u64..640 { put_u32(mut peer, 8, 0, 16384) }
+    put_frame(mut peer, 1, 5, id, [0x88u8])
+    at = 0
+    let r = try event(mut s, peer, mut at)
+    assert r is .Ok(.Some(.Headers { .. }))
+}
+
+test "limits h2: idle frame budget, 6 MiB queue and a prefixed gRPC path are ours to set" {
+    let cfg = http.H2Config.streaming()
+    cfg.max_idle_frames = 100000
+    cfg.max_send_body = 8388608
+    let s = ready(cfg, b"")?
+    let fields = grpc.request_headers("/local.Echo/Unary", "https", "localhost", grpc.CallOptions {}, 0)?
+    for f in mut fields { if f.named(":path") { f.value = b"/Api/V1/local.Echo/Unary" } }
+    let id = s.h2.open_stream(move fields, false, mut s.tx)?
+    let head = std.bytes.Bytes.new()
+    head.push_str("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+    put_frame(mut head, 4, 0, 0, b"")
+    head.push_bytes(s.tx.view_of())
+    let server = session(.Server)
+    let from: u64 = 0
+    let first = server.h2.receive_stream(head.view_of(), mut from, mut server.tx)?
+    assert first is .Some(.Headers { headers, .. }) && (http.h2_text(headers, ":path") ?? "") == "/Api/V1/local.Echo/Unary"
+    s.h2.send_data(id, Vec.filled<u8>(6291456, 'q'), false, mut s.tx)?
+    let peer = std.bytes.Bytes.new()
+    for _ in 0u64..600 { put_frame(mut peer, 6, 0, 0, b"12345678") }
+    put_frame(mut peer, 1, 4, id, [0x88u8])
+    let at: u64 = 0
+    assert event(mut s, peer, mut at)? is .Some(.Headers { .. })
+}
