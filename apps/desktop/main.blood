@@ -31,6 +31,14 @@ priv fn worker(work: std.sync.Channel<desktop.shell.Job>, replies: std.sync.Chan
     }
 }
 
+/// Tells the window when another program was in the open folder.
+priv fn watcher(folders: std.sync.Channel<str>, replies: std.sync.Channel<desktop.shell.Completion>, writer: std.os.Fd)
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Net } {
+    desktop.catalog.follow(folders) { folder =>
+        if replies.send(.Touched(folder.clone())) is .Ok(_) { let _ = try std.sys.Net.send(writer, [1u8]) }
+    }
+}
+
 /// Makes the connections of one send at a time.
 priv fn courier(hub: request.send.Hub) needs {
     std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, model.contract.Secrets, request.cookie.Cookies
@@ -44,6 +52,7 @@ priv fn courier(hub: request.send.Hub) needs {
 priv struct Queue {
     files: view std.sync.Channel<desktop.shell.Job>
     sends: view std.sync.Channel<desktop.shell.Job>
+    folders: view std.sync.Channel<str>
     replies: view std.sync.Channel<desktop.shell.Completion>
     reader: view std.os.Fd
 }
@@ -56,6 +65,7 @@ priv fn window(mut s: desktop.shell.State, queue: Queue, mut measure: desktop.sh
     r.wake_now()
     let host = desktop.shell.Host { fd: queue.reader.borrow().raw_fd() }
     let signal = std.bytes.Bytes.with_capacity(64)
+    let folder = ""
     while desktop.shell.turn(mut r, mut s, host) {
         if measure.record(mut r, mut s)? { break }
         if s.ready {
@@ -66,6 +76,10 @@ priv fn window(mut s: desktop.shell.State, queue: Queue, mut measure: desktop.sh
                 let _ = r.send(mut s, ui.app.MAIN, .Complete(Box.new(move result)), desktop.shell.on)
             }
             r.wake_now()
+        }
+        if s.workspace.folder != folder {
+            folder = s.workspace.folder.clone()
+            if queue.folders.send(folder.clone()) is .Err(_) { return }
         }
         let panel = s.workspace.choosing.is_some()
         let jobs = desktop.shell.jobs(mut s)
@@ -78,7 +92,7 @@ priv fn window(mut s: desktop.shell.State, queue: Queue, mut measure: desktop.sh
 }
 
 priv fn run(mut measure: desktop.shell.Measurement, hub: request.send.Hub) needs { desktop.shell.Darwin, std.sys.Stdio, ui.WindowHost, widget.editor.core.rows.Shape, desktop.shell.AppKit, desktop.session.Store, desktop.shell.Folders,
-    desktop.response.SavePanel, desktop.response.body.Pictures, model.contract.Files, desktop.catalog.Catalog, request.send.Sends, std.tasks.Tasks, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Random
+    desktop.response.SavePanel, desktop.response.body.Pictures, model.contract.Files, desktop.catalog.Catalog, request.send.Sends, std.tasks.Tasks, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Random, std.os.Libc
     std.sys.Clock, std.sys.Dns, model.contract.Secrets, request.cookie.Cookies } fails { std.sys.IoError } {
     let s = desktop.shell.initial(desktop.session.Store.read())
     s.motion = desktop.shell.preference()
@@ -89,6 +103,8 @@ priv fn run(mut measure: desktop.shell.Measurement, hub: request.send.Hub) needs
     defer files.release()
     let sends = std.sync.Channel.new<desktop.shell.Job>(0)
     defer sends.release()
+    let folders = std.sync.Channel.new<str>(0)
+    defer folders.release()
     let replies = std.sync.Channel.new<desktop.shell.Completion>(0)
     defer replies.release()
     scope {
@@ -97,20 +113,25 @@ priv fn run(mut measure: desktop.shell.Measurement, hub: request.send.Hub) needs
         let readers = [fork { worker(sends, replies, writer) } for _ in 0..SENDS]
         let couriers = [fork { courier(hub)? } for _ in 0..SENDS]
         let names = [fork { request.send.resolve(hub) } for _ in 0..2]
-        let outcome = try window(mut s, Queue { files, sends, replies, reader }, mut measure)
+        let others = fork { watcher(folders, replies, writer) }
+        let outcome = try window(mut s, Queue { files, sends, folders, replies, reader }, mut measure)
         desktop.shell.shutdown(mut s)
+        // Before waiting for anyone, because the person may switch the machine off.
+        let kept = try desktop.session.Store.write(desktop.shell.snapshot(s))
+        folders.close()
         files.close()
         sends.close()
         hub.stop()
         disk.join_ok()
+        others.join_ok()
         for task in move readers { task.join_ok() }
         for task in move names { task.join_ok() }
         let broken: Option<std.sys.IoError> = .None
         for task in move couriers { if task.join() is .Err(e) { broken = .Some(e) } }
         outcome?
+        kept?
         if broken is .Some(e) { fail e }
     }
-    desktop.session.Store.write(desktop.shell.snapshot(s))?
 }
 
 priv fn report(outcome: Result<(), std.sys.IoError>) -> u8 needs { std.sys.Stdio } {
@@ -122,7 +143,7 @@ priv fn report(outcome: Result<(), std.sys.IoError>) -> u8 needs { std.sys.Stdio
 }
 
 priv fn live(mut measure: desktop.shell.Measurement, hub: request.send.Hub) -> u8 needs {
-    std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Stdio, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Dns, std.tasks.Tasks
+    std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Stdio, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Dns, std.os.Libc, std.tasks.Tasks
     ui.WindowHost, widget.editor.core.rows.Shape, desktop.shell.AppKit, desktop.shell.Darwin, mac.trash.Files, mac.keychain.Security, request.cookie.Cookies
     desktop.response.SavePanel, desktop.response.body.Pictures
 } {
@@ -134,7 +155,7 @@ priv fn live(mut measure: desktop.shell.Measurement, hub: request.send.Hub) -> u
 
 /// The made-up shop with the real sender. `--measure URL` also times sends to that address.
 priv fn measured(mut measure: desktop.shell.Measurement, hub: request.send.Hub) -> u8 needs {
-    std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Stdio, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Dns, std.tasks.Tasks
+    std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Stdio, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Dns, std.os.Libc, std.tasks.Tasks
     ui.WindowHost, widget.editor.core.rows.Shape, desktop.shell.AppKit, desktop.shell.Darwin, request.cookie.Cookies
     desktop.response.SavePanel, desktop.response.body.Pictures
 } {
@@ -150,7 +171,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Unix, 
     let measure = desktop.shell.measurement(benchmark, std.sys.Env.arg(1) ?? "")
     let hub = request.send.Hub.new(SENDS)
     defer hub.release()
-    provide { ui.WindowHost, widget.editor.core.rows.Shape.Host, desktop.shell.AppKit, desktop.shell.Darwin, mac.trash.Files, mac.keychain.Security, std.tasks.PoolTasks
+    provide { ui.WindowHost, widget.editor.core.rows.Shape.Host, desktop.shell.AppKit, desktop.shell.Darwin, mac.trash.Files, mac.keychain.Security, std.tasks.PoolTasks, std.os.Libc
         request.cookie.Cookies.Memory
         desktop.response.Panel, desktop.response.SavePanel.Mac, desktop.response.body.Quartz, desktop.response.body.Pictures.Mac } {
         if benchmark {
