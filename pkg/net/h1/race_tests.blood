@@ -1,0 +1,116 @@
+namespace net.h1
+
+@derive(Copy)
+priv enum RaceEnd { First, Cancel, Timeout }
+
+priv struct Probe {
+    first: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    second: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    started: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    gap: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    closed: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    stop: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+}
+
+priv layer Delayed(probe: Probe, end: RaceEnd, port: u16): net.r#loop.Transport
+    needs { net.r#loop.Transport, std.sys.Clock } {
+    fn start(mut io: net.r#loop.Connections, id: std.sys.Token) -> bool {
+        let now = std.perf.now_ns()
+        if probe.first.load(.Acquire) == 0 {
+            probe.first.store(id.raw, .Release)
+            probe.started.store(now, .Release)
+        } else {
+            assert probe.closed.load(.Acquire) == 0
+            probe.gap.store(now - probe.started.load(.Acquire), .Release)
+            probe.second.store(id.raw, .Release)
+        }
+        io.target = std.sys.SocketAddr.localhost(port)
+        net.r#loop.Transport.start(mut io, id)
+    }
+
+    fn poll(mut io: net.r#loop.Connections, mut events: Vec<std.sys.PollEvent>, wait_ns: u64)
+        fails { std.sys.IoError } {
+        let first = probe.first.load(.Acquire)
+        if first == 0 { return net.r#loop.Transport.poll(mut io, mut events, wait_ns)? }
+        events.clear()
+        if probe.second.load(.Acquire) == 0 || end is .Timeout { pause(2); return }
+        if end is .Cancel { probe.stop.store(true, .Release); return }
+        events.push(std.sys.PollEvent {
+            token: std.sys.Token { raw: first }, readable: false, writable: true, hangup: false, error: false
+        })
+    }
+
+    fn close(mut io: net.r#loop.Connections, id: std.sys.Token) {
+        let _ = probe.closed.fetch_add(1, .AcqRel)
+        net.r#loop.Transport.close(mut io, id)
+    }
+    ..
+}
+
+priv fn check_race(mut c: Client, probe: Probe, scenario: (RaceEnd, u16))
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let (end, port) = scenario
+    let r = Request {
+        key: net.pool.Key { host: "localhost", port }
+        method: "GET", target: "/", connect_ns: 400_000_000
+    }
+    provide { net.r#loop.Tcp, Delayed(probe, end, port) } {
+        let before = next_descriptor()?
+        let result = try connect(mut c, r)
+        assert probe.gap.load(.Acquire) >= 250_000_000 && probe.gap.load(.Acquire) < 380_000_000
+        match end {
+            .First => {
+                assert result is .Ok && c.live && c.id.raw == probe.first.load(.Acquire)
+                assert probe.closed.load(.Acquire) == 1
+                disconnect(mut c)
+            },
+            .Cancel => assert result is .Err(.Cancelled),
+            .Timeout => assert result is .Err(.ConnectTimeout) && c.result.times.connect >= 400_000_000,
+        }
+        assert probe.closed.load(.Acquire) == 2 && next_descriptor()? == before
+    }
+}
+
+@timeout(ms: 5000)
+test "overlapping dials keep the first eligible and close losers before returning even on cancellation" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks, std.sys.Clock.Live, Pair } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let dns = net.r#loop.Resolver.new()
+        defer dns.release()
+        scope {
+            let worker = fork { dns.serve() }
+            let kick = fork { () }
+            let result = try {
+                for end in [RaceEnd.First, RaceEnd.Cancel, RaceEnd.Timeout] {
+                    let probe = Probe {}
+                    let c = Client.open(dns, probe.stop)?
+                    c.deadline = std.perf.now_ns() + 1_000_000_000
+                    check_race(mut c, probe, (end, port))?
+                    provide { net.r#loop.Tcp } { c.close()? }
+                }
+            }
+            dns.stop()
+            let _ = kick.join()
+            let _ = worker.join()
+            result?
+        }
+    }
+}
+
+test "dial order alternates address families in resolver order" {
+    let a = std.sys.SocketAddr.localhost_v6(1)
+    let b = std.sys.SocketAddr.localhost_v6(2)
+    let c = std.sys.SocketAddr.localhost_v6(3)
+    let d = std.sys.SocketAddr.localhost(4)
+    let e = std.sys.SocketAddr.localhost(5)
+    let race = Race {}
+    for expected in [a, d, b, e, c] {
+        assert candidate(mut race, [a, b, c, d, e]) == expected
+    }
+    race = Race {}
+    for expected in [d, a, e, b, c] {
+        assert candidate(mut race, [d, e, a, b, c]) == expected
+    }
+}

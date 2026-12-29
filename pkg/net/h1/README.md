@@ -16,15 +16,16 @@ Stream.event(mut s: Self, event: Event) -> bool
 Stream.upload(mut s: Self, mut chunk: std.bytes.Bytes) -> bool
 ```
 
-- [Request](request.blood) takes a [pool.Key](../pool/key.blood), method, target, ordered headers, body and two nanosecond budgets. The whole budget includes DNS and any retry. The connect budget covers all candidate addresses. A server that ignores Expect gets one second to respond before upload starts. Set the shared stop flag with release ordering to cancel.
+- [Request](request.blood) takes a [pool.Key](../pool/key.blood), method, target, ordered headers, body and two nanosecond budgets. The whole budget includes DNS and any retry. After DNS, all attempts share one connect deadline. The client alternates address families starting with the first result, launches the next attempt after 250 ms or on failure, and keeps earlier attempts open. The first successful connection wins. Cancellation and timeout close all pending attempts. Set the shared stop flag with release ordering to cancel.
 - Key fields are host, port, scheme, TLS settings, client certificate and proxy. Supply stable, distinct identities for different configurations. TCP rejects HTTPS and proxy routes. TLS and proxy implementations supply their own transport.
 - Outbound header values follow a generated colon and space. Host and framing are filled in when omitted. `Body.Memory` borrows bytes. `Body.Chunks` calls upload on demand until an empty piece. Supply a length for fixed framing or omit it for chunked transfer. A false upload result aborts the send.
-- [Events](events.blood) arrive as Status, Header, Headers, Body and Trailer. Headers marks the blank line for each status including informational replies. Response values include the whitespace after the colon. Event bytes are borrowed until the callback returns. Consume or copy them there. Return false to cancel. The parser bounds metadata at 64 KiB and streams body bytes without accumulating them. It accepts up to 16 interim replies and rejects protocol upgrades.
-- [Outcome](client.blood) includes status, payload length, accepted wire bytes, reuse, retry, timings and an optional fault. A valid 4xx or 5xx is a response. The only automatic retry is one stale idle close before any response byte for an idempotent method with replayable input. A timeout never retries.
+- A server that ignores Expect gets one second to respond before upload starts. Uploads continue while a 2xx response streams in. After a write failure the client checks for buffered response bytes.
+- [Events](events.blood) arrive as Status, Header, Headers, Body and Trailer. Headers marks the blank line for each status including informational replies. Response values include the whitespace after the colon. Each folded line break and its indentation become one space. Event bytes are borrowed until the callback returns. Consume or copy them there. Return false to cancel. The parser bounds metadata at 64 KiB and streams body bytes without accumulating them. It accepts up to 16 interim replies and rejects protocol upgrades.
+- [Outcome](client.blood) includes status, payload length, accepted wire bytes, reuse, retry, timings and an optional fault. Final statuses from 200 through 999 are responses. Surplus bytes after a complete response retire the connection. Load mode still rejects surplus in the decoder. The only automatic retry is one stale idle close or reset before any response byte for an idempotent method with replayable input. A timeout never retries.
 
 ## Transport and DNS
 
-The [transport contract](../loop/transport.blood) uses generation-tagged tokens. The first writable signal completes the dial. The TLS layer reports its handshake duration through connected. Poll must re-signal unread input, including buffered plaintext and EOF, and deliver pending events on zero-duration waits. Use the poller's shared `std.sys.WAKE_TOKEN` and drain coalesced completions. Retire stale callbacks on close.
+The [transport contract](../loop/transport.blood) uses generation-tagged tokens. Capture `io.target` at start and track attempts by token. One client can have up to 96 pending dials. The first writable signal completes a dial. The TLS layer reports its handshake duration through connected. Poll must re-signal unread input, including buffered plaintext and EOF, and deliver pending events on zero-duration waits. Use the poller's shared `std.sys.WAKE_TOKEN` and drain coalesced completions. Retire stale callbacks on close.
 
 ```blood
 net.r#loop.Connections.open(target: std.sys.SocketAddr, capacity: u64) -> Connections
@@ -47,7 +48,7 @@ Resolver.stop(r: Resolver)
 Resolver.release(move r: Resolver)
 ```
 
-`Flow.Bytes(n)` advances by exactly n bytes. `Stopped(n)` accepts that prefix and terminates the write. Wait, Failed and Eof accept zero bytes. Keep no borrowed slices across calls. Answer channels belong to the submitter. Stop the resolver before joining and release it afterward. A late system lookup can finish on the worker after cancellation.
+`Flow.Bytes(n)` advances by exactly n bytes. `Stopped(n)` accepts that prefix and terminates the write. Wait, Failed, Eof and Reset accept zero bytes. Use `Flow.Reset` for a reset or broken connection, `Eof` for orderly shutdown and `Failed` for other errors. Only orderly EOF completes a close-delimited body. Keep no borrowed slices across calls. Answer channels belong to the submitter. Stop the resolver before joining and release it afterward. A late system lookup can finish on the worker after cancellation.
 
 ## Load worker
 
