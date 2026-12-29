@@ -65,6 +65,7 @@ for ((run=start; run<start+5; run++)); do
                 jq -se 'any(.[]; .errorDistribution != {})' "$tmp"/*.json >/dev/null || exit 1
                 sleep 1
             done
+            kill -0 "$pid" || { echo 'server stopped during the run' >&2; exit 1; }
             cat "$tmp/sample"
         done
     done
