@@ -17,16 +17,32 @@ priv layer Disk: desktop.session.Store needs { std.sys.Env, std.sys.Fs } {
     }
 }
 
+priv layer SettingsFile(move dir: str): desktop.settings.Store needs { std.sys.Fs } {
+    fn read() -> desktop.settings.Values {
+        desktop.settings.decode(std.sys.Fs.read_text(std.path.join(dir, "settings.json")) ?? "")
+    }
+    fn write(values: desktop.settings.Values) fails { std.sys.IoError } {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write_atomic(std.path.join(dir, "settings.json"), std.json.encode(values))?
+    }
+}
+
+priv fn keep(values: desktop.settings.Values) -> str needs { desktop.settings.Store } {
+    try { desktop.settings.Store.write(values)?; "" } catch { e => "$e" }
+}
+
 /// Sends that can be under way at the same moment. The next ones wait.
 priv const SENDS: u64 = 8
 
 /// Takes jobs until the queue closes. Each result wakes the window through `writer`.
 priv fn worker(work: std.sync.Channel<desktop.shell.Job>, replies: std.sync.Channel<desktop.shell.Completion>, writer: std.os.Fd)
-    needs { desktop.catalog.Catalog, request.send.Sends, model.contract.Files, desktop.response.body.Pictures, std.sys.Net } {
+    needs { desktop.catalog.Catalog, request.send.Sends, model.contract.Files, desktop.response.body.Pictures, desktop.settings.Store, std.sys.Net } {
     while (try work.recv()) is .Ok(job) {
+        let settings: Option<desktop.settings.Values> = if job is .Remember(values) { .Some(values.clone()) } else { .None }
         desktop.shell.perform(move job) { move result =>
+            let answer = if settings is .Some(values) { desktop.shell.Completion.Remembered(keep(values)) } else { move result }
             // A full pipe has woken the window already.
-            if replies.send(move result) is .Ok(_) { let _ = try std.sys.Net.send(writer, [1u8]) }
+            if replies.send(move answer) is .Ok(_) { let _ = try std.sys.Net.send(writer, [1u8]) }
         }
     }
 }
@@ -59,7 +75,7 @@ priv struct Queue {
 }
 
 priv fn window(mut s: desktop.shell.State, queue: Queue, mut measure: desktop.shell.Measurement)
-    needs { desktop.shell.Darwin, std.sys.Stdio, ui.WindowHost, widget.editor.core.rows.Shape, desktop.shell.Folders, desktop.response.SavePanel, request.send.Sends, std.sys.Net, mac.menu.Bar, mac.frames.Layers } fails { std.sys.IoError } {
+    needs { desktop.shell.Darwin, desktop.shell.AppKit, std.sys.Stdio, ui.WindowHost, widget.editor.core.rows.Shape, desktop.shell.Folders, desktop.response.SavePanel, request.send.Sends, std.sys.Net, mac.menu.Bar, mac.frames.Layers } fails { std.sys.IoError } {
     let r = ui.app.Runner.open<ui.app.Main, desktop.shell.Msg>()
     defer r.close()
     r.set_idle_wait_ms(60000)
@@ -73,6 +89,10 @@ priv fn window(mut s: desktop.shell.State, queue: Queue, mut measure: desktop.sh
             // The first turn has made the window and with it the bar.
             menus = true
             let _ = mac.menu.install(desktop.shell.menus(), queue.writer.borrow().raw_fd())
+        }
+        if desktop.shell.is_unsure(mut s) {
+            let dark = desktop.shell.is_dark()
+            if dark != s.dark { s.dark = dark; r.invalidate_all(); r.wake_now() }
         }
         if desktop.shell.room(mut s) is .Some(count) {
             let _ = mac.frames.keep(count)
@@ -106,10 +126,12 @@ priv fn window(mut s: desktop.shell.State, queue: Queue, mut measure: desktop.sh
     }
 }
 
-priv fn run(mut measure: desktop.shell.Measurement, hub: request.send.Hub) needs { desktop.shell.Darwin, std.sys.Stdio, ui.WindowHost, widget.editor.core.rows.Shape, desktop.shell.AppKit, mac.menu.Bar, mac.frames.Layers, desktop.session.Store, desktop.shell.Folders,
+priv fn run(mut measure: desktop.shell.Measurement, hub: request.send.Hub) needs { desktop.shell.Darwin, std.sys.Stdio, ui.WindowHost, widget.editor.core.rows.Shape, desktop.shell.AppKit, mac.menu.Bar, mac.frames.Layers, desktop.session.Store, desktop.settings.Store, desktop.shell.Folders,
     desktop.response.SavePanel, desktop.response.body.Pictures, model.contract.Files, desktop.catalog.Catalog, request.send.Sends, std.tasks.Tasks, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Random, std.os.Libc
     std.sys.Clock, std.sys.Dns, model.contract.Secrets, request.cookie.Cookies } fails { std.sys.IoError } {
     let s = desktop.shell.initial(desktop.session.Store.read())
+    s.settings = desktop.settings.initial(desktop.settings.Store.read())
+    s.dark = desktop.shell.is_dark()
     s.motion = desktop.shell.preference()
     let (reader, writer) = std.sys.Unix.pair_nonblocking()?
     defer std.sys.Net.close_quiet(move reader)
@@ -133,6 +155,7 @@ priv fn run(mut measure: desktop.shell.Measurement, hub: request.send.Hub) needs
         desktop.shell.shutdown(mut s)
         // Before waiting for anyone, because the person may switch the machine off.
         let kept = try desktop.session.Store.write(desktop.shell.snapshot(s))
+        if desktop.shell.unsaved_settings(s) is .Some(values) { let _ = keep(values) }
         folders.close()
         files.close()
         sends.close()
@@ -162,7 +185,7 @@ priv fn live(mut measure: desktop.shell.Measurement, hub: request.send.Hub) -> u
     ui.WindowHost, widget.editor.core.rows.Shape, desktop.shell.AppKit, desktop.shell.Darwin, mac.trash.Files, mac.keychain.Security, mac.menu.Bar, mac.frames.Layers, request.cookie.Cookies
     desktop.response.SavePanel, desktop.response.body.Pictures
 } {
-    provide { mac.keychain.Login(mac.keychain.SERVICE.clone()), mac.trash.Finder, store.disk.Disk, desktop.catalog.Catalog.Disk("${directory()}/index"), Disk
+    provide { mac.keychain.Login(mac.keychain.SERVICE.clone()), mac.trash.Finder, store.disk.Disk, desktop.catalog.Catalog.Disk("${directory()}/index"), Disk, SettingsFile(directory())
         desktop.shell.Folders.Mac, request.send.Sends.Live(hub) } {
         report(try run(mut measure, hub))
     }
@@ -174,7 +197,7 @@ priv fn measured(mut measure: desktop.shell.Measurement, hub: request.send.Hub) 
     ui.WindowHost, widget.editor.core.rows.Shape, desktop.shell.AppKit, desktop.shell.Darwin, mac.menu.Bar, mac.frames.Layers, request.cookie.Cookies
     desktop.response.SavePanel, desktop.response.body.Pictures
 } {
-    provide { store.secret.Missing, model.contract.Files.Fake, desktop.catalog.Catalog.Fake, desktop.session.Store.Fake, desktop.shell.Folders.Fake(.Some("/demo/orders-api"))
+    provide { store.secret.Missing, model.contract.Files.Fake, desktop.catalog.Catalog.Fake, desktop.session.Store.Fake, desktop.settings.Store.Fake, desktop.shell.Folders.Fake(.Some("/demo/orders-api"))
         request.send.Sends.Live(hub) } {
         report(try run(mut measure, hub))
     }
