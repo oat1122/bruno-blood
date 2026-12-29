@@ -28,7 +28,42 @@ All stateful responses use the same delay as /slow. This is a fixture for HTTP/1
 
 The tree has 10 groups × 10 sets × 50 requests. Slow has 1,000 independent GETs. Flow has login, /me, 249 CRUD cycles and two increments in sequence. The collection script supplies a prefix, and response scripts pass the token and item ID. Reset first and run in meta.seq order. Script syntax follows the original collection's echo JSON, bearer header, scripting/api/res/getStatus and collection.bru files.
 
-## TLS
+## TLS 1.3
+
+**Blood TLS is unaudited. Use this localhost fixture only with throwaway keys and synthetic data.** The HTTPS binary binds only IPv4 loopback, port 18444. There is no address option. The plaintext binary stays on 18080. Each process has its own state.
+
+From the workspace root, with port 18444 free, run
+
+```sh
+bench/server/tls13.sh build
+bench/server/https.sh 1.3 4
+```
+
+The launcher prints the CA path to stdout. In another terminal set `ca` to that path and run
+
+```sh
+curl --noproxy '*' --cacert "$ca" https://127.0.0.1:18444/fast
+/opt/homebrew/bin/openssl s_client -connect 127.0.0.1:18444 -tls1_3 -alpn http/1.1 \
+    -CAfile "$ca" -verify_ip 127.0.0.1 -verify_return_error -brief </dev/null
+```
+
+The launcher uses /opt/homebrew/bin/openssl to generate a private P-256 test CA and a leaf for IP 127.0.0.1 and DNS localhost under `$TMPDIR`. Stop with Ctrl-C. Exit, INT, HUP and TERM remove the directory. No keychain changes or sudo. The optional `immediate` argument following the worker count works like HTTP.
+
+The offline build stages the shared reactor and routes, the TLS sources in `tls13/*.blood.in` and Blood 0.0.26's local tls and verify packages under `.blood/`. This keeps the shared bench manifest and lock untouched. In this version `TlsHandshake` is the client API. The server uses `TlsServer.handshake`, `ServerHandshake.step` and `Session` directly. ALPN offers only `http/1.1`. Each worker uses the same single Poll and delay FIFO as HTTP. A slot keeps partial records and pending output across wakes. Large replies are sealed from shared storage one 16 KiB chunk at a time.
+
+Stop manually started servers before running the automated checks or the sweep. The sweep starts its own server and measures the Blood PID in `server.pid` separately from the shell launcher.
+
+```sh
+bench/server/tls13.sh test
+bench/server/tls13.sh check
+bench/server/tls13.sh lint
+bench/server/check-tls13.sh
+bench/oha/run.sh tls1.3 full
+```
+
+See [measurements and Blood lessons](measurements.md) for the local CPU comparison, handshake timing and test output.
+
+## TLS 1.2
 
 `bench/server/https.sh` starts macOS Apache on https://127.0.0.1:18443/fast with TLS 1.2 (its LibreSSL has no TLS 1.3). Use it for correctness only, not for speed: at about 50,000 req/s Apache already used 6 to 7 cores while `oha` used less than one, and at 500 connections it closes a few connections that are still in use. Its stdout gives the temporary CA path. Use it with `--cacert`. Keys and the document root stay under a private directory in `$TMPDIR` (Apache cannot read /Volumes) and are removed on normal exit, INT, TERM or HUP. No trust-store changes are required.
 

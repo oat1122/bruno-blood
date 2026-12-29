@@ -15,7 +15,9 @@ if [[ $endpoint == http ]]; then
     url=http://127.0.0.1:18080/fast
     bench/server/.blood/server 4 &
 else
-    url=https://127.0.0.1:18443/fast
+    port=18443
+    if [[ $endpoint == tls1.3 ]]; then port=18444; fi
+    url=https://127.0.0.1:$port/fast
     bench/server/https.sh "${endpoint#tls}" > "$tmp/ca" &
 fi
 pid=$!
@@ -39,7 +41,9 @@ if [[ $endpoint != http ]]; then warm+=(--cacert "$ca"); fi
 "$oha" "${warm[@]}" "$url"
 if [[ $mode == full ]]; then
     export server_pid=$pid
-    if [[ $endpoint != http ]]; then
+    if [[ $endpoint == tls1.3 ]]; then
+        server_pid=$(cat "${ca%/*}/server.pid")
+    elif [[ $endpoint == tls1.2 ]]; then
         server_pid=$(cat "${ca%/*}/httpd.pid")
     fi
 fi
