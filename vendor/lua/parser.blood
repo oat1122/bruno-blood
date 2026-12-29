@@ -65,6 +65,8 @@ priv struct Parser {
     pub keep_lines: bool
     /// Line of the name or index that `discharge_one` still has to emit.
     pub pending_line: u32
+    /// The token at which `tick` last asked whether to stop.
+    pub polled: u64 = 0
 }
 
 @derive(Copy, Eq)
@@ -118,6 +120,11 @@ priv fn parse_err(line: u32, detail: str) -> LuaErr {
 
 priv fn Parser.tick(mut p: Parser) fails { LuaErr } {
     budget_charge_steps(mut p.budget, 1)?
+    // A list of names has up to `MAX_LOCALS` of them, and no step.
+    if p.pos - p.polled >= POLL_STEPS / 4 {
+        p.polled = p.pos
+        budget_poll(p.budget)?
+    }
 }
 
 priv fn Parser.take_tok_bytes(mut p: Parser) -> Vec<u8> {
@@ -213,9 +220,11 @@ priv fn Parser.emit_at(mut p: Parser, op: Op, line: u32) -> u64 fails { LuaErr }
         let marks: u64 = p.funcs[fi].lines.len()
         if marks == 0 || p.funcs[fi].lines[marks - 1].line != line {
             if marks > 0 { budget_charge_mem(mut p.budget, LINE_MARK_BYTES)? }
+            budget_grow(mut p.budget, p.funcs[fi].lines)?
             p.funcs[fi].lines.push(LineMark { pc: pc.to_u32(), line })
         }
     }
+    budget_grow(mut p.budget, p.funcs[fi].code)?
     p.funcs[fi].code.push(op)
     pc
 }
@@ -284,6 +293,7 @@ priv fn Parser.add_const_num(mut p: Parser, x: f64) -> u32 fails { LuaErr } {
     }
     if n >= MAX_ARENA_LEN { fail limit_err("script exceeded maximum constant count") }
     budget_charge_mem(mut p.budget, CONST_VAL_BYTES)?
+    budget_grow(mut p.budget, p.funcs[fi].consts)?
     p.funcs[fi].consts.push(.Num(x))
     n.to_u32()
 }
@@ -294,7 +304,7 @@ priv fn bytes_eq_metered(mut budget: Budget, left: [u8], right: [u8]) -> bool fa
         return false
     }
     budget_charge_byte_steps(mut budget, left.len())?
-    std.bytes.eq(left, right)
+    same_bytes(budget, left, right)?
 }
 
 priv fn Parser.add_const_str(mut p: Parser, move bs: Vec<u8>) -> u32 fails { LuaErr } {
@@ -312,6 +322,7 @@ priv fn Parser.add_const_str(mut p: Parser, move bs: Vec<u8>) -> u32 fails { Lua
     }
     if n >= MAX_ARENA_LEN { fail limit_err("script exceeded maximum constant count") }
     budget_charge_mem(mut p.budget, 48)?
+    budget_grow(mut p.budget, p.funcs[fi].consts)?
     p.funcs[fi].consts.push(.Str(move bs))
     n.to_u32()
 }
@@ -333,6 +344,7 @@ priv fn Parser.add_local(mut p: Parser, move name: Vec<u8>) -> u16 fails { LuaEr
     budget_charge_mem(mut p.budget, 32)?
     let s: u16 = p.alloc_slot()?
     let fi: u64 = p.cur_idx()
+    budget_grow(mut p.budget, p.funcs[fi].locals)?
     p.funcs[fi].locals.push(LocalVar { name: move name, slot: s, captured: false })
     s
 }
@@ -340,6 +352,7 @@ priv fn Parser.add_local(mut p: Parser, move name: Vec<u8>) -> u16 fails { LuaEr
 priv fn Parser.add_local_at(mut p: Parser, move name: Vec<u8>, slot: u16) fails { LuaErr } {
     budget_charge_mem(mut p.budget, 32)?
     let fi: u64 = p.cur_idx()
+    budget_grow(mut p.budget, p.funcs[fi].locals)?
     p.funcs[fi].locals.push(LocalVar { name: move name, slot, captured: false })
 }
 
@@ -383,6 +396,7 @@ priv fn Parser.add_upval(mut p: Parser, fi: u64, desc: UpvalDesc) -> u16 fails {
         fail parse_err(p.line(), "function has too many upvalues")
     }
     budget_charge_mem(mut p.budget, UPVAL_DESC_BYTES)?
+    budget_grow(mut p.budget, p.funcs[fi].upvals)?
     p.funcs[fi].upvals.push(desc)
     n.to_u16()
 }
@@ -457,8 +471,10 @@ priv fn Parser.discharge_one(mut p: Parser, e: ExprDesc) fails { LuaErr } {
     }
 }
 
-priv fn Parser.to_lhs(mut p: Parser, e: ExprDesc, line: u32) -> LhsTarget fails { LuaErr } {
-    match e {
+/// `line` is where the target starts. Storing to it can fail at the line of its last name or index.
+priv fn Parser.to_lhs(mut p: Parser, e: ExprDesc, line: u32) -> (LhsTarget, u32) fails { LuaErr } {
+    let store_line: u32 = p.pending_line
+    let target: LhsTarget = match e {
         .Local(s) => .Local(s),
         .Upval(u) => .Upval(u),
         .Global(c) => .Global(c),
@@ -474,6 +490,7 @@ priv fn Parser.to_lhs(mut p: Parser, e: ExprDesc, line: u32) -> LhsTarget fails 
         },
         _ => fail parse_err(line, "syntax error: invalid assignment target"),
     }
+    (target, store_line)
 }
 
 priv fn binop_of(k: TokKind) -> Option<BinOp> {
@@ -526,6 +543,7 @@ priv fn Parser.finish_func(mut p: Parser, line: u32) -> u32 fails { LuaErr } {
     }
     if p.protos.len() >= MAX_ARENA_LEN { fail limit_err("script exceeded maximum prototype count") }
     budget_charge_mem(mut p.budget, PROTO_BYTES)?
+    budget_grow(mut p.budget, p.protos)?
     let idx: u32 = p.protos.len().to_u32()
     p.protos.push(Proto {
         num_params: fs.num_params,
@@ -601,7 +619,7 @@ priv fn Parser.table_ctor(mut p: Parser) fails { LuaErr } {
             p.expect(.Eq, "'='")?
             let ve: ExprDesc = p.expr()?
             p.discharge_one(ve)?
-            let _ = p.emit(.SetInit)?
+            let _ = p.emit_at(.SetInit, fline)?
         } else if p.peek() == .Ident && p.toks[p.pos + 1].kind == .Eq {
             let name: Vec<u8> = p.expect_ident()?
             p.advance()
@@ -609,7 +627,7 @@ priv fn Parser.table_ctor(mut p: Parser) fails { LuaErr } {
             let _ = p.emit(.PushConst(kc))?
             let ve: ExprDesc = p.expr()?
             p.discharge_one(ve)?
-            let _ = p.emit(.SetInit)?
+            let _ = p.emit_at(.SetInit, fline)?
         } else {
             let ve: ExprDesc = p.expr()?
             let pk: TokKind = p.peek()
@@ -918,6 +936,7 @@ priv fn Parser.emit_store(mut p: Parser, tgt: LhsTarget, line: u32) fails { LuaE
 priv fn Parser.block(mut p: Parser) fails { LuaErr } {
     p.enter()?
     while !is_block_end(p.peek()) {
+        p.tick()?
         if p.peek() == .Semi {
             p.advance()
         } else {
@@ -1181,13 +1200,14 @@ priv fn Parser.func_stmt(mut p: Parser) fails { LuaErr } {
     if p.match_tok(.Colon) {
         p.discharge_one(e)?
         let mnm: Vec<u8> = p.expect_ident()?
+        p.pending_line = p.prev_line
         let c: u32 = p.add_const_str(move mnm)?
         e = .FieldStack(c)
         is_method = true
     }
-    let tgt: LhsTarget = p.to_lhs(e, line)?
+    let (tgt, store_line) = p.to_lhs(e, line)?
     let _ = p.func_body(if is_method { .Method } else { .Function })?
-    p.emit_store(tgt, line)?
+    p.emit_store(tgt, store_line)?
     p.funcs[fi].active_slots = saved_slots
 }
 
@@ -1242,7 +1262,7 @@ priv fn Parser.expr_stmt(mut p: Parser) fails { LuaErr } {
     if p.peek() == .Eq || p.peek() == .Comma {
         let tgt_bytes: u64 = 0
         let ares: Result<(), LuaErr> = try {
-            let targets: Vec<LhsTarget> = []
+            let targets: Vec<(LhsTarget, u32)> = []
             budget_charge_mem(mut p.budget, 8)?
             tgt_bytes += 8
             targets.push(p.to_lhs(first, line)?)
@@ -1262,7 +1282,8 @@ priv fn Parser.expr_stmt(mut p: Parser) fails { LuaErr } {
             let i: u64 = n
             while i > 0 {
                 i -= 1
-                p.emit_store(targets[i], line)?
+                let (tgt, store_line) = targets[i]
+                p.emit_store(tgt, store_line)?
             }
         }
         budget_release_mem(mut p.budget, tgt_bytes)
@@ -1327,7 +1348,7 @@ priv fn Parser.stmt(mut p: Parser) -> bool fails { LuaErr } {
     false
 }
 
-priv fn proto_hash(p: Proto, sip: std.crypto.SipKey) -> u64 {
+priv fn proto_hash(p: Proto, sip: std.crypto.SipKey, b: Budget) -> u64 fails { LuaErr } {
     let h: u64 = hash_tagged_u64(sip, 0x30, p.num_params.to_u64())
     h = hash_tagged_u64(sip, 0x31, h ^ p.num_locals.to_u64())
     h = hash_tagged_u64(sip, 0x32, h ^ (if p.is_vararg { 1 } else { 0 }))
@@ -1335,10 +1356,25 @@ priv fn proto_hash(p: Proto, sip: std.crypto.SipKey) -> u64 {
     h = hash_tagged_u64(sip, 0x34, h ^ p.consts.len())
     h = hash_tagged_u64(sip, 0x35, h ^ p.upvals.len())
     for i in 0..p.consts.len() {
+        if i % POLL_ENTRIES == 0 { budget_poll(b)? }
         match p.consts[i] {
             .Num(x) => h = hash_tagged_u64(sip, 0x36, h ^ x.to_bits()),
-            .Str(bs) => h = hash_tagged_u64(sip, 0x37, h ^ sip.hash13(bs)),
+            .Str(bs) => {
+                let .Some(text) = string_hash(sip, bs, b) else { fail budget_end(b) }
+                h = hash_tagged_u64(sip, 0x37, h ^ text)
+            },
         }
+    }
+    h
+}
+
+/// Non-adversarial fingerprint for repeated-chunk reuse; verified byte-for-byte on hit.
+priv fn fingerprint(protos: Vec<Proto>, b: Budget) -> u64 fails { LuaErr } {
+    let sip: std.crypto.SipKey = default_hash_key()
+    let h: u64 = hash_tagged_u64(sip, 0x40, protos.len())
+    for i in 0..protos.len() {
+        if i % POLL_ENTRIES == 0 { budget_poll(b)? }
+        h = hash_tagged_u64(sip, 0x41, h ^ proto_hash(protos[i], sip, b)?)
     }
     h
 }
@@ -1356,18 +1392,62 @@ pub fn compile(src: [u8], limits: Limits = Limits.standard()) -> Chunk fails { E
 
 /// As `compile`, for code that places and calls know as `name`. Without a name the chunk keeps no
 /// lines, and places and calls leave its functions out.
+///
+/// Raising `stop`, or cancelling the task that compiles, ends it. With a `pool` the memory that the
+/// compiler needs comes from there until it is done, and `limits` holds for that memory too.
 pub fn compile_named(
     src: [u8],
     name: str,
     limits: Limits = Limits.standard(),
+    stop: Option<view std.sync.Atomic<bool>> = .None,
+    pool: Option<view Pool> = .None,
+) -> Chunk fails { Fault } {
+    let never: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    let flag: view std.sync.Atomic<bool> = stop ?? never
+    let own: Pool = Pool.tree(limits)
+    let owner: u64 = if pool is .Some(p) { new_owner(p) } else { 0 }
+    defer {
+        if pool is .Some(p) {
+            if own.used() > PAGE { leave_large(p, owner) }
+            give(p, own.used())
+        }
+    }
+    compile_within(src, name, limits, flag, pool, own, owner)?
+}
+
+/// Turn all tokens into `p.protos`, and give their fingerprint.
+priv fn parse_all(mut p: Parser) -> u64 fails { LuaErr } {
+    p.push_func(0, .Variadic)
+    p.scoped_block()?
+    let line = p.line()
+    p.expect(.Eof, "<eof>")?
+    let _ = p.finish_func(line)?
+    fingerprint(p.protos, p.budget)?
+}
+
+priv fn compile_within(
+    src: [u8],
+    name: str,
+    limits: Limits,
+    stop: view std.sync.Atomic<bool>,
+    pool: Option<view Pool>,
+    own: view Pool,
+    owner: u64,
 ) -> Chunk fails { Fault } {
     let budget: Budget = Budget {
-        mem_bytes: 0u64,
+        mem_bytes: 0,
         max_mem_bytes: limits.max_mem_bytes,
-        steps: 0u64,
-        max_steps: limits.max_steps,
+        steps: 0,
+        max_steps: 0,
+        step_limit: limits.max_steps,
+        stop: .Some(stop),
+        pool,
+        tree: .Some(own),
+        block_limit: limits.max_mem_bytes,
+        owner,
     }
-    let protos: Vec<Proto> = try {
+    try {
+        budget_poll(budget)?
         let toks = lex_all(src, mut budget)?
         let p = Parser {
             toks: move toks,
@@ -1376,16 +1456,12 @@ pub fn compile_named(
             depth: 0,
             protos: [],
             funcs: [],
-            budget,
+            budget: move budget,
             keep_lines: !name.is_empty(),
             pending_line: 1,
         }
-        p.push_func(0, .Variadic)
-        p.scoped_block()?
-        let line = p.line()
-        p.expect(.Eof, "<eof>")?
-        let _ = p.finish_func(line)?
-        move p.protos
+        let hash: u64 = parse_all(mut p)?
+        Chunk { protos: move p.protos, hash, name: name.clone() }
     } catch {
         LuaErr { kind, msg, line, .. } => fail Fault {
             kind,
@@ -1393,11 +1469,4 @@ pub fn compile_named(
             places: if line == 0 { [] } else { [Place { chunk: name.clone(), line }] },
         },
     }
-    // Non-adversarial fingerprint for repeated-chunk reuse; verified byte-for-byte on hit.
-    let sip: std.crypto.SipKey = default_hash_key()
-    let total_hash: u64 = hash_tagged_u64(sip, 0x40, protos.len())
-    for i in 0..protos.len() {
-        total_hash = hash_tagged_u64(sip, 0x41, total_hash ^ proto_hash(protos[i], sip))
-    }
-    Chunk { protos: move protos, hash: total_hash, name: name.clone() }
 }

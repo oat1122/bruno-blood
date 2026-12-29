@@ -1,0 +1,165 @@
+namespace lua
+
+// Tests of the changes in CHANGES.md: the memory that a watched VM counts, and that VMs share.
+
+test "watching leaves the step limit as it is, and counts at most 2.5 times the memory" {
+    let src = "local t = {} for i = 1, 3000 do t[i] = 'k' .. i end return ('x'):rep(30):find(('x*'):rep(3) .. 'y')"
+    let sources: [str] = [src, "local n = 0 for i = 1, 9000 do n = n + i end return n"]
+    for i in 0..sources.len() {
+        let steps = least(1, 100_000_000) { n => fits(sources[i], Limits { max_steps: n }) }
+        assert !watched(sources[i], limits: Limits { max_steps: steps - 1 }).text.starts_with("ok")
+        assert watched(sources[i], limits: Limits { max_steps: steps }).text.starts_with("ok")
+        let bytes = least(1, 100_000_000) { n => fits(sources[i], Limits { max_mem_bytes: n }) }
+        assert watched(sources[i], limits: Limits { max_mem_bytes: bytes - 1 }).text.contains(MSG_MAX_MEM)
+        assert watched(sources[i], limits: Limits { max_mem_bytes: bytes * 5 / 2 }).text.starts_with("ok")
+    }
+}
+
+priv fn least(low: u64, high: u64, fits: (u64) -> bool) -> u64 {
+    let lo = low
+    let hi = high
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if fits(mid) { hi = mid } else { lo = mid + 1 }
+    }
+    lo
+}
+
+priv fn fits(src: str, limits: Limits) -> bool {
+    let run: Result<Value, Error> = try {
+        let vm = Vm.with_limits(limits)?
+        vm.register_fn("stop")?
+        vm.register_require()?
+        vm.run(compile_named(src, "run.lua") catch { f => fail Error { kind: f.kind, message: f.message } })?
+    }
+    run is .Ok(_)
+}
+
+test "VMs that share a pool stop at its limit and give everything back" {
+    let grow = "local t = {} for i = 1, 1e9 do t[i] = 'k' .. i end"
+    let got = watched(grow, pool_bytes: 1_000_000)
+    assert got.text == "ErrorKind.Limit scripts running together exceeded the memory limit they share run.lua:1"
+    assert got.left == 0
+    assert watched("return 1", pool_bytes: 1000).text
+        == "ErrorKind.Limit scripts running together exceeded the memory limit they share"
+    let stop = std.sync.Atomic.new(false)
+    let pool = Pool.new(400_000)
+    let a = Vm.new()?
+    let b = Vm.new()?
+    a.watch(stop, pool)?
+    b.watch(stop, pool)?
+    let both = pool.used()
+    assert both > 0 && both <= 400_000
+    let chunk = compile("t = {} for i = 1, 3000 do t[i] = i end")?
+    let _ = a.run(chunk)?
+    assert pool.used() > both
+    a.unwatch()
+    a.unwatch()
+    assert pool.used() == both / 2
+    b.watch(stop, pool)?
+    b.set_limits(Limits.standard())
+    b.unwatch()
+    assert pool.used() == 0
+}
+
+test "the pool covers loaded functions with a long script name" {
+    let source = "f = function() end\n".repeat(256)
+    let chunk = compile_named(source, "n".repeat(4096))?
+    let pool = Pool.new(131_072)
+    let stop = std.sync.Atomic.new(false)
+    let vm = Vm.with_limits(Limits { max_mem_bytes: 131_072 })?
+    vm.watch(stop, pool)?
+    let result = try { vm.run(chunk)? }
+    let counted = pool.used()
+    vm.unwatch()
+    assert pool.used() == 0
+    if result is .Err(e) {
+        assert e.kind is .Limit && e.message.contains("memory")
+        return
+    }
+    let before = std.perf.heap_bytes()
+    let copy = vm.clone()
+    let held = std.perf.heap_bytes() - before
+    copy.set_seed(1)
+    assert "$held held / $counted charged / ${held * 10 <= counted * 18}" == "$held held / $counted charged / true"
+}
+
+/// Finds the same module under every name.
+priv layer Host.Library: Host {
+    fn call(_name: str, _args: [Value]) -> Vec<Value> fails { Error } { fail Error.host("refused") }
+    fn print(_line: str) {}
+    fn module(name: str, _at: Place) -> Option<Chunk> fails { Error } {
+        let src = "local x, y = 1, 2\nlocal function f(a, b)\n  return a + b .. '$name'\nend\nreturn {f = f, x = x}"
+        .Some(compile_named(src, "a/module/with/a/longer/name/$name.lua") catch { f => fail Error { kind: f.kind, message: f.message } })
+    }
+}
+
+/// Bytes that `src` leaves counted when it ends, and that a copy of its VM takes from the heap.
+priv fn counted_and_held(src: str, name: str = "run.lua") -> (u64, u64) fails { Error } {
+    let stop = std.sync.Atomic.new(false)
+    let pool = Pool.new(1_000_000_000)
+    let vm = Vm.with_limits(Limits { max_mem_bytes: 500_000_000, max_steps: 1_000_000_000 })?
+    vm.register_require()?
+    vm.watch(stop, pool)?
+    let chunk = compile_named(src, name) catch { f => fail Error { kind: f.kind, message: f.message } }
+    let _ = provide { Host.Library } { vm.run_with_host(chunk)? }
+    let counted = vm.state.budget.taken - vm.state.budget.room
+    let before = std.perf.heap_bytes()
+    let copy = vm.clone()
+    let held = std.perf.heap_bytes() - before
+    copy.set_seed(1)
+    vm.unwatch()
+    if pool.used() != 0 { fail Error.host("${pool.used()} bytes left") }
+    (counted, held)
+}
+
+test "what a script holds is never more than what is counted" {
+    let shapes: [str] = [
+        "t = {} for i = 1, 5000 do t[i] = i end",
+        "t = {} for i = 1, 5000 do t[i + 0.5] = i end",
+        "t = {} for i = 1, 5000 do t[i] = 'k' .. i end",
+        "t = {} for i = 1, 50 do t[i] = ('x'):rep(i * 700) end",
+        "t = {} for i = 1, 5000 do t[i] = {} end",
+        "t = {} for i = 1, 5000 do t[i] = {i} end",
+        "t = {} for i = 1, 5000 do t[i] = {id = i, name = 'n', done = true} end",
+        "t = {} for i = 1, 5000 do t[i] = function() end end",
+        "t = {} for i = 1, 5000 do t[i] = function() return i, t end end",
+        "local function down(n) if n > 0 then return 1 + down(n - 1) end return 0 end down(150)",
+        "for i = 1, 300 do local s = ('x'):rep(100) .. i s:gsub('x', 'yz') s:upper() end",
+        "local function f(...) return ... end for i = 1, 100 do f(unpack({}, 1, i * 20)) end",
+        "t = {} for i = 1, 3000 do t[i % 100 + 0.5] = i t[i % 90 + 0.5] = nil end",
+        "for i = 1, 200 do require('m' .. i) end",
+    ]
+    for src in shapes {
+        let (counted, held) = counted_and_held(src)?
+        assert "$src: ${held <= counted}, $held of $counted" == "$src: true, $held of $counted"
+    }
+    let functions = "f = function() end\n".repeat(200)
+    for n in [10u64, 100, 1000, 10_000, 100_000] {
+        let (counted, held) = counted_and_held(functions, "n".repeat(n))?
+        assert "$n: ${held <= counted}, $held of $counted" == "$n: true, $held of $counted"
+    }
+}
+
+test "a loop that drops what it makes counts no more the longer it runs" {
+    let bodies: [str] = [
+        "local s = ('x'):rep(3000) .. i % 5",
+        "local s = ('x'):rep(900):gsub('x', 'yz')",
+        "local s = ('%99.99f'):format(i % 5)",
+        "table.sort(t, down)",
+        "table.concat(t, ',')",
+        "t[i + 0.5] = i t[i - 50 + 0.5] = nil",
+        "select('#', unpack(t))",
+        "pcall(error, 'no')",
+        "all(unpack(t, 1, 100))",
+    ]
+    let made = "local t = {} for i = 1, 300 do t[i] = i % 7 end local function down(a, b) return a > b end local function all(...) return ... end"
+    for body in bodies {
+        let sizes: Vec<u64> = []
+        for n in [200u64, 3000] {
+            let (counted, _) = counted_and_held("$made for i = 1, $n do $body end")?
+            sizes.push(counted)
+        }
+        assert "$body: ${sizes[1]}" == "$body: ${sizes[0]}"
+    }
+}

@@ -65,17 +65,31 @@ priv struct MatchState {
     pub depth: u64
     pub caps: Vec<Capture>
     pub steps_left: u64
-    /// The steps after `steps_left`, and what to look at before taking more of them.
-    pub later: u64 = 0
+    /// Steps of the VM after `steps_left`, those already taken of them, and what to look at first.
+    pub own: u64 = 0
+    pub taken: u64 = 0
     pub stop: Option<view std.sync.Atomic<bool>> = .None
+    pub tree: Option<view Pool> = .None
 }
 
 /// For one search with what is left of `budget`. `caps` is only there to be filled again.
 priv fn MatchState.new(budget: Budget, move caps: Vec<Capture>) -> MatchState {
     caps.truncate(0)
-    let steps_left: u64 = std.u64.saturating_sub(budget.max_steps, budget.steps)
-    let later: u64 = std.u64.saturating_sub(budget_remaining_steps(budget), steps_left)
-    MatchState { level: 0, depth: 0, caps, steps_left, later, stop: budget.stop }
+    MatchState {
+        level: 0,
+        depth: 0,
+        caps,
+        steps_left: std.u64.saturating_sub(budget.max_steps, budget.steps),
+        own: std.u64.saturating_sub(budget.step_limit, budget.max_steps),
+        stop: budget.stop,
+        tree: budget.tree,
+    }
+}
+
+/// Count what the search used.
+priv fn MatchState.settle(ms: MatchState, mut b: Budget) {
+    b.max_steps += ms.taken
+    b.steps = std.num.max(b.steps, std.u64.saturating_sub(b.max_steps, ms.steps_left))
 }
 
 /// What a search found. Without `stop`, so that the VM may change while this is read.
@@ -90,14 +104,15 @@ priv fn MatchState.tick_n(mut ms: MatchState, n: u64) fails { LuaErr } {
 
 @cold
 priv fn MatchState.look(mut ms: MatchState, n: u64) fails { LuaErr } {
-    if stop_wanted(ms.stop) { fail stop_err() }
-    let more: u64 = std.num.min(std.u64.saturating_add(n, POLL_STEPS), ms.later)
-    ms.later -= more
-    ms.steps_left += more
-    if n > ms.steps_left {
+    poll(ms.stop, ms.tree)?
+    let more: u64 = draw_steps(ms.tree, ms.own, n - ms.steps_left)
+    if more == 0 {
         ms.steps_left = 0
         fail limit_err("pattern too complex")
     }
+    ms.own -= more
+    ms.taken += more
+    ms.steps_left += more
 }
 
 priv fn MatchState.tick(mut ms: MatchState) fails { LuaErr } {
@@ -503,9 +518,9 @@ priv fn intern_span(mut vm: VmState, src_id: u32, s: u64, e: u64) -> Val fails {
     if s == 0 && len == vm.strings[src_id.to_u64()].len() {
         return .Str(src_id)
     }
-    budget_check_mem(mut vm.budget, std.u64.saturating_add(32, len))?
     budget_charge_byte_steps(mut vm.budget, len)?
-    let bs: Vec<u8> = slice_bytes(vm.strings[src_id.to_u64()], s, e)
+    let bs: Vec<u8> = string_buffer(mut vm.budget, len)?
+    push_polled(vm.budget, mut bs, vm.strings[src_id.to_u64()][s..e])?
     .Str(intern_vec(mut vm, move bs)?)
 }
 
@@ -587,8 +602,9 @@ priv fn find_plain_kmp(
     }
     let lps_bytes = std.u64.saturating_mul(nn, 4)
     budget_charge_mem(mut vm.budget, lps_bytes)?
+    budget_hold(mut vm.budget, lps_bytes)?
     let res: Result<Option<(u64, u64)>, LuaErr> = try {
-        let lps: Vec<u32> = Vec.with_capacity(nn)
+        let lps: Vec<u32> = Vec.with_capacity(roomy<u32>(nn))
         lps.push(0)
         let prefix: u64 = 0
         let k: u64 = 1
@@ -627,6 +643,7 @@ priv fn find_plain_kmp(
         found
     }
     budget_release_mem(mut vm.budget, lps_bytes)
+    budget_drop(mut vm.budget, lps_bytes)
     res?
 }
 
@@ -652,7 +669,6 @@ priv fn scan_pattern(
 ) -> Option<(u64, u64, u64, Vec<Capture>)> fails { LuaErr } {
     let sn = vm.strings[src_id.to_u64()].len()
     let p_start: u64 = if anchor is .Anchored { 1 } else { 0 }
-    let budget = budget_remaining_steps(vm.budget)
     let ms = MatchState.new(vm.budget, [])
     let s = start
     let res: Result<Option<(u64, u64, u64, Vec<Capture>)>, LuaErr> = try {
@@ -675,7 +691,7 @@ priv fn scan_pattern(
         }
         found
     }
-    budget_commit_steps(mut vm.budget, budget, ms.steps_left + ms.later)
+    ms.settle(mut vm.budget)
     match move res {
         .Ok(v) => v,
         .Err(e) => {
@@ -829,12 +845,11 @@ priv fn pattern_gsub(
     let run_res: Result<(), LuaErr> = try {
         while count < limit {
             budget_charge_steps(mut vm.budget, 1)?
-            let budget: u64 = budget_remaining_steps(vm.budget)
             let run = MatchState.new(vm.budget, std.mem.take(mut ms.caps))
             let mres_r: Result<Option<u64>, LuaErr> = try {
                 run.run_match(vm.strings[src_id.to_u64()], s, vm.strings[pat_id.to_u64()], p_start)?
             }
-            budget_commit_steps(mut vm.budget, budget, run.steps_left + run.later)
+            run.settle(mut vm.budget)
             ms.level = run.level
             ms.caps = move run.caps
             let mres: Option<u64> = match mres_r {
@@ -885,8 +900,11 @@ priv fn pattern_gsub(
             buf_push_bytes(mut vm.budget, mut out, vm.strings[src_id.to_u64()][s..sn])?
         }
     }
+    if run_res is .Err(e) {
+        buf_drop(mut vm.budget, move out)
+        fail e
+    }
     budget_release_mem(mut vm.budget, out.charged)
-    run_res?
     let res_id: u32 = intern_vec(mut vm, move out.bytes)?
     (res_id, count)
 }

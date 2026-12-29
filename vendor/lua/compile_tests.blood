@@ -1,0 +1,98 @@
+namespace lua
+
+// Tests of the changes in CHANGES.md: reading a script can be stopped, and its memory has a limit.
+
+/// What reading may still do without asking: `POLL_STEPS`, with the flag up.
+priv fn last_steps(stop: view std.sync.Atomic<bool>) -> Budget {
+    Budget { mem_bytes: 0, max_mem_bytes: std.u64.MAX, steps: 0, max_steps: POLL_STEPS, step_limit: std.u64.MAX, stop: .Some(stop) }
+}
+
+priv fn how_it_ended(end: Result<(), LuaErr>, b: Budget) -> str {
+    let kind = match end { .Ok(_) => "read to its end", .Err(e) => "${e.kind}" }
+    if b.steps <= POLL_STEPS { kind } else { "$kind after ${b.steps} steps" }
+}
+
+test "the lexer notices a stop within 4,096 tokens or 64 KB" {
+    let stop = std.sync.Atomic.new(true)
+    let n = POLL_BYTES + 10
+    let sources: [str] = [
+        "a ".repeat(4100),
+        "'a' ".repeat(4100),
+        "--${"x".repeat(n)}",
+        "--[[${"x".repeat(n)}]]",
+        "x = [[${"x".repeat(n)}]]",
+        "x = '${"x".repeat(n)}'",
+        "x = [${"=".repeat(n)}[",
+        "#!${"x".repeat(n)}",
+        "x".repeat(n),
+        " ".repeat(n),
+        "\n".repeat(n),
+        "x = ${"1".repeat(POLL_BYTES)} ".repeat(2),
+    ]
+    for i in 0..sources.len() {
+        let b = last_steps(stop)
+        let end = try { let _ = lex_all(sources[i], mut b)? }
+        assert "$i ${how_it_ended(end, b)}" == "$i ErrorKind.Cancelled"
+    }
+}
+
+test "the parser notices a stop within 4,096 tokens" {
+    let stop = std.sync.Atomic.new(true)
+    let names = "a${",a".repeat(1023)}"
+    let sources: [str] = [
+        ";".repeat(5000), "x = 1 ".repeat(5000), "f()".repeat(5000), "x = {${"[1]=1,".repeat(5000)}}", "x = 1${"+1".repeat(5000)}",
+        "x = a${".b".repeat(5000)}", "x = f${"()".repeat(5000)}", "function a${".b".repeat(5000)}() end", "f = function() return end ".repeat(5000),
+        "f = function($names) end ".repeat(9), "do local $names end ".repeat(9), "for $names in f do end ".repeat(9), "do local $names = $names end ".repeat(9),
+    ]
+    for source in sources {
+        let free = Budget { mem_bytes: 0, max_mem_bytes: std.u64.MAX, steps: 0, max_steps: std.u64.MAX }
+        let toks = lex_all(source, mut free) catch { e => return std.r#test.fail_msg(e.msg) }
+        let p = Parser {
+            toks: move toks, pos: 0, prev_line: 1, depth: 0, protos: [], funcs: [], budget: last_steps(stop), keep_lines: true, pending_line: 1,
+        }
+        let end = try { let _ = parse_all(mut p)? }
+        let what = "${source[0..12]} at ${p.pos}"
+        assert "$what: ${how_it_ended(end, p.budget)}, ${p.pos <= POLL_STEPS}" == "$what: ErrorKind.Cancelled, true"
+    }
+}
+
+test "the fingerprint notices a stop" {
+    let stop = std.sync.Atomic.new(true)
+    for source in ["return 1", "f = function() end ".repeat(3000), "return '${"x".repeat(200_000)}'"] {
+        let chunk = compile(source)?
+        let end = try { let _ = fingerprint(chunk.protos, last_steps(stop))? }
+        assert end is .Err(e) && e.kind is .Cancelled
+    }
+}
+
+test "what the compiler needs is limited, and goes back to the pool" {
+    let never = std.sync.Atomic.new(false)
+    let limits = Limits { max_steps: 10_000_000, max_mem_bytes: 3_000_000 }
+    let pool = Pool.new(2_000_000)
+    for (source, want) in [
+        ("x = 1 ".repeat(1000), "ok"),
+        ("x = 1 ".repeat(7000), "ErrorKind.Limit scripts running together exceeded the memory limit they share"),
+        ("x = 1 ".repeat(20_000), "ErrorKind.Limit script exceeded maximum memory limit"),
+        ("x = ", "ErrorKind.Syntax unexpected symbol"),
+    ] {
+        let end = match try { compile_named(source, "run.lua", limits, .Some(never), .Some(pool))? } {
+            .Ok(_) => "ok",
+            .Err(f) => "${f.kind} ${f.message}",
+        }
+        assert end == want
+        assert pool.used() == 0
+    }
+}
+
+test "a compiler that is refused leaves none of its large blocks counted" {
+    let never = std.sync.Atomic.new(false)
+    let pool = Pool.new(100_000_000)
+    let source = "x = 1 ".repeat(60_000)
+    for (most, want) in [(60_000_000u64, true), (3_000_000, false), (5_000_000, false), (8_000_000, false), (13_000_000, false), (60_000_000, true)] {
+        let limits = Limits { max_steps: 10_000_000, max_mem_bytes: most }
+        let end = try { compile_named(source, "run.lua", limits, .Some(never), .Some(pool))? }
+        assert "$most ${end is .Ok(_)}" == "$most $want"
+        assert pool.used() == 0
+        for i in 0..pool.large.len() { assert large_at(pool, i).owner == 0 }
+    }
+}
