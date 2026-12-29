@@ -30,7 +30,7 @@ The tree has 10 groups × 10 sets × 50 requests. Slow has 1,000 independent GET
 
 ## TLS
 
-`bench/server/https.sh` starts macOS Apache on https://127.0.0.1:18443/fast with TLS 1.2 (its LibreSSL has no TLS 1.3). Its stdout gives the temporary CA path. Use it with `--cacert`. Keys and the document root stay under a private directory in `$TMPDIR` (Apache cannot read /Volumes) and are removed on normal exit, INT, TERM or HUP. No trust-store changes are required.
+`bench/server/https.sh` starts macOS Apache on https://127.0.0.1:18443/fast with TLS 1.2 (its LibreSSL has no TLS 1.3). Use it for correctness only, not for speed: at about 50,000 req/s Apache already used 6 to 7 cores while `oha` used less than one, and at 500 connections it closes a few connections that are still in use. Its stdout gives the temporary CA path. Use it with `--cacert`. Keys and the document root stay under a private directory in `$TMPDIR` (Apache cannot read /Volumes) and are removed on normal exit, INT, TERM or HUP. No trust-store changes are required.
 
 ## Checks
 
