@@ -1,0 +1,156 @@
+namespace lua
+
+// Tests of the changes in CHANGES.md: which blocks count, for one VM and for those that share a pool.
+
+priv fn in_pool(pool: view Pool) -> Budget {
+    Budget { mem_bytes: 0, max_mem_bytes: 0, steps: 0, max_steps: 0, pool: .Some(pool), block_limit: 1_000_000_000 }
+}
+
+/// A block of `n` bytes is taken, or for a negative number given back.
+priv fn step(mut b: Budget, n: i64, way: Way = .Room) fails { Error } {
+    if n < 0 { return budget_give_block(mut b, (-n).to_u64(), way) }
+    budget_take_block(mut b, n.to_u64(), way) catch { e => fail Error { kind: e.kind, message: e.msg } }
+}
+
+/// What is counted after each of `steps`.
+priv fn counted_after(steps: [i64], way: Way = .Room) -> Vec<u64> fails { Error } {
+    let pool = Pool.new(1_000_000_000)
+    let b = in_pool(pool)
+    let out: Vec<u64> = []
+    for n in steps {
+        step(mut b, n, way)?
+        out.push(b.taken - b.room)
+    }
+    out
+}
+
+test "a block that was given back serves the next one that the system would use it for" {
+    assert counted_after([20_000, -20_000, 20_000, 20_000])? == [24_576, 24_576, 24_576, 49_152]
+    // Above 32 KB, in pages of 16 KB, it counts again for the other cluster of cores, but only the first time.
+    assert counted_after([100_000, -100_000, 100_000, -100_000, 100_000])? == [114_688, 114_688, 229_376, 229_376, 229_376]
+    assert counted_after([100_000, -100_000, 100_000, 100_000])? == [114_688, 114_688, 229_376, 344_064]
+    // A smaller one may be cut out of it, and then it is gone.
+    assert counted_after([100_000, -100_000, 60_000, 100_000])? == [114_688, 114_688, 180_224, 294_912]
+    // Above 2 MB it serves as a whole, for more than half of its size, and comes back.
+    let large = 8_388_608i64
+    assert counted_after([large, -large, 5_000_000, large])? == [8_404_992, 8_404_992, 8_404_992, 16_809_984]
+    assert counted_after([large, -large, 5_000_000, -5_000_000, large])? == [8_404_992, 8_404_992, 8_404_992, 8_404_992, 8_404_992]
+    assert counted_after([large, -large, 3_600_000])? == [8_404_992, 8_404_992, 12_091_392]
+    let two = counted_after([large, -large, 5_000_000, 5_000_000, -5_000_000, -5_000_000, 5_000_000, 5_000_000, large])?
+    assert two == [8_404_992, 8_404_992, 8_404_992, 13_664_256, 13_664_256, 13_664_256, 13_664_256, 13_664_256, 22_069_248]
+}
+
+test "a block of the host serves only what fits, and the smallest one that does is used" {
+    let grows = counted_after([2_500_000, -2_500_000, 2_600_000, -2_600_000, 2_700_000, -2_700_000], .Host)?
+    assert grows == [2_506_752, 2_506_752, 5_111_808, 5_111_808, 7_815_168, 7_815_168]
+    let again = counted_after([5_000_000, 8_000_000, -8_000_000, -5_000_000, 4_500_000, 8_000_000], .Host)?
+    assert again == [5_013_504, 13_025_280, 13_025_280, 13_025_280, 13_025_280, 13_025_280]
+}
+
+test "a loop over texts above 2 MB counts no more the longer it runs" {
+    let made = "local big, half = ('x'):rep(3000000), ('x'):rep(1500000)"
+    let bodies: [str] = ["big:upper()", "half:gsub('x', 'yz')", "big:rep(2)", "('%s'):format(big)", "table.concat({big, half})"]
+    for body in bodies {
+        let (short, _) = counted_and_held("$made for i = 1, 2 do local s = $body end")?
+        let (long, _) = counted_and_held("$made for i = 1, 6 do local s = $body end")?
+        // Each `{big, half}` stays until the end.
+        assert long >= short && long - short < 4096
+    }
+}
+
+test "a block that is cut out of one that another VM gave back counts as a whole" {
+    let pool = Pool.new(1_000_000_000)
+    let (a, b) = (in_pool(pool), in_pool(pool))
+    let steps: [(str, i64)] = [
+        ("a", 1_800_000), ("a", -1_800_000), ("b", 1_000_000), ("a", 1_800_000), ("a", -1_800_000),
+        ("b", 400_000), ("b", 400_000), ("b", 400_000), ("b", 400_000), ("b", 400_000), ("a", 1_800_000),
+    ]
+    // In pages of 16 KB: 113 for `a`, 65 and then 27 for `b`.
+    let counted: Vec<(u64, u64, u64)> = []
+    for (who, n) in steps {
+        if who == "a" { step(mut a, n)? } else { step(mut b, n)? }
+        counted.push(((a.taken - a.room) / 16_384, (b.taken - b.room) / 16_384, (pool.used() - a.room - b.room) / 16_384))
+    }
+    assert counted == [
+        (113, 0, 113), (113, 0, 113),
+        // The other 48 pages cannot hold a second one, so `a` gets a new block. It counts again for the other cluster.
+        (113, 65, 226), (226, 65, 339), (226, 65, 339),
+        // Three are cut out of it, the last one with a rest of 26. The others are new.
+        (226, 92, 366), (226, 119, 393), (226, 146, 446), (226, 173, 473), (226, 200, 500),
+        (226, 200, 500),
+    ]
+    for left in [b, a] {
+        give_memory(pool, .None, left.taken)
+        leave_large(pool, left.owner)
+    }
+    assert pool.used() == 0
+}
+
+test "a large block that another VM gave back counts as large as it is" {
+    let pool = Pool.new(1_000_000_000)
+    let (a, b) = (in_pool(pool), in_pool(pool))
+    let large = 8_388_608i64
+    step(mut a, large)?
+    step(mut a, -large)?
+    step(mut b, 5_000_000)?
+    // In the limits of its script it counts as what was asked for.
+    assert b.taken - b.room == 5_259_264
+    assert pool.used() - a.room - b.room == 16_809_984
+    // So `a` has to get another one, for what it still counted.
+    step(mut a, large)?
+    assert pool.used() - a.room - b.room == 16_809_984
+    step(mut b, -5_000_000)?
+    step(mut b, large)?
+    assert b.taken - b.room == 8_404_992
+    assert pool.used() - a.room - b.room == 16_809_984
+    for left in [a, b] {
+        give_memory(pool, .None, left.taken)
+        leave_large(pool, left.owner)
+    }
+    assert pool.used() == 0
+}
+
+test "nothing stays counted when a large block of another VM is refused" {
+    let pool = Pool.new(9_000_000)
+    let (a, b) = (in_pool(pool), in_pool(pool))
+    step(mut a, 5_000_000)?
+    step(mut a, -5_000_000)?
+    b.block_limit = 3_000_000
+    let first = try { step(mut b, 2_900_000)? }
+    assert first is .Err(e) && e.message == memory_text()
+    // What it asks for fits in the pool now, but not the whole block.
+    b.block_limit = 1_000_000_000
+    let second = try { step(mut b, 2_900_000)? }
+    assert second is .Err(e) && e.message == shared_memory_text()
+    for left in [b, a] {
+        give_memory(pool, .None, left.taken)
+        leave_large(pool, left.owner)
+    }
+    assert pool.used() == 0
+    for i in 0..pool.large.len() { assert large_at(pool, i).owner == 0 }
+}
+
+test "a script counts the large block that it gets from one that has ended" {
+    let stop = std.sync.Atomic.new(false)
+    let pool = Pool.new(1_000_000_000)
+    let used: Vec<u64> = []
+    for src in ["s = ('x'):rep(5000000)", "s = ('x'):rep(8000000)", "s = ('x'):rep(5000000)", "s = ('x'):rep(5000000)"] {
+        let vm = Vm.new()?
+        vm.watch(stop, pool)?
+        let _ = vm.run(compile(src)?)?
+        used.push(pool.used() - vm.state.budget.room)
+        vm.unwatch()
+        assert pool.used() == 0
+    }
+    // Of the blocks that are left, the system uses the smallest one that is large enough.
+    assert used[2] == used[0] && used[3] == used[0]
+    let other = Pool.new(1_000_000_000)
+    for src in ["s = ('x'):rep(8000000)", "s = ('x'):rep(5000000)"] {
+        let vm = Vm.new()?
+        vm.watch(stop, other)?
+        let _ = vm.run(compile(src)?)?
+        used.push(other.used() - vm.state.budget.room)
+        vm.unwatch()
+    }
+    assert used[4] == used[1] && used[5] == used[1]
+}

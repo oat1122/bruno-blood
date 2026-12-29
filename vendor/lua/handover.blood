@@ -1,0 +1,126 @@
+/// What the VM and its host hand to each other, with the memory that goes along. The VM counts what
+/// it got as long as it has it, and what it made for the host until that is dropped or handed out.
+namespace lua
+
+/// Bytes of a `str` that needs no block of its own.
+priv const SHORT_TEXT: u64 = 23
+
+/// A copy that was made for the host is dropped.
+priv fn give_public(mut b: Budget, v: Value) {
+    if b.pool is .None { return }
+    match v {
+        .Str(bytes) => budget_give_block(mut b, bytes.cap()),
+        .Table(entries) => {
+            for e in entries {
+                give_public(mut b, e.key)
+                give_public(mut b, e.value)
+            }
+            budget_give_block(mut b, entries.cap() * std.mem.size_of<Entry>())
+        },
+        .Nil | .Bool(_) | .Num(_) | .Function => {},
+    }
+}
+
+/// A copy that was made for the host is the host's now.
+priv fn forget_public(mut b: Budget, v: Value) {
+    if b.pool is .None { return }
+    match v {
+        .Str(bytes) => b.room += block_bytes(bytes.cap()),
+        .Table(entries) => {
+            for e in entries {
+                forget_public(mut b, e.key)
+                forget_public(mut b, e.value)
+            }
+            b.room += block_of(entries)
+        },
+        .Nil | .Bool(_) | .Num(_) | .Function => {},
+    }
+}
+
+/// The host gave `v` to the VM. Fails before anything is counted when `v` cannot become a Lua value.
+priv fn take_public(mut b: Budget, v: Value) fails { LuaErr } {
+    if b.pool is .None { return }
+    match v {
+        .Str(bytes) => budget_take_block(mut b, bytes.cap(), .Host)?,
+        .Table(entries) => {
+            for e in entries {
+                take_public(mut b, e.key)?
+                take_public(mut b, e.value)?
+            }
+            budget_take_block(mut b, entries.cap() * std.mem.size_of<Entry>(), .Host)?
+        },
+        .Nil | .Bool(_) | .Num(_) | .Function => {},
+    }
+}
+
+priv fn check_public(v: Value, depth: u64) fails { LuaErr } {
+    if depth > MAX_CONVERT_DEPTH { fail limit_err("maximum table nesting depth exceeded") }
+    match v {
+        .Table(entries) => for e in entries {
+            check_public(e.key, depth + 1)?
+            check_public(e.value, depth + 1)?
+        },
+        .Function => fail runtime_err("cannot pass opaque function value into Lua"),
+        .Nil | .Bool(_) | .Num(_) | .Str(_) => {},
+    }
+}
+
+/// As `value_from_public`, for a value that the host gave away. Its texts are not copied.
+priv fn value_of_host(mut vm: VmState, move v: Value) -> Val fails { LuaErr } {
+    vm.error_val = .None
+    check_public(v, 0)?
+    take_public(mut vm.budget, v)?
+    absorb(mut vm, move v)?
+}
+
+priv fn absorb(mut vm: VmState, move v: Value) -> Val fails { LuaErr } {
+    budget_charge_steps(mut vm.budget, 1)?
+    match move v {
+        .Nil | .Function => .Nil,
+        .Bool(b) => .Bool(b),
+        .Num(x) => .Num(x),
+        .Str(bytes) => .Str(absorb_text(mut vm, move bytes)?),
+        .Table(entries) => {
+            let held: u64 = entries.cap() * std.mem.size_of<Entry>()
+            let tid: u32 = new_table(mut vm)?
+            for Entry { key, value } in move entries {
+                let k: Val = absorb(mut vm, move key)?
+                let x: Val = absorb(mut vm, move value)?
+                table_rawset(mut vm, tid, k, x)?
+            }
+            budget_give_block(mut vm.budget, held, .Host)
+            .Table(tid)
+        },
+    }
+}
+
+/// As `intern_vec`, for bytes whose block is counted whatever its size.
+priv fn absorb_text(mut vm: VmState, move bytes: Vec<u8>) -> u32 fails { LuaErr } {
+    if find_string(mut vm, bytes)? is .Some(id) {
+        budget_give_block(mut vm.budget, bytes.cap(), .Host)
+        return id
+    }
+    let slot: u64 = reserve_intern_slot(mut vm, bytes)?
+    commit_interned_string(mut vm, move bytes, slot)
+}
+
+/// As `load_chunk`, for a chunk that the host gave away.
+priv fn load_own_chunk(mut vm: VmState, move chunk: Chunk) -> u32 fails { LuaErr } {
+    let blocks: Vec<u64> = if vm.budget.pool is .None { [] } else { chunk_blocks(chunk) }
+    for bytes in blocks { budget_take_block(mut vm.budget, bytes, .Host)? }
+    let main: u32 = load_chunk(mut vm, chunk)?
+    for bytes in blocks { budget_give_block(mut vm.budget, bytes, .Host) }
+    main
+}
+
+priv fn chunk_blocks(chunk: Chunk) -> Vec<u64> {
+    let out: Vec<u64> = [chunk.protos.cap() * std.mem.size_of<Proto>(), name_bytes(chunk.name)]
+    for p in chunk.protos {
+        out.push(p.code.cap() * OP_BYTES)
+        out.push(p.consts.cap() * std.mem.size_of<ConstVal>())
+        out.push(p.upvals.cap() * UPVAL_DESC_BYTES)
+        out.push(p.lines.cap() * LINE_MARK_BYTES)
+        for c in p.consts { if c is .Str(bytes) { out.push(bytes.cap()) } }
+    }
+    out
+}

@@ -9,30 +9,31 @@ test "a script runs another one inside itself, in a VM of its own" {
 }
 
 test "scripts run each other at most four deep" {
-    let deeper = "local n = (bru.getVar('n') or 0) + 1\nbru.setVar('n', n)\nprint(n)\nbru.run('run.lua')"
+    let deeper = "local n = (bru.getVar('n') or 0) + 1\nbru.setVar('n', n)\nprint(n)\npcall(bru.run, 'run.lua')"
     provide { std.tasks.PoolTasks } {
-        assert tell(deeper)? == "run.lua:3 1\nrun.lua:3 2\nrun.lua:3 3\nrun.lua:3 4\nrun.lua:3 5\nHost run.lua:4: run.lua:4: run.lua:4: run.lua:4: run.lua:4: run.lua: scripts run each other more than 4 deep"
+        assert tell(deeper)? == "run.lua:3 1\nrun.lua:3 2\nrun.lua:3 3\nrun.lua:3 4\nrun.lua:3 5\nLimit run.lua:4: run.lua:4: run.lua:4: run.lua:4: run.lua:4: run.lua: scripts run each other more than 4 deep"
     }
 }
 
-test "what stops the inner script fails the call in the outer one" {
-    let small = Limits { steps: 100_000 }
+test "an error in the inner script fails the call in the outer one, which can catch it" {
     provide { std.tasks.PoolTasks } {
         assert tell("\nbru.run('inner.lua')", [("inner.lua", "error('no')")])? == "Host run.lua:2: inner.lua:1: no"
-        assert tell("print(pcall(bru.run, 'inner.lua'))", [("inner.lua", "while true do end")], small)? ==
-            "run.lua:1 false\tinner.lua:1: script exceeded maximum execution steps\nend"
+        assert tell("print(pcall(bru.run, 'inner.lua'))", [("inner.lua", "error('no')")])? == "run.lua:1 false\tinner.lua:1: no\nend"
     }
 }
 
 test "limits are for a script together with those inside it" {
-    let outer = "local why\nfor i = 1, 100 do\n  _, why = pcall(bru.run, 'inner.lua')\nend\nerror(bru.getVar('n') .. ' ' .. why)"
-    let count = "bru.setVar('n', (bru.getVar('n') or 0) + 1)"
+    let outer = "for i = 1, 100 do\n  print(i)\n  pcall(bru.run, 'inner.lua')\nend"
     provide { std.tasks.PoolTasks } {
-        assert tell(outer, [("inner.lua", "for i = 1, 5000 do end $count")], Limits { steps: 100_000 })? ==
-            "Runtime run.lua:5: 19 inner.lua: script exceeded maximum execution steps"
-        let printed = tell(outer, [("inner.lua", "print('0123456789') $count")], Limits { printed: 60 })?
-        assert printed.ends_with("Runtime run.lua:5: 5 inner.lua:1: script exceeded maximum printed output")
-        assert std.text.split(printed, "\n").len() == 6
+        let steps = tell(outer, [("inner.lua", "for i = 1, 5000 do end")], Limits { steps: 100_000 })?
+        assert steps.ends_with("run.lua:2 20\nLimit run.lua:3: inner.lua:1: script exceeded maximum execution steps")
+        let printed = tell(outer, [("inner.lua", "print('0123456789')")], Limits { printed: 60 })?
+        assert printed.ends_with("run.lua:2 5\nLimit run.lua:3: inner.lua:1: script exceeded maximum printed output")
+        assert std.text.split(printed, "\n").len() == 10
+        let memory = tell(outer, [("inner.lua", "local s = ('x'):rep(300000)")], Limits { memory: 500_000 })?
+        assert memory.ends_with("run.lua:2 100\nend")
+        let both = tell("local s = ('x'):rep(300000)\n$outer", [("inner.lua", "local s = ('x'):rep(300000)")], Limits { memory: 500_000 })?
+        assert both == "run.lua:3 1\nLimit run.lua:4: inner.lua:1: script exceeded maximum memory limit"
     }
 }
 
@@ -63,5 +64,61 @@ test "five scripts inside each other may all use the native stack to the full" {
         for s in seen { assert s == "run.lua:16 bottom\nend" }
         let deeper = tell(DOWN.replace("62", "64"))?
         assert deeper.starts_with("Limit run.lua:7: stack overflow: script exceeded maximum call depth < run.lua:14 <")
+    }
+}
+
+test "child sees bytes already printed by the parent" {
+    provide { std.tasks.PoolTasks } {
+        let actual = tell("print('abc')\nbru.run('i.lua')", [("i.lua", "print('xyz')")], Limits { printed: 7 })?
+        assert actual == "run.lua:1 abc\nLimit run.lua:2: i.lua:1: script exceeded maximum printed output"
+    }
+}
+
+test "parent sees bytes already printed by the child" {
+    provide { std.tasks.PoolTasks } {
+        let actual = tell("bru.run('i.lua')\nprint('abc')", [("i.lua", "print('xyz')")], Limits { printed: 7 })?
+        assert actual == "i.lua:1 xyz\nLimit run.lua:2: script exceeded maximum printed output"
+    }
+}
+
+test "work that fits once cannot be done by both parent and child" {
+    let work = "for i=1,7000 do end"
+    let limits = Limits { steps: 10_000 }
+    provide { std.tasks.PoolTasks } {
+        assert tell(work, [], limits)? == "end"
+        let actual = tell("bru.run('i.lua')\n$work", [("i.lua", work)], limits)?
+        assert actual == "Limit run.lua:2: script exceeded maximum execution steps"
+    }
+}
+
+test "exhausting shared steps inside nested pcall stops the top level" {
+    provide { std.tasks.PoolTasks } {
+        let actual = tell("pcall(pcall,bru.run,'i.lua')\nprint('continued')",
+            [("i.lua", "while true do end")], Limits { steps: 10_000 })?
+        assert actual == "Limit run.lua:1: i.lua:1: script exceeded maximum execution steps"
+    }
+}
+
+test "nested failure refunds the pool and repeated runs can still use it" {
+    let template = Template.new(doubles(), 31)?
+    let scripts: Vec<Script> = [
+        compile("root", "bru.run('child')")?,
+        compile("child", "local x=('a'):rep(80000) error({message='bad', x=x})")?,
+        compile("short", "assert(1==1)")?,
+    ]
+    let memory = Memory.new(400_000)
+    let stop = std.sync.Atomic.new(false)
+    let how = Run.new(stop, memory)
+    provide { std.tasks.PoolTasks } {
+        for _ in 0..4 {
+            let shelf = std.sync.Mutex.new(Shelf {})
+            let result = try { play(World { template, scripts, shelf }, "root", how)? }
+            let _ = std.sync.Mutex.into_inner(move shelf)
+            let .Err(f) = result else { return std.r#test.fail_msg("missing nested failure") }
+            assert f.message == "child:1: bad"
+            assert memory.used() == 0
+            assert alone(template, scripts[2], how) == "end"
+            assert memory.used() == 0
+        }
     }
 }

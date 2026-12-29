@@ -1,0 +1,177 @@
+/// The memory of a watched VM, counted by the blocks the allocator needs for it.
+///
+/// A block counts before it is allocated. One that is given back stays counted, because the process
+/// keeps it, and serves the next of its size that is asked for in the same way. So a loop that takes
+/// and gives back counts no more after a while. `paged.blood` and `large.blood` have the rules for
+/// blocks above 32 KB. A VM that is not watched counts `Budget.mem_bytes` only.
+namespace lua
+
+/// How a block is asked for. The system never uses a small one of a way for another.
+@derive(Copy)
+priv enum Way {
+    /// With `Vec.with_capacity`.
+    Room
+    /// By `push` or `reserve` on a full `Vec`.
+    Push
+    /// By the host, or with `clone`.
+    Host
+}
+
+/// Classes in `Budget.spare`, up to 2 MB. Below `SHARED_CLASSES` and from `PAGED_CLASS`, whose blocks
+/// have whole pages, they are the same for every way.
+priv const CLASSES: u64 = 96
+priv const SHARED_CLASSES: u64 = 2
+priv const PAGED_CLASS: u64 = 47
+
+/// Values and buffers that live no longer than one native call are not counted up to this size.
+priv const SMALL_BLOCK: u64 = 256
+
+/// Blocks above this are asked for in steps, see `block_room`.
+priv const EXACT_BLOCK: u64 = 4096
+
+/// Blocks of one class hold the same number of bytes, up to `block_room`.
+priv fn block_class(bytes: u64) -> u64 {
+    if bytes <= 24 { return 0 }
+    if bytes <= 56 { return 1 }
+    let top: u64 = 63 - std.u64.leading_zeros(bytes - 1)
+    if bytes <= EXACT_BLOCK { return top * 2 + ((bytes - 1) >> (top - 1) & 1) }
+    24 + (top - 12) * 8 + ((bytes - 1) >> (top - 3) & 7)
+}
+
+/// The most bytes that fit in a block of the same class.
+priv fn block_room(bytes: u64) -> u64 {
+    if bytes <= 24 { return 24 }
+    if bytes <= 56 { return 56 }
+    let top: u64 = 63 - std.u64.leading_zeros(bytes - 1)
+    let step: u64 = 1 << (if bytes <= EXACT_BLOCK { top - 1 } else { top - 3 })
+    ((bytes - 1) / step + 1) * step
+}
+
+/// What the process gives up for such a block: Blood adds 8 bytes, and macOS rounds up to a quarter
+/// of a power of two, or to 16 KB.
+priv fn block_bytes(bytes: u64) -> u64 {
+    if bytes == 0 { return 0 }
+    if bytes <= 24 { return 32 }
+    if bytes <= 56 { return 64 }
+    let whole: u64 = block_room(bytes) + 8
+    let unit: u64 = if whole <= 32_768 { 1 << (61 - std.u64.leading_zeros(whole)) } else { PAGE }
+    (whole + unit - 1) / unit * unit
+}
+
+/// How many items to make room for when `n` are needed, so that the block fits the next of its class.
+priv fn roomy<T: ?Discard>(n: u64) -> u64 {
+    let size: u64 = std.mem.size_of<T>()
+    if n * size <= EXACT_BLOCK { n } else { block_room(n * size) / size }
+}
+
+/// The room of a `Vec` that is full with `cap` items, after one more is pushed.
+priv fn grown(cap: u64) -> u64 {
+    if cap < 4 { return 4 }
+    1 << (64 - std.u64.leading_zeros(cap))
+}
+
+/// Where `Budget.spare` counts the blocks of a class.
+priv fn Way.index(way: Way, class: u64) -> u64 {
+    if class < SHARED_CLASSES || class >= PAGED_CLASS { return class }
+    match way {
+        .Room => class,
+        .Push => CLASSES + class,
+        .Host => CLASSES + PAGED_CLASS + class,
+    }
+}
+
+/// How many pages a block above 2 MB has, or 0 for a smaller one.
+priv fn Way.pages(way: Way, bytes: u64) -> u64 {
+    let whole: u64 = (if way is .Room { block_room(bytes) } else { bytes }) + 8
+    if whole > LARGE_BLOCK { (whole + PAGE - 1) / PAGE } else { 0 }
+}
+
+/// Count the block that is allocated next. `bytes` is what it is asked to hold. Never inlined, as all
+/// that counts blocks: in the loop of the VM it would make every op slower.
+@inline(never)
+priv fn budget_take_block(mut b: Budget, bytes: u64, way: Way = .Room) fails { LuaErr } {
+    let .Some(pool) = b.pool else { return }
+    if bytes == 0 { return }
+    let class: u64 = block_class(bytes)
+    if class >= CLASSES - 1 {
+        if bytes > std.num.min(b.block_limit, 1 << 48) { fail limit_err(memory_text()) }
+        let pages: u64 = way.pages(bytes)
+        if pages > 0 { return budget_take_large(mut b, pool, pages)? }
+    }
+    if class >= PAGED_CLASS { return budget_take_paged(mut b, pool, class)? }
+    let at: u64 = way.index(class)
+    if b.spare[at] > 0 {
+        b.spare[at] -= 1
+        return
+    }
+    budget_take_room(mut b, block_bytes(bytes))?
+}
+
+/// The block goes back to the allocator. `bytes` is what it could hold.
+@inline(never)
+priv fn budget_give_block(mut b: Budget, bytes: u64, way: Way = .Room) {
+    let .Some(pool) = b.pool else { return }
+    if bytes == 0 { return }
+    let class: u64 = block_class(bytes)
+    let pages: u64 = if class >= CLASSES - 1 { way.pages(bytes) } else { 0 }
+    if pages > 0 { return give_large(pool, b.owner, pages) }
+    b.spare[way.index(class)] += 1
+    if class >= PAGED_CLASS { give_paged(pool, class) }
+}
+
+priv fn budget_take_room(mut b: Budget, bytes: u64) fails { LuaErr } {
+    if bytes > b.room { budget_more_room(mut b, bytes - b.room)? }
+    b.room -= bytes
+}
+
+@cold
+priv fn budget_more_room(mut b: Budget, need: u64) fails { LuaErr } {
+    let .Some(pool) = b.pool else { return }
+    let own: u64 = std.u64.saturating_sub(b.block_limit, b.taken)
+    if need > own { fail limit_err(memory_text()) }
+    let more: u64 = std.num.min(stride(pool, b.tree), own)
+    let got: u64 = if more > need && (try take_memory(pool, b.tree, more)) is .Ok(_) { more } else {
+        take_memory(pool, b.tree, need)?
+        need
+    }
+    b.taken += got
+    b.room += got
+}
+
+/// Count what one more item in `items` will need. Call it before the push.
+priv fn budget_grow<T: ?Discard>(mut b: Budget, items: Vec<T>) fails { LuaErr } {
+    let cap: u64 = items.cap()
+    if items.len() < cap || b.pool is .None { return }
+    let size: u64 = std.mem.size_of<T>()
+    budget_take_block(mut b, grown(cap) * size, .Push)?
+    budget_give_block(mut b, cap * size, .Push)
+}
+
+/// As `budget_take_block`, for what does not outlive a native call.
+@inline(never)
+priv fn budget_hold(mut b: Budget, bytes: u64) fails { LuaErr } {
+    if bytes > SMALL_BLOCK { budget_take_block(mut b, bytes)? }
+}
+
+@inline(never)
+priv fn budget_drop(mut b: Budget, bytes: u64) {
+    if bytes > SMALL_BLOCK { budget_give_block(mut b, bytes) }
+}
+
+/// As `budget_charge_mem`, for one block of `bytes` that does not outlive a native call.
+priv fn budget_charge_temp(mut b: Budget, bytes: u64) fails { LuaErr } {
+    budget_charge_mem(mut b, bytes)?
+    budget_hold(mut b, bytes)?
+}
+
+priv fn budget_release_temp(mut b: Budget, bytes: u64) {
+    budget_release_mem(mut b, bytes)
+    budget_drop(mut b, bytes)
+}
+
+/// An empty buffer for a string of `n` bytes, for `intern_vec`.
+priv fn string_buffer(mut b: Budget, n: u64) -> Vec<u8> fails { LuaErr } {
+    budget_check_mem(b, std.u64.saturating_add(32, n))?
+    budget_hold(mut b, n)?
+    Vec.with_capacity(roomy<u8>(n))
+}

@@ -50,6 +50,11 @@ priv struct VmState {
     pub last_chunk_start: u32
     pub last_chunk_len: u32
     pub last_chunk_main: u32
+    /// The names of the chunks that `protos` come from, each once, and the length of the longest.
+    pub names: Vec<str>
+    pub longest_name: u64
+    /// Where the outermost function returned, and the tail call that it came from.
+    pub returned: (CodeSpot, CodeSpot)
 }
 
 @derive(Copy, Eq)
@@ -88,8 +93,21 @@ priv fn VmState.push_higher(mut vm: VmState, v: Val) fails { LuaErr } {
         fail limit_err("stack overflow")
     }
     budget_charge_mem(mut vm.budget, std.u64.saturating_mul(next - vm.stack_peak, 32))?
+    vm.grow_stack(next)?
     vm.stack_peak = next
     vm.stack.push(v)
+}
+
+/// Make the block of the stack big enough for `len` slots, counting the new one before the old goes.
+@inline(never)
+priv fn VmState.grow_stack(mut vm: VmState, len: u64) fails { LuaErr } {
+    let cap: u64 = vm.stack.cap()
+    if len <= cap || vm.budget.pool is .None { return }
+    let next: u64 = std.num.max(grown(len - 1), cap * 2)
+    let size: u64 = std.mem.size_of<Val>()
+    budget_take_block(mut vm.budget, next * size, .Push)?
+    budget_give_block(mut vm.budget, cap * size, .Push)
+    vm.stack.reserve(next - vm.stack.len())
 }
 
 priv fn VmState.clear_nil_hint_from(mut vm: VmState, stack_length: u64) {
@@ -153,6 +171,8 @@ priv fn VmState.capture_local(mut vm: VmState, abs_slot: u64) -> u32 fails { Lua
     }
     budget_charge_steps(mut vm.budget, 1 + (n - pos))?
     budget_charge_mem(mut vm.budget, 32)?
+    budget_grow(mut vm.budget, vm.upvals)?
+    budget_grow(mut vm.budget, vm.open_upvals)?
     let uid: u32 = vm.upvals.len().to_u32()
     vm.upvals.push(.Open(abs_slot))
     vm.open_upvals.push(uid)
@@ -171,6 +191,7 @@ priv fn new_closed_upval(mut vm: VmState, v: Val) -> u32 fails { LuaErr } {
         fail limit_err("script exceeded maximum upvalue count")
     }
     budget_charge_mem(mut vm.budget, 32)?
+    budget_grow(mut vm.budget, vm.upvals)?
     let uid: u32 = vm.upvals.len().to_u32()
     vm.upvals.push(.Closed(v))
     uid
@@ -186,6 +207,8 @@ priv fn push_closure(
         fail limit_err("script exceeded maximum closure count")
     }
     budget_charge_mem(mut vm.budget, std.u64.saturating_add(32, std.u64.saturating_mul(upvals.len(), 4)))?
+    budget_grow(mut vm.budget, vm.closures)?
+    budget_take_block(mut vm.budget, upvals.cap() * 4)?
     let cid: u32 = vm.closures.len().to_u32()
     vm.closures.push(Closure { kind, upvals: move upvals })
     cid
@@ -362,13 +385,14 @@ priv fn VmState.concat(mut vm: VmState, a: Val, b: Val) -> Val needs { Host } fa
         budget_charge_byte_steps(mut vm.budget, total)?
         let cbytes = std.u64.saturating_add(32, total)
         budget_charge_mem(mut vm.budget, cbytes)?
-        let out: Vec<u8> = Vec.with_capacity<u8>(total)
+        budget_hold(mut vm.budget, total)?
+        let out: Vec<u8> = Vec.with_capacity(roomy<u8>(total))
         match a {
-            .Str(sa) => out.push_bytes(vm.strings[sa.to_u64()]),
+            .Str(sa) => push_polled(vm.budget, mut out, vm.strings[sa.to_u64()])?,
             _ => out.push_bytes(ab_num),
         }
         match b {
-            .Str(sb) => out.push_bytes(vm.strings[sb.to_u64()]),
+            .Str(sb) => push_polled(vm.budget, mut out, vm.strings[sb.to_u64()])?,
             _ => out.push_bytes(bb_num),
         }
         budget_release_mem(mut vm.budget, cbytes)
@@ -396,7 +420,7 @@ priv fn VmState.cmp_str(mut vm: VmState, x: u32, y: u32) -> Ordering fails { Lua
     let lx: u64 = vm.strings[x.to_u64()].len()
     let ly: u64 = vm.strings[y.to_u64()].len()
     budget_charge_byte_steps(mut vm.budget, if lx < ly { lx } else { ly })?
-    std.bytes.cmp(vm.strings[x.to_u64()], vm.strings[y.to_u64()])
+    order_of_bytes(vm.budget, vm.strings[x.to_u64()], vm.strings[y.to_u64()])?
 }
 
 priv fn lua_lt(mut vm: VmState, a: Val, b: Val) -> bool needs { Host } fails { LuaErr } {
@@ -445,6 +469,7 @@ priv fn VmState.reserve_stack(mut vm: VmState, base: u64, count: u64) fails { Lu
     let new_len: u64 = base + count
     if new_len > vm.stack_peak {
         budget_charge_mem(mut vm.budget, std.u64.saturating_mul(new_len - vm.stack_peak, 32))?
+        vm.grow_stack(new_len)?
         vm.stack_peak = new_len
     }
 }
@@ -495,9 +520,17 @@ priv fn VmState.pop_frame(mut vm: VmState) -> (u64, u16) fails { LuaErr } {
     let frame: CallFrame = try { vm.frames.pop()? } catch {
         std.NotFound => fail runtime_err("internal VM error: empty call frame"),
     }
-    budget_release_mem(mut vm.budget, frame.vararg_bytes)
+    release_varargs(mut vm.budget, frame.vararg_bytes)
+    if vm.frames.is_empty() { vm.returned = (vm.spot_in(frame) ?? NO_SPOT, frame.tail) }
     vm.close_upvals(frame.base)
     (frame.fn_slot, frame.retc)
+}
+
+/// `bytes` is `CallFrame.vararg_bytes`, twice what the block of the values holds.
+priv fn release_varargs(mut b: Budget, bytes: u64) {
+    if bytes == 0 { return }
+    budget_release_mem(mut b, bytes)
+    budget_give_block(mut b, bytes / 2)
 }
 
 priv fn VmState.finish_frame(mut vm: VmState, move results: Vec<Val>) fails { LuaErr } {
@@ -511,8 +544,8 @@ priv fn VmState.take_call_args(
     argc: u64,
 ) -> (Vec<Val>, u64) fails { LuaErr } {
     let bytes = std.u64.saturating_mul(argc, 16)
-    budget_charge_mem(mut vm.budget, bytes)?
-    let args: Vec<Val> = Vec.with_capacity(argc)
+    budget_charge_temp(mut vm.budget, bytes)?
+    let args: Vec<Val> = Vec.with_capacity(roomy<Val>(argc))
     for i in 0..argc {
         args.push(vm.stack[fn_slot + 1 + i])
     }
@@ -542,7 +575,7 @@ priv fn VmState.finish_charged_call(
 ) fails { LuaErr } {
     let rb: u64 = cv.bytes
     let r: Result<(), LuaErr> = try { vm.complete_call(fn_slot, retc, mode, move cv.vals)? }
-    budget_release_mem(mut vm.budget, rb)
+    budget_release_temp(mut vm.budget, rb)
     r?
 }
 
@@ -560,7 +593,7 @@ priv fn VmState.call_native_at(
         let cv: ChargedVals = call_native(mut vm, native, closure_id, move args)?
         vm.finish_charged_call(fn_slot, retc, mode, move cv)?
     }
-    budget_release_mem(mut vm.budget, arg_bytes)
+    budget_release_temp(mut vm.budget, arg_bytes)
     done?
 }
 
@@ -591,7 +624,8 @@ priv fn VmState.enter_lua_call(
             let vb = std.u64.saturating_mul(va_n, 32)
             budget_charge_mem(mut vm.budget, vb)?
             va_bytes = vb
-            varargs = Vec.with_capacity(va_n)
+            budget_take_block(mut vm.budget, vb / 2)?
+            varargs = Vec.with_capacity(roomy<Val>(va_n))
             for i in num_params..argc {
                 varargs.push(vm.stack[fn_slot + 1 + i])
             }
@@ -621,7 +655,7 @@ priv fn VmState.enter_lua_call(
                     vararg_bytes: va_bytes,
                 }
                 va_bytes = 0u64
-                budget_release_mem(mut vm.budget, old_va_bytes)
+                release_varargs(mut vm.budget, old_va_bytes)
             },
             .Normal => {
                 if vm.frames.len() >= vm.max_depth {
@@ -635,6 +669,7 @@ priv fn VmState.enter_lua_call(
                     budget_charge_mem(mut vm.budget, delta)?
                     vm.frame_peak = next_frames
                 }
+                budget_grow(mut vm.budget, vm.frames)?
                 let new_base: u64 = fn_slot + 1
                 vm.move_stack_to(new_base, new_base, fixed_n, need)
                 vm.frames.push(CallFrame {
@@ -652,9 +687,7 @@ priv fn VmState.enter_lua_call(
             },
         }
     }
-    if va_bytes > 0 {
-        budget_release_mem(mut vm.budget, va_bytes)
-    }
+    release_varargs(mut vm.budget, va_bytes)
     prep_res?
 }
 
@@ -787,7 +820,7 @@ priv fn call_sync_releasing_args(
         (fn_slot, argc)
     }
     if arg_bytes > 0 {
-        budget_release_mem(mut vm.budget, arg_bytes)
+        budget_release_temp(mut vm.budget, arg_bytes)
     }
     let (fn_slot, argc) = prep?
     let target_depth: u64 = vm.frames.len()
@@ -801,8 +834,8 @@ priv fn call_sync_releasing_args(
     vm.host_depth -= 1
     run_res?
     let out_bytes = std.u64.saturating_mul(vm.last_ret, 16)
-    budget_charge_mem(mut vm.budget, out_bytes)?
-    let out: Vec<Val> = Vec.with_capacity(vm.last_ret)
+    budget_charge_temp(mut vm.budget, out_bytes)?
+    let out: Vec<Val> = Vec.with_capacity(roomy<Val>(vm.last_ret))
     for i in 0..vm.last_ret {
         out.push(vm.stack[fn_slot + i])
     }
@@ -813,7 +846,7 @@ priv fn call_sync_releasing_args(
 priv fn VmState.unwind_frames_to(mut vm: VmState, saved_frames: u64) {
     let i: u64 = saved_frames
     while i < vm.frames.len() {
-        budget_release_mem(mut vm.budget, vm.frames[i].vararg_bytes)
+        release_varargs(mut vm.budget, vm.frames[i].vararg_bytes)
         i += 1
     }
     vm.frames.truncate(saved_frames)
@@ -821,31 +854,48 @@ priv fn VmState.unwind_frames_to(mut vm: VmState, saved_frames: u64) {
 
 /// Where a frame is now. `None` for a function of a chunk without a name.
 priv fn VmState.spot_of(vm: VmState, frame: u64) -> Option<CodeSpot> {
-    let proto: u32 = vm.frames[frame].proto
-    if vm.protos[proto.to_u64()].lines.is_empty() { return .None }
+    vm.spot_in(vm.frames[frame])
+}
+
+priv fn VmState.spot_in(vm: VmState, frame: CallFrame) -> Option<CodeSpot> {
+    if vm.protos[frame.proto.to_u64()].lines.is_empty() { return .None }
     // `pc` is already at the next op.
-    .Some(CodeSpot { proto, pc: std.u64.saturating_sub(vm.frames[frame].pc, 1).to_u32() })
+    .Some(CodeSpot { proto: frame.proto, pc: std.u64.saturating_sub(frame.pc, 1).to_u32() })
 }
 
 /// Note where the script is and the calls that led there, without the innermost `up` ones, while
-/// the frames still know. Functions of a chunk without a name are left out.
+/// the frames still know. A tail call counts as a call of its own. Functions of a chunk without a
+/// name are left out. At least the outermost place stays.
 priv fn VmState.mark_calls(mut vm: VmState, up: u64) {
     vm.caught.clear()
-    let n: u64 = vm.frames.len()
-    let skip: u64 = std.num.min(up, std.u64.saturating_sub(n, 1))
-    for depth in 1..n + 1 {
-        if vm.caught.len() >= MAX_TRACE { return }
-        let tail: CodeSpot = vm.frames[n - depth].tail
-        if depth > skip {
-            if vm.spot_of(n - depth) is .Some(spot) { vm.caught.push(spot) }
-        }
-        if depth >= skip && tail != NO_SPOT { vm.caught.push(tail) }
+    let skip: u64 = up
+    let outermost: CodeSpot = NO_SPOT
+    let left: u64 = vm.frames.len()
+    while left > 0 && vm.caught.len() < MAX_TRACE {
+        left -= 1
+        let spot: CodeSpot = vm.spot_of(left) ?? NO_SPOT
+        if spot != NO_SPOT { outermost = spot }
+        if skip > 0 { skip -= 1 } else if spot != NO_SPOT { vm.caught.push(spot) }
+        let tail: CodeSpot = vm.frames[left].tail
+        if tail == NO_SPOT { continue }
+        outermost = tail
+        if skip > 0 { skip -= 1 } else if vm.caught.len() < MAX_TRACE { vm.caught.push(tail) }
     }
+    if vm.caught.is_empty() && outermost != NO_SPOT { vm.caught.push(outermost) }
+}
+
+/// As `mark_calls`, for what goes wrong after the outermost function returned.
+priv fn VmState.mark_return(mut vm: VmState) {
+    vm.caught.clear()
+    let (spot, tail): (CodeSpot, CodeSpot) = vm.returned
+    if spot != NO_SPOT { vm.caught.push(spot) }
+    if tail != NO_SPOT { vm.caught.push(tail) }
 }
 
 priv fn place_of(vm: VmState, spot: CodeSpot) -> Place {
     let pi: u64 = spot.proto.to_u64()
-    Place { chunk: vm.protos[pi].chunk.clone(), line: line_at(vm.protos[pi].lines, spot.pc) }
+    let name: u64 = vm.protos[pi].name.to_u64()
+    Place { chunk: vm.names[name].clone(), line: line_at(vm.protos[pi].lines, spot.pc) }
 }
 
 priv fn caught_places(vm: VmState) -> Vec<Place> {
@@ -1237,7 +1287,7 @@ priv fn VmState.run_until(mut vm: VmState, target_depth: u64) needs { Host } fai
                         vm.stack[b0 + 3 + i] = if i < res.vals.len() { res.vals[i] } else { .Nil }
                     }
                 }
-                budget_release_mem(mut vm.budget, rb)
+                budget_release_temp(mut vm.budget, rb)
                 write_result?
             },
             .TForLoop { base, off } => {
@@ -1283,7 +1333,7 @@ priv fn empty_proto() -> LoadedProto {
         consts: [],
         upvals: [],
         lines: [],
-        chunk: "",
+        name: 0,
     }
 }
 
@@ -1460,6 +1510,29 @@ priv fn compact_arena<T: std.Storable>(
     }
 }
 
+/// Accounted bytes of the name of a chunk, unless it needs no block of its own.
+priv fn name_bytes(name: str) -> u64 { if name.len() <= SHORT_TEXT { 0 } else { name.len() } }
+
+/// Keep the names that `protos` still use, and give their nominal bytes.
+priv fn VmState.drop_unused_names(mut vm: VmState) -> u64 {
+    let moved: Vec<u32> = Vec.filled(vm.names.len(), EMPTY_SLOT)
+    let kept: Vec<str> = []
+    let bytes: u64 = 0
+    for pi in 0..vm.protos.len() {
+        let old: u64 = vm.protos[pi].name.to_u64()
+        if moved[old] == EMPTY_SLOT {
+            moved[old] = kept.len().to_u32()
+            bytes += name_bytes(vm.names[old])
+            kept.push(std.mem.take(mut vm.names[old]))
+        }
+        vm.protos[pi].name = moved[old]
+    }
+    vm.names = move kept
+    vm.longest_name = 0
+    for name in vm.names { vm.longest_name = std.num.max(vm.longest_name, name.len()) }
+    bytes
+}
+
 /// Mark-and-compact GC over quiescent `VmState` arenas. Caller must close all open upvalues and
 /// clear `stack`, `frames`, `open_upvals`, `last_nil`, and `error_val` first. Returns total live
 /// accounted bytes matching `budget_charge_mem`.
@@ -1512,9 +1585,10 @@ priv fn VmState.collect_gc(mut vm: VmState) -> u64 {
     }
 
     vm.shrink_exec_buffers()
+    let live_name_bytes: u64 = vm.drop_unused_names()
 
     let any_val_moved: bool = any_tbl_moved || any_cls_moved || any_str_moved
-    let live_bytes: u64 = 0
+    let live_bytes: u64 = live_name_bytes
     let dummy_b: Budget = empty_budget()
 
     for tbl in mut vm.tables {
@@ -1673,6 +1747,8 @@ priv fn VmState.apply_limits(mut vm: VmState, raw: Limits, base_tables: u64, bas
 priv fn VmState.empty(limits: Limits, root_key: std.crypto.SipKey) -> VmState {
     VmState {
         protos: [],
+        names: [],
+        longest_name: 0,
         strings: [],
         str_buckets: [],
         root_hash_key: root_key,
@@ -1706,6 +1782,7 @@ priv fn VmState.empty(limits: Limits, root_key: std.crypto.SipKey) -> VmState {
         printed: 0,
         max_printed: limits.max_output_bytes,
         caught: [],
+        returned: (NO_SPOT, NO_SPOT),
         places: [],
         thrown: .Nil,
         last_chunk_hash: 0,
@@ -1716,9 +1793,18 @@ priv fn VmState.empty(limits: Limits, root_key: std.crypto.SipKey) -> VmState {
 }
 
 priv fn VmState.shrink_exec_buffers(mut vm: VmState) {
-    if vm.stack.is_empty() && vm.stack.cap() > GC_SHRINK_CAP { vm.stack = [] }
-    if vm.frames.is_empty() && vm.frames.cap() > GC_SHRINK_CAP { vm.frames = [] }
-    if vm.open_upvals.is_empty() && vm.open_upvals.cap() > GC_SHRINK_CAP { vm.open_upvals = [] }
+    if vm.stack.is_empty() && vm.stack.cap() > GC_SHRINK_CAP {
+        budget_give_block(mut vm.budget, vm.stack.cap() * std.mem.size_of<Val>(), .Push)
+        vm.stack = []
+    }
+    if vm.frames.is_empty() && vm.frames.cap() > GC_SHRINK_CAP {
+        budget_give_block(mut vm.budget, vm.frames.cap() * std.mem.size_of<CallFrame>(), .Push)
+        vm.frames = []
+    }
+    if vm.open_upvals.is_empty() && vm.open_upvals.cap() > GC_SHRINK_CAP {
+        budget_give_block(mut vm.budget, vm.open_upvals.cap() * 4, .Push)
+        vm.open_upvals = []
+    }
 }
 
 priv fn VmState.reset_quiescent(mut vm: VmState) {
@@ -1740,6 +1826,7 @@ priv fn VmState.reset_quiescent(mut vm: VmState) {
 priv fn VmState.start_counting(mut vm: VmState) {
     budget_restart(mut vm.budget)
     vm.printed = 0
+    vm.returned = (NO_SPOT, NO_SPOT)
 }
 
 priv fn bound_err_msg(msg: str, cap: u64) -> str {
@@ -1794,7 +1881,10 @@ priv fn value_to_public_inner(
             let len: u64 = vm.strings[sid.to_u64()].len()
             budget_charge_mem(mut vm.budget, len)?
             budget_charge_byte_steps(mut vm.budget, len)?
-            .Str(vm.strings[sid.to_u64()].clone())
+            budget_take_block(mut vm.budget, len)?
+            let copy: Vec<u8> = Vec.with_capacity(roomy<u8>(len))
+            push_polled(vm.budget, mut copy, vm.strings[sid.to_u64()])?
+            .Str(copy)
         },
         .Table(tid) => {
             if !visiting.is_empty() {
@@ -1809,27 +1899,35 @@ priv fn value_to_public_inner(
             let ti: u64 = tid.to_u64()
             let live: u64 = table_total_live(vm.tables[ti])
             budget_charge_mem(mut vm.budget, std.u64.saturating_mul(live, 64))?
+            budget_take_block(mut vm.budget, std.u64.saturating_mul(live, 64))?
             visiting.push(tid)
-            let entries: Vec<Entry> = Vec.with_capacity(live)
-            let an = vm.tables[ti].array.len()
-            for ai in 0..an {
-                budget_charge_steps(mut vm.budget, 1)?
-                let av = vm.tables[ti].array[ai]
-                if !(av is .Nil) {
-                    let pv = value_to_public_inner(mut vm, av, depth + 1, mut visiting)?
-                    entries.push(Entry { key: .Num((ai + 1).to_f64()), value: move pv })
+            let entries: Vec<Entry> = Vec.with_capacity(roomy<Entry>(live))
+            let copied: Result<(), LuaErr> = try {
+                let an = vm.tables[ti].array.len()
+                for ai in 0..an {
+                    budget_charge_steps(mut vm.budget, 1)?
+                    let av = vm.tables[ti].array[ai]
+                    if !(av is .Nil) {
+                        let pv = value_to_public_inner(mut vm, av, depth + 1, mut visiting)?
+                        entries.push(Entry { key: .Num((ai + 1).to_f64()), value: move pv })
+                    }
+                }
+                let en: u64 = vm.tables[ti].entries.len()
+                for ei in 0..en {
+                    budget_charge_steps(mut vm.budget, 1)?
+                    let vv: Val = vm.tables[ti].entries[ei].val
+                    if !(vv is .Nil) {
+                        let kv: Val = key_to_value(vm.tables[ti].entries[ei].key)
+                        let pk: Value = value_to_public_inner(mut vm, kv, depth + 1, mut visiting)?
+                        entries.push(Entry { key: move pk, value: .Nil })
+                        let last: u64 = entries.len() - 1
+                        entries[last].value = value_to_public_inner(mut vm, vv, depth + 1, mut visiting)?
+                    }
                 }
             }
-            let en: u64 = vm.tables[ti].entries.len()
-            for ei in 0..en {
-                budget_charge_steps(mut vm.budget, 1)?
-                let vv: Val = vm.tables[ti].entries[ei].val
-                if !(vv is .Nil) {
-                    let kv: Val = key_to_value(vm.tables[ti].entries[ei].key)
-                    let pk: Value = value_to_public_inner(mut vm, kv, depth + 1, mut visiting)?
-                    let pv: Value = value_to_public_inner(mut vm, vv, depth + 1, mut visiting)?
-                    entries.push(Entry { key: move pk, value: move pv })
-                }
+            if copied is .Err(e) {
+                give_public(mut vm.budget, .Table(move entries))
+                fail e
             }
             let _ = visiting.pop() ?? 0u32
             .Table(move entries)
@@ -1865,7 +1963,7 @@ priv fn value_from_public(mut vm: VmState, v: Value, depth: u64) -> Val fails { 
 priv fn reserve_public_vals(mut budget: Budget, count: u64) -> u64 fails { LuaErr } {
     budget_charge_steps(mut budget, 1 + count / 16)?
     let bytes = std.u64.saturating_mul(count, VAL_BYTES)
-    budget_charge_mem(mut budget, bytes)?
+    budget_charge_temp(mut budget, bytes)?
     bytes
 }
 
@@ -1890,7 +1988,7 @@ priv fn create_vm(
 priv fn chunk_matches_loaded(mut vm: VmState, chunk: Chunk, start: u32) -> bool fails { LuaErr } {
     let n: u64 = chunk.protos.len()
     let s: u64 = start.to_u64()
-    if n == 0 || s + n > vm.protos.len() || chunk.name != vm.protos[s].chunk {
+    if n == 0 || s + n > vm.protos.len() || chunk.name != vm.names[vm.protos[s].name.to_u64()] {
         return false
     }
     for i in 0..n {
@@ -1922,7 +2020,7 @@ priv fn chunk_matches_loaded(mut vm: VmState, chunk: Chunk, start: u32) -> bool 
                 },
                 .Str(bs) => if vm.protos[s + i].consts[ki] is .Str(sid) {
                     budget_charge_byte_steps(mut vm.budget, bs.len())?
-                    std.bytes.eq(vm.strings[sid.to_u64()], bs)
+                    same_bytes(vm.budget, vm.strings[sid.to_u64()], bs)?
                 } else {
                     false
                 },
@@ -1934,6 +2032,19 @@ priv fn chunk_matches_loaded(mut vm: VmState, chunk: Chunk, start: u32) -> bool 
         }
     }
     true
+}
+
+/// Copies of a name that the host and the failures of a run can have at the same time: the place of
+/// a call and the places that `pcall` caught last, once from the VM and once made by the host.
+priv const NAME_COPIES: u64 = MAX_TRACE * 2 + 2
+
+/// A name is kept once, and the copies of the longest one are counted along with it.
+priv fn VmState.count_name(mut vm: VmState, name: str) fails { LuaErr } {
+    budget_grow(mut vm.budget, vm.names)?
+    if name.len() <= SHORT_TEXT { return }
+    let copies: u64 = if name.len() > vm.longest_name { NAME_COPIES } else { 0 }
+    vm.longest_name = std.num.max(vm.longest_name, name.len())
+    for _ in 0..1 + copies { budget_take_block(mut vm.budget, name.len(), .Host)? }
 }
 
 priv fn load_chunk(mut vm: VmState, chunk: Chunk) -> u32 fails { LuaErr } {
@@ -1986,10 +2097,18 @@ priv fn load_chunk(mut vm: VmState, chunk: Chunk) -> u32 fails { LuaErr } {
         proto_only_bytes,
         std.u64.saturating_add(new_str_bytes, bucket_growth_bytes),
     )
-    budget_check_mem(mut vm.budget, preflight_bytes)?
+    budget_check_mem(vm.budget, preflight_bytes)?
     let offset: u32 = offset_u64.to_u32()
     let loaded_bytes: u64 = 0
+    let old_names: u64 = vm.names.len()
     let load_res: Result<(), LuaErr> = try {
+        if old_names == 0 || vm.names[old_names - 1] != chunk.name {
+            budget_charge_mem(mut vm.budget, name_bytes(chunk.name))?
+            loaded_bytes += name_bytes(chunk.name)
+            vm.count_name(chunk.name)?
+            vm.names.push(chunk.name.clone())
+        }
+        let name: u32 = (vm.names.len() - 1).to_u32()
         for i in 0..n {
             let code_len: u64 = chunk.protos[i].code.len()
             let const_len: u64 = chunk.protos[i].consts.len()
@@ -1999,6 +2118,11 @@ priv fn load_chunk(mut vm: VmState, chunk: Chunk) -> u32 fails { LuaErr } {
                 + line_mark_bytes(chunk.protos[i].lines)
             budget_charge_mem(mut vm.budget, proto_bytes)?
             loaded_bytes += proto_bytes
+            budget_grow(mut vm.budget, vm.protos)?
+            budget_take_block(mut vm.budget, code_len * OP_BYTES)?
+            budget_take_block(mut vm.budget, const_len * VAL_BYTES)?
+            budget_take_block(mut vm.budget, uv_len * UPVAL_DESC_BYTES)?
+            budget_take_block(mut vm.budget, chunk.protos[i].lines.len() * LINE_MARK_BYTES, .Host)?
             let code: Vec<Op> = Vec.with_capacity(code_len)
             for ci in 0..code_len {
                 let op: Op = match chunk.protos[i].code[ci] {
@@ -2027,13 +2151,14 @@ priv fn load_chunk(mut vm: VmState, chunk: Chunk) -> u32 fails { LuaErr } {
                 consts: move consts,
                 upvals: move upvals,
                 lines: chunk.protos[i].lines.clone(),
-                chunk: chunk.name.clone(),
+                name,
             }
             vm.protos.push(move lp)
         }
     }
     if load_res is .Err(e) {
         vm.protos.truncate(offset_u64)
+        vm.names.truncate(old_names)
         budget_release_mem(mut vm.budget, loaded_bytes)
         fail e
     }
@@ -2046,7 +2171,7 @@ priv fn load_chunk(mut vm: VmState, chunk: Chunk) -> u32 fails { LuaErr } {
 }
 
 priv fn VmState.register_host_fn(mut vm: VmState, name: str, user_limits: Limits) fails { Error } {
-    vm.budget.steps = 0
+    budget_restart(mut vm.budget)
     try {
         let name_val: Val = intern_text(mut vm, name)?
         let u_name: u32 = new_closed_upval(mut vm, name_val)?
@@ -2063,7 +2188,7 @@ priv fn VmState.register_host_fn(mut vm: VmState, name: str, user_limits: Limits
 }
 
 priv fn VmState.register_require(mut vm: VmState, user_limits: Limits) fails { Error } {
-    vm.budget.steps = 0
+    budget_restart(mut vm.budget)
     try {
         let loaded: u32 = new_table(mut vm)?
         let u_loaded: u32 = new_closed_upval(mut vm, .Table(loaded))?
@@ -2085,7 +2210,7 @@ priv fn VmState.set_global(
     value: Value,
     user_limits: Limits,
 ) fails { Error } {
-    vm.budget.steps = 0
+    budget_restart(mut vm.budget)
     try {
         let v: Val = value_from_public(mut vm, value, 0)?
         let g: u32 = vm.globals
@@ -2104,7 +2229,7 @@ priv fn VmState.get_global(
     name: str,
     user_limits: Limits,
 ) -> Value fails { Error } {
-    vm.budget.steps = 0
+    budget_restart(mut vm.budget)
     let g: u32 = vm.globals
     let saved_mem: u64 = vm.budget.mem_bytes
     let res: Result<Value, Error> = try {
@@ -2115,6 +2240,7 @@ priv fn VmState.get_global(
         LuaErr { kind, msg, .. } => .Err(vm.format_err(kind, msg, user_limits)),
     }
     vm.budget.mem_bytes = saved_mem
+    if res is .Ok(value) { forget_public(mut vm.budget, value) }
     vm.error_val = .None
     res?
 }
@@ -2134,11 +2260,14 @@ priv fn VmState.convert_results(
     }
     let out_bytes = std.u64.saturating_mul(results.len(), 32)
     budget_charge_mem(mut vm.budget, out_bytes)?
+    budget_hold(mut vm.budget, out_bytes)?
     let out: Vec<Value> = Vec.with_capacity(results.len())
     for i in 0..results.len() {
         let visiting: Vec<u32> = []
         out.push(value_to_public(mut vm, results[i], 0, mut visiting)?)
     }
+    // The list goes to the host as well.
+    if out_bytes > SMALL_BLOCK && vm.budget.pool is .Some(_) { vm.budget.room += block_bytes(out_bytes) }
     out
 }
 
@@ -2151,6 +2280,8 @@ priv fn VmState.finish_convert(
     let saved_mem: u64 = if vm.budget.mem_bytes >= rb { vm.budget.mem_bytes - rb } else { 0 }
     let r: Result<Vec<Value>, LuaErr> = try { vm.convert_results(cv.vals, mode)? }
     vm.budget.mem_bytes = saved_mem
+    budget_drop(mut vm.budget, rb)
+    if r is .Ok(values) { for value in values { forget_public(mut vm.budget, value) } }
     r?
 }
 
@@ -2170,27 +2301,51 @@ priv fn run_chunk(
         let cv: ChargedVals = call_sync(mut vm, .Closure(main_cid), [])?
         .Ok(vm.finish_convert(move cv, mode)?)
     } catch {
-        LuaErr { kind, msg, up, .. } => {
-            vm.mark_calls(up)
+        e => {
+            if vm.frames.is_empty() { vm.mark_return() } else { vm.mark_calls(e.up) }
             vm.places = caught_places(vm)
-            vm.thrown = vm.thrown_value(kind)
-            .Err(vm.format_err(kind, msg, user_limits))
+            let cause: LuaErr = vm.keep_thrown(move e)
+            .Err(vm.format_err(cause.kind, cause.msg, user_limits))
         },
     }
     vm.reset_quiescent()
     res?
 }
 
-/// What the script gave to `error`. `Nil` when that is not what failed, or it cannot be converted.
-priv fn VmState.thrown_value(mut vm: VmState, kind: ErrorKind) -> Value {
-    if !(kind is .Runtime) { return .Nil }
-    let .Some(v) = vm.error_val else { return .Nil }
+/// Keep what the script gave to `error` in `thrown`. Gives the failure to report: `e`, or a limit or
+/// cancellation that came in the way of the value.
+priv fn VmState.keep_thrown(mut vm: VmState, move e: LuaErr) -> LuaErr {
+    if !(e.kind is .Runtime) { return e }
+    let .Some(v) = vm.error_val else { return e }
     let saved_mem: u64 = vm.budget.mem_bytes
     let visiting: Vec<u32> = []
-    let out: Value = value_to_public(mut vm, v, 0, mut visiting) ?? .Nil
+    let thrown: Result<Value, LuaErr> = try {
+        value_to_public(mut vm, v, 0, mut visiting) catch {
+            why => if why.kind is .Runtime { vm.message_alone(v)? } else { fail why },
+        }
+    }
     vm.budget.mem_bytes = saved_mem
-    vm.error_val = .Some(v)
-    out
+    match move thrown {
+        .Ok(value) => {
+            forget_public(mut vm.budget, value)
+            vm.thrown = move value
+            vm.error_val = .Some(v)
+            e
+        },
+        .Err(why) => {
+            vm.error_val = .None
+            why
+        },
+    }
+}
+
+/// Of a table that cannot be converted, a table with its text `message`; `Nil` when it has none.
+priv fn VmState.message_alone(mut vm: VmState, v: Val) -> Value fails { LuaErr } {
+    let .Table(tid) = v else { return .Nil }
+    let message: Val = table_rawget_str(mut vm, tid, "message")?
+    if !(message is .Str(_)) { return .Nil }
+    let visiting: Vec<u32> = []
+    .Table([Entry { key: Value.from_str("message"), value: value_to_public(mut vm, message, 0, mut visiting)? }])
 }
 
 priv fn VmState.call_global(
@@ -2209,8 +2364,8 @@ priv fn VmState.call_global(
         }
         let arg_bytes = reserve_public_vals(mut vm.budget, args.len())?
         let lua_args: Vec<Val> = {
-            errdefer budget_release_mem(mut vm.budget, arg_bytes)
-            let tmp: Vec<Val> = Vec.with_capacity(args.len())
+            errdefer budget_release_temp(mut vm.budget, arg_bytes)
+            let tmp: Vec<Val> = Vec.with_capacity(roomy<Val>(args.len()))
             for i in 0..args.len() {
                 tmp.push(value_from_public(mut vm, args[i], 0)?)
             }
@@ -2228,6 +2383,7 @@ priv fn VmState.call_global(
 priv fn run_gc(mut vm: VmState) {
     vm.reset_quiescent()
     vm.budget.mem_bytes = vm.collect_gc()
+    count_blocks_again(mut vm)
 }
 
 priv fn first_value(move vals: Vec<Value>) -> Value {
@@ -2284,43 +2440,6 @@ pub fn Vm.register_fn(mut vm: Vm, name: str) fails { Error } {
 pub fn Vm.register_require(mut vm: Vm) fails { Error } {
     vm.state.register_require(vm.user_limits)?
 }
-
-/// From now on `stop`, or cancelling the task that runs it, ends a run of `vm`, and its memory counts
-/// against `pool` too. Ends with `Vm.unwatch` or `Vm.set_limits`. Do not clone a watched `Vm`.
-pub fn Vm.watch(mut vm: Vm, stop: view std.sync.Atomic<bool>, pool: view Pool) fails { Error } {
-    vm.unwatch()
-    let b: Budget = vm.state.budget
-    let first: u64 = std.num.min((b.mem_bytes / POOL_STRIDE + 1) * POOL_STRIDE, b.max_mem_bytes)
-    if !pool_take(pool, first) {
-        fail Error { kind: .Limit, message: shared_memory_text() }
-    }
-    vm.state.budget = Budget {
-        max_mem_bytes: first,
-        mem_limit: b.max_mem_bytes,
-        max_steps: 0,
-        step_limit: b.max_steps,
-        stop: .Some(stop),
-        pool: .Some(pool),
-        ..b
-    }
-}
-
-/// Undo `Vm.watch`, giving the memory back to the pool.
-pub fn Vm.unwatch(mut vm: Vm) {
-    let b: Budget = vm.state.budget
-    let .Some(pool) = b.pool else { return }
-    pool_give(pool, b.max_mem_bytes)
-    vm.state.budget = Budget {
-        max_mem_bytes: b.mem_limit,
-        max_steps: b.step_limit,
-        stop: .None,
-        pool: .None,
-        ..b
-    }
-}
-
-/// The steps of the last run and the bytes that it printed.
-pub fn Vm.spent(vm: Vm) -> (u64, u64) { (vm.state.budget.steps, vm.state.printed) }
 
 /// Bind a global variable `name` in `_G`.
 pub fn Vm.set_global(mut vm: Vm, name: str, value: Value) fails { Error } {

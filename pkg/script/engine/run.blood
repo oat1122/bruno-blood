@@ -1,11 +1,13 @@
 /// Running a script: what it may use, and what stops it.
 namespace script.engine
 
-/// For a script together with those it runs inside itself.
+/// For a script together with those it runs inside itself. The first one that goes beyond a limit
+/// ends them all, and no `pcall` catches that.
 @derive(Copy, Eq)
 pub struct Limits {
     pub steps: u64 = 1_000_000_000
-    /// Bytes that each of them may hold, as the VM counts them. The process may need 1.8 times that.
+    /// Bytes that they may hold on top of the copy of the template that the first one runs on. What
+    /// they really hold is never more than 1.25 times what is counted.
     pub memory: u64 = 134_217_728
     /// Calls inside calls.
     pub calls: u64 = 10_000
@@ -13,7 +15,8 @@ pub struct Limits {
     pub printed: u64 = 1_048_576
 }
 
-/// Memory that all scripts running at the same time take theirs from. Counted as `Limits.memory` is.
+/// Memory that all scripts running at the same time take theirs from, copies of the template
+/// included. Counted as `Limits.memory` is.
 pub struct Memory {
     priv pool: lua.Pool
 }
@@ -26,12 +29,6 @@ pub fn Memory.used(m: Memory) -> u64 { m.pool.used() }
 /// How many scripts may be running inside each other, below the first one.
 pub const MAX_INSIDE: u64 = 4
 
-/// What a script and those inside it used so far.
-priv struct Spent {
-    steps: std.sync.Atomic<u64>
-    printed: std.sync.Atomic<u64>
-}
-
 /// What one run may use and what stops it: `stop`, or cancelling the task it runs in.
 @derive(Copy)
 pub struct Run {
@@ -39,17 +36,20 @@ pub struct Run {
     priv memory: view Memory
     pub limits: Limits
     priv depth: u64
-    priv spent: Option<view Spent>
+    /// What is left for the first script and all inside it.
+    priv tree: Option<view lua.Pool>
 }
 
 pub fn Run.new(stop: view std.sync.Atomic<bool>, memory: view Memory, limits: Limits = Limits {}) -> Run {
-    Run { stop, memory, limits, depth: 0, spent: .None }
+    Run { stop, memory, limits, depth: 0, tree: .None }
 }
 
 priv fn raised(flag: std.sync.Atomic<bool>) -> bool { flag.load(.Acquire) }
 
 /// A host function that takes long asks this at least every 20 ms, and then returns or fails.
-pub fn Run.stopped(r: Run) -> bool { raised(r.stop) || std.tasks.scope_cancelled() }
+pub fn Run.stopped(r: Run) -> bool {
+    raised(r.stop) || std.tasks.scope_cancelled() || (r.tree is .Some(tree) && tree.ended())
+}
 
 /// For a script that a host function runs inside the one that called it.
 pub fn Run.inside(r: Run) -> Run { Run { depth: r.depth + 1, ..r } }
@@ -65,29 +65,45 @@ pub fn eval(template: Template, script: Script, how: Run) -> lua.Value needs { H
 }
 
 priv fn start(template: Template, script: Script, how: Run, keep: bool) -> lua.Value needs { Host } fails { Failure } {
-    if how.depth > MAX_INSIDE { fail limit("scripts run each other more than $MAX_INSIDE deep", script.name) }
-    let first = Spent { steps: std.sync.Atomic.new(0u64), printed: std.sync.Atomic.new(0u64) }
-    let spent: view Spent = how.spent ?? first
-    let vm = copy_of(template, left(how.limits, spent))
-    vm.watch(how.stop, how.memory.pool) catch { e => fail limit(e.message, script.name) }
-    defer {
-        add(spent, vm.spent())
-        vm.unwatch()
+    let alone: lua.Pool = lua.Pool.tree(tree_limits(how.limits, template))
+    let tree: view lua.Pool = how.tree ?? alone
+    run_in(tree, template, script, how, keep) catch {
+        f => {
+            if f.kind is .Limit { tree.end(.Limit) }
+            if f.kind is .Cancelled { tree.end(.Cancelled) }
+            fail f
+        },
     }
-    provide { Bridge(Run { spent: .Some(spent), ..how }) } {
+}
+
+priv fn run_in(
+    tree: view lua.Pool, template: Template, script: Script, how: Run, keep: bool,
+) -> lua.Value needs { Host } fails { Failure } {
+    if how.depth > MAX_INSIDE { fail limit("scripts run each other more than $MAX_INSIDE deep", script.name) }
+    let pool: view lua.Pool = how.memory.pool
+    pool.reserve(template.size, .Some(tree)) catch { e => fail limit(e.message, script.name) }
+    let vm = copy_of(template, how.limits)
+    vm.watch(how.stop, pool, .Some(tree), .Some(template.size)) catch { e => fail limit(e.message, script.name) }
+    defer vm.unwatch()
+    provide { Bridge(Run { tree: .Some(tree), ..how }) } {
         vm.run_traced(script.chunk, keep) catch { f => fail failure_of(move f, script.name) }
     }
 }
 
-priv fn left(limits: Limits, spent: Spent) -> Limits {
-    Limits {
-        steps: std.u64.saturating_sub(limits.steps, spent.steps.load(.Relaxed)),
-        printed: std.u64.saturating_sub(limits.printed, spent.printed.load(.Relaxed)),
-        ..limits
+/// The copy that the first script runs on is not its fault. Those inside it cost it theirs.
+priv fn tree_limits(limits: Limits, template: Template) -> lua.Limits {
+    lua.Limits {
+        max_mem_bytes: std.u64.saturating_add(limits.memory, template.size),
+        ..vm_limits(limits)
     }
 }
 
-priv fn add(spent: Spent, used: (u64, u64)) {
-    let _ = spent.steps.fetch_add(used.0, .Relaxed)
-    let _ = spent.printed.fetch_add(used.1, .Relaxed)
+priv fn vm_limits(limits: Limits) -> lua.Limits {
+    lua.Limits {
+        max_steps: limits.steps,
+        max_depth: limits.calls,
+        max_tables: std.u64.MAX,
+        max_mem_bytes: limits.memory,
+        max_output_bytes: limits.printed,
+    }
 }

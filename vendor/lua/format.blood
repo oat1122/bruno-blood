@@ -53,13 +53,6 @@ priv fn trim_signed(bytes: [u8]) -> Option<(bool, [u8])> {
     .Some((negative, trimmed[start..trimmed.len()]))
 }
 
-priv fn parse_lua_num(bs: [u8]) -> Option<f64> {
-    let .Some((negative, rest)) = trim_signed(bs) else { return .None }
-    let .Some((value, next_index)) = scan_lua_num(rest, 0, rest.len()) else { return .None }
-    if next_index != rest.len() { return .None }
-    .Some(if negative { -value } else { value })
-}
-
 /// Round a non-zero unsigned integer in `limb_count` little-endian `u32` limbs
 /// (`3..=32`, top limb non-zero, so `65..=1024` bits) to IEEE-754 binary64, ties to even.
 priv fn limbs_to_f64(limbs: [u32], limb_count: u64) -> f64 {
@@ -166,22 +159,22 @@ priv fn scan_radix_uint(bytes: [u8], start: u64, end: u64, base: u8) -> Option<(
     .Some((limbs_to_f64(limbs, limb_count), index))
 }
 
+/// Digits of `base` start after a `0x` when that is 16.
+priv fn radix_start(rest: [u8], base: u8) -> u64 {
+    if base == 16 && rest.len() >= 2 && rest[0] == '0' && (rest[1] == 'x' || rest[1] == 'X') { 2 } else { 0 }
+}
+
 priv fn parse_radix(bs: [u8], base: u8) -> Option<f64> {
     let .Some((negative, rest)) = trim_signed(bs) else { return .None }
-    let start: u64 = 0
-    if base == 16 && rest.len() >= 2 && rest[0] == '0' && (rest[1] == 'x' || rest[1] == 'X') {
-        start = 2
-    }
-    let .Some((value, next_index)) = scan_radix_uint(rest, start, rest.len(), base) else {
+    let .Some((value, next_index)) = scan_radix_uint(rest, radix_start(rest, base), rest.len(), base) else {
         return .None
     }
     if next_index != rest.len() { return .None }
     .Some(if negative { -value } else { value })
 }
 
-/// `bs` without the white space around it, or nothing when it cannot be a number. Looks between two
-/// blocks whether to stop, and refuses a number that goes on for more than a block.
-priv fn number_text(b: Budget, bs: [u8], base: u8) -> [u8] fails { LuaErr } {
+/// `bs` without the white space around it. Looks every `POLL_BYTES` whether to stop.
+priv fn trim_polled(b: Budget, bs: [u8]) -> [u8] fails { LuaErr } {
     let from: u64 = 0
     let to: u64 = bs.len()
     while to - from > POLL_BYTES {
@@ -194,13 +187,21 @@ priv fn number_text(b: Budget, bs: [u8], base: u8) -> [u8] fails { LuaErr } {
             break
         }
     }
-    let text = bs[from..to].trim_ascii()
-    if text.len() <= POLL_BYTES { return text }
-    let .Some((_, rest)) = trim_signed(text) else { return [] }
-    let head = rest[0..POLL_BYTES - 1]
-    let read = if base == 10 { scan_lua_num(head, 0, head.len()) } else { scan_radix_uint(head, 0, head.len(), base) }
-    if read is .Some((_, next)) && next == head.len() { fail limit_err("number text too long") }
-    []
+    bs[from..to].trim_ascii()
+}
+
+/// The number that `bs` spells in `base`, or as Lua code would when that is 10. Reading a long one
+/// cannot be interrupted, so its text may be `POLL_BYTES` long.
+priv fn read_num(b: Budget, bs: [u8], base: u8) -> Option<f64> fails { LuaErr } {
+    let text: [u8] = trim_polled(b, bs)?
+    if base != 10 && text.len() <= POLL_BYTES { return parse_radix(text, base) }
+    let .Some((negative, rest)) = trim_signed(text) else { return .None }
+    let from: u64 = radix_start(rest, base)
+    let end: u64 = if base == 10 { numeral_end(b, rest, 0)? ?? 0 } else { digits_end(b, rest, from, base)? }
+    if end != rest.len() || end == from { return .None }
+    if text.len() > POLL_BYTES { fail limit_err(number_length_text()) }
+    let .Some(value) = numeral_value(rest) else { return .None }
+    .Some(if negative { -value } else { value })
 }
 
 priv fn value_to_num(
@@ -211,7 +212,7 @@ priv fn value_to_num(
         .Str(sid) => {
             let len = strings[sid.to_u64()].len()
             budget_charge_byte_steps(mut budget, len)?
-            parse_lua_num(number_text(budget, strings[sid.to_u64()], 10)?)
+            read_num(budget, strings[sid.to_u64()], 10)?
         },
         _ => .None,
     }
@@ -679,7 +680,7 @@ priv fn write_padded_str(
         .Left => {
             buf_charge(mut vm.budget, mut out, take_len)?
             budget_charge_byte_steps(mut vm.budget, take_len)?
-            out.bytes.push_bytes(vm.strings[sid.to_u64()][0..take_len])
+            push_polled(vm.budget, mut out.bytes, vm.strings[sid.to_u64()][0..take_len])?
             buf_push_repeat(mut vm.budget, mut out, ' ', pad)?
         },
         .RightZero | .RightSpace => {
@@ -687,7 +688,7 @@ priv fn write_padded_str(
             buf_push_repeat(mut vm.budget, mut out, fill, pad)?
             buf_charge(mut vm.budget, mut out, take_len)?
             budget_charge_byte_steps(mut vm.budget, take_len)?
-            out.bytes.push_bytes(vm.strings[sid.to_u64()][0..take_len])
+            push_polled(vm.budget, mut out.bytes, vm.strings[sid.to_u64()][0..take_len])?
         },
     }
 }
@@ -904,6 +905,7 @@ priv fn format_string(
                             charge_float_steps(mut vm.budget, ax, p, style)?
                             let tmp_bytes = std.u64.saturating_add(p, 320)
                             budget_charge_mem(mut vm.budget, tmp_bytes)?
+                            budget_hold(mut vm.budget, grown(tmp_bytes))?
                             let wres: Result<(), LuaErr> = try {
                                 let ff: FloatFmt = FloatFmt { upper, alt, strip_zeros: false }
                                 let body: Vec<u8> = if style is .Fixed {
@@ -924,6 +926,7 @@ priv fn format_string(
                                 write_padded(mut vm, mut out, pfx, body, width, flt_align)?
                             }
                             budget_release_mem(mut vm.budget, tmp_bytes)
+                            budget_drop(mut vm.budget, grown(tmp_bytes))
                             wres?
                         }
                     } else if spec == 'c' {
@@ -960,7 +963,10 @@ priv fn format_string(
             }
         }
     }
+    if run_res is .Err(e) {
+        buf_drop(mut vm.budget, move out)
+        fail e
+    }
     budget_release_mem(mut vm.budget, out.charged)
-    run_res?
     intern_vec(mut vm, move out.bytes)?
 }
