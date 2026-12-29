@@ -16,6 +16,23 @@ settle<M>(mut s: State, mut sh: ui.Window, mut scene: ui.Scene<M>, scope: ui.Id)
 
 Call `settle` after dispatch. Hold Send, Close and document switches while `is_behind()` is true. Each valid bulk revision sets `Turn.changed`. Cancel restores the original records and reports the reversal. An invalid line keeps the last good records and sets `unapplied()` even in another section. Include that signal when asking whether to discard an open request.
 
+## Bulk editing
+
+Each line uses `Name: value`. The prefix `~ ` disables a row. The table remembers identities for the lifetime of the draft, including when another section is visible. A stored variable appears as a blank value. Only its own name with a blank value can recover that reference. Edit sensitive values in the masked cell.
+
+Tab moves from the text to Apply and Shift-Tab moves to Cancel. Both buttons return focus to Bulk edit. Cancel leaves external changes in place if the draft never applied a revision.
+
+The path table sets `widget.table.State.required_names: u64` to the starting number of slots. A missing name or too few rows leaves the last complete URL in place. Use the row delete button to remove a path slot explicitly.
+
+For a multipart Files value, separate paths with ` ␞ ` (space, U+241E, space). For example, `Report v1.2, final.pdf ␞ /tmp/b.png` denotes two paths. Commas are literal. The separator is reserved in the field and in bulk text.
+
+The request and environment editors keep a separate map of removed variables per draft. Clear it when replacing the sheet.
+
+```blood
+desktop.variables.store(mut vars: Vec<model.Variable>, mut grid: widget.table.State, mut ids: model.Ids,
+    mut by_id: Map<u64, model.Variable>, edited: Option<u64>)
+```
+
 The split is in `desktop.request`. The left and right callbacks receive their own dimensions in points.
 
 ```blood
@@ -57,7 +74,7 @@ settle<M>(mut s: State, mut sh: ui.Window, mut scene: ui.Scene<M>, scope: ui.Id)
     needs { ui.WindowHost, widget.editor.core.rows.Shape }
 ```
 
-`widget.overlay.Msg.Scroll { parent: Option<u64>, offset: f32 }` carries a menu wheel offset. `widget.theme.Theme.variable: ui.Color` supplies the resolved variable colour separately from the main button hover background.
+`widget.overlay.Msg.Scroll { parent: Option<u64>, offset: f32 }` carries a menu wheel offset. The `widget.theme.Theme` colour fields `hover`, `selection`, and `chosen` are each `ui.Color`. They style the hovered primary button, selected editor text, and selected rows respectively. `variable` supplies the resolved variable colour.
 
 In `widget.highlight`, each of `xml()`, `html()`, `graphql()` and `lua()` returns `widget.editor.core.tint.Grammar`.
 
