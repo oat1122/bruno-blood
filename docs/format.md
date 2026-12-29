@@ -110,6 +110,7 @@ MIIBIjANBgkqhkiG9w0
 | เขียน | ใช้กับ | ความหมาย |
 |---|---|---|
 | `@description …` | ทุกแถวในตาราง | คำอธิบาย |
+| `@bare` | `query` | ส่งชื่ออย่างเดียว ไม่มี `=` เช่น `?debug` มีผลเมื่อค่าว่าง |
 | `@type number` | ตัวแปร | `number` `bool` `object` ไม่เขียนคือข้อความ |
 | `@local` | ตัวแปรหลังได้ response | ใช้ได้เฉพาะ request นี้ |
 | `@secret` หรือ `@secret ชื่อ` | ตัวแปร และช่องรหัสของ auth, proxy, certificate | ค่าอยู่ใน Keychain ดูข้อ 4 |
