@@ -76,7 +76,7 @@ The timeline and the detail of a failure show `<hidden>` in these places. The an
 
 - Every secret this send knows, wherever it stands: `scope.secrets`, secret variables, sign-ins that are marked secret, and what they became once their own placeholders were filled in (`scope.filled`).
 - What a sign-in wrote, marked secret or not, by its place: the header of an API key whatever its name, the parameter of an API key in the query, `X-WSSE`, and `Authorization` after its first word. The same text elsewhere is hidden from 8 characters on, because a shorter one is also part of ordinary words and numbers.
-- A sign-in written into the address.
+- A sign-in written into the address. It is sent as `Authorization` only when the request has none of its own.
 
 A secret is found as it is, percent-encoded up to three times (also with `+` for a space), in every escape of JSON (`\/`, `\n`, `\u0041`, pairs of `\u` beyond the first 65536 characters), and in both on top of each other. Each of its characters may be written in another way. One that was typed percent-encoded is also found decoded, from 8 characters on. Not found is a secret that a server turned into HTML entities, base64 or hex. Only the base64 of a sign-in that this app wrote itself is known.
 
@@ -92,7 +92,21 @@ Cookies that servers set stay visible.
 - Client certificate: the first enabled one in `collection.config.certificates` whose domain fits the address of the hop. `*` stands for any text and a port may follow. One in `context.options` is offered to the first site only.
 - TLS: `context.options` has `verify_tls`, `ca_path` (PEM, added to the authorities of this Mac, or used alone when `system_cas` is off) and a client certificate with its passphrase. The files are read again for every connection. Another file, content or passphrase gets a new connection, and an empty file is refused instead of counting as none.
 - `collection.config.proxy`: `Off` drops `context.options.proxy`; `Custom` is refused with B16.
-- Refused with the number of their work item: proxy B16, HTTP/2 only B17, OAuth 2.0 B15, AWS and OAuth 1.0 B13, NTLM B14, gRPC B20, WebSocket B21.
+- Refused with the number of their work item: proxy B16, HTTP/2 only B17, AWS and OAuth 1.0 B13, NTLM B14, gRPC B20, WebSocket B21.
+
+## OAuth 2.0
+
+A send whose sign-in is OAuth 2.0 looks for its token first: in memory, then in the Keychain under a name made of the token URL, the client, the scope, the person and the credentials ID. It renews one that ran out (`auto_refresh`), or asks for a new one (`auto_fetch`). Sends that need the same token wait for the first of them. The token request is in the timeline as an exchange with the cause `SignIn`, with every secret hidden, and its events are not passed on. When it fails, the request is not sent and `Failure.kind` is `SignIn`.
+
+The grants with a browser need a person, so they work only when `job.attended` is set:
+
+1. The send reports `SignIn { address, callback, listens }`. Open `address` in a browser; it is `http` or `https`, but it comes from the collection.
+2. When `listens` is set, the send hears of the way back by itself. Otherwise, or when the browser cannot get back, pass the address where it ended to `Sends.answer(id, address)`. One that belongs to another sign-in ends the send.
+3. After five minutes, or after `Sends.cancel(id)`, it ends.
+
+`job.aim` changes what the job is for. `SignIn` asks for a new token, reports `Token { lasts }` with the milliseconds it is good for, and ends with `Finished` without sending the request. `SignOut` forgets the token, in memory and in the Keychain.
+
+Load tests take only a token that is there already.
 
 ## What TLS can say
 
