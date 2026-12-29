@@ -4,6 +4,8 @@ The names below live in `desktop.request.http`. Keep one `State` per open docume
 
 ```blood
 initial(move document: model.Request, move ids: model.Ids) -> State
+State.is_behind(s: State) -> bool
+State.unapplied(s: State) -> bool
 address<M: std.Storable>(s: State, mut v: ui.View<M>, layout: Bar, wrap: |move Msg| -> M)
 draw(s: State, mut v: ui.View<Msg>, layout: Layout)
 popup(s: State, mut v: ui.View<Msg>, t: widget.theme.Theme)
@@ -11,6 +13,8 @@ on(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) -> Action
 settle<M>(mut s: State, mut sh: ui.Window, mut scene: ui.Scene<M>, scope: ui.Id) -> Turn
     needs { ui.WindowHost, widget.editor.core.rows.Shape }
 ```
+
+Call `settle` after dispatch. Hold Send, Close and document switches while `is_behind()` is true. Each valid bulk revision sets `Turn.changed`. Cancel restores the original records and reports the reversal. An invalid line keeps the last good records and sets `unapplied()` even in another section. Include that signal when asking whether to discard an open request.
 
 The split is in `desktop.request`. The left and right callbacks receive their own dimensions in points.
 
@@ -32,16 +36,28 @@ field<M>(mut v: ui.View<M>, t: widget.theme.Theme, spec: Field, f: ui.TextField,
 colors(t: widget.theme.Theme) -> widget.editor.core.pane.Colors
 ```
 
-In `widget.table`, assign a stable id to each new row whose id is zero. The host maps committed rows to the model when `on` returns true and handles `Msg.Kind(id)` for typed rows.
+In `widget.table`, assign a stable id to each new row whose id is zero. The host maps committed rows to the model when `on` returns true or `changed()` is true immediately after `settle`. The return value of `settle` still requests another turn. Call it for the ordinary grid too, so keyboard focus can return to the correct row. Use `kind_id(id)` as the origin for `Msg.Kind(id)` menus.
+
+`refresh` synchronizes the rows after an external edit such as typing in the URL. It leaves an invalid draft in place. `Row.source: MaskSource` tracks an opaque reference or the text that was visible before masking. Drop the field history with `end_edit` when changing masking mode. `restored()` distinguishes undo to a blank starting field from manually clearing it.
 
 ```blood
+enum MaskSource { None, Reference(str), Text(str) }
 State.new() -> State
+State.is_behind(s: State) -> bool
+State.unapplied(s: State) -> bool
+State.changed(s: State) -> bool
+State.refresh(mut s: State, move rows: Vec<Row>)
+State.restored(s: State) -> bool
+State.end_edit(mut s: State)
+State.kind_id(s: State, id: u64) -> ui.Id
 visible(s: State, height: f32) -> ui.ListAt
 draw(s: State, mut v: ui.View<Msg>, layout: Layout)
 on(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) -> bool
 settle<M>(mut s: State, mut sh: ui.Window, mut scene: ui.Scene<M>, scope: ui.Id) -> bool
     needs { ui.WindowHost, widget.editor.core.rows.Shape }
 ```
+
+`widget.overlay.Msg.Scroll { parent: Option<u64>, offset: f32 }` carries a menu wheel offset. `widget.theme.Theme.variable: ui.Color` supplies the resolved variable colour separately from the main button hover background.
 
 In `widget.highlight`, each of `xml()`, `html()`, `graphql()` and `lua()` returns `widget.editor.core.tint.Grammar`.
 
