@@ -1,0 +1,179 @@
+/// A cancel in the places where a worker is busy with something else than the network.
+namespace request.send
+
+/// A Keychain that asks the person first.
+priv layer Asking: model.contract.Secrets needs { std.sys.Clock, model.contract.Secrets } {
+    fn get(key: model.contract.SecretKey) -> Option<model.Secret> fails { model.contract.SecretError } {
+        std.sys.Clock.sleep(std.time.Duration { ns: 700_000_000 })
+        model.contract.Secrets.get(key)?
+    }
+    ..
+}
+
+/// How long a cancel took that came `wait_ms` after the first request was out, and how the send ended.
+priv fn cancelled_whole(answer: Vec<u8>, wait_ms: i64) -> (u64, u64) needs {
+    std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.tasks.Tasks
+    model.contract.Secrets, request.cookie.Cookies
+} fails { std.sys.IoError } {
+    let took: u64 = 0
+    let ends: u64 = 0
+    let _ = stage(1, Script { connections: [[[.Raw(answer.clone())], [.Hang]]] }, { s =>
+        let context = request.prepare.Context { root: "/c", environment: model.Environment { name: "Live", variables: [secret_variable("word")] } }
+        let one = digest_for(s, "/")
+        one.headers = [model.Pair { name: "X-Word", value: "{{word}}" }]
+        let id = begin_on(s.hub, "", .Whole(Job { request: one, context }))
+        while next_on(s.hub, id) is .Some(event) { if event is .RequestSent { .. } { break } }
+        nap(wait_ms)
+        let began = std.perf.now_ns()
+        cancel_on(s.hub, id)
+        let rest = follow(s.hub, id)
+        took = (std.perf.now_ns() - began) / 1_000_000
+        ends = endings(rest)
+        assert last(rest) is .Cancelled { .. }
+    })?
+    (took, ends)
+}
+
+/// A 401 with a challenge whose body of `size` times the byte `b` travels as a few kilobytes.
+priv fn large_challenge(b: u8, size: u64) -> Vec<u8> {
+    let packed = std.compress.zstd.compress(Vec.filled<u8>(size, b))
+    let answer: Vec<u8> = []
+    answer.push_bytes("HTTP/1.1 401 Unauthorized\r\n${CHALLENGE}Content-Encoding: zstd\r\nContent-Length: ${packed.len()}\r\n\r\n")
+    answer.push_bytes(packed)
+    answer
+}
+
+@timeout(ms: 300000)
+test "a cancel ends a send within 50 ms while the answer to a digest challenge is large" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let slowest = 0u64
+        // An ordinary secret and a body of zeros, then one of the sign that every secret can begin with, then the worst case.
+        for (word, b, size) in [("made up", 0u8, 200_000_000u64), ("made up", 37, 200_000_000), ("made up", 109, 200_000_000), ("%%%%%%%%%%%%%%%x", 37, 100_000_000)] {
+            put_secret("Live", "word", word)?
+            let answer = large_challenge(b, size)
+            for wait in [50i64, 200, 500, 1000, 2000] {
+                let (took, ends) = cancelled_whole(answer, wait)?
+                assert ends == 1
+                slowest = std.num.max(slowest, took)
+            }
+        }
+        assert slowest < 50
+    }
+}
+
+@timeout(ms: 120000)
+test "a time limit holds while the answer to a digest challenge is large" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        put_secret("Live", "word", "made up")?
+        let answer = large_challenge(37, 200_000_000)
+        let (took, size) = (0u64, 0u64)
+        let _ = stage(1, Script { connections: [[[.Raw(answer.clone())], [.Hang]]] }, { s =>
+            let context = request.prepare.Context { root: "/c", environment: model.Environment { name: "Live", variables: [secret_variable("word")] } }
+            let one = digest_for(s, "/")
+            one.headers = [model.Pair { name: "X-Word", value: "{{word}}" }]
+            one.settings.timeout = .Millis(500)
+            let began = std.perf.now_ns()
+            let done = whole_send(s, Job { request: one, context })
+            took = (std.perf.now_ns() - began) / 1_000_000
+            for x in done.timeline.exchanges { size += x.body.len() }
+        })?
+        // Two exchanges of 500 ms each.
+        assert took < 1100 && size <= ASIDE_LIMIT + HIDDEN.len()
+    }
+}
+
+/// How long cancels took that came at different moments of a way of ten redirects. Each has a body of 1 MB of `%`
+/// and the request holds `count` secrets.
+priv fn cancelled_on_the_way(count: u64) -> Vec<u64> needs {
+    std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.tasks.Tasks
+    model.contract.Secrets, request.cookie.Cookies
+} fails { std.sys.IoError } {
+    let packed = std.compress.zstd.compress(Vec.filled<u8>(1_000_000, 37u8))
+    let hops: Vec<Vec<Act>> = []
+    for i in 0u64..10 {
+        let answer: Vec<u8> = []
+        answer.push_bytes("HTTP/1.1 302 Found\r\nLocation: /$i\r\nContent-Encoding: zstd\r\nContent-Length: ${packed.len()}\r\n\r\n")
+        answer.push_bytes(packed)
+        hops.push([.Raw(move answer)])
+    }
+    let took: Vec<u64> = []
+    for wait in [1i64, 7, 13, 20, 40, 80] {
+        let _ = stage(1, Script { connections: [hops.clone()] }, { s =>
+            let names = ["word$i" for i in 0u64..count]
+            let context = request.prepare.Context { root: "/c", environment: model.Environment { name: "Live", variables: [secret_variable(n) for n in names] } }
+            let one = asking(s, "/")
+            one.settings.max_redirects = 20
+            one.headers = [model.Pair { name: "X-Words", value: std.text.join(["{{$n}}" for n in names], " ") }]
+            let id = begin_on(s.hub, "", .Whole(Job { request: one, context }))
+            while next_on(s.hub, id) is .Some(event) { if event is .RequestSent { .. } { break } }
+            nap(wait)
+            let began = std.perf.now_ns()
+            cancel_on(s.hub, id)
+            assert endings(follow(s.hub, id)) == 1
+            took.push((std.perf.now_ns() - began) / 1_000_000)
+        })?
+    }
+    took
+}
+
+@timeout(ms: 120000)
+test "a cancel ends a send within 50 ms while the bodies of redirects are written down" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let slowest = 0u64
+        for i in 0u64..20 { put_secret("Live", "word$i", "made up secret $i")? }
+        for count in [1u64, 5, 20] {
+            let took = cancelled_on_the_way(count)?
+            for ms in took { slowest = std.num.max(slowest, ms) }
+        }
+        assert slowest < 50
+    }
+}
+
+test "a cancel ends a send within 50 ms while the Keychain asks" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        put_secret("Live", "word", "made up")?
+        provide { Asking } {
+            let took: u64 = 0
+            let heard = stage(1, Script { connections: [[reply("200 OK", "", "")]] }, { s =>
+                let context = request.prepare.Context { root: "/c", environment: model.Environment { name: "Live", variables: [secret_variable("word")] } }
+                let id = begin_on(s.hub, "", .Whole(Job { request: asking(s, "/{{word}}"), context }))
+                nap(50)
+                let began = std.perf.now_ns()
+                cancel_on(s.hub, id)
+                let rest = follow(s.hub, id)
+                took = (std.perf.now_ns() - began) / 1_000_000
+                assert endings(rest) == 1 && last(rest) is .Cancelled { .. }
+            })?
+            assert heard.is_empty()
+            assert took < 50
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "a send cancelled while the Keychain asks for the next address keeps its timeline, and its worker goes on after that" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        put_secret("", "pass", "made up")?
+        provide { Asking } {
+            let script = Script { connections: [
+                [reply("302 Found", "Location: http://localhost:PORT/two\r\nSet-Cookie: a=1\r\n", "on")], [reply("200 OK", "", "")]
+            ] }
+            let heard = stage(1, script, { s =>
+                let context = request.prepare.Context { root: "/c" }
+                context.collection.config.certificates = [model.Certificate { domain: "localhost", files: .Pfx { path: "a.p12" }, passphrase: .Stored("pass") }]
+                let id = begin_on(s.hub, "", .Whole(Job { request: asking(s, "/one"), context }))
+                nap(200)
+                let began = std.perf.now_ns()
+                cancel_on(s.hub, id)
+                let rest = follow(s.hub, id)
+                let took = (std.perf.now_ns() - began) / 1_000_000
+                assert took < 50 && endings(rest) == 1 && last(rest) is .Cancelled { timing } && timing.total > 150_000_000
+                let all = timeline_on(s.hub, id).exchanges
+                assert all.len() == 1 && all[0].head is .Some(head) && head.status == 302 && all[0].body == std.bytes.of_str("on")
+                // The worker is still at the Keychain, so this one waits for it.
+                assert answer_of(whole_send(s, Job { request: asking(s, "/three") })).head.status == 200
+            })?
+            assert heard.len() == 2 && heard[1].starts_with("GET /three ")
+        }
+    }
+}
