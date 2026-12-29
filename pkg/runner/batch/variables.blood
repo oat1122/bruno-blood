@@ -1,0 +1,119 @@
+namespace runner.batch
+
+@derive(Copy)
+priv enum Source { Collection, Environment, Outside(u64), Folder(u64), Inherited(u64) }
+
+@derive(Copy)
+priv struct Binding { source: Source, index: u64 }
+
+priv fn dictionary<T>() -> std.SecureMap<str, T> {
+    let bytes = [0u8; 16]
+    std.bytes.store_u64_le_slice(mut bytes, 0, std.perf.now_ns())
+    std.bytes.store_u64_le_slice(mut bytes, 8, std.perf.now_ns())
+    std.SecureMap.with_key(std.crypto.SipKey.from_bytes(bytes))
+}
+
+priv struct Variables {
+    names: std.SecureMap<str, Vec<Binding>> = dictionary<Vec<Binding>>()
+    runtime: Option<u64> = .None
+}
+
+priv fn register(mut vars: Variables, source: Source, rows: Vec<model.Variable>) {
+    for i in 0..rows.len() {
+        if !rows[i].enabled { continue }
+        let at = vars.names.ensure_str(rows[i].name, [])
+        vars.names.push_at(at, .{ source, index: i })
+    }
+}
+
+priv fn variables(suite: runner.plan.Suite, layers: Vec<model.contract.VarLayer>) -> Variables {
+    let vars = Variables {}
+    register(mut vars, .Collection, suite.context.collection.defaults.pre_vars)
+    register(mut vars, .Environment, suite.context.environment.variables)
+    for i in 0..suite.context.folders.len() { register(mut vars, .Inherited(i), suite.context.folders[i].defaults.pre_vars) }
+    for i in 0..suite.folders.len() { register(mut vars, .Folder(i), suite.folders[i].defaults.pre_vars) }
+    for i in 0..layers.len() {
+        if layers[i].level is .Runtime { vars.runtime = .Some(i) }
+        register(mut vars, .Outside(i), layers[i].variables)
+    }
+    vars
+}
+
+@derive(Copy)
+priv struct Input { suite: view runner.plan.Suite, index: u64, state: view State }
+
+priv fn bind(mut job: request.send.Job, input: Input, name: str) -> bool {
+    let s = input.state
+    let .Some(rows) = s.vars.names.get_view(name) else { return false }
+    let suite = input.suite
+    let changed = false
+    for b in rows {
+        let i = b.index
+        match b.source {
+            .Collection => job.context.collection.defaults.pre_vars.push(suite.context.collection.defaults.pre_vars[i].clone())
+            .Environment => job.context.environment.variables.push(suite.context.environment.variables[i].clone())
+            .Inherited(k) => job.context.folders[k].defaults.pre_vars.push(suite.context.folders[k].defaults.pre_vars[i].clone())
+            .Folder(p) => {
+                let .Some(j) = suite.entries[input.index].parents.find_index({ n => n == p }) else { continue }
+                job.context.folders[suite.context.folders.len() + j].defaults.pre_vars.push(suite.folders[p].defaults.pre_vars[i].clone())
+            }
+            .Outside(k) => job.layers[k].variables.push(s.summary.layers[k].variables[i].clone())
+        }
+        changed = true
+    }
+    changed
+}
+
+priv fn remember(mut s: State, changes: Vec<model.contract.VarChange>, suite: runner.plan.Suite) {
+    if changes.is_empty() { return }
+    for change in changes {
+        if change.level is .Runtime { capture(mut s, change) }
+        else {
+            apply(mut s.summary.layers, [change.clone()])
+            s.vars = variables(suite, s.summary.layers)
+        }
+        if change.level is .Runtime && !change.keep { continue }
+        s.summary.changes.retain { other => other.level != change.level || other.name != change.name }
+        s.summary.changes.push(change.clone())
+    }
+}
+
+// Keep other names' indices stable. Compact superseded rows once, when the round ends.
+priv fn capture(mut s: State, change: model.contract.VarChange) {
+    let at = s.vars.names.ensure_str(change.name, [])
+    let old = s.vars.names.values_view()[at]
+    for b in old {
+        if b.source is .Outside(k) && s.summary.layers[k].level is .Runtime {
+            let _ = s.retired.insert((k, b.index))
+            s.summary.layers[k].variables[b.index] = model.Variable { name: "", enabled: false }
+        }
+    }
+    let layers = s.summary.layers
+    s.vars.names.with_value_mut(at) { mut rows =>
+        rows.retain { b => !(b.source is .Outside(k) && layers[k].level is .Runtime) }
+    }
+    let .Some(value) = change.value else { return }
+    let k = s.vars.runtime ?? s.summary.layers.len()
+    if s.vars.runtime.is_none() {
+        s.vars.runtime = .Some(k)
+        s.summary.layers.push(.{ level: .Runtime })
+    }
+    let row = model.Variable { name: change.name.clone(), data_type: change.data_type }
+    if value is .Plain(text) { row.value = text.clone() } else { row.secret = .Some(value.clone()) }
+    s.vars.names.push_at(at, .{ source: .Outside(k), index: s.summary.layers[k].variables.len() })
+    s.summary.layers[k].variables.push(move row)
+}
+
+priv fn compact(mut s: State) {
+    if s.retired.is_empty() { return }
+    for k in 0..s.summary.layers.len() {
+        if !(s.summary.layers[k].level is .Runtime) { continue }
+        let i = 0u64
+        let rows = std.mem.take(mut s.summary.layers[k].variables)
+        for row in move rows {
+            if !s.retired.contains((k, i)) { s.summary.layers[k].variables.push(move row) }
+            i += 1
+        }
+    }
+    s.retired.clear()
+}

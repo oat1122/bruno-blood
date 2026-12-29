@@ -9,22 +9,31 @@ defer stop.release()
 let summary = runner.batch.run(suite, options, stop)
 ```
 
-- `load` ใช้ `model.contract.Files` กับ `request.prepare.Context` ที่มี root, collection, environment และ options อ่านไฟล์ที่เลือกกับโฟลเดอร์แม่ครั้งเดียว
+- `load(items: Vec<model.Item>, move context: request.prepare.Context, chosen: Selection) -> Suite` ใช้ `model.contract.Files` กับ `request.prepare.Context` ที่มี root, collection, environment และ options อ่านไฟล์ที่เลือกกับโฟลเดอร์แม่ครั้งเดียว
 - `runner.plan.Selection {}` เลือกทั้งหมด กำหนด `folders` หรือ `requests` ด้วยรายการ `model.Id` ตามลำดับที่เลือก เริ่มต้น `recursive: true`
-- `places(items, selection) -> Vec<u64>` ตำแหน่งใน `items` ของ request ที่ `load` จะเลือก ตามลำดับที่ส่ง ไม่อ่านไฟล์ จึงใช้แสดงรายการก่อนรันได้
+- `places(items: Vec<model.Item>, chosen: Selection) -> Vec<u64>` คืนตำแหน่งเดียวกับที่ `load` เลือก เรียงตาม `model.Item.order` ในแต่ละโฟลเดอร์ รวมเลขทศนิยม ยกเว้นเมื่อระบุลำดับใน `requests` ไม่อ่านไฟล์
+- `inspect(job: request.send.Job, move access: Access) -> Needs` รวมตัวแปรที่อ่านจากคำขอ การลงชื่อเข้าใช้ ใบรับรอง และการตรวจคำตอบ ใช้ `Needs.waits_for(n: Needs, earlier: Access) -> bool` ดูว่าต้องรอผู้เขียนค่าหรือไม่ OAuth 2 รอทุกตัวก่อนหน้า
+- `Suite.job(s: Suite, index: u64, layers: Vec<model.contract.VarLayer>) -> request.send.Job` สร้างสำเนาครบสำหรับผู้เรียกที่ต้องใช้ทุกค่า ตัวรันปกติใช้ดัชนีร่วมทั้งรอบแล้วส่งเฉพาะค่าที่ต้องอ่าน
 - `include` ต้องมีอย่างน้อยหนึ่ง tag ถ้าระบุ ส่วน `exclude` ตัดออกเสมอ นับ tag ของโฟลเดอร์แม่ด้วย
 - แก้ `suite.entries[i].request` จากแท็บที่ยังไม่บันทึกได้ก่อนรัน ตั้ง `suite.workspace`, `send_cookies`, `store_cookies` ตามค่าของแอป
-- `runner.batch.Options {}` เริ่มที่ `per_host: 16`, `rounds: 1`, `delay_ms: 0`, `bail: false`, `serial: false` หนึ่งชุดส่งพร้อมกันรวมไม่เกิน 96
+- `runner.batch.Options {}` เริ่มที่ `per_host: 16`, `rounds: 1`, `delay_ms: 0`, `bail: false`, `serial: false` ส่งพร้อมกันต่อ host ได้ 1–16 ตัว รวมไม่เกิน 96 ตัว
 - `layers` รับ `Vec<model.contract.VarLayer>` รวมคำตอบ prompt ชื่อขึ้นต้นด้วย ? ส่วน `rows` รับ `Vec<Vec<model.Variable>>` หนึ่งแถวต่อรอบ
 - จำนวนรอบใช้ค่ามากกว่าระหว่าง rounds กับจำนวนแถว ค่าในแถวใช้เฉพาะรอบนั้น ค่าที่ได้จากคำตอบอยู่ต่อ
 - รันบนงานเบื้องหลัง ใช้ `std.tasks.PoolTasks`, `request.send.Sends.Live(hub)` และ `request.cookie.Cookies` ตัวเดียวกับ worker ของ hub
 - ให้ `runner.batch.Steps.Checks` เก็บตัวแปรแล้วทำ assertion เมื่อเพิ่มสคริปต์ให้แทนด้วย layer ของ `Steps` ที่บอกชื่อที่อ่านและเขียนผ่าน `access`
+- `Access.checks_only: bool` ให้ `Steps.Checks` ตรวจคำตอบบนงานที่รับข้อมูล สคริปต์ที่ต้องเรียก `Steps.after` ใช้ค่าเริ่มต้น `false`
 - ระบุ `opaque` เมื่อไม่รู้ชื่อ เปลี่ยน cookie ส่งเอง หรือควบคุมลำดับ ใช้ `step.stop.requested()` ตรวจการยกเลิกในสคริปต์
 - ให้ layer ของ `runner.batch.Reports` รับ `emit(move event: runner.batch.Event)` แล้วส่งต่อทันที การรอใน layer นี้จะถ่วงการยกเลิก
+- `run(suite: runner.plan.Suite, options: Options, stop: Stop) -> Summary` เติมช่องว่างทันทีเมื่อมีงานที่พร้อม เก็บคำตอบที่รอรายงานได้ 96 ตัว เมื่อ body ที่รอรวมถึง 256 MB งดเริ่มงานเพิ่มจนกว่าจะรายงานได้
+- GET, HEAD และ OPTIONS ที่ส่งซ้อนกันแล้วไม่ผ่านจะลองเดี่ยวอีกครั้ง รวม 429 กับ 5xx ยกเว้นมีการตรวจและผ่านทุกข้อ ถ้าต้องส่งซ้ำเพราะ cookie สองตัวติดกัน host นั้นจะส่งทีละตัวตลอดการรันที่เหลือ
 - `State` บอกช่วงของการรัน `Waiting` บอกสาเหตุ `Running` แจ้งทุกครั้งที่ส่ง รวมครั้งที่ลองใหม่ `at` มี request id, round และ index เริ่มที่ 0
-- `Result` ส่ง `model.contract.SendResult` ตามลำดับพร้อม `reason` เมื่อข้าม ผู้รับเป็นเจ้าของ body เลือกเก็บหรือทิ้งได้
+- `Waiting { at: Place, why: Wait, variable: str, waits_for: Option<u64> }` มีชื่อใน `variable` เมื่อรอค่า และตำแหน่ง request ที่รอใน `waits_for` โดย `why` ยังใช้ `Variable(model.Id)` หรือ `Barrier` ได้เหมือนเดิม
+- `Result` มี `next_request_name: str` (ว่างเมื่อไม่ได้สั่งข้ามไปชื่ออื่น) กับ `should_stop_runner_execution: bool` และส่ง `model.contract.SendResult` ตามลำดับพร้อม `reason` เมื่อข้าม ผู้รับเป็นเจ้าของ body เลือกเก็บหรือทิ้งได้
 - เรียก `stop.cancel()` จากอีกงาน ใช้ Stop ใหม่ทุกรอบที่กด Run รอ `run` คืนค่าก่อน `release` ไม่ต้องหยุด hub ที่แท็บอื่นใช้
 - `Summary` มี passed, failed, errors, skipped, tests, assertions, elapsed_ns, overlap_percent, retried, resent, serial, stopped, problems, layers และ changes
+- `tests_passed` และ `tests_failed` นับผลเทสต์ แยก `script_errors` จาก `tests` และแยก `cancelled` จาก `errors` คำตอบที่ต้องทิ้งแต่กดหยุดก่อนส่งซ้ำจะเป็น `Failed(Cancelled)` ตัวที่ยังไม่ได้ส่งเป็น `Skipped`
+- `issues: Vec<Problem>` เก็บ `at: Place` และ `message: str` ทุกปัญหา ส่วน `problems: Vec<str>` เป็นข้อความเดิมสำหรับหน้ารัน
+- `overlap_percent` นับช่วงที่ worker ทำงานจริงของครั้งที่นำมารายงาน หารด้วยจำนวนที่ผ่าน ไม่ผ่าน หรือเกิดข้อผิดพลาด ไม่รวมตัวที่ยกเลิกหรือข้าม
 - เก็บ `summary.alone` ใส่ `options.alone` ครั้งหน้าเมื่อ id ยังตรงกัน ถ้าเปิดใหม่ให้จับคู่ id กับ path ก่อนบันทึก
 
 ## `runner.load.stats` สถิติของการยิงโหลด

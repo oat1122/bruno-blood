@@ -1,27 +1,32 @@
 namespace runner.batch
 
+/// One cancellation handle for the coordinator and its readers.
 pub struct Stop {
     priv raised: std.sync.Atomic<bool>
     priv inbox: std.sync.Channel<Message>
 }
 
+/// Create a fresh cancellation handle.
 pub fn Stop.new() -> Stop { Stop { raised: std.sync.Atomic.new(false), inbox: std.sync.Channel.new<Message>(0) } }
 
+/// Release the handle after the run and all callers finish.
 pub fn Stop.release(move stop: Stop) {
     let Stop { inbox, .. } = move stop
     inbox.release()
 }
 
+/// Wake the coordinator and ask it to cancel every active send.
 pub fn Stop.cancel(stop: Stop) {
     stop.raised.store(true, .Release)
     let _ = stop.inbox.try_send(.Stop)
 }
 
+/// Whether a caller has requested cancellation.
 pub fn Stop.requested(stop: Stop) -> bool { stop.raised.load(.Acquire) }
 
 priv enum Message {
     Stop
-    Collected { slot: u64, result: model.contract.SendResult, time: Interval }
+    Collected { item: Box<Attempt>, time: Interval }
 }
 
 @derive(Copy)
@@ -50,17 +55,29 @@ priv layer Timed(clock: Clock): request.send.Sends needs { request.send.Sends } 
     }
 }
 
-@derive(Copy)
-priv struct Ticket { slot: u64, at: Place, id: model.contract.SendId }
+priv struct Parcel { id: model.contract.SendId, item: Box<Attempt> }
 
-priv fn measure(clock: Clock, ticket: Ticket) -> model.contract.SendResult needs { request.send.Sends } {
-    provide { Timed(clock) } { request.send.collect(ticket.at.request, ticket.id) }
+@derive(Copy)
+priv struct Workers { run: Run, work: view std.sync.Channel<Parcel> }
+
+priv fn measure(clock: Clock, parcel: Parcel) -> model.contract.SendResult needs { request.send.Sends } {
+    provide { Timed(clock) } { request.send.collect(parcel.item.view().at.request, parcel.id) }
 }
 
-priv fn watch(stop: Stop, ticket: Ticket) needs { request.send.Sends } {
-    let clock = Clock { start: std.sync.Atomic.new(0u64), duration: std.sync.Atomic.new(0u64) }
-    let result = measure(clock, ticket)
-    let start = clock.start.load(.Acquire)
-    let time = Interval { start, finish: start.saturating_add(clock.duration.load(.Acquire)) }
-    let _ = stop.inbox.send(.Collected { slot: ticket.slot, result: move result, time })
+priv fn watch(stop: Stop, work: std.sync.Channel<Parcel>) needs { request.send.Sends } {
+    while (try work.recv()) is .Ok(parcel) {
+        let clock = Clock { start: std.sync.Atomic.new(0u64), duration: std.sync.Atomic.new(0u64) }
+        let result = measure(clock, parcel)
+        let start = clock.start.load(.Acquire)
+        let time = Interval { start, finish: start.saturating_add(clock.duration.load(.Acquire)) }
+        let item = move parcel.item
+        let a = item.take()
+        if a.needs.access.checks_only && result.outcome is .Answered(answer) {
+            let review = checks(a.job, Reply { answer, captures: a.needs.captures })
+            a.checked = move review
+        }
+        a.result = .Some(move result)
+        item.set(move a)
+        let _ = stop.inbox.send(.Collected { item: move item, time })
+    }
 }

@@ -7,11 +7,50 @@ priv fn reason(o: Options) -> Option<Reason> {
     .None
 }
 
+priv fn drive(run: Run, mut s: State) needs {
+    Steps, Reports, request.send.Sends, request.cookie.Cookies, std.tasks.Tasks
+} {
+    let work = std.sync.Channel.new<Parcel>(96)
+    defer work.release()
+    let stop = run.stop
+    scope {
+        let readers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        while s.index < s.slots.len() {
+            cancel(run, mut s)
+            if s.slots[s.index].answer.take() is .Some(item) {
+                s.bytes -= body_size(item.view())
+                let a = final_answer(item.take(), mut s, .{ run, work })
+                settle(move a, run, mut s)
+                continue
+            }
+            if !s.summary.stopped.is_empty() {
+                if s.book.slots[s.index] is .Flying { receive(run, mut s); continue }
+                let why = s.summary.stopped.clone()
+                skip(mut s, place(run, s.round, s.index), why)
+                s.index += 1
+                continue
+            }
+            fill(run, mut s, work)
+            assert !s.live.is_empty() || s.slots[s.index].answer.is_some() || stop.requested()
+            while readers.len() < s.live.len() { readers.push(fork { watch(stop, work) }) }
+            if s.slots[s.index].answer.is_none() && !s.live.is_empty() { receive(run, mut s) }
+        }
+        work.close()
+        for reader in move readers { reader.join_ok() }
+    }
+}
+
 priv fn round(run: Run, mut s: State) needs {
     Steps, Reports, request.send.Sends, request.cookie.Cookies, std.tasks.Tasks
 } {
     s.index = 0
+    s.first = 0
+    s.scanned = 0
+    s.waiters = 0
     s.jumps = 0
+    s.barrier = .None
+    s.writers.clear()
+    s.slots = Vec.filled<Slot>(run.suite.entries.len(), Slot {})
     s.book = ledger(run.suite.entries.len())
     assert advance_run(mut s.book, .Begin)
     if !s.summary.stopped.is_empty() { assert advance_run(mut s.book, .Stop) }
@@ -21,31 +60,24 @@ priv fn round(run: Run, mut s: State) needs {
         s.summary.layers.push(.{ level: .Runtime, variables: values.to_owned() })
         s.summary.layers.push(.{ level: .Runtime })
     }
-    if !run.stop.requested() && s.summary.stopped.is_empty() {
+    s.vars = variables(run.suite, s.summary.layers)
+    if s.summary.stopped.is_empty() {
         for i in 0..run.suite.entries.len() {
             if run.stop.requested() { break }
-            Reports.emit(.Waiting { at: place(run, s.round, i), why: .Queue })
+            let prior: Option<u64> = if i > 0 { Option.Some(i - 1) } else { .None }
+            Reports.emit(.Waiting { at: place(run, s.round, i), why: .Queue, waits_for: prior, variable: "" })
         }
     }
-    while s.index < run.suite.entries.len() {
-        if run.stop.requested() { end(mut s, "cancelled") }
-        if !s.summary.stopped.is_empty() {
-            let why = s.summary.stopped.clone()
-            skip(mut s, place(run, s.round, s.index), why)
-            s.index += 1
-            continue
-        }
-        let wave = choose(run, mut s)
-        dispatch(mut wave, run, mut s)
-        for a in move wave { settle(move a, run, mut s) }
-    }
+    drive(run, mut s)
     assert advance_run(mut s.book, .Finish)
+    compact(mut s)
     if row.is_some() {
         let _ = s.summary.layers.try_remove(base)
         if s.summary.layers[base].variables.is_empty() { let _ = s.summary.layers.try_remove(base) }
     }
 }
 
+/// Send each round with bounded concurrency and publish final results in selection order.
 pub fn run(suite: runner.plan.Suite, options: Options, stop: Stop) -> Summary needs {
     Steps, Reports, request.send.Sends, request.cookie.Cookies, std.tasks.Tasks
 } {
