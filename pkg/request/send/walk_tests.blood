@@ -1,0 +1,120 @@
+namespace request.send
+
+/// Everything that decides what can still happen, in a few bytes.
+priv fn shape(w: World) -> str {
+    let out = if w.stopped { "!" } else { "" }
+    for r in w.readers {
+        out.push(match r.rest { .Awake => " ", .Asleep => "z", .Done => "." })
+        out.push(r.seen)
+        if r.due is .Some(due) { out.push(","); out.push(due) }
+        if r.cancelled { out.push("x") }
+    }
+    for d in 0u64..w.hands.len() {
+        let hand = w.hands[d]
+        out.push(match hand.rest { .Awake => "|", .Asleep => "|z", .Done => "|." })
+        for n in [hand.id, hand.step, w.hub.bells[d].len(), if w.hub.stops[d].load(.Acquire) { 1 } else { 0 }] { digit(mut out, n) }
+    }
+    w.hub.board.with { mut b => {
+        out.push(if b.closed { "/!" } else { "/" })
+        for o in b.orders { digit(mut out, o.id) }
+        for d in b.desks {
+            out.push(if d.called { "|c" } else if d.open { "|o" } else { "|" })
+            digit(mut out, d.running)
+            digit(mut out, d.used)
+            out.push(d.place)
+        }
+        for x in b.inboxes {
+            out.push(if x.cancelled { "|x" } else if x.ended { "|e" } else { "|" })
+            for n in [x.id, x.bell.len()] { digit(mut out, n) }
+            for e in x.events { out.push(letter(e)) }
+        }
+    } }
+    out
+}
+
+priv fn digit(mut out: str, n: u64) { out.push(std.text.from_utf8_lossy([48 + n.to_u8()])) }
+
+/// What holds at every moment.
+priv fn always(w: World) needs { std.r#test.Asserts } {
+    for r in w.readers {
+        let ends = 0u64
+        for i in 0u64..r.seen.len() { if r.seen.byte(i) < 97 { ends += 1 } }
+        // One last event at most, and nothing after it.
+        assert ends == 0 || ends == 1 && r.seen.byte(r.seen.len() - 1) < 97
+        assert r.due is .None || r.due is .Some(due) && due.starts_with(r.seen)
+    }
+    let asleep = 0u64
+    let free = 0u64
+    for d in 0u64..w.hands.len() {
+        let hand = w.hands[d]
+        if hand.id == 0 && !(hand.rest is .Done) { if can(w, .{ sends: 0, desks: 0 }, .Look(d)) { free += 1 } else { asleep += 1 } }
+        if hand.step == 3 && w.hub.board.with({ mut b => b.desks[d].running == 0 }) { free += 1 }
+        if hand.id == 0 || hand.step == 3 { continue }
+        // Only the worker of a cancelled send is told to stop.
+        let stop = w.hub.board.with { mut b => inbox_of(b, hand.id) is .Some(at) && b.inboxes[at].cancelled }
+        assert w.hub.stops[d].load(.Acquire) == stop
+    }
+    // A closed bell would let its reader run in circles instead of sleeping.
+    assert w.hub.board.with { mut b => b.inboxes.all({ x => !x.bell.is_closed() }) }
+    // Nothing lies behind a last event.
+    assert w.hub.board.with { mut b => b.inboxes.all({ x => match x.events.find_index({ e => e.is_last() }) {
+        .Some(at) => x.ended && at + 1 == x.events.len()
+        .None => !x.ended
+    } }) }
+    // Who has read the last event can send again over the same connection.
+    assert w.hub.board.with { mut b => b.desks.all({ d => d.running == 0 || inbox_of(b, d.running) is .Some(at) && !b.inboxes[at].ended }) }
+    // No send waits while a worker sleeps that nobody woke.
+    assert asleep == 0 || w.hub.board.with { mut b => b.orders.len() } <= free
+}
+
+/// What holds when neither a reader nor a worker can do anything any more.
+priv fn at_rest(w: World) needs { std.r#test.Asserts } {
+    for r in w.readers { assert r.rest is .Done && r.seen.byte(r.seen.len() - 1) < 97 && (r.due is .None || r.due is .Some(due) && due == r.seen) }
+    for hand in w.hands { assert hand.id == 0 && (hand.rest is .Done) == w.stopped }
+    assert w.hub.board.with { mut b => b.orders.is_empty() && b.inboxes.is_empty() }
+}
+
+/// Walks through every state within the bound, each one reached again from the start on a hub of its own.
+priv fn explore(bound: Bound) -> u64 needs { std.r#test.Asserts } {
+    let acts: Vec<Move> = [.Stop]
+    for place in 0u64..bound.places { acts.push(.Send(place)) }
+    for i in 0u64..bound.sends { acts.push(.Cancel(i)) }
+    let work = acts.len()
+    for desk in 0u64..bound.desks {
+        acts.push(.Look(desk))
+        for how in [How.Go, .Finish, .Break, .Obey] { acts.push(.Work { desk, how }) }
+    }
+    let read = acts.len()
+    for i in 0u64..bound.sends { acts.push(.Read(i)) }
+    let known: Set<str> = Set.new()
+    let paths: Vec<Vec<u64>> = [[]]
+    let at = 0u64
+    while at < paths.len() {
+        let path = paths[at].clone()
+        at += 1
+        let here = new_world(bound)
+        for i in path { act_on(mut here, acts[i]) }
+        let next = [i for i in 0u64..acts.len() if can(here, bound, acts[i])]
+        if !next.any({ i => i >= work }) { at_rest(here) }
+        end_world(move here)
+        if bound.late && next.any({ i => i >= work && i < read }) { next.retain { i => i < read } }
+        for i in next {
+            let there = new_world(bound)
+            for j in path { act_on(mut there, acts[j]) }
+            act_on(mut there, acts[i])
+            always(there)
+            if known.insert(shape(there)) {
+                let longer = path.clone()
+                longer.push(i)
+                paths.push(longer)
+            }
+            end_world(move there)
+        }
+    }
+    known.len()
+}
+
+test "every send ends exactly once, whoever is first" {
+    let bounds: Vec<Bound> = [.{ sends: 1, desks: 2, full: true }, .{ sends: 2, desks: 1 }, .{ sends: 2, desks: 2, places: 2, late: true }]
+    for bound in bounds { assert explore(bound) > 5000 }
+}

@@ -15,7 +15,8 @@ pub struct request.send.Job {
     request: model.Request
     context: request.prepare.Context        // collection, folders outer to inner, environment, root, transport options
     layers: Vec<model.contract.VarLayer>    // global and inherited environments, runtime, prompts, process
-    secrets: Vec<(str, model.Secret)>       // secrets the caller holds already, by the name in the file
+    workspace: str                          // the workspace folder, which keeps the secrets of a global environment
+    secrets: Vec<(model.contract.SecretKey, model.Secret)>  // secrets the caller holds already
     send_cookies: bool                      // true
     store_cookies: bool                     // true
 }
@@ -50,7 +51,7 @@ hub.stop()                                                     // cancels what s
 // join names and every sender
 
 fn sender(hub: request.send.Hub) needs {
-    std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks
+    mac.tls.System, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks
     model.contract.Secrets, request.cookie.Cookies
 } fails { std.sys.IoError } {
     let link = request.send.Link.new()
@@ -59,17 +60,34 @@ fn sender(hub: request.send.Hub) needs {
 }
 ```
 
-- The connection layers are not shareable, so each worker provides its own. Leave `mac.tls.Tls` out until `pkg/mac/tls/` has files: plain http works without it and https ends with `Tls(Handshake)`.
-- One `request.cookie.Cookies` and one `model.contract.Secrets` for the whole app, provided around `run`: `request.cookie.Cookies.Memory` keeps the cookies until the app ends. Until the Keychain layer exists, `model.contract.Secrets.Fake` or any other layer will do.
+- `mac.tls.System` is the part of macOS that TLS uses. Provide it once around everything, inside `std.Unsafe`: `provide { …, std.Unsafe } { provide { mac.tls.System } { … } }`. The dependency on `mac` needs `allow_ffi: true`.
+- The connection layers are not shareable, so each worker provides its own. Without `mac.tls.Tls` https ends with `Tls(Handshake)`.
+- One `request.cookie.Cookies` and one `model.contract.Secrets` for the whole app, provided around `run`: `request.cookie.Cookies.Memory` keeps the cookies until the app ends. The secrets come from the Keychain layer of `mac`, in tests from `model.contract.Secrets.Fake`.
 - `request.send.Exchanges(hub)` supplies `model.contract.Transport` from the same workers: one exchange of a prepared `WireRequest`, without cookies, redirects or a timeline.
 
 ## What decides what
 
 - Time limit: `request.settings.timeout`, else `context.options.timeout_ms`; 0 is no limit. It counts for each exchange, with the name lookup.
-- Secrets: a `Stored` name is asked for only when the request uses it, first in `job.secrets`, then as `SecretKey { folder: context.root, environment, name }`. `environment` is the name of the environment for its variables and empty for sign-ins and for variables of other levels. A missing one ends the send with `MissingSecret` and its name.
+- Secrets: a `Stored` name is asked for only when the request uses it, first in `job.secrets`, then in `model.contract.Secrets`, always by its whole key. That is `{ folder: context.root, environment: its name, name }` for a variable of an environment, `folder: job.workspace` for one of a global environment, and an empty `environment` for everything else, such as sign-ins and the passphrase of a certificate. A missing one ends the send with `MissingSecret` and its name.
 - Client certificate: the first enabled one in `collection.config.certificates` whose domain fits the address of the hop. `*` stands for any text and a port may follow. One in `context.options` is offered to the first site only.
+- TLS: `context.options` has `verify_tls`, `ca_path` (PEM, added to the authorities of this Mac, or used alone when `system_cas` is off) and a client certificate with its passphrase. The files are read again for every connection, and a changed one gets a new connection.
 - `collection.config.proxy`: `Off` drops `context.options.proxy`; `Custom` is refused with B16.
 - Refused with the number of their work item: proxy B16, HTTP/2 only B17, OAuth 2.0 B15, AWS and OAuth 1.0 B13, NTLM B14, gRPC B20, WebSocket B21.
+
+## What TLS can say
+
+`mac.tls.Tls` makes its connections with Network.framework: TLS 1.2 and 1.3, `http/1.1` by ALPN. A refused certificate always ends the send, and `Failure.detail` is a sentence for the person.
+
+| `Failure.kind` | When |
+|---|---|
+| `Tls(Expired)` `Tls(NotYetValid)` `Tls(WrongHost)` `Tls(UnknownIssuer)` `Tls(Revoked)` | macOS did not accept the certificate of the server for this reason |
+| `Tls(NeedsCertificate)` | the server wants a client certificate, or did not take the one it got |
+| `Tls(Handshake)` | everything else: no common version or cipher, no TLS at all, or a rule of macOS such as at most 825 days of validity |
+| `Timeout` in phase `Tls` | the server took the connection and never finished the handshake |
+| `MissingFile` | a CA, certificate or key file is not there |
+| `InvalidRequest` | such a file is there and cannot be used, with the reason: wrong passphrase, a kind of key macOS does not take, a key of another certificate |
+
+A client certificate is PEM with its key (RSA, P-256, P-384 or P-521 as PKCS#1, SEC1 or PKCS#8, also locked with a passphrase) or one PKCS#12 file. Nothing goes through a keychain.
 
 ## Cookies
 

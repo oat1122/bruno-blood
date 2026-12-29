@@ -1,0 +1,102 @@
+/// Makes a `SecKeyRef` out of a private key file. It lives in the memory of this process only.
+namespace mac.tls
+
+/// The form macOS takes: PKCS#1 for RSA; for a curve the public point followed by the secret number.
+priv enum Raw { Rsa(Vec<u8>), Curve(Vec<u8>) }
+
+/// The key of `leaf` from a PEM file, to release.
+priv fn private_key(files: Papers, leaf: u64, path: str) -> u64 needs { Sec, Cf, Atom, Cc, Heap } fails { model.contract.Failure } {
+    for block in move blocks(files.key) {
+        if !block.label.ends_with("PRIVATE KEY") { continue }
+        let raw = if locked(block) {
+            let der = opened(block, files.passphrase, path)?
+            raw_key(if block.lock.is_empty() { "PRIVATE KEY" } else { block.label }, der, leaf)
+        } else { raw_key(block.label, block.der, leaf) }
+        let .Some(form) = raw else { fail unusable("$path: Only RSA keys and keys on the curves P-256, P-384 and P-521 can be used.") }
+        let key = made(form)
+        if key == 0 { fail unusable("$path: This private key is damaged or on a curve that is not supported.") }
+        return key
+    }
+    fail unusable("$path: No private key was found in this file.")
+}
+
+priv fn locked(block: Block) -> bool { !block.lock.is_empty() || block.label == "ENCRYPTED PRIVATE KEY" }
+
+priv fn opened(block: Block, passphrase: str, path: str) -> Vec<u8> needs { Cc } fails { model.contract.Failure } {
+    if passphrase.is_empty() { fail unusable("$path: This file needs a passphrase.") }
+    let open = try unlock(block, passphrase)
+    if open is .Err(.Unknown) { fail unusable("$path: This key is locked in a way that cannot be opened here.") }
+    let .Ok(der) = move open else { fail unusable("$path: The passphrase does not open this file.") }
+    der
+}
+
+priv fn raw_key(label: str, der: [u8], leaf: u64) -> Option<Raw> needs { Sec, Cf, Heap } {
+    match label {
+        "RSA PRIVATE KEY" => .Some(.Rsa(der.to_vec()))
+        "EC PRIVATE KEY" => curve(der, leaf)
+        "PRIVATE KEY" => inner(der, leaf)
+        _ => .None
+    }
+}
+
+/// PKCS#8 holds a key of any kind behind its name.
+priv fn inner(der: [u8], leaf: u64) -> Option<Raw> needs { Sec, Cf, Heap } {
+    let held = content(der, [2], OCTET_STRING)
+    match name_at(der, [1, 0]) {
+        // rsaEncryption, id-ecPublicKey
+        "2a864886f70d010101" => .Some(.Rsa(held.to_vec()))
+        "2a8648ce3d0201" => curve(held, leaf)
+        _ => .None
+    }
+}
+
+/// The secret number of an `ECPrivateKey` behind its public point. Some tools leave the point out: then it is the
+/// one of the certificate.
+priv fn curve(der: [u8], leaf: u64) -> Option<Raw> needs { Sec, Cf, Heap } {
+    let secret = content(der, [1], OCTET_STRING)
+    let point: Vec<u8> = []
+    for i in 2u64..4 {
+        let bits = content(der, [i, 0], BIT_STRING)
+        // The first byte of a bit string counts the unused bits at its end.
+        if bits.len > 1 { point = bits[1..].to_vec() }
+    }
+    if point.is_empty() { point = public_point(leaf) }
+    let size = point.len() / 2
+    if secret.len == 0 || secret.len > size || point[0] != 4 { return .None }
+    for _ in secret.len..size { point.push(0) }
+    point.push_bytes(secret)
+    .Some(.Curve(point))
+}
+
+priv fn public_point(leaf: u64) -> Vec<u8> needs { Sec, Cf, Heap } {
+    let key = Sec.copy_key(leaf)
+    if key == 0 { return [] }
+    defer Cf.release(key)
+    let error: u64 = 0
+    let data = Sec.copy_raw(key, mut error)
+    if error != 0 { Cf.release(error) }
+    if data == 0 { return [] }
+    defer Cf.release(data)
+    let out = Vec.filled<u8>(Cf.data_size(data).to_u64(), 0)
+    let size = out.len()
+    Heap.copy_out(mut out, Cf.data_at(data), size)
+    out
+}
+
+/// 0 when macOS does not take it.
+priv fn made(raw: Raw) -> u64 needs { Sec, Cf, Atom } {
+    let (kind, bytes): (u64, [u8]) = match raw {
+        .Rsa(bytes) => (constant(Sec.rsa()), bytes)
+        .Curve(bytes) => (constant(Sec.curve()), bytes)
+    }
+    let keys: [u64; 2] = [constant(Sec.kind_key()), constant(Sec.class_key())]
+    let values: [u64; 2] = [kind, constant(Sec.private_class())]
+    let how = Cf.map(0, keys, values, 2, Cf.key_calls(), Cf.value_calls())
+    defer Cf.release(how)
+    let data = Cf.data(0, bytes)
+    defer Cf.release(data)
+    let error: u64 = 0
+    let key = Sec.create_key(data, how, mut error)
+    if error != 0 { Cf.release(error) }
+    key
+}

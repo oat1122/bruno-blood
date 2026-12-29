@@ -1,0 +1,103 @@
+/// Opens private keys that are locked with a passphrase, with the ciphers of macOS.
+namespace mac.tls
+
+/// CommonCrypto.
+pub shareable extern service Cc {
+    priv fn derive(kind: u32, passphrase: [u8], salt: [u8], hash: u32, rounds: u32, mut key: [u8]) -> i32 = "CCKeyDerivationPBKDF"
+    priv fn crypt(work: u32, cipher: u32, options: u32, key: [u8], @ptr iv: [u8], data: [u8], mut out: [u8], mut count: u64) -> i32 = "CCCrypt"
+}
+
+@derive(Copy)
+priv enum Shut {
+    /// Locked in a way that is not known here.
+    Unknown
+    /// Another passphrase is needed.
+    Wrong
+}
+
+/// More rounds than this would keep a send waiting for seconds.
+priv const MOST_ROUNDS: u64 = 5_000_000
+
+@derive(Copy)
+priv struct Cipher { kind: u32, key: u64, block: u64 }
+
+/// By its object identifier or by the name OpenSSL writes into a PEM header.
+priv fn cipher(name: str) -> Option<Cipher> {
+    match name {
+        "608648016503040102" | "AES-128-CBC" => .Some(Cipher { kind: 0, key: 16, block: 16 })
+        "608648016503040116" | "AES-192-CBC" => .Some(Cipher { kind: 0, key: 24, block: 16 })
+        "60864801650304012a" | "AES-256-CBC" => .Some(Cipher { kind: 0, key: 32, block: 16 })
+        "2a864886f70d0307" | "DES-EDE3-CBC" => .Some(Cipher { kind: 2, key: 24, block: 8 })
+        _ => .None
+    }
+}
+
+/// The content of a locked block of a PEM file.
+priv fn unlock(block: Block, passphrase: str) -> Vec<u8> needs { Cc } fails { Shut } {
+    if block.lock.is_empty() { open_pkcs8(block.der, passphrase)? } else { open_old(block.der, block.lock, passphrase)? }
+}
+
+/// `ENCRYPTED PRIVATE KEY`, PKCS#8 locked by PBES2 with PBKDF2: what the tools of today write.
+priv fn open_pkcs8(der: [u8], passphrase: str) -> Vec<u8> needs { Cc } fails { Shut } {
+    let pbes2 = name_at(der, [0, 0]) == "2a864886f70d01050d" && name_at(der, [0, 1, 0, 0]) == "2a864886f70d01050c"
+    let .Some(lock) = cipher(name_at(der, [0, 1, 1, 0])) else { fail .Unknown }
+    let salt = content(der, [0, 1, 0, 1, 0], OCTET_STRING)
+    let rounds = number(content(der, [0, 1, 0, 1, 1], INTEGER))
+    let .Some(hash) = hash_of(der) else { fail .Unknown }
+    if !pbes2 || rounds == 0 || rounds > MOST_ROUNDS { fail .Unknown }
+    let key = Vec.filled<u8>(lock.key, 0)
+    if Cc.derive(2, passphrase, salt, hash, rounds.to_u32(), mut key) != 0 { fail .Unknown }
+    decrypt(lock, key, content(der, [0, 1, 1, 1], OCTET_STRING), content(der, [1], OCTET_STRING))?
+}
+
+/// The hash PBKDF2 uses, SHA-1 when the file names none.
+priv fn hash_of(der: [u8]) -> Option<u32> {
+    let last = 2u64
+    if dig(der, [0, 1, 0, 1, 2]) is .Some(length) && length.tag == INTEGER { last = 3 }
+    if dig(der, [0, 1, 0, 1, last]) is .None { return .Some(1) }
+    match name_at(der, [0, 1, 0, 1, last, 0]) {
+        "2a864886f70d0207" => .Some(1)
+        "2a864886f70d0208" => .Some(2)
+        "2a864886f70d0209" => .Some(3)
+        "2a864886f70d020a" => .Some(4)
+        "2a864886f70d020b" => .Some(5)
+        _ => .None
+    }
+}
+
+priv fn number(bytes: [u8]) -> u64 {
+    if bytes.len > 5 { return std.u64.MAX }
+    let out: u64 = 0
+    for b in bytes { out = out << 8 | b.to_u64() }
+    out
+}
+
+/// The older form with a `DEK-Info` header, whose key is a chain of MD5 over the passphrase and the start of the IV.
+priv fn open_old(der: [u8], lock: str, passphrase: str) -> Vec<u8> needs { Cc } fails { Shut } {
+    let comma = std.bytes.find(lock, 0, lock.len(), ",")
+    let .Some(kind) = cipher(lock[..comma]) else { fail .Unknown }
+    let iv = std.enc.hex_decode_vec(if comma < lock.len() { lock[comma + 1..] } else { "" }) ?? []
+    if iv.len() != kind.block { fail .Unknown }
+    let key: Vec<u8> = []
+    let part: Vec<u8> = []
+    while key.len() < kind.key {
+        part.push_bytes(passphrase)
+        part.push_bytes(iv[..8])
+        let sum = std.crypto.md5(part)
+        key.push_bytes(sum)
+        part = sum.to_vec()
+    }
+    decrypt(kind, key[..kind.key], iv, der)?
+}
+
+priv fn decrypt(lock: Cipher, key: [u8], iv: [u8], data: [u8]) -> Vec<u8> needs { Cc } fails { Shut } {
+    if iv.len != lock.block || data.len == 0 || data.len % lock.block != 0 { fail .Unknown }
+    let out = Vec.filled<u8>(data.len, 0)
+    let count: u64 = 0
+    // kCCDecrypt with kCCOptionPKCS7Padding
+    if Cc.crypt(1, lock.kind, 1, key, iv, data, mut out, mut count) != 0 { fail .Wrong }
+    out.truncate(count)
+    // A wrong key can leave a padding that looks right, but no key file.
+    if !(dig(out, []) is .Some(whole) && whole.tag == SEQUENCE && whole.to == count) { fail .Wrong }
+    out
+}

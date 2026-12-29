@@ -1,0 +1,115 @@
+namespace mac.tls
+
+/// Asks a server with this certificate once with the check on and once with it off.
+priv fn judged(dir: str, name: str, ca: str, host: str) -> (Option<model.contract.Failure>, bool) needs {
+    System, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.Process, std.tasks.Tasks
+    model.contract.Secrets, request.cookie.Cookies
+} fails { std.sys.IoError } {
+    let server = serve(dir, name, "-HTTP")?
+    defer stop(move server)
+    let url = "https://$host:${server.port}/ok"
+    let ca_path = if ca.is_empty() { "" } else { "$dir/$ca.pem" }
+    let refused: Option<model.contract.Failure> = .None
+    let open = false
+    stage({ hub =>
+        refused = reason(send(hub, get(url, .{ ca_path: ca_path.clone() })))
+        open = last(send(hub, get(url, .{ ca_path, verify_tls: false }))) is .Finished { .. }
+    })
+    (refused, open)
+}
+
+priv fn kind(judgement: (Option<model.contract.Failure>, bool)) -> Option<model.contract.TlsReason> {
+    if judgement.0 is .Some(f) && f.kind is .Tls(why) && f.phase == .Tls { .Some(why) } else { .None }
+}
+
+test "a certificate that cannot be trusted is refused by name, and accepted when nobody asks" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, std.Unsafe } {
+        provide { System } {
+            let dir = std.r#test.TempDir.new()?
+            defer { let _ = try dir.close() }
+            std.sys.Fs.write(dir.join("ok")?, std.bytes.of_str(OK))?
+            let d = dir.path()
+            authority(d, "ca")?
+            authority(d, "stranger")?
+            issue(d, Leaf { name: "good" })?
+            issue(d, Leaf { name: "old", dates: "-not_before 20200101000000Z -not_after 20200201000000Z" })?
+            issue(d, Leaf { name: "early", dates: "-not_before 20400101000000Z -not_after 20400201000000Z" })?
+            issue(d, Leaf { name: "elsewhere", names: "DNS:other.example" })?
+            let good = judged(d, "good", "ca", "127.0.0.1")?
+            let old = judged(d, "old", "ca", "127.0.0.1")?
+            let early = judged(d, "early", "ca", "127.0.0.1")?
+            let elsewhere = judged(d, "elsewhere", "ca", "127.0.0.1")?
+            let unknown = judged(d, "good", "", "127.0.0.1")?
+            let stranger = judged(d, "good", "stranger", "localhost")?
+            assert good.0 is .None && good.1
+            assert kind(old) is .Some(.Expired) && old.1
+            assert kind(early) is .Some(.NotYetValid) && early.1
+            assert kind(elsewhere) is .Some(.WrongHost) && elsewhere.1
+            assert kind(unknown) is .Some(.UnknownIssuer) && unknown.1
+            assert kind(stranger) is .Some(.UnknownIssuer) && stranger.1
+        }
+    }
+}
+
+test "a certificate that is its own authority is trusted through the CA file" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, std.Unsafe } {
+        provide { System } {
+            let dir = std.r#test.TempDir.new()?
+            defer { let _ = try dir.close() }
+            let d = dir.path()
+            std.sys.Fs.write(dir.join("ok")?, std.bytes.of_str(OK))?
+            let words = "req -new -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj /CN=Made-Up -addext subjectAltName=IP:127.0.0.1"
+            openssl(d, "$words -days 30 -keyout own.key -out own.pem")?
+            openssl(d, "$words -days 30 -addext extendedKeyUsage=serverAuth -keyout use.key -out use.pem")?
+            openssl(d, "$words -days 3650 -addext extendedKeyUsage=serverAuth -keyout long.key -out long.pem")?
+            assert judged(d, "use", "use", "127.0.0.1")?.0 is .None
+            assert kind(judged(d, "use", "", "127.0.0.1")?) is .Some(.UnknownIssuer)
+            // Stricter than Bruno: macOS holds even our own authorities to its rules.
+            assert judged(d, "own", "own", "127.0.0.1")?.0 is .Some(f) && f.detail.contains("serverAuth")
+            assert judged(d, "long", "long", "127.0.0.1")?.0 is .Some(f) && f.detail.contains("825 days")
+        }
+    }
+}
+
+test "a CA file that cannot be used ends the send and nothing is trusted instead" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, std.Unsafe } {
+        provide { System } {
+            let dir = std.r#test.TempDir.new()?
+            defer { let _ = try dir.close() }
+            let d = dir.path()
+            std.sys.Fs.write(dir.join("ok")?, std.bytes.of_str(OK))?
+            authority(d, "ca")?
+            issue(d, Leaf { name: "good" })?
+            std.sys.Fs.write(dir.join("empty.pem")?, std.bytes.of_str(""))?
+            std.sys.Fs.write(dir.join("words.pem")?, std.bytes.of_str("not a certificate"))?
+            let gone = judged(d, "good", "gone", "127.0.0.1")?
+            assert gone.0 is .Some(f) && f.kind is .MissingFile && f.phase == .Prepare && gone.1
+            for name in ["empty", "words"] {
+                let (why, open) = judged(d, "good", name, "127.0.0.1")?
+                assert why is .Some(f) && f.kind is .InvalidRequest && f.detail.contains("No certificate was found") && open
+            }
+        }
+    }
+}
+
+test "without the authorities of this Mac only those of the CA file count" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, std.Unsafe } {
+        provide { System } {
+            let dir = std.r#test.TempDir.new()?
+            defer { let _ = try dir.close() }
+            let d = dir.path()
+            std.sys.Fs.write(dir.join("ok")?, std.bytes.of_str(OK))?
+            authority(d, "ca")?
+            authority(d, "stranger")?
+            issue(d, Leaf { name: "good" })?
+            let server = serve(d, "good", "-HTTP")?
+            defer stop(move server)
+            let url = "https://127.0.0.1:${server.port}/ok"
+            stage({ hub =>
+                assert last(send(hub, get(url, .{ ca_path: "$d/ca.pem", system_cas: false }))) is .Finished { .. }
+                let why = reason(send(hub, get(url, .{ ca_path: "$d/stranger.pem", system_cas: false })))
+                assert why is .Some(f) && f.kind is .Tls(.UnknownIssuer)
+            })
+        }
+    }
+}

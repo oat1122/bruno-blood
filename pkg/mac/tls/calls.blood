@@ -1,0 +1,155 @@
+/// What the framework calls: `on_begin` on a queue of its own, the others on the lane's one serial queue.
+/// `CANCELLED` is the last state, but a receive may still be answered after it. Nothing here allocates Blood
+/// memory or waits.
+namespace mac.tls
+
+/// Bytes that may wait in an inbox before no more are asked for.
+priv const INBOX_LIMIT: u64 = 262144
+priv const LARGEST: u32 = 65536
+
+/// The barrier `dispatch_sync_f` runs: once it returns, every callback queued before it has returned.
+@c_fn("mac_tls_nothing")
+priv fn nothing(_context: u64) {}
+
+priv const MINUS_ONE: u64 = 18446744073709551615
+
+/// Before every receive and send. The framework answers each exactly once.
+priv fn expect_answer(cell: u64) needs { Atom } { let _ = Atom.add(cell + PENDING, 1, SEQ_CST) }
+
+/// The last thing such an answer does with its cell, which may serve another connection right after.
+priv fn answered(cell: u64, lane: u64) needs { Atom, Heap } {
+    let _ = Atom.add(cell + PENDING, MINUS_ONE, SEQ_CST)
+    wake(lane)
+}
+
+priv fn arm(cell: u64) needs { Nw, Atom } {
+    expect_answer(cell)
+    Nw.receive(word(cell, RAW), 1, LARGEST, cell + ON_RECEIVED)
+}
+
+/// The first reason counts: later ones only follow from it.
+priv fn end_with(cell: u64, error: u64) needs { Nw, Atom } {
+    if word(cell, GONE) != 0 { return }
+    set(cell, ERROR, Nw.error_domain(error).to_u64() << 32 | (Nw.error_code(error).to_u64() & 0xFFFFFFFF))
+    set(cell, GONE, 1)
+}
+
+@c_fn("mac_tls_state")
+priv fn on_state(block: u64, code: i32, error: u64) needs { Nw, Atom, Heap } {
+    let cell = cell_of(block)
+    let lane = word(cell, LANE)
+    // nw_connection_state: 1 waiting (a refused certificate too), 3 ready, 4 failed, 5 cancelled
+    match code {
+        3 => {
+            set(cell, READY_AT, std.perf.now_ns())
+            arm(cell)
+            set(cell, READY, 1)
+        }
+        1 | 4 => end_with(cell, error)
+        5 => set(cell, CANCELLED, 1)
+        _ => return
+    }
+    // After `CANCELLED` the cell may belong to the worker again.
+    wake(lane)
+}
+
+/// Stands between TCP and TLS only to see the moment the server took the connection.
+@c_fn("mac_tls_begin")
+priv fn on_begin(block: u64, framer: u64) -> i32 needs { Nw, Atom } {
+    set(cell_of(block), REACHED_AT, std.perf.now_ns())
+    Nw.pass_input(framer)
+    Nw.pass_output(framer)
+    // nw_framer_start_result_ready
+    1
+}
+
+@c_fn("mac_tls_received")
+priv fn on_received(block: u64, content: u64, _context: u64, last: bool, error: u64) needs { Nw, Disp, Atom, Heap } {
+    let cell = cell_of(block)
+    let lane = word(cell, LANE)
+    let parked = false
+    if content != 0 {
+        let whole = content
+        let before = take(cell, INBOX)
+        if before == 0 { Disp.retain(content) } else {
+            whole = Disp.joined(before, content)
+            Disp.release(before)
+        }
+        parked = !last && error == 0 && Disp.size(whole) >= INBOX_LIMIT
+        // Before the inbox is filled: whoever empties it has to see that nothing is armed.
+        if parked { set(cell, PARKED, 1) }
+        set(cell, INBOX, whole)
+    }
+    // An alert of the server comes as the last piece too, but that is no end in order.
+    if error != 0 { end_with(cell, error) } else if last { set(cell, ENDED, 1) }
+    if !last && error == 0 && !parked { arm(cell) }
+    answered(cell, lane)
+}
+
+@c_fn("mac_tls_sent")
+priv fn on_sent(block: u64, error: u64) needs { Nw, Atom, Heap } {
+    let cell = cell_of(block)
+    let lane = word(cell, LANE)
+    if error != 0 { end_with(cell, error) }
+    let _ = Atom.add(cell + SENT, 1, SEQ_CST)
+    answered(cell, lane)
+}
+
+/// The system's own judgement of the server's certificate, for this host and these authorities.
+@c_fn("mac_tls_verify")
+priv fn on_verify(block: u64, _metadata: u64, reference: u64, complete: u64) {
+    provide { std.Unsafe } {
+        provide { Sec, Cf, Atom, Call } {
+            let cell = cell_of(block)
+            let trusted = word(cell, ACCEPT_ALL) != 0 || judge(cell, reference)
+            Call.verdict(invoke_of(complete), complete, trusted)
+        }
+    }
+}
+
+priv const EXPIRED: i64 = -67818
+priv const NOT_YET_VALID: i64 = -67819
+priv const NOT_TRUSTED: i64 = -67843
+
+priv fn judge(cell: u64, reference: u64) -> bool needs { Sec, Cf, Atom } {
+    let trust = Sec.copy_trust(reference)
+    defer Cf.release(trust)
+    // A setting that did not take must not pass for a looser one.
+    let ready = Sec.set_policy(trust, word(cell, POLICY)) == 0
+        && Sec.set_network(trust, 0) == 0
+        && (word(cell, ANCHORS) == 0 || (Sec.set_anchors(trust, word(cell, ANCHORS)) == 0
+            && Sec.anchors_only(trust, word(cell, ANCHORS_ONLY).to_u8()) == 0))
+    let error: u64 = 0
+    if ready && Sec.evaluate(trust, mut error) { return true }
+    let code = if error == 0 { NOT_TRUSTED } else { Cf.error_code(error) }
+    if error != 0 { Cf.release(error) }
+    set(cell, REFUSAL, (if code == EXPIRED && begins_later(trust) { NOT_YET_VALID } else { code }).to_u64())
+    false
+}
+
+/// macOS calls a certificate that is not valid yet expired as well.
+priv fn begins_later(trust: u64) -> bool needs { Sec, Cf } {
+    let chain = Sec.copy_chain(trust)
+    if chain == 0 { return false }
+    defer Cf.release(chain)
+    for i in 0i64..Cf.count(chain) {
+        let begin = Sec.copy_begin(Cf.at(chain, i))
+        if begin == 0 { continue }
+        let later = Cf.seconds(begin) > Cf.now()
+        Cf.release(begin)
+        if later { return true }
+    }
+    false
+}
+
+/// Answers the server's wish for a client certificate, with the one we have or with none.
+@c_fn("mac_tls_challenge")
+priv fn on_challenge(block: u64, _metadata: u64, complete: u64) {
+    provide { std.Unsafe } {
+        provide { Atom, Call } {
+            let cell = cell_of(block)
+            set(cell, ASKED, 1)
+            Call.answer(invoke_of(complete), complete, word(cell, IDENTITY))
+        }
+    }
+}

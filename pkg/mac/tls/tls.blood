@@ -1,0 +1,91 @@
+/// TLS by macOS for `net.loop`: the system makes the connection, checks the certificate and encrypts.
+namespace mac.tls
+
+/// Takes every https connection and leaves the others to the layer below. `options` say how the next
+/// connection is made. `report` gets `TlsDone` when TLS is up and `Failed` with the reason when it is not.
+pub layer Tls(options: view std.sync.Mutex<model.contract.WireOptions>, report: view std.sync.Channel<model.contract.SendEvent>):
+    net.r#loop.Transport needs { net.r#loop.Transport, System, std.sys.Poll, std.sys.Fs } {
+    let shared: std.sync.Mutex<Lane> = open_lane()
+    defer close_lane(shared)
+
+    fn start(mut io: net.r#loop.Connections, id: std.sys.Token) -> bool {
+        let .Some(server) = io.route.clone() else { return net.r#loop.Transport.start(mut io, id) }
+        if server.scheme is .Http || !server.proxy.is_empty() { return net.r#loop.Transport.start(mut io, id) }
+        let wanted = options.with { mut o => o.clone() }
+        let made = shared.with { mut lane => try dial(mut lane, mut io, .{ id: id.raw, server, options: wanted }) }
+        if made is .Err(failure) {
+            let _ = report.try_send(.Failed { failure, timing: model.contract.Timing {} })
+            return false
+        }
+        true
+    }
+
+    fn poll(mut io: net.r#loop.Connections, mut events: Vec<std.sys.PollEvent>, wait_ns: u64) fails { std.sys.IoError } {
+        let found = shared.with { mut lane => look(mut lane, report) }
+        net.r#loop.Transport.poll(mut io, mut events, if found.is_empty() { wait_ns } else { 0 })?
+        let all = events.len()
+        events.retain { e => e.token != LANE_TOKEN }
+        if events.len() < all {
+            let later = shared.with { mut lane =>
+                calm(lane)
+                if found.is_empty() { look(mut lane, report) } else { [] }
+            }
+            for e in later { events.push(e) }
+        }
+        for e in found { events.push(e) }
+    }
+
+    fn connected(mut io: net.r#loop.Connections, id: std.sys.Token) -> Option<u64> {
+        let met: Option<(model.contract.SendEvent, u64)> = shared.with { mut lane => match index_of(lane, id) {
+            .Some(i) => {
+                lane.links[i].met = true
+                let cell = lane.links[i].cell
+                .Some((agreed(cell), word(cell, READY_AT).saturating_sub(word(cell, REACHED_AT))))
+            }
+            .None => .None
+        } }
+        let .Some((done, handshake)) = met else { return net.r#loop.Transport.connected(mut io, id) }
+        let _ = report.try_send(done)
+        .Some(handshake)
+    }
+
+    fn read(mut io: net.r#loop.Connections, id: std.sys.Token, mut dst: std.bytes.Bytes) -> net.r#loop.Flow {
+        let room = dst.cap()
+        let got: Option<Got> = shared.with { mut lane =>
+            let .Some(i) = index_of(lane, id) else { return .None }
+            let got = read(mut lane.links[i], room)
+            if got is .Nothing(.Failed) { complain(lane.links[i], report) }
+            .Some(got)
+        }
+        match got {
+            .Some(.Bytes(part)) => {
+                hand_out(part, mut dst)
+                .Bytes(part.count)
+            }
+            .Some(.Nothing(flow)) => flow
+            .None => net.r#loop.Transport.read(mut io, id, mut dst)
+        }
+    }
+
+    fn write(mut io: net.r#loop.Connections, id: std.sys.Token, src: [u8]) -> net.r#loop.Flow {
+        let flow: Option<net.r#loop.Flow> = shared.with { mut lane =>
+            let .Some(i) = index_of(lane, id) else { return .None }
+            let flow = write(mut lane.links[i], src)
+            if flow is .Failed { complain(lane.links[i], report) }
+            .Some(flow)
+        }
+        flow ?? net.r#loop.Transport.write(mut io, id, src)
+    }
+
+    fn close(mut io: net.r#loop.Connections, id: std.sys.Token) {
+        shared.with { mut lane => if index_of(lane, id) is .Some(i) { give_up(lane.links[i], report) } }
+        let ours = shared.with { mut lane =>
+            let .Some(i) = index_of(lane, id) else { return false }
+            if (try lane.links.swap_remove(i)) is .Ok(link) { lane.leaving.push(hang_up(link)) }
+            sweep(mut lane)
+            ignore(mut lane, mut io.queue)
+            true
+        }
+        if !ours { net.r#loop.Transport.close(mut io, id) }
+    }
+}

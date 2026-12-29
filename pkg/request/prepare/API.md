@@ -13,7 +13,7 @@ request.prepare.challenge(r: model.Request, ctx: Context, move scope: request.va
 
 `prompts` names each `{{?name}}` the send would use and nobody gave a value for. Ask for them, and send with a layer of level `Prompt` that has them under their name with the question mark.
 
-Use one scope per send. The sender supplies any preloaded `(name, model.Secret)` pairs in `scope.secrets` and a function `unlock: fn(model.Sensitive) -> Option<str>` that opens an Unsaved value only for dispatch. The default denies access. Leave the callback unset for UI inspection. A missing named credential fails authentication. An unresolved template reference remains in the text. Keep the resulting WireRequest away from logs and history.
+Use one scope per send. The sender supplies the folders in `scope.folder` and `scope.workspace`, any preloaded `(model.contract.SecretKey, model.Secret)` pairs in `scope.secrets`, and a function `unlock: fn(model.Sensitive) -> Option<str>` that opens an Unsaved value only for dispatch. The default denies access. Leave the callback unset for UI inspection. A secret counts only under its whole key, and a variable that needs one `secrets` does not have adds the key to `scope.lacking`. A missing named credential fails authentication. An unresolved template reference remains in the text. Keep the resulting WireRequest away from logs and history.
 
 An edited, nonempty query table replaces the URL query. Automatic headers advertise gzip, deflate and zstd. Host and framing are left to the transport. For HTTP/2 negotiated under Auto, the transport must remove Connection. Files stay as paths and multipart parts stay separate until upload.
 
@@ -51,6 +51,6 @@ net.decode.Sse.push(mut s: Sse, chunk: [u8]) -> Vec<Event>
 net.decode.Sse.finish(move s: Sse) -> Vec<Event>
 ```
 
-Feed each HTTP body chunk to push and include the bytes returned by finish at EOF. The limit applies cumulatively to each stage, including identity. Discard partial output if a checksum or limit fails. Brotli returns Unsupported because the package is absent from the offline dependency cache. Raw deflate and zlib are distinguished by the first two bytes.
+Feed each HTTP body chunk to push and include the bytes returned by finish at EOF. The limit applies cumulatively to each stage, including identity. Discard partial output if a checksum or limit fails. Brotli comes out only at the end of the body, because its decoder takes whole streams. Raw deflate and zlib are distinguished by the first two bytes.
 
 For normal responses call text on the assembled bytes. It checks BOM, HTTP charset, and meta in the first 4096 bytes. Supported sets include UTF-8, UTF-16LE/BE, ISO-8859-1 through 11 and 13 through 16, Windows-1252, Windows-874 and TIS-620. Unknown labels use lossy UTF-8. For event streams, feed decoded bytes directly to `Sse {}`. Consume each `Event { data, name }` and call finish on normal EOF only.

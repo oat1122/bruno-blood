@@ -1,0 +1,104 @@
+/// What the connections to one server share: saved TLS sessions, the accepted authorities and the client
+/// certificate. A session is never used for another server or under other rules.
+namespace mac.tls
+
+priv const REALMS: u64 = 16
+
+/// `context`, `anchors` and `identity` are objects this holds; 0 = none.
+@derive(Copy)
+priv struct Realm {
+    key: [u8; 32]
+    context: u64
+    anchors: u64 = 0
+    identity: u64 = 0
+}
+
+/// The files the options name, read again for every connection so that a changed file counts at once.
+priv struct Papers {
+    authorities: Vec<u8> = []
+    certificate: Vec<u8> = []
+    key: Vec<u8> = []
+    passphrase: str = ""
+}
+
+priv fn read_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { model.contract.Failure } {
+    match try std.sys.Fs.read(path) {
+        .Ok(data) => data
+        .Err(e) => { fail model.contract.Failure { kind: .MissingFile, detail: "$path: ${e.kind.message()}" } }
+    }
+}
+
+priv fn papers(options: model.contract.WireOptions) -> Papers needs { std.sys.Fs } fails { model.contract.Failure } {
+    let out = Papers { passphrase: options.passphrase.open().to_owned() }
+    if options.verify_tls && !options.ca_path.is_empty() { out.authorities = read_file(options.ca_path)? }
+    match options.certificate {
+        .Some(.Pem { cert, key }) => {
+            out.certificate = read_file(cert)?
+            out.key = read_file(key)?
+        }
+        .Some(.Pfx { path }) => { out.certificate = read_file(path)? }
+        .None => {}
+    }
+    out
+}
+
+priv fn add(mut hash: std.crypto.Sha256, part: [u8]) {
+    hash.update("${part.len} ")
+    hash.update(part)
+}
+
+priv fn realm_key(server: net.pool.Key, options: model.contract.WireOptions, files: Papers) -> [u8; 32] {
+    let hash = std.crypto.Sha256.new()
+    add(mut hash, "${server.host} ${server.port} ${options.verify_tls} ${options.system_cas}")
+    add(mut hash, files.authorities)
+    add(mut hash, files.certificate)
+    add(mut hash, files.key)
+    add(mut hash, files.passphrase)
+    hash.finish()
+}
+
+/// Finds or makes the realm for one server under these options.
+priv fn enter(mut lane: Lane, server: net.pool.Key, options: model.contract.WireOptions) -> Realm
+    needs { Nw, Sec, Cf, Atom, Cc, Heap, std.sys.Fs } fails { model.contract.Failure } {
+    let files = papers(options)?
+    let key = realm_key(server, options, files)
+    for i in 0u64..lane.realms.len() {
+        if lane.realms[i].key == key {
+            let known = lane.realms[i]
+            let _ = lane.realms.try_remove(i)
+            lane.realms.push(known)
+            return known
+        }
+    }
+    let made = Realm { key, context: 0 }
+    if !files.authorities.is_empty() || (options.verify_tls && !options.ca_path.is_empty()) {
+        let list = certificates(files.authorities)
+        if list.is_empty() { fail unusable("${options.ca_path}: No certificate was found in this file.") }
+        made.anchors = array(list)
+    }
+    if options.certificate is .Some(kind) {
+        match try identity(kind, files) {
+            .Ok(one) => { made.identity = one }
+            .Err(e) => {
+                if made.anchors != 0 { Cf.release(made.anchors) }
+                fail e
+            }
+        }
+    }
+    made.context = Nw.context(c"bruno.tls")
+    Nw.no_log(made.context)
+    if lane.realms.len() == REALMS && (try lane.realms.remove(0)) is .Ok(oldest) { release_realm(oldest) }
+    lane.realms.push(made)
+    made
+}
+
+priv fn release_realm(realm: Realm) needs { Nw, Sec, Cf } {
+    Nw.release(realm.context)
+    if realm.anchors != 0 { Cf.release(realm.anchors) }
+    if realm.identity != 0 { Sec.release(realm.identity) }
+}
+
+/// A file that is there and cannot be used.
+priv fn unusable(detail: str) -> model.contract.Failure {
+    model.contract.Failure { kind: .InvalidRequest, detail: detail.clone() }
+}
