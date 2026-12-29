@@ -36,7 +36,7 @@ Keycloak auth and token are siblings of userinfo. OAuth rows with no request URL
 | `collection/echo/echo numbers.bru` | `POST echo.usebruno.com/` | — | external | — | pass | fail (offline) |
 | `collection/echo/echo plaintext.bru` | `POST /api/echo/text` | — | loopback | — | pass | pass |
 | `collection/echo/echo xml parsed(self closing tags).bru` | `POST /api/echo/xml-parsed` | — | loopback | — | pass | pass |
-| `collection/echo/echo xml parsed.bru` | `POST /api/echo/xml-parsed` | — | loopback | — | pass | pass |
+| `collection/echo/echo xml parsed.bru` | `POST /api/echo/xml-parsed` | — | loopback | — | pass | fail (string, not array) |
 | `collection/echo/echo xml raw.bru` | `POST /api/echo/xml-raw` | — | loopback | — | pass | pass |
 | `collection/echo/multiline/echo binary.bru` | `POST echo.usebruno.com/` | bruno.png | external | — | pass | fail (offline) |
 | `collection/echo/test echo any.bru` | `POST www.httpfaker.org/api/echo/custom` | — | external | — | pass | fail (offline) |
