@@ -1,0 +1,179 @@
+namespace script.js
+
+/// No tree is higher than this, so a walk may recurse.
+pub const DEEPEST: u64 = 1000
+
+/// How `await` and `yield` read here.
+@derive(Copy, Eq)
+priv enum Word {
+    Name
+    Operator
+    /// At the top nobody says whether the script is a plain one or the body of an async function.
+    Either
+}
+
+/// What the function around a place allows.
+@derive(Copy)
+priv struct Around {
+    await: Word = .Either
+    yield: Word = .Name
+    loops: u64 = 0
+    switches: u64 = 0
+    /// The labels in `Reader.labels` before this one belong to functions further out.
+    labels: u64 = 0
+}
+
+/// `chained` when it stands right behind another label.
+priv struct Label { name: str, of_loop: bool, chained: bool }
+
+/// Reads tokens one at a time and builds the tree from the leaves up.
+struct Reader {
+    src: view str
+    b: [u8]
+    /// Where the next token is looked for.
+    pos: u64 = 0
+    tok: Token = Token { kind: .End, at: 0, end: 0 }
+    /// The end of the token before `tok`.
+    last: u64 = 0
+    out: Program
+    /// Comments that no statement has taken yet, as indexes.
+    pending: Vec<u32> = []
+    around: Around = Around {}
+    labels: Vec<Label> = []
+    /// Where the token after the last label starts.
+    after_label: u64 = std.u64.MAX
+    /// How many statements, expressions and patterns are being read inside each other.
+    depth: u64 = 0
+    /// How high the tree is that was built since `tall` was last set to 0.
+    tall: u64 = 0
+    /// Whether `in` is an operator here. It is not in the head of a `for`.
+    in_operator: bool = true
+    /// Whether a member that is read may have a private name.
+    in_class: bool = false
+    /// The byte where the expression starts that may turn out to be the parameters of an arrow function.
+    arrow_from: u64 = std.u64.MAX
+    arrow: Option<ArrowHead> = .None
+    /// The first `{ a = 1 }` that is still no pattern.
+    only_pattern: Option<Place> = .None
+    /// Expressions in brackets, in rising order.
+    wrapped: Vec<u32> = []
+    /// Lists like `[...a, ]`, in rising order. They cannot be patterns.
+    comma_after_rest: Vec<u32> = []
+    /// Whether the arguments read last end with a comma.
+    comma_before_close: bool = false
+    /// Names in patterns that stood in brackets, in rising order. They cannot be parameters.
+    wrapped_names: Vec<u32> = []
+}
+
+/// The parameters of an arrow function whose `=>` is the token that comes next.
+priv struct ArrowHead { params: Vec<PatternId>, rest: Option<PatternId>, is_async: bool }
+
+/// Reads a script, or the body of an async function: `await` and `return` may stand at the top.
+pub fn read(src: str) -> Program fails { Syntax } {
+    let bytes: [u8] = src
+    if bytes.len() >= std.u32.MAX.to_u64() { fail Syntax { at: 0, detail: "a script must be smaller than 4 GB" } }
+    try { std.bytes.validate_utf8(bytes)? } catch {
+        std.Malformed { at } => fail Syntax { at, detail: "expected text in UTF-8, but a character is broken or cut off here" }
+    }
+    let guess = bytes.len() / 8 + 8
+    let out = Program {
+        body: [], comments: [], halves: []
+        exprs: Vec.with_capacity(guess), stmts: Vec.with_capacity(guess / 8 + 8), patterns: []
+    }
+    let r = Reader { src, b: bytes, out: move out }
+    if bytes.len() >= 2 && bytes[0] == '#' && bytes[1] == '!' { r.line_comment(0, true) }
+    r.advance()?
+    let body = r.statements(.End, 0)?
+    if r.tok.kind != .End { fail r.expected("a statement") }
+    r.out.body = move body
+    let Reader { out: done, .. } = move r
+    move done
+}
+
+fn Reader.fault(r: Reader, at: u64, detail: str) -> Syntax { Syntax { at, detail: detail.clone() } }
+
+/// The problem that something else stands here than `what`.
+@cold
+fn Reader.expected(r: Reader, what: str) -> Syntax {
+    Syntax { at: r.tok.at, detail: "expected $what, but found ${r.found()}" }
+}
+
+fn Reader.found(r: Reader) -> str {
+    match r.tok.kind {
+        .End => "the end of the script"
+        .Text => "a text"
+        .Number | .BigInt => "a number"
+        _ => {
+            // A long name is cut, at the start of a character.
+            let end = r.src.floor_char_boundary(std.num.min(r.tok.end, r.tok.at + 40))
+            "`${r.src[r.tok.at..end]}`"
+        }
+    }
+}
+
+@inline
+fn Reader.eat(mut r: Reader, kind: Tok) -> bool fails { Syntax } {
+    if r.tok.kind != kind { return false }
+    r.advance()?
+    true
+}
+
+@inline
+fn Reader.need(mut r: Reader, kind: Tok, what: str) fails { Syntax } {
+    if r.tok.kind != kind { fail r.expected(what) }
+    r.advance()?
+}
+
+/// The end of a statement: `;`, or a place where JavaScript puts one by itself.
+fn Reader.semicolon(mut r: Reader) fails { Syntax } {
+    if r.eat(.Semicolon)? || r.tok.fresh || r.tok.kind is .CloseBrace | .End { return }
+    if r.around.await == .Name && r.last >= 5 && std.bytes.eq(r.b[r.last - 5..r.last], "await") {
+        fail r.fault(r.last - 5, "expected `async` before the function around this `await`")
+    }
+    fail r.expected("`;` or a new line after the statement")
+}
+
+/// One level deeper. `rise` ends it and must get what this gives.
+@inline
+fn Reader.sink(mut r: Reader) -> u64 fails { Syntax } {
+    r.depth += 1
+    if r.depth > DEEPEST { fail r.too_deep(r.tok.at) }
+    let outer = r.tall
+    r.tall = 0
+    outer
+}
+
+@inline
+fn Reader.rise(mut r: Reader, outer: u64) {
+    r.depth -= 1
+    if outer > r.tall { r.tall = outer }
+}
+
+@cold
+fn Reader.too_deep(r: Reader, at: u64) -> Syntax {
+    r.fault(at, "expected fewer than $DEEPEST levels inside each other")
+}
+
+/// Adds a node above everything built since the last `sink`.
+@inline
+fn Reader.expr(mut r: Reader, at: u64, move kind: Expr) -> ExprId fails { Syntax } {
+    r.tall += 1
+    if r.tall > DEEPEST { fail r.too_deep(r.tok.at) }
+    let id = ExprId { n: r.out.exprs.len().to_u32() }
+    r.out.exprs.push(Node { kind: move kind, place: Place { at, end: r.last } })
+    id
+}
+
+fn Reader.stmt(mut r: Reader, at: u64, move kind: Stmt) -> StmtId fails { Syntax } {
+    r.tall += 1
+    if r.tall > DEEPEST { fail r.too_deep(r.tok.at) }
+    let id = StmtId { n: r.out.stmts.len().to_u32() }
+    r.out.stmts.push(Node { kind: move kind, place: Place { at, end: r.last } })
+    id
+}
+
+fn Reader.pattern(mut r: Reader, place: Place, move kind: Pattern) -> PatternId {
+    let id = PatternId { n: r.out.patterns.len().to_u32() }
+    r.out.patterns.push(Node { kind: move kind, place })
+    id
+}
