@@ -18,13 +18,21 @@ Call `settle` after dispatch. Hold Send, Close and document switches while `is_b
 
 ## Bulk editing
 
-Each line uses `Name: value`. The prefix `~ ` disables a row. The table remembers identities for the lifetime of the draft, including when another section is visible. A stored variable appears as a blank value. Only its own name with a blank value can recover that reference. Edit sensitive values in the masked cell.
+Each line uses `Name: value`. The prefix `~ ` disables a row. The edit decides which record a line belongs to, never its name (`widget.table.Owners`):
 
-Tab moves from the text to Apply and Shift-Tab moves to Cancel. Both buttons return focus to Bulk edit. Cancel leaves external changes in place if the draft never applied a revision.
+- Lines before and after the changed stretch keep their record. In the stretch, line k keeps the record of line k when it has as many lines as before. Otherwise a line that equals an old one takes its record, the first and the last line keep theirs when they still begin or end with the same letter, and the rest are new. When one line becomes several, its first part keeps the record.
+- A record keeps all that the text does not show: type, description, operator, place, kind, secret and origin.
+- Undo and redo bring back the records that belonged to that exact text, up to 16 MB of them. A line that is typed again by hand is a new line.
+- A line that cannot be read keeps its record, and the request keeps the last good rows until it can. `unapplied()` is true meanwhile.
+- Cancel puts back the records of the moment the editor was opened. It leaves external changes in place if the draft never applied a revision.
 
-The path table sets `widget.table.State.required_names: u64` to the starting number of slots. A missing name or too few rows leaves the last complete URL in place. Use the row delete button to remove a path slot explicitly.
+A row with a masked value shows its name and an empty value. What is typed there replaces the value and stays masked. Empty again means what was there before; clear such a value in its cell. A stored variable becomes `Unsaved`, never readable text.
 
-For a multipart Files value, separate paths with ` ␞ ` (space, U+241E, space). For example, `Report v1.2, final.pdf ␞ /tmp/b.png` denotes two paths. Commas are literal. The separator is reserved in the field and in bulk text.
+Tab moves from the text to Apply and Shift-Tab moves to Cancel. Both buttons return focus to Bulk edit.
+
+The path table has no bulk editor. It sets `widget.table.State.fixed: bool`: the address decides which rows there are, and only values are typed. The slots of the address keep value and description by the rules above. The file binds its rows to slots by name when it is opened. A row of the file without a slot does not show and stays in the document. One name is one value: an empty row does not show beside another slot of the same name.
+
+`Layout.help: str` is the line that says how to write a row. For a multipart Files value it shows that paths are separated with ` ␞ ` (space, U+241E, space): `Report v1.2, final.pdf ␞ /tmp/b.png` denotes two paths. A comma is part of a path. The separator is reserved in the field and in bulk text. The file table has one path on each line.
 
 The request and environment editors keep a separate map of removed variables per draft. Clear it when replacing the sheet.
 
