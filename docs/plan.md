@@ -301,7 +301,7 @@ codex exec -C <worktree> -m gpt-6.3-astra --effort high -s workspace-write -c sa
 | D7 | `bru` ส่วนตัวแปรและ runner | `pkg/script/api/bru/` | D2 | 2 | X | `03:P6` |
 | D8 | `bru.sendRequest`, `runRequest`, cookie | `pkg/script/api/net/` | D6, D7 | 3 | C | `03:P7` |
 | D9 | base64, uuid, hash, JWT, XML, `require` | `pkg/script/api/libs/` | D1 | 2 | X | `03:P8` |
-| D10 | assertion 28 แบบ และ Vars หลัง response | `pkg/script/assert/` | J1 | 2 | X | `03:P9` ใช้ตัวอ่าน expression จาก J1 |
+| D10 | assertion 28 แบบ และ Vars หลัง response | `pkg/script/check/` | – | 2 | C | `03:P9` มีตัวอ่าน expression ของตัวเอง ที่เหลือรอตัวรันสคริปต์ |
 | D11 | ลำดับสคริปต์ต่อ request | `pkg/runner/pipeline/` | D4, D6–D8, D10 | 3 | C | `03:P10` |
 | D12 ⚡ | รันทั้ง collection พร้อมกัน | `pkg/runner/batch/` | D11, D20 | 4 | X | `03:P11`, V7 รายงานผลตามลำดับใน collection มี `verify` ของสถานะรัน/ยกเลิก |
 | D13 | รายงาน JSON, JUnit, HTML | `pkg/runner/report/` | – | 1 | X | `03:P12` ปิดบังค่าลับก่อนเขียนลงดิสก์ |
