@@ -1,22 +1,109 @@
 namespace desktop
 
-pub struct State {}
+priv fn directory() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    std.path.join(home, "Library/Application Support/bruno-blood")
+}
 
-@derive(Copy, Eq)
-pub enum Msg { Quit }
-
-fn draw(_s: State, mut v: ui.View<Msg>) {
-    let page = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x0C0B0B, 1.0)), color: .Some(ui.Color.from_rgb(0xE3E1DD, 1.0)) })
-    v.col("root", ui.Box { h: .Fill, align: .Center, justify: .Center, style: page }) { mut v =>
-        v.key(.Char(113), ui.Mods { cmd: true }, .Quit)
-        v.text("title", "bruno-blood", ui.StyleId.none())
+priv layer Disk: desktop.session.Store needs { std.sys.Env, std.sys.Fs } {
+    fn read() -> desktop.session.Snapshot {
+        let text = std.sys.Fs.read_text(std.path.join(directory(), "session.json")) ?? ""
+        desktop.session.decode(text)
+    }
+    fn write(snapshot: desktop.session.Snapshot) fails { std.sys.IoError } {
+        let dir = directory()
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write_atomic(std.path.join(dir, "session.json"), std.json.encode(snapshot))?
     }
 }
 
-fn on(mut _s: State, move msg: Msg, mut c: ui.Cmds<Msg>) {
-    match move msg { .Quit => c.quit() }
+priv fn worker(work: std.sync.Channel<desktop.shell.Job>, replies: std.sync.Channel<desktop.shell.Completion>, writer: std.os.Fd)
+    needs { desktop.shell.Catalog, desktop.shell.Sender, std.sys.Net } fails { std.sys.IoError } {
+    while (try work.recv()) is .Ok(job) {
+        let result = desktop.shell.perform(move job)
+        if replies.send(move result) is .Err(_) { return }
+        std.sys.Net.send(writer, [1u8])?
+    }
 }
 
-pub fn main() -> u8 {
-    provide { ui.WindowHost } { ui.app.run("bruno-blood", 1280.0, 800.0, State {}, draw, on) }
+@derive(Copy)
+priv struct Queue {
+    work: view std.sync.Channel<desktop.shell.Job>
+    replies: view std.sync.Channel<desktop.shell.Completion>
+    reader: view std.os.Fd
+}
+
+priv fn window(mut s: desktop.shell.State, queue: Queue, mut measure: desktop.shell.Measurement)
+    needs { desktop.shell.Darwin, std.sys.Stdio, ui.WindowHost, desktop.shell.Folders, desktop.shell.Sender, std.sys.Net } fails { std.sys.IoError } {
+    let r = ui.app.Runner.open<ui.app.Main, desktop.shell.Msg>()
+    defer r.close()
+    r.set_idle_wait_ms(60000)
+    r.wake_now()
+    let host = desktop.shell.Host { fd: queue.reader.borrow().raw_fd() }
+    let signal = std.bytes.Bytes.with_capacity(64)
+    while desktop.shell.turn(mut r, mut s, host) {
+        if measure.record(mut r, s)? { break }
+        if s.ready {
+            s.ready = false
+            signal.clear()
+            let _ = std.sys.Net.recv_upto(queue.reader, mut signal, 64)?
+            while queue.replies.try_recv() is .Ok(result) {
+                let _ = r.send(mut s, ui.app.MAIN, .Complete(Box.new(move result)), desktop.shell.on)
+            }
+            r.wake_now()
+        }
+        let panel = s.workspace.choosing.is_some()
+        let jobs = desktop.shell.jobs(mut s)
+        if panel || !jobs.is_empty() { r.invalidate_all(); r.wake_now() }
+        for job in move jobs {
+            if queue.work.send(move job) is .Err(_) { return }
+        }
+    }
+}
+
+priv fn run(mut measure: desktop.shell.Measurement) needs { desktop.shell.Darwin, std.sys.Stdio, ui.WindowHost, desktop.shell.AppKit, desktop.session.Store, desktop.shell.Folders,
+    desktop.shell.Catalog, desktop.shell.Sender, std.tasks.Tasks, std.sys.Net, std.sys.Unix } fails { std.sys.IoError } {
+    let s = desktop.shell.initial(desktop.session.Store.read())
+    s.motion = desktop.shell.preference()
+    let (reader, writer) = std.sys.Unix.pair_nonblocking()?
+    defer std.sys.Net.close_quiet(move reader)
+    defer std.sys.Net.close_quiet(move writer)
+    let work = std.sync.Channel.new<desktop.shell.Job>(0)
+    defer work.release()
+    let replies = std.sync.Channel.new<desktop.shell.Completion>(0)
+    defer replies.release()
+    scope {
+        let task = fork { worker(work, replies, writer)? }
+        let outcome = try window(mut s, Queue { work, replies, reader }, mut measure)
+        desktop.shell.shutdown(mut s)
+        work.close()
+        task.join()?
+        outcome?
+    }
+    desktop.session.Store.write(desktop.shell.snapshot(s))?
+}
+
+/// Launch the native desktop client.
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Stdio } {
+    // Demo wiring until collection and request/send are available.
+    provide { ui.WindowHost, desktop.shell.AppKit, desktop.shell.Darwin, desktop.shell.Catalog.Fake,
+        model.contract.Transport.Fake, desktop.shell.Sender.Fake, std.tasks.PoolTasks } {
+        model.contract.TransportControl.reply("", model.contract.answer(201, "{}"))
+        let benchmark = std.sys.Env.arg(0) == .Some("--measure")
+        let measure = desktop.shell.measurement(benchmark)
+        if benchmark {
+            provide { desktop.session.Store.Fake, desktop.shell.Folders.Fake(.Some("/demo/orders-api")) } {
+                return match try run(mut measure) {
+                    .Ok(_) => 0
+                    .Err(e) => { std.sys.Stdio.eprintln("bruno-blood: $e"); 1 }
+                }
+            }
+        }
+        provide { Disk, desktop.shell.Folders.Mac } {
+            match try run(mut measure) {
+                .Ok(_) => 0
+                .Err(e) => { std.sys.Stdio.eprintln("bruno-blood: $e"); 1 }
+            }
+        }
+    }
 }

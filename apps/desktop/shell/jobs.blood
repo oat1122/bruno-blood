@@ -1,0 +1,94 @@
+namespace desktop.shell
+
+/// Work passed to a worker without borrowing any UI state.
+pub enum Job {
+    Load { id: u64, path: str, action: desktop.workspace.Msg, ids: model.Ids }
+    Save { id: u64, revision: u64, data: Collection }
+    Read { tab: model.Id, id: model.contract.SendId }
+}
+
+priv struct Loaded { data: Collection, tree: desktop.sidebar.State }
+
+/// Worker output, transferred once across the wake channel.
+pub enum Completion {
+    Loaded { id: u64, result: Result<Loaded, str> }
+    Saved { id: u64, revision: u64, result: Result<model.Collection, str> }
+    Event { tab: model.Id, id: model.contract.SendId, event: model.contract.SendEvent }
+}
+
+priv fn load(mut s: State, path: str, action: desktop.workspace.Msg) {
+    // A blocked read on the worker must be released before queuing the load.
+    for tab in mut s.tabs.opened {
+        if tab.job is .Some(id) {
+            s.cancel.push(id)
+            tab.job = .None
+            tab.pulse.on(.Idle, s.now)
+        }
+    }
+    s.send = model.Id.none()
+    s.loading = s.ids.next().number()
+    s.load_revision = s.revision
+    s.pending.push(.Load { id: s.loading, path: path.clone(), action, ids: s.ids.split(10000000) })
+}
+
+priv fn save(mut s: State) {
+    if s.saving != 0 || s.loading != 0 || !s.workspace.collection.id.exists() { return }
+    s.saving = s.ids.next().number()
+    let data = Collection {
+        info: s.workspace.clone(), items: s.tree.items.clone(), requests: s.documents.clone()
+        initial_tabs: [tab.id for tab in s.tabs.opened]
+        expanded: [item.id for item in s.tree.items if item.kind is .Folder && !s.tree.folded.contains(item.id)]
+    }
+    s.pending.push(.Save { id: s.saving, revision: s.revision, data: move data })
+}
+
+priv fn prepare(move data: Collection) -> Loaded {
+    let items = move data.items
+    data.items = []
+    let tree = desktop.sidebar.initial(move items)
+    for item in tree.items {
+        if item.kind is .Folder && !data.expanded.contains(item.id) { let _ = tree.folded.insert(item.id) }
+    }
+    desktop.sidebar.refresh(mut tree)
+    Loaded { data: move data, tree: move tree }
+}
+
+/// Do blocking calls and build the sidebar on the worker.
+pub fn perform(move job: Job) -> Completion needs { Catalog, Sender } {
+    match move job {
+        .Load { id, path, action, ids } => {
+            let result = Catalog.load(path, action, move ids)
+            match move result {
+                .Ok(data) => .Loaded { id, result: .Ok(prepare(move data)) }
+                .Err(reason) => .Loaded { id, result: .Err(move reason) }
+            }
+        }
+        .Save { id, revision, data } => .Saved { id, revision, result: Catalog.save(data) }
+        .Read { tab, id } => .Event { tab, id, event: receive(id) }
+    }
+}
+
+/// Consume the queue after the current turn, including cancellations on the UI thread.
+pub fn jobs(mut s: State) -> Vec<Job> needs { Folders, Sender } {
+    if s.workspace.choosing is .Some(action) {
+        s.workspace.choosing = .None
+        if Folders.choose(action) is .Some(path) { load(mut s, path, action) }
+    }
+    let cancel = move s.cancel
+    s.cancel = []
+    for id in cancel { Sender.cancel(id) }
+    if s.tabs.find(s.send) is .Some(i) {
+        let id = s.send
+        if s.documents.find_index({ doc => doc.id == id }) is .Some(index) {
+            let exchange = Sender.send(s.documents[index])
+            s.tabs.opened[i].job = .Some(exchange)
+            s.tabs.opened[i].pulse.on(.Travelling, s.now)
+            s.tabs.opened[i].stamp = ""
+            s.pending.push(.Read { tab: id, id: exchange })
+        }
+    }
+    s.send = model.Id.none()
+    let out = move s.pending
+    s.pending = []
+    out
+}

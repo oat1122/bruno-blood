@@ -1,0 +1,127 @@
+namespace desktop.shell
+
+priv fn open_tab(mut s: State, id: model.Id) {
+    let .Some(item) = s.tree.item(id) else { return }
+    if !(item.kind is .Request(_)) || item.problem.is_some() { return }
+    let url = if s.documents.find_index({ doc => doc.id == id }) is .Some(i) { s.documents[i].url.clone() } else { "" }
+    desktop.tabs.open(mut s.tabs, desktop.tabs.Tab {
+        id, name: item.name.clone(), path: item.path.clone(), method: item.method.clone(), url
+    })
+    s.tree.current = id
+}
+
+priv fn restore_tabs(mut s: State, defaults: Vec<model.Id>) {
+    if !s.restoring {
+        for id in defaults { open_tab(mut s, id) }
+        return
+    }
+    let paths = move s.session.tabs
+    s.session.tabs = []
+    for path in paths {
+        if s.tree.items.find_index({ item => item.path == path }) is .Some(i) {
+            let id = s.tree.items[i].id
+            open_tab(mut s, id)
+        }
+    }
+    let active = s.session.active.clone()
+    for tab in s.tabs.opened {
+        if tab.path == active { s.tabs.active = tab.id; s.tree.current = tab.id; break }
+    }
+}
+
+/// Store relative paths, never ephemeral row or tab ids.
+pub fn snapshot(s: State) -> desktop.session.Snapshot {
+    let result = s.session.clone()
+    result.side = s.frame.side.size.to_u32()
+    result.across = s.frame.across.size.to_u32()
+    result.down = s.frame.down.size.to_u32()
+    result.stacked = s.frame.stacked
+    if s.restoring { return result }
+    result.folder = s.workspace.folder.clone()
+    result.tabs = []
+    result.active = ""
+    for tab in s.tabs.opened {
+        result.tabs.push(tab.path.clone())
+        if tab.id == s.tabs.active { result.active = tab.path.clone() }
+    }
+    result
+}
+
+priv fn stop(mut s: State, id: model.Id) {
+    let .Some(i) = s.tabs.find(id) else { return }
+    if s.send == id { s.send = model.Id.none() }
+    let .Some(job) = s.tabs.opened[i].job else { return }
+    s.cancel.push(job)
+    s.tabs.opened[i].job = .None
+    s.tabs.opened[i].pulse.on(.Idle, s.now)
+}
+
+/// Release all active sends before closing the worker channel.
+pub fn shutdown(mut s: State) needs { Sender } {
+    for id in s.cancel { Sender.cancel(id) }
+    for tab in s.tabs.opened {
+        if tab.job is .Some(job) { Sender.cancel(job) }
+    }
+}
+
+priv fn finish(mut s: State, move result: Completion, mut c: ui.Cmds<Msg>) {
+    match move result {
+        .Loaded { id, result: outcome } => {
+            if id != s.loading { return }
+            s.loading = 0
+            match move outcome {
+                .Ok(bundle) => {
+                    if s.revision != s.load_revision {
+                        s.restoring = false
+                        c.send(.Notice(.Show(.Error("มีการแก้ไขระหว่างโหลด กรุณาเปิดโฟลเดอร์อีกครั้ง"))))
+                        return
+                    }
+                    s.tree = move bundle.tree
+                    s.workspace = move bundle.data.info
+                    s.documents = move bundle.data.requests
+                    s.tabs = desktop.tabs.initial()
+                    s.moved = false
+                    s.saving = 0
+                    restore_tabs(mut s, bundle.data.initial_tabs)
+                }
+                .Err(reason) => c.send(.Notice(.Show(.Error(move reason))))
+            }
+            s.restoring = false
+        }
+        .Saved { id, revision, result: outcome } => {
+            if id != s.saving { return }
+            s.saving = 0
+            match move outcome {
+                .Ok(collection) => {
+                    s.workspace.collection = move collection
+                    if revision == s.revision {
+                        for tab in mut s.tabs.opened { tab.dirty = false }
+                        s.moved = false
+                        c.send(.Notice(.Show(.Success("บันทึกแล้ว"))))
+                    }
+                }
+                .Err(reason) => c.send(.Notice(.Show(.Error(move reason))))
+            }
+        }
+        .Event { tab, id, event } => {
+            let .Some(i) = s.tabs.find(tab) else { return }
+            if s.tabs.opened[i].job != .Some(id) { return }
+            if event.is_last() { s.tabs.opened[i].job = .None }
+            else { s.pending.push(.Read { tab, id }) }
+            match event {
+                .Headers(head) => s.tabs.opened[i].stamp = if head.status == 201 { "201 Created" } else { "${head.status} ${head.status_text}" }
+                .Failed { failure, .. } => {
+                    s.tabs.opened[i].pulse.on(.Failed, s.now)
+                    c.send(.Notice(.Show(.Error("Send failed · ${failure.kind}"))))
+                }
+                .Cancelled { .. } => s.tabs.opened[i].pulse.on(.Idle, s.now)
+                .Finished { .. } => {
+                    if !(s.motion is .Full) || !(s.tabs.opened[i].pulse.phase is .Travelling) {
+                        s.tabs.opened[i].pulse.on(.Arrived, s.now)
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
