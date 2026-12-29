@@ -1,0 +1,129 @@
+namespace formats
+
+priv struct Difference { field: str }
+
+priv fn check(ok: bool, field: str) fails { Difference } {
+    if !ok { fail Difference { field: field.clone() } }
+}
+
+priv fn get(v: std.json.Value, key: str) -> std.json.Value { v.get(key) ?? .Null }
+priv fn at(v: std.json.Value, i: u64) -> std.json.Value { v.at(i) ?? .Null }
+
+priv fn scalar(v: std.json.Value) -> str {
+    if v.is_null() { "" } else { v.as_str() ?? v.encode() }
+}
+
+priv fn text(v: std.json.Value, key: str) -> str { scalar(get(v, key)) }
+priv fn on(v: std.json.Value, key: str) -> bool { text(v, key) == "true" }
+
+priv fn strings(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v.is_str() { out.push(scalar(v)) }
+    else { for i in 0..v.len() { out.push(scalar(at(v, i))) } }
+    out
+}
+
+priv fn compare(row: std.json.Value) -> str fails { Difference } {
+    let kind: convert.bru.Kind = match text(row, "kind") {
+        "Collection" | "OpenCollection" => .Collection
+        "Environment" => .Environment
+        "Folder" => .Folder
+        "Workspace" => .Workspace
+        _ => .Request
+    }
+    let src = text(row, "input")
+    let ids = model.Ids.new()
+    let parsed = try {
+        if text(row, "format") == "bru" { convert.bru.read(src, kind, mut ids)? }
+        else { convert.yml.read(src, kind, mut ids)? }
+    } catch { p => {
+        if !get(row, "error").is_null() {
+            check(p.line > 0 && !p.detail.is_empty(), "missing diagnostic")?
+            return "line ${p.line}: ${p.detail}"
+        }
+        fail Difference { field: "line ${p.line}: ${p.detail}" }
+    } }
+    check(get(row, "error").is_null(), "broken file accepted")?
+    let v = get(row, "expected")
+    match parsed.document {
+        .Request(r) => {
+            request(r, v)?
+            let explicit = src.contains("forwardAuthorizationHeader:")
+            let forwards = on(get(v, "settings"), "forwardAuthorizationHeader")
+            check(r.settings.forward_auth == (explicit && forwards), "forwardAuthorizationHeader")?
+            if !explicit && (r.kind == .Http || r.kind == .Graphql) {
+                let reported = for p in parsed.warnings { if p.detail.contains("Authorization forwarding") { break true } } else { false }
+                check(reported, "missing redirect warning")?
+            }
+            if !explicit && forwards { return "Q21" }
+        }
+        .Environment(env) => {
+            check(env.name == text(v, "name") && env.color == text(v, "color") && env.extends == strings(get(v, "extends")), "environment")?
+            variables(env.variables, get(v, "variables"))?
+        }
+        .Collection(c) => {
+            let config = get(v, "brunoConfig")
+            let root = if config.is_null() { v.clone() } else { get(v, "collectionRoot") }
+            let name = if config.is_null() { text(get(v, "meta"), "name") } else { text(config, "name") }
+            check(c.name == name && c.docs == text(root, "docs") && c.version == text(config, "version"), "collection")?
+            defaults(c.defaults, get(root, "request"))?
+            configuration(c.config, config)?
+        }
+        .Folder(f) => {
+            let meta = get(v, "meta")
+            check(f.name == text(meta, "name") && f.tags == strings(get(meta, "tags")) && f.docs == text(v, "docs"), "folder")?
+            check(f.seq == (model.Seq.from_text(text(meta, "seq")) ?? model.Seq.none()), "folder seq")?
+            defaults(f.defaults, get(v, "request"))?
+        }
+        .Workspace(ws) => {
+            check(ws.name == text(v, "name") && ws.docs == text(v, "docs"), "workspace")?
+            links(ws.collections, get(v, "collections"))?
+            links(ws.specs, get(v, "specs"))?
+        }
+        _ => fail Difference { field: "unexpected item type" }
+    }
+    ""
+}
+
+@timeout(ms: 120000)
+test "compare every indexed Bruno fixture" {
+    provide { std.sys.Host } {
+        let base = "../references/formats"
+        let index = std.json.Value.parse(std.sys.Fs.read_text("$base/index.json")?)?
+        let fixtures = index.get("fixtures")?
+        assert fixtures.len() == 1572
+        let bru = 0u64
+        let yml = 0u64
+        let broken = 0u64
+        let different = 0u64
+        let policy = 0u64
+        let differences = ""
+        let known = ""
+        for line in std.sys.Fs.read_text("formats/differences.md")?.lines() {
+            if line.starts_with("DIFF ") { known.push("$line\n") }
+        }
+        for i in 0..fixtures.len() {
+            let file = text(at(fixtures, i), "file")
+            let row = std.json.Value.parse(std.sys.Fs.read_text("$base/$file.json")?)?
+            assert text(row, "file") == file
+            let result = try { compare(row)? } catch { e => {
+                let diff = "DIFF $file | ${e.field}\n"
+                differences.push(diff)
+                if !known.contains(diff) { std.sys.Stdio.write_out(diff)? }
+                different += 1
+                continue
+            } }
+            if !get(row, "error").is_null() {
+                std.sys.Stdio.write_out("REJECT $file | $result\n")?
+                broken += 1
+            }
+            if result == "Q21" { policy += 1 }
+            if text(row, "format") == "bru" { bru += 1 } else { yml += 1 }
+        }
+        std.sys.Stdio.write_out("matched bru=$bru/833 yml=$yml/739 total=${bru+yml}/1572 expected-errors=$broken/8 different=$different\n")?
+        std.sys.Stdio.write_out("forwarding-default-only=$policy matched-before-Q21=${bru+yml-policy}/1572\n")?
+        assert differences == known
+        assert broken == 8
+        assert bru + yml + different == 1572
+    }
+}

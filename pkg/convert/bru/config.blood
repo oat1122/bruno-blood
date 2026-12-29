@@ -1,0 +1,114 @@
+namespace convert.bru
+
+/// Reads bruno.json and applies it over collection.bru defaults.
+pub fn configure(text: str, mut result: Read, mut ids: model.Ids) fails { model.Problem } {
+    if text.len() > 8_388_608 { fail syntax(1, "bruno.json exceeds 8 MiB") }
+    let json = std.json.Value.parse(text) ?? { fail syntax(1, "invalid bruno.json") }
+    if !json.is_object() { fail syntax(1, "expected bruno.json object") }
+    let budget = 50000u64
+    let root = from_json(json, 0, mut budget)?
+    root.key = "bruno.json"
+    apply_config(root, mut result, mut ids)?
+}
+
+priv fn from_json(v: std.json.Value, depth: u32, mut budget: u64) -> Block fails { model.Problem } {
+    if depth > 32 || budget == 0 { fail syntax(1, "configuration too deep or large") }
+    budget -= 1
+    let b = Block {}
+    match v {
+        .Object { keys, values } => {
+            for i in 0..v.len() {
+                let row = from_json(values[i], depth + 1, mut budget)?
+                row.key = keys[i].clone()
+                b.rows.push(move row)
+            }
+        }
+        .List(items) => { for i in 0..v.len() { b.rows.push(from_json(items[i], depth + 1, mut budget)?) } }
+        .Null => {}
+        .Str(s) => b.value = s.clone()
+        _ => b.value = v.encode()
+    }
+    b
+}
+
+priv fn version(b: Block, mut w: Vec<model.Problem>) -> model.HttpVersion {
+    match b.text("httpVersion") {
+        "1.1" | "http1" | "http1.1" => .Http1
+        "2" | "2.0" | "http2" => .Http2
+        "auto" => .Auto
+        "" | "inherit" => .Inherit
+        _ => { warn(mut w, b, "unknown HTTP version, inherited"); .Inherit }
+    }
+}
+
+/// Applies collection configuration shared by bruno.json and OpenCollection.
+pub fn apply_config(root: Block, mut result: Read, mut ids: model.Ids) fails { model.Problem } {
+    let .Collection(c) = result.document.clone() else { fail syntax(1, "expected collection document") }
+    let w = move result.warnings
+    unknown(root, "name version collectionVersion type ignore scripts presets requestSettings proxy clientCertificates protobuf openapi", mut w)
+    let presets = root.child("presets")
+    let request = presets.child("request")
+    let scripts = root.child("scripts")
+    let settings = root.child("requestSettings")
+    let config = model.Config {
+        ignore: values(root.child("ignore")), script_roots: values(scripts.child("additionalContextRoots"))
+        flow: if scripts.text("flow") == "sequential" { .Sequential } else { .Sandwich }
+        http_version: version(settings.child("http"), mut w), graphql_version: version(settings.child("graphql"), mut w)
+        proxy: proxy(root.child("proxy"), mut w)
+        presets: model.Presets {
+            kind: request_kind(fallback(presets, "requestType", request.text("type")))
+            url: fallback(presets, "requestUrl", request.text("url")), environment: presets.text("defaultEnvironment")
+        }
+    }
+    let proto = root.child("protobuf")
+    for f in proto.child("protoFiles").rows { config.proto_files.push(f.text("path")) }
+    for f in proto.child("importPaths").rows {
+        config.import_paths.push(model.ImportPath { path: f.text("path"), enabled: enabled(f) })
+    }
+    let certs = root.child("clientCertificates")
+    if has(certs, "certs") { certs = certs.child("certs") }
+    for f in certs.rows { config.certificates.push(certificate(f, mut ids, mut w)) }
+    for f in root.child("openapi").rows { config.openapi.push(sync(f, mut ids)) }
+    c.config = move config
+    if !root.text("name").is_empty() { c.name = root.text("name") }
+    c.version = root.text("collectionVersion")
+    result.document = .Collection(move c)
+    result.warnings = move w
+}
+
+priv fn enabled(b: Block) -> bool { b.text("disabled") != "true" && b.text("enabled") != "false" }
+
+priv fn proxy(b: Block, mut w: Vec<model.Problem>) -> model.Proxy {
+    let cfg = b.child("config")
+    let auth = cfg.child("auth")
+    model.Proxy {
+        mode: if !enabled(b) { .Off } else if b.text("inherit") == "false" { .Custom } else { .Inherit }
+        protocol: fallback(cfg, "protocol", "http"), host: cfg.text("hostname"), port: cfg.text("port")
+        auth_enabled: has(cfg, "auth") && enabled(auth), username: auth.text("username")
+        password: secret(auth, "password", mut w), bypass: cfg.text("bypassProxy")
+    }
+}
+
+priv fn certificate(b: Block, mut ids: model.Ids, mut w: Vec<model.Problem>) -> model.Certificate {
+    model.Certificate {
+        id: ids.next(), domain: b.text("domain"), enabled: enabled(b), passphrase: secret(b, "passphrase", mut w)
+        files: if b.text("type") == "pkcs12" || b.text("type") == "pfx" {
+            .Pfx { path: fallback(b, "pfxFilePath", b.text("pkcs12FilePath")) }
+        } else {
+            .Pem { cert: fallback(b, "certFilePath", b.text("certificateFilePath")), key: fallback(b, "keyFilePath", b.text("privateKeyFilePath")) }
+        }
+    }
+}
+
+priv fn sync(b: Block, mut ids: model.Ids) -> model.OpenapiSync {
+    model.OpenapiSync {
+        id: ids.next(), source: b.text("sourceUrl"), last_sync: b.text("lastSyncDate"), spec_hash: b.text("specHash")
+        group: if b.text("groupBy") == "path" { .Path } else { .Tags }
+        auth: if b.text("authPlacement") == "collection" { .Collection } else { .Request }
+        auto_check: b.text("autoCheck") != "false"
+        check_every: std.num.min(std.num.parse_u64(b.text("autoCheckInterval")) ?? 5, 4294967295).to_u32()
+        name_from: match b.text("requestNameSource") {
+            "operationId" => .OperationId, "description" => .Description, "path" => .Path, _ => .Summary
+        }
+    }
+}
