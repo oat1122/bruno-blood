@@ -12,6 +12,49 @@ settle<M>(mut s: State, mut sh: ui.Window, mut scene: ui.Scene<M>, scope: ui.Id)
     needs { ui.WindowHost, widget.editor.core.rows.Shape }
 ```
 
+The split is in `desktop.request`. The left and right callbacks receive their own dimensions in points.
+
+```blood
+panes<M: std.Storable>(s: State, mut v: ui.View<M>, layout: Layout, send: |move Msg| -> M,
+    left: |mut ui.View<M>, move ui.Size| -> (), right: |mut ui.View<M>, move ui.Size| -> ())
+```
+
+## Reusable controls
+
+In `widget.input`, pass the same position to each Field in one window. Call `follow` after each turn. The HTTP editor does this in `settle`.
+
+```blood
+Position.new() -> Position
+follow<M>(mut p: Position, mut scene: ui.Scene<M>)
+ink(t: widget.theme.Theme, text: str, names: [str]) -> ui.Color
+field<M>(mut v: ui.View<M>, t: widget.theme.Theme, spec: Field, f: ui.TextField,
+    names: [str], send: |move ui.FieldChange| -> M)
+colors(t: widget.theme.Theme) -> widget.editor.core.pane.Colors
+```
+
+In `widget.table`, assign a stable id to each new row whose id is zero. The host maps committed rows to the model when `on` returns true and handles `Msg.Kind(id)` for typed rows.
+
+```blood
+State.new() -> State
+visible(s: State, height: f32) -> ui.ListAt
+draw(s: State, mut v: ui.View<Msg>, layout: Layout)
+on(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) -> bool
+settle<M>(mut s: State, mut sh: ui.Window, mut scene: ui.Scene<M>, scope: ui.Id) -> bool
+    needs { ui.WindowHost, widget.editor.core.rows.Shape }
+```
+
+In `widget.highlight`, each of `xml()`, `html()`, `graphql()` and `lua()` returns `widget.editor.core.tint.Grammar`.
+
+In `desktop.request.auth`, use `MODES` for the picker and `hide` when leaving a form.
+
+```blood
+State.new() -> State
+label(mode: model.AuthMode) -> str
+draw(s: State, a: model.Auth, mut v: ui.View<Msg>, layout: Layout)
+on(mut s: State, mut a: model.Auth, move msg: Msg) -> bool
+hide(mut s: State)
+```
+
 ## Shell changes
 
 Add these fields to `desktop.shell.State` and `desktop.shell.Msg` respectively.
@@ -21,7 +64,15 @@ priv editors: Vec<desktop.request.http.State> = []
 Http { id: model.Id, msg: desktop.request.http.Msg }
 ```
 
-Clear editors when replacing the collection. Remove the editor by document id when closing its tab. In `open_tab`, after resolving the document and before opening the tab, initialize only once.
+Set `s.editors = []` before `restore_tabs` when replacing the collection. In the confirmed `.Close(id)` arm of `execute`, remove its editor after `stop`.
+
+```blood
+if s.editors.find_index({ e => e.document.id == id }) is .Some(index) {
+    let _ = s.editors.try_remove(index)
+}
+```
+
+In `open_tab`, after resolving the document and before opening the tab, initialize only once.
 
 ```blood
 if s.editors.find_index({ e => e.document.id == id }).is_none() {
@@ -30,7 +81,7 @@ if s.editors.find_index({ e => e.document.id == id }).is_none() {
 }
 ```
 
-In `workbench`, replace the address and frame calls inside `content`. Retain the existing pulse sibling. The second callback is the response agent's slot. Remove the shell's duplicate Cmd-Enter binding.
+In `workbench`, replace the address and frame calls inside `content`. Retain the existing pulse sibling. The second callback is the response agent's slot. Remove the old private `address` and the duplicate `v.key(.Enter, cmd, .Send(s.tabs.active))` in `shortcuts`.
 
 ```blood
 let id = tab.id
@@ -38,6 +89,7 @@ let .Some(e) = s.editors.find_index({ x => x.document.id == id }) else { return 
 let editor = s.editors[e]
 desktop.request.http.address(editor, mut v, desktop.request.http.Bar {
     theme: t.clone(), width: total.w, running: tab.job.is_some()
+    shortcuts: s.notices.dialogs.is_empty() && s.menu.anchor.is_none()
 }) { move msg => .Http { id, msg } }
 v.col("frame", ui.Box.fill()) { mut v =>
     desktop.request.panes(s.frame, mut v, desktop.request.Layout {
@@ -79,19 +131,34 @@ Add the following arm to `shell.on`. Both Send and Cancel use the frame's existi
 }
 ```
 
-Use this bridge with the current shell's separate documents array. A frame that sends and saves directly from `editor.document` can avoid cloning on each edit.
+Keep `s.documents` as the last saved version so closing with Discard works. Only update the tab summary on an edit.
 
 ```blood
 priv fn edited(mut s: State, e: u64) {
     let doc = s.editors[e].document
     let id = doc.id
     let .Some(i) = s.tabs.find(id) else { return }
-    let .Some(d) = s.documents.find_index({ x => x.id == id }) else { return }
-    s.documents[d] = doc.clone()
     s.tabs.opened[i].method = doc.method.clone()
     s.tabs.opened[i].url = doc.url.clone()
     s.tabs.opened[i].dirty = true
     s.revision += 1
+}
+```
+
+In `jobs`, replace the lookup and send lines inside the existing `s.tabs.find(s.send)` branch.
+
+```blood
+if s.editors.find_index({ e => e.document.id == id }) is .Some(index) {
+    let exchange = Sender.send(s.editors[index].document)
+```
+
+In `save`, before queuing `.Save`, overlay the draft for each open document. If a save shortcut and typing arrive together, queue the save after the turn below.
+
+```blood
+for request in mut data.requests {
+    if s.editors.find_index({ e => e.document.id == request.id }) is .Some(index) {
+        request = s.editors[index].document.clone()
+    }
 }
 ```
 
@@ -110,6 +177,6 @@ if s.editors.find_index({ x => x.document.id == id }) is .Some(e) {
 }
 ```
 
-For the file worker, wrap the same request in `collection.format.Document.Request` and call `collection.edit.save(path, mut document)?`. Return the settled request to the matching editor and catalog when their revision still matches. Preserve newer edits if the save completes late. A newly typed secret stays `Sensitive.Unsaved` until the secret layer stores it.
+For the file worker, the adapter calling `collection.edit.save` needs `Dep { name: "collection" }` and the Files provider. Wrap the same request in `collection.format.Document.Request` and call `collection.edit.save(path, mut document)?`. The current `.Saved` result only carries collection metadata. Return the settled requests as well. Update the catalog and the matching editor when the revision still matches. Preserve newer edits if the save completes late. A newly typed secret stays `Sensitive.Unsaved` until the secret layer stores it.
 
 API READY
