@@ -1,0 +1,138 @@
+namespace net.h1
+
+/// Take reads exactly n bytes, Reset closes once unread input exists, so the kernel answers with RST.
+@derive(Copy)
+priv enum Step { Take(u64), Give([u8]), Rest(i64), Reset, Drain, Trickle(u64), Cancel }
+
+priv struct Flags {
+    stop: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    done: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+}
+
+priv struct Shot {
+    call: Call
+    spin_ms: u64 = 0
+    proxy: str = ""
+    scheme: net.pool.Scheme = .Http
+}
+
+priv struct Slow {
+    log: Log
+    spin_ms: u64
+}
+
+impl Stream for Slow {
+    fn event(mut s: Self, event: Event) -> bool { Stream.event(mut s.log, event) }
+
+    fn upload(mut s: Self, mut chunk: std.bytes.Bytes) -> bool {
+        let until = std.perf.now_ns() + s.spin_ms * 1_000_000
+        if s.log.sent > 0 { while std.perf.now_ns() < until { } }
+        Stream.upload(mut s.log, mut chunk)
+    }
+}
+
+priv fn take(fd: std.os.Fd, n: u64) -> bool needs { std.sys.Net } {
+    let rx = std.bytes.Bytes.with_capacity(65536)
+    let left: u64 = n
+    while left > 0 {
+        rx.clear()
+        match try std.sys.Net.recv_upto(fd, mut rx, std.num.min(left, 65536)) {
+            .Ok(got) if got > 0 => { left -= got },
+            _ => return false,
+        }
+    }
+    true
+}
+
+priv fn act(fd: std.os.Fd, steps: Vec<Step>, stop: std.sync.Atomic<bool>) needs { std.sys.Net, std.sys.Clock } {
+    for step in steps {
+        match step {
+            .Take(n) => { if !take(fd, n) { return } },
+            .Give(bytes) => { if (try std.sys.Net.send(fd, bytes)) is .Err { return } },
+            .Rest(ms) => pause(ms),
+            .Cancel => stop.store(true, .Release),
+            .Reset => {
+                for _ in 0u64..1000 {
+                    if (try std.sys.Net.readable(fd)) is .Ok(n) && n > 0 { return }
+                    pause(1)
+                }
+            },
+            .Drain => { while take(fd, 1) { } },
+            .Trickle(n) => {
+                for _ in 0u64..n {
+                    if (try std.sys.Net.send(fd, "x")) is .Err { return }
+                    pause(20)
+                }
+            },
+        }
+    }
+}
+
+/// Serve each scripted connection in order and return how many were accepted.
+priv fn host(listener: std.os.Fd, script: Vec<Vec<Step>>, flags: Flags) -> u64
+    needs { std.sys.Net, std.sys.Clock } {
+    let count: u64 = 0
+    for steps in script {
+        loop {
+            if (try std.sys.Net.accept_nonblocking(listener)) is .Ok(fd) {
+                defer std.sys.Net.close_quiet(move fd)
+                let _ = try std.sys.Net.set_nonblocking(fd, false)
+                count += 1
+                act(fd, steps, flags.stop)
+                break
+            }
+            if flags.done.load(.Acquire) { return count }
+            pause(1)
+        }
+    }
+    count
+}
+
+priv struct Field { logs: Vec<Log>, accepted: u64 }
+
+priv fn fire(mut c: Client, port: u16, shot: Shot) -> Log
+    needs { net.r#loop.Transport, std.sys.Clock } {
+    let a: view Call = shot.call
+    pause(a.pause_ms)
+    let s = Slow { log: log(a.pieces), spin_ms: shot.spin_ms }
+    let r = Request {
+        key: net.pool.Key { host: a.host.clone(), port, proxy: shot.proxy.clone(), scheme: shot.scheme }
+        method: a.method.clone(), target: "/", body: a.body, headers: a.headers.clone()
+        connect_ns: a.connect_ns, timeout_ns: a.timeout_ns
+    }
+    let out = c.send(r, mut s)
+    s.log.outcome = move out
+    move s.log
+}
+
+priv fn attack(shots: Vec<Shot>, script: Vec<Vec<Step>>) -> Field
+    needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.sys.Clock, std.sys.Dns } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let port = std.sys.Net.local_port(listener)?
+    let flags = Flags {}
+    let dns = net.r#loop.Resolver.new()
+    defer dns.release()
+    let client = Client.open(dns, flags.stop)?
+    let logs: Vec<Log> = []
+    scope {
+        let worker = fork { dns.serve() }
+        let server = fork { host(listener, script, flags) }
+        let kick = fork { () }
+        let result = provide { net.r#loop.Tcp } {
+            for shot in shots { logs.push(fire(mut client, port, shot)) }
+            try client.close()
+        }
+        flags.done.store(true, .Release)
+        dns.stop()
+        let _ = kick.join()
+        let _ = worker.join()
+        let joined = server.join()
+        result?
+        let accepted = if joined is .Ok(n) { n } else { 0u64 }
+        Field { logs, accepted }
+    }
+}
+
+priv fn shot(move call: Call) -> Shot { Shot { call } }
