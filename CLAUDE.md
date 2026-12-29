@@ -11,12 +11,14 @@
 
 ## Commands
 
-`blood` ไม่ได้อยู่ใน PATH ใช้ `~/.blood/bin/blood` มันสลับไปใช้รุ่นที่ปักไว้ใน `package.blood` เอง
+ใช้ `tools/blood.sh` ทางเดียว ห้ามเรียก `blood` ตรง ๆ มันถือคิวเดียวของทั้งเครื่องและจำกัด RAM ให้ · ออกด้วย 75 = คิวไม่ว่าง ไม่ใช่เทสต์ไม่ผ่าน
 
-- ระหว่างแก้: `~/.blood/bin/blood test <ไฟล์ที่แก้>`
-- ก่อนจบงาน: `~/.blood/bin/blood check` แล้ว `~/.blood/bin/blood lint`
-- เปิดแอป: `~/.blood/bin/blood run` · build: `~/.blood/bin/blood build`
-- เพิ่ม package: `~/.blood/bin/blood pkg add <ชื่อ>` · เครื่องใหม่สั่ง `~/.blood/bin/blood pkg fetch` ก่อน build
+- ระหว่างแก้: `tools/blood.sh test <ไฟล์ที่แก้>`
+- ก่อนจบงาน: `tools/blood.sh check` แล้ว `tools/blood.sh lint`
+- เปิดโปรแกรม: `tools/blood.sh run cli.main` · build: `tools/blood.sh build cli.main -o build/bru`
+- วัดความเร็ว: `tools/queue.sh <คำสั่ง>` เพื่อไม่ให้มีใคร compile ซ้อน
+- เพิ่ม package: `tools/blood.sh pkg add <ชื่อ>` ในโฟลเดอร์ของ package นั้น · เครื่องใหม่สั่ง `tools/blood.sh pkg fetch` ก่อน build
+- ซอร์สของ Blood รุ่นที่ปักไว้: `/Volumes/SSD1TB/caches/blood-src/v0.0.26/` อ่านอย่างเดียว
 
 ก่อนสร้างไฟล์ใหม่ อ่าน `.claude/rules/structure.md` · ก่อนเพิ่ม package หรือแก้งานข้าม package อ่าน `.claude/reference/architecture.md`
 
