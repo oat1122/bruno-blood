@@ -1,0 +1,152 @@
+// Remembers what was in each file, so that only changed files are read again. It can be deleted at any time.
+namespace collection.open
+
+priv struct Known {
+    size: u64
+    modified: i64
+    glance: Glance
+}
+
+/// What was in the files of one collection the last time it was opened.
+pub struct Index {
+    priv files: Map<str, Known>
+}
+
+/// An index that knows nothing.
+pub fn Index.empty() -> Index { Index { files: Map.new() } }
+
+priv const HEAD: str = "blood-bruno index 1"
+
+priv const KINDS: [(str, model.ItemKind); 7] = [
+    ("folder", .Folder), ("script", .Script), ("app", .App), ("http", .Request(.Http)), ("graphql", .Request(.Graphql))
+    ("grpc", .Request(.Grpc)), ("websocket", .Request(.WebSocket))
+]
+priv const PARALLEL: [(str, model.Parallel); 3] = [("", .Auto), ("yes", .Together), ("no", .Alone)]
+priv const PROBLEMS: [(str, model.ProblemKind); 6] = [
+    ("unreadable", .Unreadable), ("text", .NotText), ("kind", .WrongKind), ("new", .TooNew), ("syntax", .Syntax), ("secret", .PlainSecret)
+]
+
+priv fn word<T: Copy + Eq>(value: T, words: [(str, T)]) -> str {
+    for pair in words { if pair.1 == value { return pair.0.clone() } }
+    ""
+}
+priv fn pick<T: Copy>(text: str, words: [(str, T)]) -> Option<T> {
+    for pair in words { if pair.0 == text { return .Some(pair.1) } }
+    .None
+}
+
+priv fn put(mut out: std.bytes.Bytes, text: str) {
+    out.push_u32_le(text.len().to_u32())
+    out.push_str(text)
+}
+
+priv fn put_glance(mut out: std.bytes.Bytes, g: Glance) {
+    put(mut out, word(g.kind, KINDS))
+    put(mut out, g.name)
+    put(mut out, if g.seq.exists() { g.seq.text() } else { "" })
+    put(mut out, "${g.method.text()}")
+    put(mut out, word(g.parallel, PARALLEL))
+    put(mut out, "${g.tags.len()}")
+    for tag in g.tags { put(mut out, tag) }
+    match g.problem {
+        .None => put(mut out, "")
+        .Some(p) => {
+            put(mut out, word(p.kind, PROBLEMS))
+            put(mut out, "${p.line}")
+            put(mut out, p.detail)
+        }
+    }
+}
+
+/// The index as bytes to keep on disk.
+pub fn Index.to_bytes(index: Index) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(index.files.len() * 160)
+    put(mut out, HEAD)
+    put(mut out, "${index.files.len()}")
+    for path in index.files.keys_view() {
+        let .Some(known) = index.files.get_view(path) else { continue }
+        put(mut out, path)
+        put(mut out, "${known.size}")
+        put(mut out, "${known.modified}")
+        put_glance(mut out, known.glance)
+    }
+    out.push_u64_le(std.hash.xxh64(out.view_of(), 0))
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv struct Reader {
+    at: u64 = 0
+    /// Something did not fit, so nothing can be trusted.
+    lost: bool = false
+}
+
+priv fn u32_at(src: [u8], at: u64) -> u64 {
+    src[at].to_u64() | src[at + 1].to_u64() << 8 | src[at + 2].to_u64() << 16 | src[at + 3].to_u64() << 24
+}
+
+priv fn take(src: [u8], mut r: Reader) -> str {
+    if r.lost || src.len - r.at < 4 {
+        r.lost = true
+        return ""
+    }
+    let from = r.at + 4
+    let len = u32_at(src, r.at)
+    if src.len - from < len {
+        r.lost = true
+        return ""
+    }
+    r.at = from + len
+    try { std.bytes.to_str(src[from..from + len])? } catch {
+        std.Malformed { .. } => {
+            r.lost = true
+            ""
+        }
+    }
+}
+
+priv fn number(src: [u8], mut r: Reader) -> i64 {
+    try { std.num.parse_i64(take(src, mut r))? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => {
+            r.lost = true
+            0
+        }
+    }
+}
+
+priv fn take_glance(src: [u8], mut r: Reader) -> Glance {
+    let kind = pick(take(src, mut r), KINDS)
+    if kind is .None { r.lost = true }
+    let g = Glance { kind: kind ?? .Folder, name: take(src, mut r) }
+    g.seq = model.Seq.from_text(take(src, mut r)) ?? model.Seq.none()
+    g.method = model.Method.from_text(take(src, mut r))
+    g.parallel = pick(take(src, mut r), PARALLEL) ?? .Auto
+    for _ in 0..number(src, mut r) {
+        if r.lost { break }
+        g.tags.push(take(src, mut r))
+    }
+    if pick(take(src, mut r), PROBLEMS) is .Some(kind) {
+        let line = number(src, mut r).to_u32()
+        g.problem = .Some(model.Problem { kind, line, detail: take(src, mut r) })
+    }
+    g
+}
+
+/// Reads an index. Anything that is not a whole index of this version gives an empty one.
+pub fn Index.from_bytes(content: [u8]) -> Index {
+    if content.len < 8 { return Index.empty() }
+    let end = content.len - 8
+    let src = content[..end]
+    if u32_at(content, end) | u32_at(content, end + 4) << 32 != std.hash.xxh64(src, 0) { return Index.empty() }
+    let r = Reader {}
+    if take(src, mut r) != HEAD { return Index.empty() }
+    let index = Index.empty()
+    for _ in 0..number(src, mut r) {
+        let path = take(src, mut r)
+        let size = number(src, mut r).to_u64()
+        let modified = number(src, mut r)
+        let glance = take_glance(src, mut r)
+        if r.lost { return Index.empty() }
+        index.files.insert(path, Known { size, modified, glance })
+    }
+    index
+}
