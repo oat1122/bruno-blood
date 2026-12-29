@@ -1,18 +1,22 @@
 namespace desktop.shell
 
-priv fn settle(mut s: State, mut c: ui.Cmds<Msg>) needs { Folders, desktop.catalog.Catalog, Sender, std.r#test.Asserts } {
+priv fn settle(mut s: State, mut c: ui.Cmds<Msg>) needs { Folders, desktop.catalog.Catalog, request.send.Sends, std.r#test.Asserts } {
     for _ in 0..20 {
         let queue = jobs(mut s)
         if queue.is_empty() { return }
-        for job in move queue {
-            on(mut s, .Complete(Box.new(perform(move job))), mut c)
-        }
+        for job in move queue { for result in move results(move job) { on(mut s, .Complete(Box.new(move result)), mut c) } }
     }
     assert false
 }
 
+priv fn results(move job: Job) -> Vec<Completion> needs { desktop.catalog.Catalog, request.send.Sends } {
+    let out: Vec<Completion> = []
+    perform(move job) { move result => out.push(move result) }
+    move out
+}
+
 test "folder service opens, imports and creates, then restores tabs by path under fresh ids" {
-    provide { Folders.Fake(.Some("/demo/shop")), desktop.catalog.Catalog.Fake, Sender.Fake, model.contract.Transport.Fake, desktop.session.Store.Fake } {
+    provide { Folders.Fake(.Some("/demo/shop")), desktop.catalog.Catalog.Fake, Scripted, model.contract.Transport.Fake, desktop.session.Store.Fake } {
         let c = ui.Cmds.new<Msg>()
         let s = initial(desktop.session.Store.read())
         assert !s.workspace.collection.id.exists()
@@ -40,7 +44,7 @@ test "folder service opens, imports and creates, then restores tabs by path unde
 }
 
 test "cancelled panel leaves the current workspace and all tabs alone" {
-    provide { Folders.Fake(.None), desktop.catalog.Catalog.Fake, Sender.Fake, model.contract.Transport.Fake } {
+    provide { Folders.Fake(.None), desktop.catalog.Catalog.Fake, Scripted, model.contract.Transport.Fake } {
         let s = example()
         let c = ui.Cmds.new<Msg>()
         let before = snapshot(s)
@@ -52,7 +56,7 @@ test "cancelled panel leaves the current workspace and all tabs alone" {
 }
 
 test "late saves cannot clear edits made after the job started" {
-    provide { Folders.Fake(.None), desktop.catalog.Catalog.Fake, Sender.Fake, model.contract.Transport.Fake } {
+    provide { Folders.Fake(.None), desktop.catalog.Catalog.Fake, Scripted, model.contract.Transport.Fake } {
         let s = example()
         let c = ui.Cmds.new<Msg>()
         let id = s.tabs.active
@@ -68,76 +72,83 @@ test "late saves cannot clear edits made after the job started" {
     }
 }
 
-test "a server that closes early is an error, not a crash" {
-    provide { Sender.Fake, model.contract.Transport.Fake } {
-        let id = Sender.send(model.Request { url: "http://localhost/" })
-        let _ = receive(id)
-        let _ = receive(id)
-        assert receive(id) is .Failed { failure: model.contract.Failure { kind: .Closed, .. }, .. }
+test "a send without a last event still ends, as an error" {
+    provide { Scripted, model.contract.Transport.Fake, desktop.catalog.Catalog.Fake } {
+        let from = Run { tab: model.Id.none(), run: 1 }
+        let out = results(.Follow { from, id: model.contract.SendId.from_number(77) })
+        assert out.len() == 1
+        let .Event { event: .Failed { failure, .. }, .. } = out.pop()? else { assert false; return }
+        assert failure.kind == .Closed
     }
 }
 
-test "cancel releases a receiver whose server never answers" {
-    provide { Sender.Fake, model.contract.Transport.Fake } {
-        model.contract.TransportControl.reply("", [.Started { at: 0 }, .RequestSent { bytes: 64 }])
-        let id = Sender.send(model.Request { url: "http://localhost/" })
-        assert receive(id) is .Started(_)
-        Sender.cancel(id)
-        assert receive(id) is .Cancelled(_)
-        assert Sender.next(id).is_none()
-    }
+/// What is left to do after the folders were read: the reading of the send itself.
+priv fn departed(mut s: State, mut c: ui.Cmds<Msg>) -> Vec<Job> needs { Folders, desktop.catalog.Catalog, request.send.Sends } {
+    for job in move jobs(mut s) { for result in move results(move job) { finish(mut s, move result, mut c) } }
+    jobs(mut s)
 }
 
 test "a second transfer runs after the first was cancelled and ignores late replies" {
-    provide { Folders.Fake(.None), desktop.catalog.Catalog.Fake, Sender.Fake, model.contract.Transport.Fake } {
+    provide { Folders.Fake(.None), desktop.catalog.Catalog.Fake, Scripted, model.contract.Transport.Fake } {
         model.contract.TransportControl.reply("", model.contract.answer(201, "{}"))
         let s = example()
         let c = ui.Cmds.new<Msg>()
         let id = s.tabs.active
         on(mut s, .Send(id), mut c)
-        let pending = jobs(mut s)
         assert s.tabs.opened[1].pulse.phase == .Travelling
+        let first = departed(mut s, mut c)
+        assert first.len() == 1 && s.tabs.opened[1].job.is_some()
         on(mut s, .Send(id), mut c)
-        assert jobs(mut s).is_empty() && s.tabs.opened[1].pulse.phase == .Idle
+        assert jobs(mut s).is_empty() && s.tabs.opened[1].pulse.phase == .Idle && s.tabs.opened[1].run == 0
         on(mut s, .Send(id), mut c)
-        let again = jobs(mut s)
-        for job in move pending {
-            let result = perform(move job)
-            assert result is .Event { event: .Cancelled(_), .. }
-            finish(mut s, move result, mut c)
-        }
-        assert s.tabs.opened[1].job.is_some()
-        s.pending = move again
+        for job in move first { for result in move results(move job) { finish(mut s, move result, mut c) } }
+        assert s.tabs.opened[1].run != 0 && s.tabs.opened[1].stamp == ""
         on(mut s, .Tabs(.Select(s.tabs.opened[0].id)), mut c)
         settle(mut s, mut c)
-        assert s.tabs.opened[1].stamp == "201 Created" && s.tabs.opened[1].job.is_none()
+        assert s.tabs.opened[1].stamp == "201 Created" && s.tabs.opened[1].run == 0
         assert s.tabs.opened[0].stamp == "" && model.contract.TransportControl.requests().len() == 2
     }
 }
 
+test "a send cancelled before it left never leaves" {
+    provide { Folders.Fake(.None), desktop.catalog.Catalog.Fake, Scripted, model.contract.Transport.Fake } {
+        let s = example()
+        let c = ui.Cmds.new<Msg>()
+        on(mut s, .Send(s.tabs.active), mut c)
+        let reading = jobs(mut s)
+        on(mut s, .Send(s.tabs.active), mut c)
+        for job in move reading { for result in move results(move job) { finish(mut s, move result, mut c) } }
+        settle(mut s, mut c)
+        assert model.contract.TransportControl.requests().is_empty() && s.tabs.opened[1].run == 0
+    }
+}
+
 test "an edit during a background load keeps the original document" {
-    provide { Folders.Fake(.Some("/demo/next")), desktop.catalog.Catalog.Fake, Sender.Fake, model.contract.Transport.Fake } {
+    provide { Folders.Fake(.Some("/demo/next")), desktop.catalog.Catalog.Fake, Scripted, model.contract.Transport.Fake } {
         let s = example()
         let c = ui.Cmds.new<Msg>()
         let id = s.tabs.active
         on(mut s, .Workspace(.Open), mut c)
         let pending = jobs(mut s)
         on(mut s, .Http { id, msg: .Switch(.Encode) }, mut c)
-        for job in move pending { finish(mut s, perform(move job), mut c) }
+        for job in move pending { for result in move results(move job) { finish(mut s, move result, mut c) } }
         assert s.tabs.active == id && dirty(s) && s.loading == 0
         assert c.pop() is .Some(.Send { msg: .Notice(.Show(.Error(_))) })
     }
 }
 
-test "switching folders cancels reads before the worker receives the load" {
-    provide { Folders.Fake(.Some("/demo/next")), desktop.catalog.Catalog.Fake, Sender.Fake, model.contract.Transport.Fake } {
+test "switching folders cancels sends before the worker receives the load" {
+    provide { Folders.Fake(.Some("/demo/next")), desktop.catalog.Catalog.Fake, Scripted, model.contract.Transport.Fake } {
+        model.contract.TransportControl.reply("", [.Started { at: 0 }])
         let s = example()
         let c = ui.Cmds.new<Msg>()
         on(mut s, .Send(s.tabs.active), mut c)
-        let pending = jobs(mut s)
+        let following = departed(mut s, mut c)
         on(mut s, .Workspace(.Open), mut c)
         let loading = jobs(mut s)
-        assert loading.len() == 1 && s.tabs.opened[1].job.is_none()
-        for job in move pending { assert perform(move job) is .Event { event: .Cancelled(_), .. } }
+        assert loading.len() == 1 && s.tabs.opened[1].run == 0
+        let ends = 0u64
+        for job in move following { for result in move results(move job) { if result is .Event { event: .Cancelled(_), .. } { ends += 1 } } }
+        assert ends == 1
     }
 }

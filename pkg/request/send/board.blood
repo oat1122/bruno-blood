@@ -1,0 +1,193 @@
+namespace request.send
+
+/// One worker. It keeps its last connection, so a send to the same place should come back to it.
+priv struct Desk {
+    open: bool = false
+    /// Woken for a send and not at work yet.
+    called: bool = false
+    running: u64 = 0
+    place: str = ""
+    used: u64 = 0
+}
+
+/// What the reader of one send has not taken yet.
+priv linear struct Inbox {
+    id: u64
+    events: Vec<model.contract.SendEvent>
+    ended: bool
+    cancelled: bool
+    bell: std.sync.Channel<()>
+}
+
+/// Who runs what. The hub keeps it behind one lock; nothing in here waits.
+priv linear struct Board {
+    last: u64
+    turn: u64
+    closed: bool
+    orders: Vec<Order>
+    desks: Vec<Desk>
+    inboxes: Vec<Inbox>
+    ended: Vec<(u64, model.contract.Timeline)>
+}
+
+priv enum Taken { Event(model.contract.SendEvent), Wait(std.sync.Receiver<()>), Gone }
+
+priv enum Claim { Run(Order), Wait, Leave }
+
+priv const KEPT_TIMELINES: u64 = 256
+
+priv fn open_board(desks: u64) -> Board {
+    Board {
+        last: 0, turn: 0, closed: false, orders: [], desks: Vec.filled<Desk>(desks, Desk {})
+        inboxes: Vec.new_linear<Inbox>(), ended: []
+    }
+}
+
+priv fn dispose(move x: Inbox) {
+    let Inbox { bell, .. } = move x
+    bell.close()
+    bell.release()
+}
+
+priv fn scrap(move b: Board) {
+    let Board { inboxes, .. } = move b
+    inboxes.drain_with { move x => dispose(move x) }
+}
+
+priv fn inbox_of(b: Board, id: u64) -> Option<u64> { b.inboxes.find_index({ x => x.id == id }) }
+
+/// Takes a send in, and gives the desk to wake for it. A closed board still answers it, with `Cancelled`.
+priv fn enter(mut b: Board, move place: str, move work: Work) -> (u64, Option<u64>) {
+    b.last += 1
+    let id = b.last
+    b.inboxes.push(Inbox { id, events: [], ended: false, cancelled: false, bell: std.sync.Channel.new<()>(1) })
+    if b.closed {
+        deliver(mut b, id, .Cancelled { timing: model.contract.Timing {} })
+        return (id, .None)
+    }
+    let desk = desk_for(b, place)
+    if desk is .Some(i) { b.desks[i].called = true }
+    b.orders.push(Order { id, place: move place, work: move work })
+    (id, desk)
+}
+
+/// The free desk that was at `place` last, else the one idle for longest.
+priv fn desk_for(b: Board, place: str) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0u64..b.desks.len() {
+        let desk = b.desks[i]
+        if !desk.open || desk.called || desk.running != 0 { continue }
+        if desk.place == place { return .Some(i) }
+        if !(best is .Some(old) && b.desks[old].used <= desk.used) { best = .Some(i) }
+    }
+    best
+}
+
+/// Gives a free desk its next send, first one to the place it is already connected to.
+priv fn pick(mut b: Board, desk: u64) -> Claim {
+    b.desks[desk].open = !b.closed
+    b.desks[desk].called = false
+    if b.closed { return .Leave }
+    if b.orders.is_empty() { return .Wait }
+    let at = b.orders.find_index({ o => o.place == b.desks[desk].place }) ?? 0
+    let .Some(order) = b.orders.try_remove(at) else { return .Wait }
+    b.turn += 1
+    b.desks[desk].running = order.id
+    b.desks[desk].place = order.place.clone()
+    b.desks[desk].used = b.turn
+    .Run(move order)
+}
+
+/// Frees a desk. A send that has no last event yet gets one here, whatever happened to it.
+priv fn vacate(mut b: Board, desk: u64) {
+    let id = b.desks[desk].running
+    b.desks[desk].running = 0
+    if id != 0 {
+        deliver(mut b, id, .Failed { failure: model.contract.Failure { kind: .Closed }, timing: model.contract.Timing {} })
+    }
+}
+
+/// Hands an event to the reader. Nothing is taken in after the last one, and a cancelled send ends with `Cancelled`.
+priv fn deliver(mut b: Board, id: u64, move event: model.contract.SendEvent) {
+    let .Some(i) = inbox_of(b, id) else { return }
+    if b.inboxes[i].ended { return }
+    let last = event.is_last()
+    if b.inboxes[i].cancelled {
+        if !last { return }
+        event = .Cancelled { timing: timing_of(event) }
+    }
+    b.inboxes[i].ended = last
+    append(mut b.inboxes[i].events, move event)
+    let _ = b.inboxes[i].bell.try_send(())
+}
+
+priv fn append(mut events: Vec<model.contract.SendEvent>, move event: model.contract.SendEvent) {
+    if event is .Body(_) && !events.is_empty() && events[events.len() - 1] is .Body(_) {
+        let .Ok(tail) = try events.pop() else { return }
+        match (move tail, move event) {
+            (.Body(whole), .Body(more)) => {
+                whole.append_move(move more)
+                events.push(.Body(move whole))
+            }
+            _ => {}
+        }
+        return
+    }
+    events.push(move event)
+}
+
+priv fn timing_of(event: model.contract.SendEvent) -> model.contract.Timing {
+    match event {
+        .Finished { timing, .. } => timing
+        .Failed { timing, .. } => timing
+        .Cancelled { timing } => timing
+        _ => model.contract.Timing {}
+    }
+}
+
+/// Stops a send. Gives the desk that must stop working on it, if one does.
+priv fn withdraw(mut b: Board, id: u64) -> Option<u64> {
+    let .Some(i) = inbox_of(b, id) else { return .None }
+    if b.inboxes[i].ended { return .None }
+    b.inboxes[i].cancelled = true
+    b.inboxes[i].events.clear()
+    if b.orders.find_index({ o => o.id == id }) is .Some(at) {
+        let _ = b.orders.try_remove(at)
+        deliver(mut b, id, .Cancelled { timing: model.contract.Timing {} })
+        return .None
+    }
+    b.desks.find_index({ d => d.running == id })
+}
+
+/// The next event for a reader. The send is forgotten with its last one.
+priv fn take(mut b: Board, id: u64) -> Taken {
+    let .Some(i) = inbox_of(b, id) else { return .Gone }
+    let .Some(event) = b.inboxes[i].events.try_remove(0) else {
+        return .Wait(b.inboxes[i].bell.with_receiver { r => r.share() })
+    }
+    if event.is_last() {
+        if b.inboxes.try_remove(i) is .Some(done) { dispose(move done) }
+    }
+    .Event(move event)
+}
+
+/// Keeps what a send did until someone asks for it. The oldest one goes when nobody does.
+priv fn store(mut b: Board, id: u64, move timeline: model.contract.Timeline) {
+    if b.ended.len() >= KEPT_TIMELINES { let _ = b.ended.try_remove(0) }
+    b.ended.push((id, move timeline))
+}
+
+priv fn fetch_timeline(mut b: Board, id: u64) -> model.contract.Timeline {
+    let .Some(at) = b.ended.find_index({ e => e.0 == id }) else { return model.contract.Timeline {} }
+    let .Some(found) = b.ended.try_remove(at) else { return model.contract.Timeline {} }
+    found.1
+}
+
+/// Ends every send and lets the desks go.
+priv fn shut(mut b: Board) -> Vec<u64> {
+    b.closed = true
+    let ids = [x.id for x in b.inboxes]
+    let stop: Vec<u64> = []
+    for id in ids { if withdraw(mut b, id) is .Some(desk) { stop.push(desk) } }
+    stop
+}

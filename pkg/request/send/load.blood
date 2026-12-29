@@ -1,0 +1,105 @@
+namespace request.send
+
+priv enum Piece { Bytes(Vec<u8>), File { path: str, size: u64 } }
+
+/// A body in the order it travels. Files are read while they are sent.
+priv struct Load {
+    pieces: Vec<Piece> = []
+    size: u64 = 0
+    from_disk: bool = false
+}
+
+priv const BLOCK: u64 = 65536
+
+priv fn load(body: model.contract.WireBody) -> Load needs { std.sys.Fs } fails { model.contract.Failure } {
+    let out = Load {}
+    match body {
+        .Empty => {}
+        .Whole(content) => add(mut out, content)?
+        .Multipart { boundary, parts } => {
+            for part in parts {
+                bytes(mut out, opening(boundary, part))
+                add(mut out, part.content)?
+                bytes(mut out, "\r\n")
+            }
+            bytes(mut out, "--$boundary--\r\n")
+        }
+    }
+    out
+}
+
+/// What stands before the content of a part.
+priv fn opening(boundary: str, part: model.contract.WirePart) -> str {
+    let out = "--$boundary\r\n"
+    for h in part.headers { out.push("${h.name}: ${h.value}\r\n") }
+    out.push("\r\n")
+    out
+}
+
+priv fn bytes(mut out: Load, more: [u8]) {
+    out.size += more.len
+    if (try out.pieces.pop()) is .Ok(last) {
+        match move last {
+            .Bytes(whole) => {
+                whole.append_move(more.to_vec())
+                out.pieces.push(.Bytes(move whole))
+                return
+            }
+            .File { path, size } => out.pieces.push(.File { path: move path, size })
+        }
+    }
+    out.pieces.push(.Bytes(more.to_vec()))
+}
+
+priv fn add(mut out: Load, content: model.contract.WireContent) needs { std.sys.Fs } fails { model.contract.Failure } {
+    match content {
+        .Bytes(data) => bytes(mut out, data)
+        .File(path) => {
+            let found = try { std.sys.Fs.stat(path)? } catch { e => { fail unreadable(path, "$e") } }
+            if found.kind != .File { fail unreadable(path, "This is not a file.") }
+            out.size += found.len
+            out.from_disk = true
+            out.pieces.push(.File { path: path.clone(), size: found.len })
+        }
+    }
+}
+
+priv fn unreadable(path: str, reason: str) -> model.contract.Failure {
+    model.contract.Failure { kind: .MissingFile, detail: "$path: $reason" }
+}
+
+/// Reads ahead of the connection until the body ends or nobody takes the pieces any more.
+priv fn read_ahead(body: Load, out: std.sync.Channel<Vec<u8>>) -> Option<model.contract.Failure> needs { std.sys.Fs } {
+    defer out.close()
+    for piece in body.pieces {
+        match piece {
+            .Bytes(data) => { if out.send(data.clone()) is .Err(_) { return .None } }
+            .File { path, size } => {
+                let read = try stream(path, Slot { size, out })
+                match move read {
+                    .Ok(true) => {}
+                    .Ok(false) => return .None
+                    .Err(e) => return .Some(unreadable(path, "$e"))
+                }
+            }
+        }
+    }
+    .None
+}
+
+@derive(Copy)
+priv struct Slot { size: u64, out: view std.sync.Channel<Vec<u8>> }
+
+priv fn stream(path: str, slot: Slot) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let left = slot.size
+    while left > 0 {
+        let block = std.bytes.Bytes.with_capacity(BLOCK)
+        let n = std.sys.Fs.read_some_max(fd, mut block, std.num.min(BLOCK, left))?
+        if n == 0 { fail std.sys.IoError { kind: .UnexpectedEof, path: "" } }
+        left -= n
+        if slot.out.send(block.into_vec()) is .Err(_) { return false }
+    }
+    true
+}

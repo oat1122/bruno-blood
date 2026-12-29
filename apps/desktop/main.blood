@@ -17,13 +17,27 @@ priv layer Disk: desktop.session.Store needs { std.sys.Env, std.sys.Fs } {
     }
 }
 
+/// Sends that can be under way at the same moment. The next ones wait.
+priv const SENDS: u64 = 8
+
+/// Takes jobs until the queue closes. Each result wakes the window through `writer`.
 priv fn worker(work: std.sync.Channel<desktop.shell.Job>, replies: std.sync.Channel<desktop.shell.Completion>, writer: std.os.Fd)
-    needs { desktop.catalog.Catalog, desktop.shell.Sender, std.sys.Net } fails { std.sys.IoError } {
+    needs { desktop.catalog.Catalog, request.send.Sends, std.sys.Net } {
     while (try work.recv()) is .Ok(job) {
-        let result = desktop.shell.perform(move job)
-        if replies.send(move result) is .Err(_) { return }
-        std.sys.Net.send(writer, [1u8])?
+        desktop.shell.perform(move job) { move result =>
+            // A full pipe has woken the window already.
+            if replies.send(move result) is .Ok(_) { let _ = try std.sys.Net.send(writer, [1u8]) }
+        }
     }
+}
+
+/// Makes the connections of one send at a time.
+priv fn courier(hub: request.send.Hub) needs {
+    std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, model.contract.Secrets, request.cookie.Cookies
+} fails { std.sys.IoError } {
+    let link = request.send.Link.new()
+    defer link.release()
+    provide { net.r#loop.Tcp } { request.send.work(hub, link)? }
 }
 
 @derive(Copy)
@@ -35,7 +49,7 @@ priv struct Queue {
 }
 
 priv fn window(mut s: desktop.shell.State, queue: Queue, mut measure: desktop.shell.Measurement)
-    needs { desktop.shell.Darwin, std.sys.Stdio, ui.WindowHost, widget.editor.core.rows.Shape, desktop.shell.Folders, desktop.shell.Sender, std.sys.Net } fails { std.sys.IoError } {
+    needs { desktop.shell.Darwin, std.sys.Stdio, ui.WindowHost, widget.editor.core.rows.Shape, desktop.shell.Folders, request.send.Sends, std.sys.Net } fails { std.sys.IoError } {
     let r = ui.app.Runner.open<ui.app.Main, desktop.shell.Msg>()
     defer r.close()
     r.set_idle_wait_ms(60000)
@@ -57,14 +71,15 @@ priv fn window(mut s: desktop.shell.State, queue: Queue, mut measure: desktop.sh
         let jobs = desktop.shell.jobs(mut s)
         if panel || !jobs.is_empty() { r.invalidate_all(); r.wake_now() }
         for job in move jobs {
-            let to = if job is .Read { .. } { queue.sends } else { queue.files }
+            let to = if job is .Follow { .. } { queue.sends } else { queue.files }
             if to.send(move job) is .Err(_) { return }
         }
     }
 }
 
-priv fn run(mut measure: desktop.shell.Measurement) needs { desktop.shell.Darwin, std.sys.Stdio, ui.WindowHost, widget.editor.core.rows.Shape, desktop.shell.AppKit, desktop.session.Store, desktop.shell.Folders,
-    desktop.catalog.Catalog, desktop.shell.Sender, std.tasks.Tasks, std.sys.Net, std.sys.Unix } fails { std.sys.IoError } {
+priv fn run(mut measure: desktop.shell.Measurement, hub: request.send.Hub) needs { desktop.shell.Darwin, std.sys.Stdio, ui.WindowHost, widget.editor.core.rows.Shape, desktop.shell.AppKit, desktop.session.Store, desktop.shell.Folders,
+    desktop.catalog.Catalog, request.send.Sends, std.tasks.Tasks, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Random
+    std.sys.Clock, std.sys.Dns, model.contract.Secrets, request.cookie.Cookies } fails { std.sys.IoError } {
     let s = desktop.shell.initial(desktop.session.Store.read())
     s.motion = desktop.shell.preference()
     let (reader, writer) = std.sys.Unix.pair_nonblocking()?
@@ -78,16 +93,22 @@ priv fn run(mut measure: desktop.shell.Measurement) needs { desktop.shell.Darwin
     defer replies.release()
     scope {
         // Waiting for a server must not hold up opening and saving files.
-        let disk = fork { worker(files, replies, writer)? }
-        let network = fork { worker(sends, replies, writer)? }
+        let disk = fork { worker(files, replies, writer) }
+        let readers = [fork { worker(sends, replies, writer) } for _ in 0..SENDS]
+        let couriers = [fork { courier(hub)? } for _ in 0..SENDS]
+        let names = [fork { request.send.resolve(hub) } for _ in 0..2]
         let outcome = try window(mut s, Queue { files, sends, replies, reader }, mut measure)
         desktop.shell.shutdown(mut s)
         files.close()
         sends.close()
-        let ends = (disk.join(), network.join())
-        ends.0?
-        ends.1?
+        hub.stop()
+        disk.join_ok()
+        for task in move readers { task.join_ok() }
+        for task in move names { task.join_ok() }
+        let broken: Option<std.sys.IoError> = .None
+        for task in move couriers { if task.join() is .Err(e) { broken = .Some(e) } }
         outcome?
+        if broken is .Some(e) { fail e }
     }
     desktop.session.Store.write(desktop.shell.snapshot(s))?
 }
@@ -100,22 +121,32 @@ priv fn report(outcome: Result<(), std.sys.IoError>) -> u8 needs { std.sys.Stdio
     0
 }
 
+priv fn live(measure: desktop.shell.Measurement, hub: request.send.Hub) -> u8 needs {
+    std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Stdio, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Dns, std.tasks.Tasks
+    ui.WindowHost, widget.editor.core.rows.Shape, desktop.shell.AppKit, desktop.shell.Darwin, mac.trash.Files, model.contract.Secrets, request.cookie.Cookies
+} {
+    let m = measure
+    provide { mac.trash.Finder, store.disk.Disk, desktop.catalog.Catalog.Disk("${directory()}/index"), Disk
+        desktop.shell.Folders.Mac, request.send.Sends.Live(hub) } {
+        report(try run(mut m, hub))
+    }
+}
+
 /// Launch the native desktop client.
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Stdio, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Dns } {
     let benchmark = std.sys.Env.arg(0) == .Some("--measure")
     let measure = desktop.shell.measurement(benchmark)
-    // Sending is a stand-in until request.send is wired in.
-    provide { ui.WindowHost, widget.editor.core.rows.Shape.Host, desktop.shell.AppKit, desktop.shell.Darwin, model.contract.Transport.Fake, desktop.shell.Sender.Fake,
-        std.tasks.PoolTasks } {
-        model.contract.TransportControl.reply("", model.contract.answer(201, "{}"))
+    let hub = request.send.Hub.new(SENDS)
+    defer hub.release()
+    provide { ui.WindowHost, widget.editor.core.rows.Shape.Host, desktop.shell.AppKit, desktop.shell.Darwin, mac.trash.Files, std.tasks.PoolTasks
+        store.secret.Missing, request.cookie.Cookies.Memory } {
         if benchmark {
-            provide { desktop.catalog.Catalog.Fake, desktop.session.Store.Fake, desktop.shell.Folders.Fake(.Some("/demo/orders-api")) } {
-                return report(try run(mut measure))
+            provide { model.contract.Transport.Fake, desktop.shell.Scripted, desktop.catalog.Catalog.Fake, desktop.session.Store.Fake
+                desktop.shell.Folders.Fake(.Some("/demo/orders-api")) } {
+                model.contract.TransportControl.reply("", model.contract.answer(201, "{}"))
+                return report(try run(mut measure, hub))
             }
         }
-        provide { mac.trash.Files, mac.trash.Finder, store.disk.Disk, store.secret.Missing, desktop.catalog.Catalog.Disk("${directory()}/index"),
-            Disk, desktop.shell.Folders.Mac } {
-            report(try run(mut measure))
-        }
+        live(measure, hub)
     }
 }

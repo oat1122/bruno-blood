@@ -1,0 +1,79 @@
+namespace request.send
+
+/// One worker's hub, record and TLS link, for code that cannot reach a service.
+@derive(Copy)
+priv struct Post {
+    hub: view Hub
+    desk: u64
+    trace: view std.sync.Mutex<Trace>
+    link: view Link
+}
+
+/// Whether the send this worker does was cancelled.
+priv fn stopped(p: Post) -> bool { raised(p.hub.stops[p.desk]) }
+
+priv fn raised(flag: std.sync.Atomic<bool>) -> bool { flag.load(.Acquire) }
+
+priv fn tell(p: Post, move event: model.contract.SendEvent) {
+    let id = p.trace.with { mut t => t.id }
+    report(p.hub, id, move event)
+}
+
+/// Sees everything between HTTP and the connection: when it is made, what goes out, what comes in.
+priv layer Tap(p: Post): net.r#loop.Transport needs { net.r#loop.Transport } {
+    fn start(mut io: net.r#loop.Connections, id: std.sys.Token) -> bool {
+        let attempt = Try { id: id.raw, target: io.target }
+        p.trace.with { mut t => redial(mut t, attempt) }
+        net.r#loop.Transport.start(mut io, id)
+    }
+
+    fn connected(mut io: net.r#loop.Connections, id: std.sys.Token) -> Option<u64> {
+        let handshake = net.r#loop.Transport.connected(mut io, id)?
+        let remote = p.trace.with { mut t =>
+            settle(mut t, id.raw)
+            remote(t)
+        }
+        tell(p, .Connected { remote, reused: false })
+        // Attempts that lost may have left a reason behind.
+        while p.link.report.try_recv() is .Ok(event) {
+            if event.is_last() { continue }
+            p.trace.with { mut t => t.tls = .Some(event.clone()) }
+            tell(p, move event)
+        }
+        .Some(handshake)
+    }
+
+    fn write(mut io: net.r#loop.Connections, id: std.sys.Token, src: [u8]) -> net.r#loop.Flow {
+        let reused = p.trace.with { mut t =>
+            t.phase = .Send
+            if t.sending_since != 0 { return false }
+            t.sending_since = std.perf.now_ns()
+            t.asked.push_bytes(src)
+            !t.connected
+        }
+        if reused {
+            let remote = p.trace.with { mut t =>
+                t.connected = true
+                remote(t)
+            }
+            tell(p, .Connected { remote, reused: true })
+        }
+        let flow = net.r#loop.Transport.write(mut io, id, src)
+        if flow is .Bytes(count) | .Stopped(count) {
+            let bytes = p.trace.with { mut t =>
+                if !wrote(mut t, count, std.perf.now_ns()) { return 0u64 }
+                t.phase = .Wait
+                t.sent
+            }
+            if bytes > 0 { tell(p, .RequestSent { bytes }) }
+        }
+        flow
+    }
+
+    fn read(mut io: net.r#loop.Connections, id: std.sys.Token, mut dst: std.bytes.Bytes) -> net.r#loop.Flow {
+        let flow = net.r#loop.Transport.read(mut io, id, mut dst)
+        if flow is .Bytes(_) { p.trace.with { mut t => heard(mut t, dst.view_of(), std.perf.now_ns()) } }
+        flow
+    }
+    ..
+}

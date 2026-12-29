@@ -6,7 +6,9 @@ pub enum Job {
     Open { id: model.Id, folder: str, path: str, ids: model.Ids }
     Save { id: model.Id, edits: u64, files: Vec<collection.edit.Replacement> }
     Change { folder: str, items: Vec<model.Item>, change: desktop.catalog.Change, opened: Vec<desktop.catalog.Opened>, ids: model.Ids }
-    Read { tab: model.Id, id: model.contract.SendId }
+    /// Reads the folders above a request, which it inherits from.
+    Prepare { from: Run, folder: str, path: str, job: request.send.Job, ids: model.Ids }
+    Follow { from: Run, id: model.contract.SendId }
 }
 
 priv struct Loaded { data: desktop.catalog.Collection, tree: desktop.sidebar.State }
@@ -17,19 +19,14 @@ pub enum Completion {
     Opened { id: model.Id, folder: str, result: Result<desktop.catalog.Stored, str> }
     Saved { id: model.Id, edits: u64, files: Vec<collection.edit.Replacement>, written: u64, problem: str }
     Changed { folder: str, change: desktop.catalog.Change, done: desktop.catalog.Changed }
-    Event { tab: model.Id, id: model.contract.SendId, event: model.contract.SendEvent }
+    Prepared { from: Run, job: request.send.Job, problem: str }
+    /// The whole record of a send. It comes just before the last event.
+    Record { from: Run, timeline: model.contract.Timeline }
+    Event { from: Run, event: model.contract.SendEvent }
 }
 
 priv fn load(mut s: State, path: str, into: str, action: desktop.workspace.Msg) {
-    // A blocked read on the worker must be released before queuing the load.
-    for tab in mut s.tabs.opened {
-        if tab.job is .Some(id) {
-            s.cancel.push(id)
-            tab.job = .None
-            tab.pulse.on(.Idle, s.now)
-        }
-    }
-    s.send = model.Id.none()
+    for i in 0..s.tabs.opened.len() { stop(mut s, s.tabs.opened[i].id) }
     s.loading = s.ids.next().number()
     s.load_revision = s.revision
     s.pending.push(.Load { id: s.loading, path: path.clone(), into: into.clone(), action, ids: s.ids.split(10000000) })
@@ -46,8 +43,13 @@ priv fn prepare(move data: desktop.catalog.Collection) -> Loaded {
     Loaded { data: move data, tree: move tree }
 }
 
-/// Do blocking calls and build the sidebar on the worker.
-pub fn perform(move job: Job) -> Completion needs { desktop.catalog.Catalog, Sender } {
+/// Does a job on a worker. `post` hands results to the window as they come.
+pub fn perform(move job: Job, post: |move Completion| -> ()) needs { desktop.catalog.Catalog, request.send.Sends } {
+    if job is .Follow { from, id } { return follow(from, id, post) }
+    post(answer(move job))
+}
+
+priv fn answer(move job: Job) -> Completion needs { desktop.catalog.Catalog } {
     match move job {
         .Load { id, path, into, action, ids } => {
             let result = desktop.catalog.Catalog.load(path, into, action, move ids)
@@ -68,12 +70,18 @@ pub fn perform(move job: Job) -> Completion needs { desktop.catalog.Catalog, Sen
             let done = desktop.catalog.Catalog.change(folder, move items, change, opened, move ids)
             .Changed { folder, change, done: move done }
         }
-        .Read { tab, id } => .Event { tab, id, event: receive(id) }
+        .Prepare { from, folder, path, job: send, ids } => {
+            match move desktop.catalog.Catalog.above(folder, path, move ids) {
+                .Ok(folders) => { send.context.folders = move folders; .Prepared { from, job: move send, problem: "" } }
+                .Err(problem) => .Prepared { from, job: move send, problem: move problem }
+            }
+        }
+        .Follow { from, .. } => .Event { from, event: .Cancelled { timing: model.contract.Timing {} } }
     }
 }
 
 /// Consume the queue after the current turn, including cancellations on the UI thread.
-pub fn jobs(mut s: State) -> Vec<Job> needs { Folders, Sender } {
+pub fn jobs(mut s: State) -> Vec<Job> needs { Folders, request.send.Sends } {
     if s.workspace.choosing is .Some(action) {
         s.workspace.choosing = .None
         if Folders.choose(action) is .Some(path) {
@@ -83,19 +91,33 @@ pub fn jobs(mut s: State) -> Vec<Job> needs { Folders, Sender } {
     }
     let cancel = move s.cancel
     s.cancel = []
-    for id in cancel { Sender.cancel(id) }
-    if s.tabs.find(s.send) is .Some(i) {
-        let id = s.send
-        if document(s, id) is .Some(index) {
-            let exchange = Sender.send(s.documents[index].editor.document)
-            s.tabs.opened[i].job = .Some(exchange)
-            s.tabs.opened[i].pulse.on(.Travelling, s.now)
-            s.tabs.opened[i].stamp = ""
-            s.pending.push(.Read { tab: id, id: exchange })
-        }
+    for id in cancel { request.send.Sends.cancel(id) }
+    let leaving = move s.leaving
+    s.leaving = []
+    for next in move leaving {
+        let from = next.from
+        let .Some(i) = running(s, from) else { continue }
+        let id = request.send.Sends.send(move next.job)
+        s.tabs.opened[i].job = .Some(id)
+        s.pending.push(.Follow { from, id })
     }
-    s.send = model.Id.none()
     let out = move s.pending
     s.pending = []
     out
+}
+
+/// The tab of a send that nobody stopped.
+priv fn running(s: State, from: Run) -> Option<u64> {
+    let i = s.tabs.find(from.tab)?
+    if s.tabs.opened[i].run == from.run { .Some(i) } else { .None }
+}
+
+priv fn start(mut s: State, id: model.Id) {
+    let (.Some(at), .Some(i)) = (s.tabs.find(id), document(s, id)) else { return }
+    let from = Run { tab: id, run: s.ids.next().number() }
+    s.tabs.opened[at].run = from.run
+    s.tabs.opened[at].pulse.on(.Travelling, s.now)
+    s.tabs.opened[at].stamp = ""
+    let path = s.tabs.opened[at].path.clone()
+    s.pending.push(.Prepare { from, folder: s.workspace.folder.clone(), path, job: outgoing(s, i), ids: s.ids.split(1000) })
 }
