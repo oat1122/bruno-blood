@@ -35,7 +35,8 @@ C1 กับ C2 ใช้ผู้เขียนคนเดียวแล้�
 | C1 + C2 | รอตรวจ | C opus max | X | feat/c1 | 91167e6 | – | 0 | เทสต์ 29/29 (ผู้ประสานงานรันซ้ำ) แยกบรรทัดช้าสุด 284 MB/s เป้า 200 · user เลือกนามสกุล `.api` แล้ว |
 | A1 + A4 + A5 + A7 | ทำอยู่ | C opus high | X | feat/files | – | – | 0 | ต่อยอดจาก feat/c1 ที่ยังไม่ merge |
 | B5 | รอตรวจ | X astra max | C | feat/b5 | 130a77f | – | 0 | เทสต์ 52/52 (ผู้ประสานงานรันซ้ำ) 383,674 req/s ต่ำกว่า S7 2.25% ไม่จอง RAM หลังอุ่นเครื่อง |
-| B1 + B2 + B3 + B6 + B9 | ทำอยู่ | X astra high | C | feat/prepare | – | – | 0 | – |
+| B1 + B2 + B3 + B6 + B9 | รอตรวจ | X astra high | C | feat/prepare | a6a545f | – | 0 | เทสต์ 29/29 (ผู้ประสานงานรันซ้ำ) แทนตัวแปร 15 ns ต่อช่อง ไม่จอง RAM · EdgeGrid ยังเซ็น POST ที่ส่งไฟล์หรือ multipart ไม่ได้ |
+| B4 + B7 + B8 + B10 | ทำอยู่ | C opus max | X | feat/send | – | – | 0 | นำ `brotli` ของ Blood มาไว้ใน `vendor/` |
 | U3 | ทำอยู่ | C opus max | X | feat/u3 | – | – | 0 | – |
 | U1 + U2 + ธีม | รอตรวจ | X astra high | C | feat/w1 | 41c9379 | – | 0 | เทสต์ผ่าน 25/25 ภาพ `docs/design/gallery-blood.png` ผู้ประสานงานดูแล้วตรงแบบ |
 | C3 + U7–U9 โครงหน้าต่าง | ทำอยู่ | X astra max | C | feat/shell | – | – | 0 | ต่อยอดจาก feat/w1 และ feat/c1 ที่ยังไม่ merge |
