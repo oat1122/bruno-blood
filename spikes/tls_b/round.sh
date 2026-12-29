@@ -47,7 +47,7 @@ trial() {
 }
 case "$kind" in
     pair)
-        for width in 1 50 500; do
+        for width in ${WIDTHS:-1 50 500}; do
             if ((round % 2)); then trial "$width" load; trial "$width" oha
             else trial "$width" oha; trial "$width" load; fi
         done ;;

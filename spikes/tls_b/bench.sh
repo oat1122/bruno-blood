@@ -6,7 +6,7 @@ echo "results in $out"
 queued() {
     local rc
     while :; do
-        ../../../tools/queue.sh ../server.sh ../round.sh "$@" "$out" && return 0
+        "${queue:?}" ../server.sh ../round.sh "$@" "$out" && return 0
         rc=$?
         if [[ $rc != 75 ]]; then return "$rc"; fi
         sleep 2
@@ -14,7 +14,7 @@ queued() {
 }
 summary() { jq -Rs -f ../summary.jq "$out/runs.txt" | tee "$out/summary.json"; }
 echo 'round client width req/s cpu_us/req switches/req peak_RSS_MiB Blood_allocs/req(-1=na)'
-for round in {1..10}; do queued "$round" pair; done
+for ((round=1; round<=${ROUNDS:-10}; round++)); do queued "$round" pair; done
 summary
 queued 1 headroom
 if jq -e 'any(.[]; .miss)' "$out/summary.json" >/dev/null; then

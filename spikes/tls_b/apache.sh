@@ -43,7 +43,7 @@ DocumentRoot "$PWD/www"
     SSLEngine On
     SSLCertificateFile "$PWD/server.pem"
     SSLCertificateKeyFile "$PWD/server.key"
-    SSLProtocol -all +TLSv1.2 +TLSv1.3
+    SSLProtocol -all +TLSv1.2
     <Location /status>
         SetHandler server-status
         Require ip 127.0.0.1

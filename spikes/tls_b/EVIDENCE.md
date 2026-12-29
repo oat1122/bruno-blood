@@ -181,3 +181,15 @@ out/client:
 	/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1359.0.0)
 	/usr/lib/libobjc.A.dylib (compatibility version 1.0.0, current version 228.0.0)
 ```
+
+## Coordinator runs outside the sandbox, 2026-12-29
+
+Forwarding through an explicit CONNECT proxy works end to end (`./run.sh proxy`). Speed against macOS Apache with TLS 1.2, certificate checks off on both sides, 6 s per sample, raw rows in `apache-tls12-runs.txt`. Apache was the limit for req/s, so only CPU per request is a fair comparison.
+
+| Connections | Samples | This client req/s | `oha` req/s | This client CPU | `oha` CPU |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 4 | 10,400 | 11,600 | 38 µs | 14.6 µs |
+| 50 | 4 | 39,200 | 46,900 | 31.9 µs | 18.7 µs |
+| 500 | 1 | 62 | 50,900 | 16,322 µs | 14.3 µs |
+
+At 500 connections nearly all time goes to connection set-up in Apple's code: `nw_association_register_internal` walks every flow that already exists to the same endpoint.
