@@ -1,0 +1,122 @@
+namespace widget.editor.core
+
+/// Bytes of a borrowed text that are looked through in one turn.
+priv const READ: u64 = 33554432u64
+priv const THIN: f32 = 0.1
+
+/// The node that takes the keyboard, for `Cmds.focus`. `scope` is the full id of the scope the editor is drawn in.
+pub fn focus_id(scope: ui.Id) -> ui.Id { scope.child(NODE) }
+
+/// Does the work that needs the window: measuring, the clipboard and the input method. `g` is the language of the text.
+/// Call it every turn as the last thing before the next `Runner.next`, and call `Runner.wake_now` when it returns true:
+/// then more work waits, or the next frame may move the editor.
+pub fn settle<M>(mut s: State, g: widget.editor.core.tint.Grammar, mut sh: ui.Window, mut scene: ui.Scene<M>, scope: ui.Id) -> bool needs { ui.WindowHost, widget.editor.core.rows.Shape } {
+    s.unlend()
+    s.serve("", g, mut sh, mut scene, scope)
+}
+
+/// Like `settle`, for an editor that only shows `text` and never copies it. A new `rev` means other text, shown from
+/// its start; with the same `rev` the text may only have grown. Marks stay until the next `set_marks`.
+pub fn settle_over<M>(mut s: State, text: str, rev: u64, g: widget.editor.core.tint.Grammar, mut sh: ui.Window, mut scene: ui.Scene<M>, scope: ui.Id) -> bool needs { ui.WindowHost, widget.editor.core.rows.Shape } {
+    s.lend(text, rev)
+    let again = s.serve(text, g, mut sh, mut scene, scope)
+    again || !s.lent.is_done(text)
+}
+
+/// Forgets the text on show. What comes next starts at its top.
+priv fn State.reset(mut s: State, borrowed: bool) {
+    s.borrowed = borrowed
+    s.doc = widget.editor.core.edit.Doc.of("")
+    s.lent = widget.editor.core.store.Lent.new()
+    s.checks = widget.editor.core.tint.Checks.new()
+    s.port.top = widget.editor.core.pane.Top {}
+    s.port.left = 0.0
+    s.port.lines.clear()
+    s.stale = true
+}
+
+/// Lets go of a borrowed text.
+fn State.unlend(mut s: State) {
+    if !s.borrowed { return }
+    s.reset(false)
+    s.aim = .None
+}
+
+/// Reads on in a borrowed text.
+fn State.lend(mut s: State, text: str, rev: u64) {
+    if !s.borrowed || !s.lent.knows(text, rev) { s.reset(true) }
+    let had = s.lent.count()
+    if !s.lent.read(text, rev, READ) { return }
+    let now = s.lent.count()
+    if had > 0 && now >= had { s.checks.splice(had - 1, 1, now - had + 1) }
+    // What arrived may belong to the character before the caret.
+    s.doc.pick = widget.editor.core.edit.fit(s.lent.pages(text), s.doc.pick)
+    // A borrowed piece is known by its number, and the last one may have grown.
+    s.port.lines.clear()
+    s.stale = true
+}
+
+priv fn State.serve<M>(mut s: State, over: str, g: widget.editor.core.tint.Grammar, mut sh: ui.Window, mut scene: ui.Scene<M>, scope: ui.Id) -> bool needs { ui.WindowHost, widget.editor.core.rows.Shape } {
+    // The next frame may show, move or resize the editor, and the app would sleep right after it.
+    let redraws = !(scene.pending is .Idle)
+    let .Some(at) = scene.rect_of(focus_id(scope)) else { return redraws }
+    let moved = s.port.face.host != sh.host_handle()
+    let changed = moved || s.port.w != at.w || s.port.h != at.h || s.used != s.options
+    if changed {
+        s.port.w = at.w
+        s.port.h = at.h
+        if moved || s.used.size != s.options.size || s.used.row_h != s.options.row_h { s.port.face = face_of(s.options, sh) }
+        s.used = s.options
+    }
+    s.adopt(g)
+    let again = s.notice(scene, scope)
+    if changed || s.stale || !s.inbox.is_empty() {
+        s.now_ns = std.perf.now_ns()
+        s.step(g, over)
+        loop {
+            if std.mem.take(mut s.copied) is .Some(text) { let _ = sh.clipboard_write(text) }
+            if !std.mem.take(mut s.pastes) { break }
+            if sh.clipboard_read() is .Some(text) { s.enter(text) }
+            s.step(g, over)
+        }
+        scene.invalidate()
+    }
+    s.tell_ime(at, mut sh)
+    redraws || again || s.stale
+}
+
+/// Asks the scene who has the keyboard, because the parent may put another `State` in the place of a focused one.
+/// Returns true when the keyboard just came here: the scene ends the last input method in its next frame.
+fn State.notice<M>(mut s: State, scene: ui.Scene<M>, scope: ui.Id) -> bool {
+    let on = scene.focused() == focus_id(scope)
+    if on == s.focused { return false }
+    s.inbox.push(Msg.Focused { on })
+    on
+}
+
+/// Without a cursor the host sends keys past the input method, and candidates would open at the wrong place.
+priv fn State.tell_ime(mut s: State, at: ui.Rect, mut sh: ui.Window) needs { ui.WindowHost } {
+    if std.mem.take(mut s.ends_ime) { let _ = sh.set_ime_cursor(ui.ImeCursor.inactive()) }
+    if !s.focused || s.locked() { return }
+    let place = match s.ink.caret { .Some(c) => c.offset(at.x, at.y), .None => ui.Rect.new(at.x, at.y, THIN, THIN) }
+    let _ = sh.set_ime_cursor(ui.ImeCursor.at(place, 0, 0))
+}
+
+/// The host cuts ink at the box of a run and wraps the text of boxes over 2.2 times the font size, so rows get as much
+/// room for Thai marks as fits below that.
+fn face_of(o: Options, sh: ui.Window) -> widget.editor.core.pane.Face needs { ui.WindowHost } {
+    let cell = sh.measure_text("0000000000", o.size, ui.FACE_MONO, "") / 10.0
+    let row_h = std.num.max(o.row_h, 1.0)
+    let spill = std.num.max((o.size * 2.2 - row_h) / 2.0 - THIN, 0.0)
+    widget.editor.core.pane.Face { host: sh.host_handle(), size: o.size, cell: std.num.max(cell, 1.0), row_h, spill }
+}
+
+/// The pointer's shape over the editor, or `.None` when the pointer is elsewhere.
+pub fn cursor<M>(s: State, scene: ui.Scene<M>, scope: ui.Id) -> Option<ui.PointerCursor> {
+    let .Some(at) = scene.rect_of(focus_id(scope)) else { return .None }
+    let x = scene.eph.pointer_x - at.x
+    if s.hand.held { return .Some(if s.grip is .Thumb { .. } { .Default } else { .Text }) }
+    if !at.contains(scene.eph.pointer_x, scene.eph.pointer_y) || scene.hovered() != focus_id(scope) { return .None }
+    let beside = x < s.ink.margin || (x >= at.w - widget.editor.core.pane.BAR && s.ink.thumb is .Some(_))
+    .Some(if beside { .Default } else { .Text })
+}
