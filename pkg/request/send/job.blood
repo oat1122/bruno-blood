@@ -10,6 +10,8 @@ pub struct Job {
     workspace: str = ""
     /// Secrets the caller already holds. They are not asked from the store.
     secrets: Vec<(model.contract.SecretKey, model.Secret)> = []
+    /// Captures used by this request whose values must stay out of reports.
+    private_values: Vec<model.Secret> = []
     /// Set only for a runner attempt. The runner settles it in collection order.
     snapshot: Option<request.cookie.Snapshot> = .None
     /// A redirect may select a different certificate after dispatch.
@@ -69,19 +71,22 @@ pub fn references(secret: model.Secret) -> Vec<str> {
 @derive(Copy, Eq)
 pub struct RunKeys { priv id: u64 }
 
-priv struct KnownKey {
+priv linear struct KnownKey {
     key: model.contract.SecretKey
-    value: Result<model.Secret, model.contract.Failure>
+    value: Shared<Mutex<Option<Result<model.Secret, model.contract.Failure>>>>
 }
 
 priv linear struct KeyStore {
     handle: RunKeys
-    entries: Shared<Mutex<Vec<KnownKey>>>
+    entries: Vec<KnownKey>
 }
 
 priv fn release_keys(move store: KeyStore) {
     let KeyStore { entries, .. } = move store
-    entries.release_mutex()
+    entries.drain_with { move row =>
+        let KnownKey { value, .. } = move row
+        value.release_mutex()
+    }
 }
 
 priv fn read_key(key: model.contract.SecretKey) -> Result<model.Secret, model.contract.Failure> needs { model.contract.Secrets } {
@@ -92,9 +97,18 @@ priv fn read_key(key: model.contract.SecretKey) -> Result<model.Secret, model.co
     }
 }
 
-priv fn keys_of(b: Board, handle: RunKeys) -> Option<Shared<Mutex<Vec<KnownKey>>>> {
+priv fn key_slot(mut b: Board, handle: RunKeys, key: model.contract.SecretKey)
+    -> Option<Shared<Mutex<Option<Result<model.Secret, model.contract.Failure>>>>> {
     for i in 0..b.stores.len() {
-        if b.stores[i].handle == handle { return .Some(b.stores[i].entries.share()) }
+        if b.stores[i].handle != handle { continue }
+        for j in 0..b.stores[i].entries.len() {
+            let entry = b.stores[i].entries[j]
+            if entry.key == key { return .Some(entry.value.share()) }
+        }
+        let value = Shared.new_mutex(Option<Result<model.Secret, model.contract.Failure>>.None)
+        let cell = value.share()
+        b.stores[i].entries.push(KnownKey { key: key.clone(), value })
+        return .Some(move cell)
     }
     .None
 }
@@ -102,13 +116,12 @@ priv fn keys_of(b: Board, handle: RunKeys) -> Option<Shared<Mutex<Vec<KnownKey>>
 priv fn cached_key(hub: Hub, handle: Option<RunKeys>, key: model.contract.SecretKey)
     -> Result<model.Secret, model.contract.Failure> needs { model.contract.Secrets } {
     let .Some(id) = handle else { return read_key(key) }
-    let .Some(entries) = hub.board.with({ b => keys_of(b, id) }) else { return .Err(.{ kind: .Cancelled }) }
-    defer entries.release_mutex()
-    // Only workers of this run share this lock. The Hub stays responsive during a Keychain prompt.
-    entries.with_mutex { mut rows =>
-        if rows.find_index({ row => row.key == key }) is .Some(i) { return rows[i].value.clone() }
+    let .Some(slot) = hub.board.with({ mut b => key_slot(mut b, id, key) }) else { return .Err(.{ kind: .Cancelled }) }
+    defer slot.release_mutex()
+    slot.with_mutex { mut entry =>
+        if entry is .Some(value) { return value.clone() }
         let value = read_key(key)
-        rows.push(.{ key: key.clone(), value: value.clone() })
+        entry = .Some(value.clone())
         move value
     }
 }

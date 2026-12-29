@@ -13,7 +13,7 @@ let summary = runner.batch.run(suite, options, stop)
 - `runner.plan.Selection {}` เลือกทั้งหมด กำหนด `folders` หรือ `requests` ด้วยรายการ `model.Id` ตามลำดับที่เลือก เริ่มต้น `recursive: true`
 - `places(items: Vec<model.Item>, chosen: Selection) -> Vec<u64>` คืนตำแหน่งเดียวกับที่ `load` เลือก เรียงตาม `model.Item.order` ในแต่ละโฟลเดอร์ รวมเลขทศนิยม ยกเว้นเมื่อระบุลำดับใน `requests` ไม่อ่านไฟล์
 - `inspect(job: request.send.Job, move access: Access) -> Needs` รวมตัวแปรที่อ่านจากคำขอ การลงชื่อเข้าใช้ ใบรับรอง และการตรวจคำตอบ ใช้ `Needs.waits_for(n: Needs, earlier: Access) -> bool` ดูว่าต้องรอผู้เขียนค่าหรือไม่ OAuth 2 รอทุกตัวก่อนหน้า
-- `Needs.lacking: Vec<model.contract.SecretKey>` บอกคีย์ที่ยังขาด ตัวรันเปิดแต่ละคีย์ครั้งเดียวต่อการรัน รวมทุกแถวและการส่งซ้ำ เก็บผลแยกตามโฟลเดอร์ ชื่อสภาพแวดล้อม และชื่อคีย์ ส่งค่าผ่าน `Job.secrets` แล้วตรวจชื่อตัวแปรที่ซ้อนอยู่ข้างในอีกครั้ง ถ้าเปิดไม่ได้จะรอผู้เขียนตัวแปรก่อนหน้าแล้วรายงาน `MissingSecret` เฉพาะคำขอที่ใช้คีย์นั้น
+- `Needs.lacking: Vec<model.contract.SecretKey>` บอกคีย์ที่ยังขาด ตัวรันเปิดแต่ละคีย์ครั้งเดียวต่อการรัน รวมทุกแถวและการส่งซ้ำ เก็บผลแยกตามโฟลเดอร์ ชื่อสภาพแวดล้อม และชื่อคีย์ ระหว่างรอคีย์ยังส่งคำขอที่ไม่ต้องรอค่านี้ได้ เมื่อหยุดจะปิดช่องตอบกลับและยกเลิกคีย์ที่ยังเข้าคิวอยู่ ส่งค่าผ่าน `Job.secrets` แล้วตรวจชื่อตัวแปรที่ซ้อนอยู่ข้างในอีกครั้ง ถ้าเปิดไม่ได้จะรอผู้เขียนตัวแปรก่อนหน้าแล้วรายงาน `MissingSecret` เฉพาะคำขอที่ใช้คีย์นั้น
 - `Suite.job(s: Suite, index: u64, layers: Vec<model.contract.VarLayer>) -> request.send.Job` สร้างสำเนาครบสำหรับผู้เรียกที่ต้องใช้ทุกค่า ตัวรันปกติใช้ดัชนีร่วมทั้งรอบแล้วส่งเฉพาะค่าที่ต้องอ่าน
 - `include` ต้องมีอย่างน้อยหนึ่ง tag ถ้าระบุ ส่วน `exclude` ตัดออกเสมอ นับ tag ของโฟลเดอร์แม่ด้วย
 - แก้ `suite.entries[i].request` จากแท็บที่ยังไม่บันทึกได้ก่อนรัน ตั้ง `suite.workspace`, `send_cookies`, `store_cookies` ตามค่าของแอป
@@ -21,13 +21,15 @@ let summary = runner.batch.run(suite, options, stop)
 - `layers` รับ `Vec<model.contract.VarLayer>` รวมคำตอบ prompt ชื่อขึ้นต้นด้วย ? ส่วน `rows` รับ `Vec<Vec<model.Variable>>` หนึ่งแถวต่อรอบ
 - จำนวนรอบใช้ค่ามากกว่าระหว่าง rounds กับจำนวนแถว ค่าในแถวใช้เฉพาะรอบนั้น ค่าที่ได้จากคำตอบอยู่ต่อ
 - รันบนงานเบื้องหลัง ใช้ `std.tasks.PoolTasks`, `request.send.Sends.Live(hub)` และ `request.cookie.Cookies` ตัวเดียวกับ worker ของ hub
-- ทุกครั้งที่ส่งใช้ `Job.snapshot` แยกกัน รวมการเปลี่ยน cookie จาก redirect และการลงชื่อเข้าใช้เมื่อถึงคิวรายงาน ถ้า cookie ที่ต้องส่งเปลี่ยนไปจะทิ้งผลแล้วส่งคำขอที่ปลอดภัยซ้ำเดี่ยว ๆ การหมดอายุระหว่างรออย่างเดียวไม่ทำให้ส่งซ้ำ การยกเลิกทิ้ง cookie ของคำตอบที่ถูกยกเลิก
+- ทุกครั้งที่ส่งใช้ `Job.snapshot` แยกกัน รวมการเปลี่ยน cookie จาก redirect และการลงชื่อเข้าใช้เมื่อถึงคิวรายงาน ถ้า cookie ที่ต้องส่งเปลี่ยนไปจะทิ้งผลแล้วลองส่งคำขอที่ปลอดภัยซ้ำหนึ่งตัว ถ้าคำตอบนั้นไม่เปลี่ยน cookie จะส่งตัวที่ค้างด้วย cookie เก่าพร้อมกันได้ อายุ `Max-Age` บวกของคำตอบที่รอคิวจะไม่นับเวลารอ แต่ยังนับเวลาระหว่าง redirect และไม่เลื่อน `Expires` การหมดอายุอย่างเดียวไม่ทำให้ส่งซ้ำ การยกเลิกทิ้ง cookie ของคำตอบที่ถูกยกเลิก
 - ให้ `runner.batch.Steps.Checks` เก็บตัวแปรแล้วทำ assertion เมื่อเพิ่มสคริปต์ให้แทนด้วย layer ของ `Steps` ที่บอกชื่อที่อ่านและเขียนผ่าน `access`
 - `Access.checks_only: bool` ให้ `Steps.Checks` ตรวจคำตอบบนงานที่รับข้อมูล สคริปต์ที่ต้องเรียก `Steps.after` ใช้ค่าเริ่มต้น `false`
 - ระบุ `opaque` เมื่อไม่รู้ชื่อ เปลี่ยน cookie ส่งเอง หรือควบคุมลำดับ ใช้ `step.stop.requested()` ตรวจการยกเลิกในสคริปต์
+- `Steps.after(job: request.send.Job, reply: Reply, step: Step) -> Review` ยืมคำตอบจริงผ่าน `reply.answer` รวมถึง URL, header, body และ trailer เช่นเดียวกับ `Steps.Checks` ที่ใช้ `script.check.reading`, `capture` และ `run` ก่อนปิดบังค่า
+- `Reports.emit(.Result)` ได้คำตอบที่ปิดบังค่าแล้ว รวมข้อความของ assertion, test, reason และชื่อคำขอถัดไป `Summary.issues` กับ `Summary.problems` ปิดบังค่าเช่นกัน ส่วน `Summary.layers` และ `Summary.changes` เก็บค่าจริงที่เก็บจากคำตอบเพื่อใช้ต่อ ห้ามส่งสองฟิลด์นี้เข้า log หรือรายงาน โดย changes เก็บการแก้ไขล่าสุดต่อระดับและชื่อ รวมการลบ
 - ให้ layer ของ `runner.batch.Reports` รับ `emit(move event: runner.batch.Event)` แล้วส่งต่อทันที การรอใน layer นี้จะถ่วงการยกเลิก
-- `run(suite: runner.plan.Suite, options: Options, stop: Stop) -> Summary` เติมช่องว่างทันทีเมื่อมีงานที่พร้อม เก็บคำตอบที่รอรายงานได้ 96 ตัว เมื่อ body ที่รอรวมถึง 256 MB งดเริ่มงานเพิ่มจนกว่าจะรายงานได้
-- GET, HEAD และ OPTIONS ที่ส่งซ้อนกันแล้วไม่ผ่านจะลองเดี่ยวอีกครั้ง รวม 429 กับ 5xx ยกเว้นมีการตรวจและผ่านทุกข้อ ถ้าต้องส่งซ้ำเพราะ cookie สองตัวติดกัน host นั้นจะส่งทีละตัวตลอดการรันที่เหลือ
+- `run(suite: runner.plan.Suite, options: Options, stop: Stop) -> Summary` เติมช่องว่างทันทีเมื่อมีงานที่พร้อม เก็บคำตอบที่รอรายงานได้ 96 ตัว เมื่อขนาด body ที่รอรวมกับค่าประมาณของตัวที่กำลังส่ง (ใช้ขนาดล่าสุด) ถึง 256 MB งดเริ่มงานเพิ่มจนกว่าจะรายงานได้
+- GET, HEAD และ OPTIONS ที่ส่งซ้อนกันแล้วไม่ผ่านจะลองเดี่ยวอีกครั้ง รวม 429 กับ 5xx ยกเว้นมีการตรวจและผ่านทุกข้อ ถ้าส่งซ้ำเพราะ cookie แล้วคำตอบใหม่ยังเปลี่ยน cookie อีกสองครั้งติดกัน host นั้นจะส่งทีละตัวตลอดการรันที่เหลือ
 - `State` บอกช่วงของการรัน `Waiting` บอกสาเหตุ `Running` แจ้งทุกครั้งที่ส่ง รวมครั้งที่ลองใหม่ `at` มี request id, round และ index เริ่มที่ 0
 - `Waiting { at: Place, why: Wait, variable: str, waits_for: Option<u64> }` มีชื่อใน `variable` เมื่อรอค่า และตำแหน่ง request ที่รอใน `waits_for` โดย `why` ยังใช้ `Variable(model.Id)` หรือ `Barrier` ได้เหมือนเดิม
 - `Result` มี `next_request_name: str` (ว่างเมื่อไม่ได้สั่งข้ามไปชื่ออื่น) กับ `should_stop_runner_execution: bool` และส่ง `model.contract.SendResult` ตามลำดับพร้อม `reason` เมื่อข้าม ผู้รับเป็นเจ้าของ body เลือกเก็บหรือทิ้งได้

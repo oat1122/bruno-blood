@@ -9,6 +9,7 @@ pub shareable service request.send.Sends {
     fn begin_keys() -> Option<RunKeys>
     fn end_keys(handle: RunKeys)
     fn lookup(key: model.contract.SecretKey, handle: Option<RunKeys>, reply: std.sync.Channel<Result<model.Secret, model.contract.Failure>>)
+    fn take_reply(id: model.contract.SendId, mut result: model.contract.SendResult) -> Option<Veil>
     fn send(move job: Job) -> model.contract.SendId
     fn next(id: model.contract.SendId) -> Option<model.contract.SendEvent>
     fn cancel(id: model.contract.SendId)
@@ -20,6 +21,7 @@ pub struct request.send.Job {
     layers: Vec<model.contract.VarLayer>    // global and inherited environments, runtime, prompts, process
     workspace: str                          // the workspace folder, which keeps the secrets of a global environment
     secrets: Vec<(model.contract.SecretKey, model.Secret)>  // secrets the caller holds already
+    private_values: Vec<model.Secret> = []  // captured values to hide when reused
     snapshot: Option<request.cookie.Snapshot> = .None
     run_keys: Option<request.send.RunKeys> = .None
     send_cookies: bool                      // true
@@ -28,11 +30,12 @@ pub struct request.send.Job {
 pub struct request.send.Inputs { host: str, uses: Vec<request.vars.Use>, lacking: Vec<model.contract.SecretKey>, invalid: bool }
 pub fn request.send.Job.inputs(job: Job) -> Inputs
 pub fn request.send.references(secret: model.Secret) -> Vec<str>
+pub fn request.send.Veil.response(v: Veil, mut result: model.contract.SendResult, stop: std.sync.Atomic<bool>)
 pub fn request.send.collect(request: model.Id, id: model.contract.SendId) -> model.contract.SendResult needs { Sends }
 ```
 
 - `inputs` prepares without I/O. `Inputs` gives the destination host, variable uses, missing keys (`lacking`) and an `invalid` flag. Keep the host private. `references` returns just the variable names inside a secret template.
-- The runner asks a Hub worker for one key at a time through `lookup`. The run keeps a sender alive on the reply channel and passes successful values in `Job.secrets`. Closing the channel cancels the wait.
+- The runner uses a separate `lookup` channel per key, shares the result with its readers and passes successful values in `Job.secrets`. Closing the channel cancels the wait. A worker skips a queued lookup whose channel has closed.
 - With enabled certificates, pass the opaque `RunKeys` handle from `begin_keys` to `lookup` and every job. A redirect can select a certificate for the first time. The workers share those reads with the runner until `end_keys`.
 - `send` and `cancel` never wait, so the UI thread calls them.
 - `next` waits on a worker until there is an event. It gives `None` after the last one. One reader per send. Read to the last event also after `cancel`, because that is when the send is forgotten.
@@ -93,7 +96,7 @@ A secret is found as it is, percent-encoded up to three times (also with `+` for
 
 Where a text is cut, because the timeline shows only the start of it or because the connection broke, everything goes that could be the beginning of a secret.
 
-For ordinary sends, cookies that servers set stay visible. A runner job with a snapshot omits intermediate connection, TLS and upload notifications, hides cookie headers and masks echoes of cookies and secrets in response events. The runner still receives the start time and final timings. If the answer needs masking, the worker holds it until it can check across body chunk boundaries. OAuth 2 token exchanges do not use the jar.
+For ordinary sends, cookies that servers set stay visible. For a runner job with a snapshot, `next` and `collect` deliver timing, wire size, the masked timeline and the terminal outcome. The real response stays private. After `collect`, the runner must call `take_reply` once, including for a cancelled attempt. This moves the real response into the result for checks and captures, and returns a veil when redaction is needed. Before publishing, the runner uses `Veil.response` on the result and `Veil.text` on assertion, test and problem text. Discarded attempts release the private response without publishing it. OAuth 2 token exchanges do not use the jar.
 
 ## What decides what
 
@@ -148,14 +151,15 @@ pub shareable service request.cookie.Cookies {
     fn offer(key: Snapshot, url: str) -> str
     fn record(key: Snapshot, url: str, lines: Vec<str>)
     fn changes(key: Snapshot) -> bool
+    fn rotates(key: Snapshot) -> bool
     fn stale(key: Snapshot) -> bool
     fn finish(key: Snapshot, decision: Decision)
 }
-pub enum request.cookie.Decision { Merge, Discard }
+pub enum request.cookie.Decision { Merge, Ordered, Discard }
 pub fn request.cookie.join(own: str, jar: str) -> str
 ```
 
-Create one opaque `Snapshot` per attempt and finish it once in report order. The worker calls `offer` and `record` with the actual URL of each hop. Each view sees its own writes and the jar as it was at launch. The jar saves a site's earlier contents only when that site changes. `changes` helps the runner throttle a busy site. `stale` compares the offers against the latest jar at each original send time, so expiry during a wait alone never requires another send. `Merge` applies the writes with the original expiry times and the usual limits. `Discard` drops them.
+Create one opaque `Snapshot` per attempt and finish it once in report order. The worker calls `offer` and `record` with the actual URL of each hop. Each view sees its own writes and the jar as it was at launch. The jar saves a site's earlier contents only when that site changes. `changes` tells the runner that a write may affect later requests. `rotates` singles out a change to a cookie offered on the same hop. `stale` compares the offers against the latest jar at each original send time, so expiry during a wait alone never requires another send. `Merge` applies the writes with the original expiry times and the usual limits. `Ordered` shifts only positive Max-Age deadlines by the time the answer waited for its turn. Absolute Expires, immediate deletions and time between hops are preserved. `Discard` drops the writes.
 
 `Secure` cookies go to https and to this Mac, and as in RFC 6265bis only those two may set one. Plain http from elsewhere can neither replace nor delete such a cookie, nor set one of the same name that would be sent to the same addresses. A `__Secure-` name needs `Secure`; `__Host-` needs `Secure`, a written `Path=/` and no `Domain`. Upper and lower case count as the same there.
 

@@ -10,6 +10,8 @@ pub shareable service Sends {
     fn lookup(key: model.contract.SecretKey, handle: Option<RunKeys>, reply: std.sync.Channel<Result<model.Secret, model.contract.Failure>>) {
         let _ = reply.try_send(.Err(missing(key.name, "This Mac has no value for the secret.")))
     }
+    /// Take the private response once after collecting a runner send. Use the veil before reporting it.
+    fn take_reply(_id: model.contract.SendId, mut result: model.contract.SendResult) -> Option<Veil> { .None }
     /// Takes a send in and returns at once.
     fn send(move job: Job) -> model.contract.SendId
     /// The next event. Waits without polling until there is one, `None` after the last. One reader per send, and it
@@ -30,7 +32,7 @@ pub layer Sends.Live(hub: Hub): Sends {
             if b.closed { return .None }
             b.last += 1
             let handle = RunKeys { id: b.last }
-            b.stores.push(KeyStore { handle, entries: Shared.new_mutex([]) })
+            b.stores.push(KeyStore { handle, entries: Vec.new_linear<KnownKey>() })
             .Some(handle)
         }
     }
@@ -49,8 +51,11 @@ pub layer Sends.Live(hub: Hub): Sends {
     fn lookup(key: model.contract.SecretKey, handle: Option<RunKeys>, reply: std.sync.Channel<Result<model.Secret, model.contract.Failure>>) {
         let desk = hub.board.with { mut b =>
             if b.closed { reply.close(); return Option<u64>.None }
-            b.lookups.push(Lookup { handle, key: key.clone(), reply: reply.sink() })
-            desk_for(b, "")
+            let waiting = reply.with_receiver { r => r.share() }
+            b.lookups.push(Lookup { handle, key: key.clone(), reply: reply.sink(), waiting })
+            let next = desk_for(b, "")
+            if next is .Some(i) { b.desks[i].called = true }
+            next
         }
         if desk is .Some(i) { let _ = hub.bells[i].try_send(()) }
     }
@@ -61,6 +66,20 @@ pub layer Sends.Live(hub: Hub): Sends {
     }
 
     fn next(id: model.contract.SendId) -> Option<model.contract.SendEvent> { next_on(hub, id) }
+
+    fn take_reply(id: model.contract.SendId, mut result: model.contract.SendResult) -> Option<Veil> {
+        let reply = hub.board.with { mut b =>
+            let .Some(i) = b.replies.find_index({ r => r.id == id.number() }) else { return Option<PrivateReply>.None }
+            b.replies.try_remove(i)
+        }
+        let .Some(r) = move reply else { return .None }
+        if result.outcome is .Answered(a) {
+            r.answer.timing = a.timing
+            r.answer.wire_size = a.wire_size
+            result.outcome = .Answered(move r.answer)
+        }
+        move r.veil
+    }
 
     fn cancel(id: model.contract.SendId) { cancel_on(hub, id) }
 
@@ -97,34 +116,22 @@ pub fn collect(request: model.Id, id: model.contract.SendId) -> model.contract.S
     model.contract.SendResult { request, outcome: move outcome, timeline: move timeline }
 }
 
-priv enum Privacy { Open, Watch, Sensitive, Held(Vec<Vec<u8>>), Replay(model.contract.ResponseHead, Vec<u8>) }
+priv struct PrivateReply { id: u64, answer: model.contract.Response, veil: Option<Veil> }
 
 priv fn cookie_header(name: str) -> bool {
     std.text.eq_ignore_ascii_case(name, "cookie") || std.text.eq_ignore_ascii_case(name, "set-cookie")
 }
 
-// An echo of a private value can straddle two body chunks.
+// Only the runner's reader can take the body. No private bytes go into the event stream.
 priv fn forward(mut b: Board, id: u64, move event: model.contract.SendEvent) {
-    // The runner collects whole answers. A connection event can also identify a private destination.
-    if event is .Connected { .. } | .TlsDone { .. } | .RequestSent { .. }
-        && b.desks.any({ d => d.running == id && !(d.privacy is .Open) }) { return }
-    if event is .Headers(_) | .Body(_) && b.desks.find_index({ d => d.running == id }) is .Some(i) {
-        let mode = b.desks[i].privacy
-        if mode is .Replay(head, body) {
-            if event is .Headers(_) { event = .Headers(head.clone()) }
-            else { event = .Body(body.clone()) }
-        }
-        if event is .Headers(head) && (mode is .Sensitive || (mode is .Watch && head.headers.any({ h => cookie_header(h.name) }))) {
-            b.desks[i].privacy = .Held([])
+    if b.desks.find_index({ d => d.running == id && d.reviewing }) is .Some(i) {
+        if event is .Connected { .. } | .TlsDone { .. } | .RequestSent { .. } { return }
+        if event is .Headers(head) {
+            let size = std.num.parse_u64(head.header("content-length") ?? "") ?? 0
+            if size > 0 { b.desks[i].body.reserve(std.num.min(size, 20_000_000)) }
             return
         }
-        if mode is .Held(_) && event is .Body(_) {
-            let .Body(chunk) = move event else { return }
-            let .Held(chunks) = std.mem.replace(mut b.desks[i].privacy, .Open) else { return }
-            chunks.push(move chunk)
-            b.desks[i].privacy = .Held(move chunks)
-            return
-        }
+        if event is .Body(data) { b.desks[i].body.push_bytes(data); return }
     }
     deliver(mut b, id, move event)
 }
@@ -142,40 +149,35 @@ priv fn learn_cookies(mut mask: Mask, headers: Vec<model.contract.Header>) {
     }
 }
 
-priv fn watch_reply(post: Post, mut mask: Mask, headers: Vec<model.contract.Header>) {
-    learn_cookies(mut mask, headers)
-    if !mask.secrets.nodes.is_empty() || !mask.param.nodes.is_empty() || mask.headers.contains("cookie") {
-        post.hub.board.with { mut b => b.desks[post.desk].privacy = .Sensitive }
+priv fn hold_reply(leg: Leg, move mask: Mask, mut done: Passage) {
+    let head = done.head.take() ?? model.contract.ResponseHead { status: 0 }
+    let answer = model.contract.Response {
+        head, url: std.mem.take(mut done.url), trailers: std.mem.take(mut done.trailers)
     }
+    let veil: Option<Veil> = if mask.secrets.nodes.is_empty() && mask.param.nodes.is_empty() && mask.headers.is_empty()
+        && !answer.url.contains("@") && !answer.head.headers.any({ h => signs(h.name) }) && !answer.trailers.any({ h => signs(h.name) }) {
+        Option<Veil>.None
+    } else { .Some(Veil { mask }) }
+    let reply = PrivateReply { id: leg.id, answer, veil }
+    let desk = leg.post.desk
+    leg.post.hub.board.with { mut b => keep_reply(mut b, desk, move reply) }
 }
 
-priv fn release_reply(post: Post, mut mask: Mask, mut done: Passage) {
-    if done.head is .Some(head) { learn_cookies(mut mask, head.headers) }
-    if !done.trailers.is_empty() {
-        learn_cookies(mut mask, done.trailers)
-        done.trailers = masked_headers(mask, done.trailers)
-    }
-    if mask.secrets.nodes.is_empty() && mask.param.nodes.is_empty() && !mask.headers.contains("cookie") { return }
-    let mode = post.hub.board.with { mut b => std.mem.replace(mut b.desks[post.desk].privacy, .Watch) }
-    if !(mode is .Held(_)) && !done.challenged { return }
-    let .Some(head) = done.head else { return }
-    let safe = model.contract.ResponseHead {
-        status: head.status, protocol: head.protocol, status_text: masked(mask, head.status_text)
-        headers: masked_headers(mask, head.headers), remote: masked(mask, head.remote)
-    }
-    let stop: view std.sync.Atomic<bool> = post.hub.stops[post.desk]
-    if done.challenged {
-        let shown = masked_part(mask, .{ data: done.body, stop: .Some(stop) })
-        post.hub.board.with { mut b => b.desks[post.desk].privacy = .Replay(safe.clone(), shown.clone()) }
-        return
-    }
-    let .Held(chunks) = move mode else { return }
-    let body: Vec<u8> = []
-    for chunk in move chunks { body.append_move(move chunk) }
-    let shown = masked_part(mask, .{ data: body, stop: .Some(stop) })
-    let id = post.trace.with { t => t.id }
-    post.hub.board.with { mut b =>
-        deliver(mut b, id, .Headers(move safe))
-        if !shown.is_empty() { deliver(mut b, id, .Body(move shown)) }
-    }
+priv fn keep_reply(mut b: Board, desk: u64, move reply: PrivateReply) {
+    reply.answer.body = std.mem.take(mut b.desks[desk].body)
+    b.replies.push(move reply)
+}
+
+/// Hide the private values learned during the send after checks have finished reading its response.
+pub fn Veil.response(v: Veil, mut result: model.contract.SendResult, stop: std.sync.Atomic<bool>) {
+    if !(result.outcome is .Answered(_)) { return }
+    let .Answered(a) = std.mem.replace(mut result.outcome, .Skipped) else { return }
+    let m = v.mask
+    a.head.status_text = masked(m, a.head.status_text)
+    a.head.headers = masked_headers(m, a.head.headers)
+    a.head.remote = masked(m, a.head.remote)
+    a.url = masked(m, bare(a.url))
+    a.trailers = masked_headers(m, a.trailers)
+    a.body = masked_part(m, .{ data: a.body, stop: .Some(stop) })
+    result.outcome = .Answered(move a)
 }

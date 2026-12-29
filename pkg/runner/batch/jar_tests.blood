@@ -1,0 +1,86 @@
+/// The jar of the app while a run goes on.
+namespace runner.batch
+
+@timeout(ms: 30000)
+test "a cookie that ran out before its answer was reported still reached the next request, as one by one" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, Steps.Checks } {
+        let rules: Vec<Rule> = [
+            .{ path: "/slow", wait_ms: 1300 }
+            .{ path: "/login", headers: "Set-Cookie: sid=1; Path=/; Max-Age=1\r\n" }
+            .{ path: "/me", when: "sid=1" }
+        ]
+        grow(4, move rules) { p =>
+            let suite = paths(p.port, ["slow", "login", "me"])
+            suite.entries[2].request.assertions = [.{ expression: "res.status", value: "200" }]
+            std.test.assert_eq_str("serial", codes(walk(p, suite, Options { serial: true })), "200 200 200")
+            std.test.assert_eq_str("beside", codes(walk(p, suite, Options {})), "200 200 200")
+        }?
+    }
+}
+
+priv fn many_items(p: Plot, rule: str) -> (u64, u64) needs { Steps, request.cookie.Cookies, std.tasks.Tasks } {
+    let suite = paths(p.port, [rule.clone() for _ in 0u64..160])
+    let out = walk(p, suite, Options {})
+    assert out.summary.passed == 160
+    (out.summary.elapsed_ns / 1_000_000, p.farm.field.with({ f => f.peak }))
+}
+
+@timeout(ms: 60000)
+test "an answer that takes away a cookie nobody has holds the next requests of its host no longer than a plain one" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, Steps.Checks } {
+        let rules: Vec<Rule> = [
+            .{ path: "/plain", wait_ms: 20 }
+            .{ path: "/flash", wait_ms: 20, headers: "Set-Cookie: flash=; Max-Age=0; Path=/\r\n" }
+        ]
+        grow(16, move rules) { p =>
+            let (plain, wide) = many_items(p, "plain")
+            let (flash, narrow) = many_items(p, "flash")
+            dbg((plain, wide, flash, narrow))
+            assert flash < 3 * plain
+        }?
+    }
+}
+
+/// A person who sends from a tab while a run goes on: signs in, clears the jar, signs in again.
+priv fn person(p: Plot) needs { request.cookie.Cookies, std.sys.Clock } {
+    let tab = paths(p.port, ["login"])
+    provide { request.send.Sends.Live(p.hub) } {
+        for turn in 0u64..3 {
+            std.sys.Clock.sleep(std.time.nanos(60_000_000))
+            if turn == 1 { request.cookie.Cookies.clear("") }
+            let row = request.send.collect(tab.entries[0].request.id, request.send.Sends.send(tab.job(0, [])))
+            assert row.outcome is .Answered(a) && a.head.status == 200
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "a person who signs in and clears the jar in the middle of a run finds the last sign-in and the cookies of the run in the jar" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, Steps.Checks } {
+        let rules: Vec<Rule> = [
+            .{ path: "/login", headers: "Set-Cookie: sid=tab-%n; Path=/\r\n" }
+            .{ path: "/me", when: "sid=tab-", wait_ms: 25 }
+            .{ path: "/cart", when: "sid=tab-", wait_ms: 25, headers: "Set-Cookie: cart=run-%n; Path=/\r\n" }
+        ]
+        grow(20, move rules) { p =>
+            let suite = paths(p.port, [if i % 40 == 39 { "cart" } else { "me" } for i in 0u64..240])
+            for _ in 0u64..5 {
+                let out = scope {
+                    let hand = fork { person(p) }
+                    let out = walk(p, suite, Options {})
+                    hand.join_ok()
+                    out
+                }
+                assert out.log.rows.len() == 240 && out.summary.errors == 0
+                // One after another the answers go from 401 to 200 at a sign-in and back only where the jar was cleared.
+                let turns = 0u64
+                let all = codes(out).split(" ")
+                for i in 1..all.len() { if all[i] != all[i - 1] { turns += 1 } }
+                assert all[all.len() - 1] == "200" && turns <= 3
+                let jar = request.cookie.Cookies.all()
+                assert jar.any({ c => c.name == "sid" && c.value == "tab-3" }) && jar.count({ c => c.name == "sid" }) == 1
+                assert jar.count({ c => c.name == "cart" }) == 1
+            }
+        }?
+    }
+}

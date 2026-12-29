@@ -42,3 +42,71 @@ test "a request whose answer came from a second send of its own does not count a
         }?
     }
 }
+
+@timeout(ms: 30000)
+test "a single new session keeps the host parallel after the first resends" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, Steps.Checks } {
+        let rules: Vec<Rule> = [
+            .{ path: "/first", wait_ms: 25, headers: "Set-Cookie: sid=fixture; Path=/\r\n" }
+            .{ path: "/rest", wait_ms: 20, when: "sid=fixture" }
+        ]
+        grow(8, move rules) { p =>
+            let names: Vec<str> = ["first"]
+            for _ in 0u64..63 { names.push("rest") }
+            let out = walk(p, paths(p.port, names), Options { per_host: 8 })
+            assert out.summary.passed == 64 && out.summary.resent >= 7
+            assert out.summary.overlapped > 40
+            assert request.cookie.Cookies.header("http://127.0.0.1/") == "sid=fixture"
+        }?
+    }
+}
+
+test "adding unrelated cookies on consecutive resends leaves a stable session parallel" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, Steps.Checks } {
+        let rules: Vec<Rule> = [
+            .{ path: "/first", wait_ms: 15, headers: "Set-Cookie: sid=fixture; Path=/\r\n" }
+            .{ path: "/next", wait_ms: 15, headers: "Set-Cookie: a=fixture; Path=/\r\n" }
+            .{ path: "/last", wait_ms: 15, headers: "Set-Cookie: b=fixture; Path=/\r\n" }
+            .{ path: "/rest", wait_ms: 15, when: "sid=fixture" }
+        ]
+        grow(8, move rules) { p =>
+            let names: Vec<str> = ["first", "next", "last"]
+            for _ in 0u64..45 { names.push("rest") }
+            let out = walk(p, paths(p.port, names), Options { per_host: 8 })
+            assert out.summary.passed == 48 && out.summary.overlapped > 24
+            assert request.cookie.Cookies.all().len() == 3
+        }?
+    }
+}
+
+priv fn session_reply(kind: str, sent: str) -> str {
+    let cookie = "sid=fixture-"
+    let n = if sent.starts_with(cookie) { std.num.parse_u64(sent[cookie.len()..]) ?? 0 } else { 0u64 }
+    let change = n == 0 || kind == "rotate"
+    let token = if change { n + 1 } else { n }
+    let header = if change { "Set-Cookie: sid=fixture-$token; Path=/\r\n" } else { "" }
+    reply(200, "{\"token\":\"fixture-$token\"}", header)
+}
+
+test "one session and a token rotated on every response agree with single sends including the final capture" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, Steps.Checks } {
+        grow(16, [Rule { path: "/" }]) { p =>
+            for kind in ["once", "rotate"] {
+                let suite = paths(p.port, ["m/$kind/$i" for i in 0u64..96])
+                for i in 0..suite.entries.len() {
+                    let token = if kind == "rotate" { i + 1 } else { 1u64 }
+                    suite.entries[i].request.assertions = [.{ expression: "res.body.token", value: "fixture-$token" }]
+                }
+                suite.entries[95].request.post_vars = [.{ name: "last", value: "res.body.token" }]
+                let one = seen(p, suite, Options { serial: true })
+                let many = seen(p, suite, Options {})
+                assert many.rows.all({ row => row.passed() }) && many.rows == one.rows
+                assert many.cookies == one.cookies && many.layers == one.layers && many.changes == one.changes
+                assert many.again <= 40
+                if kind == "once" { assert many.overlapped > 70 }
+                else { assert many.overlapped == 1 }
+                singles(p, suite, .{ seen: many, rounds: 1, rows: [] })
+            }
+        }?
+    }
+}

@@ -1,0 +1,68 @@
+/// Every cookie view that a run opens, however the run ends.
+namespace runner.batch
+
+priv struct OpenViews { open: Vec<request.cookie.Snapshot> = [], begun: u64 = 0, strange: u64 = 0 }
+
+priv layer Counted(ledger: std.sync.Mutex<OpenViews>): request.cookie.Cookies needs { request.cookie.Cookies } {
+    fn snapshot() -> request.cookie.Snapshot {
+        let key = request.cookie.Cookies.snapshot()
+        ledger.with { mut l =>
+            l.open.push(key)
+            l.begun += 1
+        }
+        key
+    }
+    fn finish(key: request.cookie.Snapshot, decision: request.cookie.Decision) {
+        ledger.with { mut l =>
+            if l.open.find_index({ k => k == key }) is .Some(i) { let _ = l.open.try_remove(i) } else { l.strange += 1 }
+        }
+        request.cookie.Cookies.finish(key, decision)
+    }
+    ..
+}
+
+priv fn every_end(ledger: std.sync.Mutex<OpenViews>) needs {
+    std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.tasks.Tasks
+    model.contract.Secrets, request.cookie.Cookies, Steps, std.r#test.Asserts
+} fails { std.sys.IoError } {
+    provide { Counted(ledger) } {
+        let rules: Vec<Rule> = [
+            .{ path: "/login", wait_ms: 5, headers: "Set-Cookie: sid=%n; Path=/\r\n" }
+            .{ path: "/me", when: "sid=", wait_ms: 5 }
+            .{ path: "/moved", status: 302, headers: "Location: /login\r\nSet-Cookie: way=1; Path=/\r\n" }
+            .{ path: "/busy", crowd: 1, wait_ms: 5 }
+            .{ path: "/torn", torn: 1, wait_ms: 5 }
+            .{ path: "/bad", status: 500, wait_ms: 5 }
+        ]
+        grow(8, move rules) { p =>
+            let names: Vec<str> = []
+            for i in 0u64..48 { names.push(["me", "login", "busy", "me", "moved", "torn", "me", "bad"][i % 8].clone()) }
+            let suite = paths(p.port, names)
+            suite.context.root = "/fixture"
+            suite.entries[30].request.headers = [.{ name: "X-Key", value: "{{locked}}" }]
+            suite.context.environment = .{ name: "local", variables: [.{ name: "locked", secret: .Some(.Stored("locked")) }] }
+            for o in [Options {}, Options { serial: true }, Options { bail: true }, Options { rounds: 2, per_host: 3 }] {
+                let out = walk(p, suite, o)
+                assert out.log.rows.len() == 48 * std.num.max(1u32, o.rounds).to_u64()
+                std.test.assert_eq_str("still open", "${ledger.with({ l => (l.open.len(), l.strange) })}", "(0, 0)")
+            }
+            let rng = std.rand.seeded(41)
+            for i in 0u64..60 {
+                let (out, _) = cut(p, suite, .After(rng.below(70)))
+                assert out.log.rows.len() == 48
+                std.test.assert_eq_str("still open after stop $i", "${ledger.with({ l => (l.open.len(), l.strange) })}", "(0, 0)")
+            }
+        }?
+    }
+}
+
+@timeout(ms: 60000)
+test "however a run ends, each cookie view it opened is settled once and none stays in the jar" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, Steps.Checks } {
+        let ledger = std.sync.Mutex.new(OpenViews {})
+        let done = try every_end(ledger)
+        let l = ledger.into_inner()
+        done?
+        assert l.begun > 500 && l.open.is_empty() && l.strange == 0
+    }
+}
