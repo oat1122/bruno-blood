@@ -8,3 +8,4 @@
 - [วัดความเร็วในเครื่อง](loopback-limits.md) — `connection reset` ที่ 500 เส้น, `accept` ได้ `EINVAL`, `httpd` ตัน
 - [TLS ของ macOS](macos-network-framework.md) — หน้าต่างถามรหัส proxy, state `waiting`, เปิดหลายเส้นช้า
 - [ไฟล์ PAC](macos-pac.md) — `SOCKS5` หายไป, `CFNetworkAgent` กิน CPU
+- [เข้ารหัสและ Keychain](macos-crypto-keychain.md) — `SIGBUS` ตอนเซ็น, `SecItemAdd` ได้ `100001`, ชื่อบัญชีทับกัน
