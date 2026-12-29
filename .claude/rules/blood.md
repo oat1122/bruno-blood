@@ -29,3 +29,4 @@ paths:
 - เทสต์หน้าจอไม่ต้องเปิดหน้าต่าง: `ui.Scene.open` + `ui.FakeShell {}` + `ui.OutlineText {}`
 
 บทเรียนจาก repo ข้าง ๆ (รุ่น 0.0.23 ต้องลองซ้ำก่อนเชื่อ): `/Volumes/SSD1TB/program-files/ME/buku/.claude/knowledge/blood/INDEX.md`
+- ข้อความบนจอใช้ฟอนต์จาก `Theme` (`label` `heading` `small` `mono` `tag`) เท่านั้น `ui.Font.sized` ตรง ๆ ตัดวรรณยุกต์ที่ซ้อนบนสระ เพราะกล่องข้อความสูงเท่าอักษรฝรั่ง
