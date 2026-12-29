@@ -8,7 +8,7 @@ The format is `docs/format.md`, the types are `pkg/model/API.md`.
 pub bundle Disk = { LibSystem, Renames.Mac, Volume }               // the real disk
 pub layer Volume: model.contract.Files needs { std.sys.Fs, Trash, Renames }
 pub layer Journal(folder: str): model.contract.Files needs { model.contract.Files }   // keeps plans in a folder of the app
-pub shareable service Renames { fn swap(a: str, b: str), fn place(from: str, to: str) }   // both fail { std.sys.IoError }
+pub shareable service Renames                                      // calls of macOS that pass through no link; tests put layers over it
 pub shareable service Trash { fn put(path: str) fails { model.contract.FileError } }
 pub layer Trash.Missing: Trash                                     // refuses; the macOS layer belongs in pkg/mac/trash
 pub struct Shelf { folder: str }                                   // one small file per key, for app data
@@ -24,14 +24,22 @@ A program that changes collections also provides `store.disk.Journal(folder)` af
 app. Without it a change that the app does not finish because it dies stays half done. `LibSystem` is C code: a package
 that uses `Disk` needs a chain of `allow_ffi: true` in the manifests from a package that no other one depends on.
 
+- Below a folder that was entered nothing goes through a link, also when a folder turns into one at that very moment. A path
+  with `..` in it is refused.
+- When another program writes at the same moment as `replace` or `remove`, its text stays in the file and the call fails
+  with `Changed`. If it cannot be put back, the error says which hidden file beside it has that text.
+- A plan has a name that no other one ever gets, and its file is locked while a window works on it. `claim` answers `false`
+  then, so a window that opens the collection leaves such a change alone. The system drops the lock when the app ends.
+
 Tests use `model.contract.Files.Fake`.
 
 ## `collection.open`
 
 ```blood
 pub struct Tree { folder: str, name: str, problem: Option<model.Problem>, items: Vec<model.Item>,
-                  environments: Vec<EnvironmentItem>, links: Vec<str>, read: u64 }
+                  environments: Vec<EnvironmentItem>, links: Vec<str>, left: Vec<Leftover>, read: u64 }
 pub struct EnvironmentItem { name: str, path: str, problem: Option<model.Problem> }
+pub struct Leftover { path: str, error: Option<model.contract.FileError> }
 pub struct Index
 pub fn Index.empty() -> Index
 pub fn recall(shelf: store.disk.Shelf, folder: str) -> Index needs { model.contract.Files }
@@ -46,7 +54,11 @@ pub fn secret_names(folder: str, skip: str) -> Vec<str> needs { model.contract.F
 
 - Opening: `let index = recall(shelf, folder)`, `collection.edit.open(folder, mut index, [], mut ids)`, then `remember` when
   `tree.read > 0`. `scan` is for looking again at a collection that is open.
-- `secret_names` fails when any file cannot be read, because a name in it could be given away. Then store no secret.
+- `left` is what `collection.edit.open` could not put right after a change was cut off. With an `error` the disk refused, and
+  the next opening tries again; then the tree has a `problem` too. Without one another program was at that file since, so it
+  stays as it is. Show both.
+- `secret_names` fails when any file cannot be read, because a name in it could be given away. Then store no secret. It also
+  looks at what the collection ignores, but not into hidden folders and `node_modules`.
 - `items` are top to bottom as on screen; a folder is followed by what is in it. `item.path` is relative to `folder`.
 - To look again, pass the old `tree.items` as `before`: what is still there keeps its id.
 - A broken file is an item with a `problem`. `scan` fails only when the collection folder itself cannot be read.
@@ -73,12 +85,16 @@ pub fn rename_secrets(mut document: Document, base: str, taken: Vec<str>) -> Vec
 pub struct NewSecret { name: str, value: model.Secret }
 pub fn take_secrets(mut document: Document, base: str, taken: Vec<str>) -> Vec<NewSecret>
 pub fn secrets_in(bytes: [u8]) -> Vec<str>
+pub fn may_hold_secret(text: str) -> bool
 ```
 
 - `write` gives the text of the file and touches no disk. After the text is on disk, `settle` makes the document belong to it.
 - Start a new request with `blank_request`, so GraphQL starts as POST with a GraphQL body.
 - `write` refuses a document with an `Unsaved` secret: put it in the Keychain first and make the field `Stored(name)`.
   In an environment that name must be the name of the variable, or nothing is written.
+- `take_secrets` leaves a password that is typed over the name it has in the file, so nobody who has the file from Git needs
+  to type it again. It gets a new name when another secret of the document has that one, or when it is in `taken`. A new
+  name is one that is nowhere in the document or its file. The same document and `taken` always give the same names.
 - A name missing in the file is empty in the document; show the file name then, as `Tree` does.
 
 ## `collection.edit`
@@ -93,6 +109,8 @@ pub fn save_script(path: str, mut script: model.ScriptFile) needs { model.contra
 pub struct Replacement { path: str, was: str, text: str }
 pub fn replace(files: Vec<Replacement>) -> (u64, Option<Error>) needs { model.contract.Files }
 pub fn create(folder: str, mut document: collection.format.Document) -> str needs { model.contract.Files } fails { Error }
+pub fn create_with(folder: str, mut document: collection.format.Document, fill: (str) -> Result<(), Error>) -> str
+    needs { model.contract.Files } fails { Error }
 pub fn rename(path: str, name: str, file: str) -> str needs { model.contract.Files } fails { Error }
 pub fn move_into(path: str, folder: str) -> str needs { model.contract.Files } fails { Error }
 pub fn reorder(root: str, order: Vec<model.Item>, at: u64) -> Vec<model.Seq> needs { model.contract.Files } fails { Error }
@@ -103,11 +121,15 @@ pub fn file_name(name: str) -> str
 ```
 
 - Paths are absolute: a `.api`, `.lua` or `.js` file, or a folder. The `.lua` of a request goes along everywhere.
-- Every function does all of its change or nothing. When the app dies in between, `open` undoes it the next time.
+- Every function does all of its change or nothing. When the app dies in between, `open` undoes it the next time, or finishes
+  it when something was replaced or deleted already: the app keeps no old text, as that could be a password. It does so in
+  the folder itself, wherever that is reached from, and never in another one that has its path since.
+- `create_with` is `create` for a collection with content. `fill` gets the folder under a hidden name.
 - `Changed` means another program made, changed or deleted the file since it was read. Nothing was written; ask the user.
 - `create` picks a free file name from the name in the document and answers the new path.
 - Before `rename` or `reorder`, save an open document; after it, load the document again.
-- `duplicate` refuses to copy a password in clear, and a broken file whose secrets it cannot rename.
+- `duplicate` refuses to copy a password in clear, and a file that cannot be read as a whole and has any word in it that goes
+  with passwords.
 - `duplicate` answers the secrets to copy in the Keychain. After renaming an environment, or moving something to another
   collection, the caller must move the Keychain entries too: their key has the folder and the environment in it.
 

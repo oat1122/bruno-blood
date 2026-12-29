@@ -1,0 +1,165 @@
+// What becomes of a change that was cut off when the app stopped.
+namespace collection.edit
+
+/// How far a step is, as the disk shows it now.
+@derive(Copy, Eq)
+priv enum State {
+    Todo
+    Done
+    /// Neither, because another program was there since.
+    Foreign
+}
+
+/// Finishes or undoes what was cut off in the collection `folder`, and answers what it could not put right.
+priv fn recover(folder: str) -> Vec<collection.open.Leftover> needs { model.contract.Files } {
+    settle_plans(folder) { plan, root => concerns(plan, root) }
+}
+
+/// Clears away the new collections in `folder` that never got their name.
+priv fn clear_drafts(folder: str) needs { model.contract.Files } {
+    let _ = settle_plans(folder) { plan, root => plan.steps.len() == 1 && plan.steps[0] is .Draft(path) && above(path) == root }
+}
+
+/// A plan that a window is at work on is left to it, and so is one that this version of the app cannot read.
+priv fn settle_plans(folder: str, wanted: |Plan, str| -> bool) -> Vec<collection.open.Leftover> needs { model.contract.Files } {
+    let plans = try { model.contract.Files.unfinished()? } catch { e => return [refused(e)] }
+    let real = model.contract.Files.real_path(folder)
+    let root = if real.ends_with("/") { real[..real.len() - 1].clone() } else { real }
+    let left: Vec<collection.open.Leftover> = []
+    for (name, content) in plans {
+        let .Ok(plan) = try std.json.decode<Plan>(std.text.from_utf8_lossy(content)) else { continue }
+        if plan.steps.is_empty() || plan.steps.len() != plan.marks.len() || !wanted(plan, root) { continue }
+        match try model.contract.Files.claim(name) {
+            .Ok(true) => {
+                if settle_plan(plan, mut left) { forget(name) }
+                model.contract.Files.release(name)
+            }
+            .Ok(false) => {}
+            .Err(e) => left.push(refused(e))
+        }
+    }
+    for one in mut left { if one.path.starts_with("$root/") { one.path = one.path[root.len() + 1..].clone() } }
+    left
+}
+
+/// Whether a plan is about `root` and nothing else. For what moves between two collections, either of them will do.
+priv fn concerns(plan: Plan, root: str) -> bool {
+    plan.steps.all { step =>
+        match step {
+            .Write { path, .. } | .Trash { path, .. } | .Draft(path) => is_inside(path, root)
+            .Move { from, to } => is_inside(from, root) && is_plain(to) || is_inside(to, root) && is_plain(from)
+        }
+    }
+}
+
+priv fn is_plain(path: str) -> bool { !"$path/".contains("/../") }
+
+priv fn is_inside(path: str, folder: str) -> bool { path.starts_with("$folder/") && is_plain(path) }
+
+/// Answers whether the plan is dealt with. If not, the disk is why, and the next opening tries again.
+priv fn settle_plan(plan: Plan, mut left: Vec<collection.open.Leftover>) -> bool needs { model.contract.Files } {
+    try {
+        if plan.steps[0] is .Draft(path) {
+            if plan.marks[0].there || !last_part(path).starts_with(DRAFT) { return true }
+            // It is there only while it has no name of its own. Nobody sees it, so it is no news when it cannot go yet.
+            return model.contract.Files.info(path)? is .None || (try model.contract.Files.trash(path)) is .Ok(_)
+        }
+        let states = states_of(plan)?
+        // What was replaced or deleted cannot come back, so such a change goes on to its end.
+        let onwards = false
+        for i in 0..states.len() { if states[i] is .Done && is_final(plan, i) { onwards = true } }
+        if onwards { finish(plan, states, mut left)? } else if !states.all({ state => state is .Done }) { take_back(plan, states, mut left)? }
+        true
+    } catch {
+        e => {
+            left.push(refused(e))
+            false
+        }
+    }
+}
+
+priv fn is_final(plan: Plan, at: u64) -> bool { plan.steps[at] is .Trash { .. } || (plan.steps[at] is .Write { .. } && plan.marks[at].there) }
+
+priv fn finish(plan: Plan, states: Vec<State>, mut left: Vec<collection.open.Leftover>) needs { model.contract.Files }
+    fails { model.contract.FileError } {
+    for i in 0..states.len() {
+        if states[i] is .Foreign { left.push(changed(place_of(plan.steps[i]))) }
+        if !(states[i] is .Todo) { continue }
+        let .Err(e) = try go_on(plan.steps[i]) else { continue }
+        if !is_conflict(e) { fail e }
+        left.push(changed(e.path))
+    }
+}
+
+priv fn go_on(step: Step) needs { model.contract.Files } fails { model.contract.FileError } {
+    match step {
+        .Write { path, now, .. } => match content_at(path)? {
+            .Some(was) => model.contract.Files.replace(path, was, now)?
+            .None => model.contract.Files.create(path, now)?
+        }
+        .Move { from, to } => model.contract.Files.move_to(from, to)?
+        .Trash { path, .. } => model.contract.Files.trash(path)?
+        .Draft(_) => {}
+    }
+}
+
+/// Undoes what was done, the last step first. It stops where another program was, so that a request and its script stay
+/// together.
+priv fn take_back(plan: Plan, states: Vec<State>, mut left: Vec<collection.open.Leftover>) needs { model.contract.Files }
+    fails { model.contract.FileError } {
+    for k in 0..states.len() {
+        let i = states.len() - 1 - k
+        if states[i] is .Foreign {
+            let place = place_of(plan.steps[i])
+            left.push(changed(place))
+            if model.contract.Files.info(place)? is .Some(_) { return }
+        }
+        if !(states[i] is .Done) { continue }
+        let .Err(e) = try undo_one(plan.steps[i]) else { continue }
+        if !is_conflict(e) { fail e }
+        left.push(changed(e.path))
+        return
+    }
+}
+
+/// Where a step leaves its thing.
+priv fn place_of(step: Step) -> str {
+    match step { .Write { path, .. } | .Trash { path, .. } | .Draft(path) => path.clone(), .Move { to, .. } => to.clone() }
+}
+
+priv fn refused(e: model.contract.FileError) -> collection.open.Leftover { collection.open.Leftover { path: e.path.clone(), error: .Some(e.clone()) } }
+
+priv fn changed(path: str) -> collection.open.Leftover { collection.open.Leftover { path: path.clone() } }
+
+priv fn states_of(plan: Plan) -> Vec<State> needs { model.contract.Files } fails { model.contract.FileError } {
+    let states: Vec<State> = []
+    for i in 0..plan.steps.len() { states.push(state_of(plan, i, states)?) }
+    for i in 0..plan.steps.len() {
+        // A file that was moved and then written is another one for the disk.
+        let .Write { path, .. } = plan.steps[i] else { continue }
+        if !(states[i] is .Done) { continue }
+        for j in 0..i { if plan.steps[j] is .Move { to, .. } && to == path { states[j] = .Done } }
+    }
+    states
+}
+
+/// `before` are the states of the steps before this one.
+priv fn state_of(plan: Plan, at: u64, before: Vec<State>) -> State needs { model.contract.Files } fails { model.contract.FileError } {
+    let mark = plan.marks[at]
+    match plan.steps[at] {
+        .Write { path, now, .. } => {
+            for j in 0..at { if before[j] is .Todo && plan.steps[j] is .Move { to, .. } && holds(to, path) { return .Todo } }
+            if model.contract.Files.info(path)? is .Some(info) && !(info.kind is .File) { return .Foreign }
+            // A folder that took the place of ours may have the same file.
+            let same = content_at(path)? is .Some(bytes) && std.bytes.eq(bytes, now)
+            if same && (mark.there || id_of(above(path))? == mark.id) { return .Done }
+            if is_untouched(path, mark)? { .Todo } else { .Foreign }
+        }
+        .Move { from, to } => if is_at(to, mark.id)? { .Done } else if is_at(from, mark.id)? { .Todo } else { .Foreign }
+        .Trash { path, .. } => {
+            let now = id_of(path)?
+            if now == 0 || (mark.id != 0 && now != mark.id) { .Done } else if is_untouched(path, mark)? { .Todo } else { .Foreign }
+        }
+        .Draft(_) => .Done
+    }
+}
