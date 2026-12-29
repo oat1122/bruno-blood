@@ -53,8 +53,15 @@ pub fn save(move from: collection.exchange.bruno.Import, parent: str) -> Saved
 pub struct Saved { folder: str, requests: u64, report: Vec<collection.exchange.bruno.Issue> }
 ```
 
-The folder appears in `parent` when it is whole, and not at all when the disk refuses. Then the secrets go to the Keychain,
-and the report has those it refused. Every environment keeps its name, unless another one has the same; its file gets a
-name that is free, and the report says so when that is not the name of the environment.
+It takes what `bruno.read` and `postman.read` answer. The folder appears in `parent` when it is whole, and not at all when the
+disk refuses. Then the secrets go to the Keychain, and the report has those it refused. Every environment keeps its name, unless
+another one has the same or it has none; its file gets a name that is free, and the report says so when that is not the name of
+the environment.
+
+The Keychain may still have secrets of a collection that was in the same place. No file of the new one leads to them:
+- A secret gets a name that is free in the new files and in the Keychain.
+- What is under the name of a new environment is deleted, because the secrets there have the names of the variables.
+- When the Keychain does not say what it has, the collection comes without passwords and secret variables, and so does one
+  environment whose old secrets cannot be deleted. The report says so once.
 
 API READY
