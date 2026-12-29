@@ -1,0 +1,95 @@
+namespace runner.load.engine
+
+priv const MAX_FILES: u64 = 16 * 1024 * 1024
+
+priv struct Files {
+    total: u64 = 0
+    saved: Vec<(str, std.bytes.Bytes)> = []
+}
+
+priv fn cache(mut files: Files, content: model.contract.WireContent) needs { std.sys.Fs } fails { Error } {
+    let .File(path) = content else { return }
+    let remaining = MAX_FILES - files.total
+    for pair in files.saved {
+        if pair.0 == path {
+            if pair.1.len() > remaining { fail .TooLarge }
+            files.total += pair.1.len()
+            return
+        }
+    }
+    let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? fail .File
+    if stat.len > remaining { fail .TooLarge }
+    let data = std.sys.Fs.read_regular_bounded(path, remaining) ?? fail .File
+    files.total += data.len()
+    files.saved.push((path.clone(), move data))
+}
+
+priv fn read_files(body: model.contract.WireBody) -> Files needs { std.sys.Fs } fails { Error } {
+    let files = Files {}
+    match body {
+        .Empty => {}
+        .Whole(c) => cache(mut files, c)?
+        .Multipart { parts, .. } => { for part in parts { cache(mut files, part.content)? } }
+    }
+    files
+}
+
+priv fn append(mut out: std.bytes.Bytes, content: model.contract.WireContent, files: Files) fails { Error } {
+    match content {
+        .Bytes(data) => out.push_bytes(data)
+        .File(path) => {
+            for pair in files.saved { if pair.0 == path { out.push_bytes(pair.1); return } }
+            fail .File
+        }
+    }
+}
+
+priv fn body_bytes(body: model.contract.WireBody, files: Files) -> std.bytes.Bytes fails { Error } {
+    let out = std.bytes.Bytes.new()
+    match body {
+        .Empty => {}
+        .Whole(c) => append(mut out, c, files)?
+        .Multipart { boundary, parts } => {
+            for part in parts {
+                out.push_str("--$boundary\r\n")
+                for h in part.headers { out.push_str("${h.name}: ${h.value}\r\n") }
+                out.push_str("\r\n")
+                append(mut out, part.content, files)?
+                out.push_str("\r\n")
+            }
+            out.push_str("--$boundary--\r\n")
+        }
+    }
+    out
+}
+
+priv fn authorization(info: str) -> str fails { Error } {
+    if info.is_empty() { return "" }
+    let login = ""
+    std.url.decode_segment(info, mut login) ?? fail .Address
+    if !info.contains(":") { login.push(":") }
+    "Basic ${std.enc.base64_str(login, .Standard)}"
+}
+
+priv fn encode(wire: model.contract.WireRequest, to: Target, files: Files) -> (Vec<u8>, bool) fails { Error } {
+    if key(target(wire.url)?) != key(to) { fail .Changed }
+    let url = std.url.parse(wire.url) ?? fail .Address
+    let path = url.path.clone()
+    if url.query is .Some(q) { path.push("?$q") }
+    let login = authorization(url.userinfo)?
+    let headers: Vec<net.h1.Header> = []
+    for h in wire.headers {
+        if std.text.eq_ignore_ascii_case(h.name, "Authorization") {
+            if std.text.ascii_lower_str(h.value.trim()).starts_with("digest ") { fail .Digest }
+            if !login.is_empty() { continue }
+        }
+        headers.push(.{ name: h.name, value: h.value })
+    }
+    if !login.is_empty() { headers.push(.{ name: "Authorization", value: login }) }
+    let bytes = body_bytes(wire.body, files)?
+    let request = net.h1.Request {
+        key: key(to), method: wire.method.text().to_owned(), target: move path, headers
+        body: if wire.body is .Empty { .Empty } else { .Memory(bytes) }
+    }
+    net.h1.encode(request) ?? fail .Request
+}

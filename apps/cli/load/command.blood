@@ -1,0 +1,102 @@
+namespace cli.load
+
+priv const USAGE: str = "วิธีใช้ bruno-blood load FILE.api [--env NAME] [--var NAME=VALUE]... (-n COUNT | -d TIME) [-c CONNECTIONS] [--rate R] [--warmup TIME] [--timeout TIME] [--json FILE|-] [--p95 TIME] [--p99 TIME] [--min-rate R] [--max-failures PERCENT] [--yes HOST:PORT]\nระบุเวลาเป็น ns, us, ms, s, m หรือ h เช่น 250ms หรือ 10s"
+
+priv fn problem(e: runner.load.engine.Error) -> str {
+    match e {
+        .Address => "ที่อยู่ HTTP หรือ HTTPS ไม่ถูกต้อง"
+        .Consent => "ยังไม่ได้ยืนยันปลายทาง ใช้ --yes HOST:PORT ให้ตรงกับปลายทาง"
+        .Changed => "ชื่อเครื่องหรือพอร์ตเปลี่ยนระหว่างคำขอ"
+        .Digest => "ยังไม่รองรับการยืนยันตัวตนแบบ Digest ในการทดสอบโหลด"
+        .File => "อ่านไฟล์เนื้อหาคำขอไม่ได้"
+        .TooLarge => "ไฟล์เนื้อหาคำขอรวมกันเกิน 16 MB"
+        .Secret => "อ่านค่าลับไม่ได้ หรือมีค่าลับในชื่อเครื่องหรือพอร์ต"
+        .Request => "เตรียมคำขอไม่ได้ ตรวจสอบตัวแปร วิธีลงชื่อเข้าใช้ และรูปแบบ HTTP"
+        .Limits => "จำนวนการเชื่อมต่อ จำนวนคำขอ หรือเวลาไม่ถูกต้อง"
+        .Resolve => "หาที่อยู่ของเครื่องปลายทางไม่พบ"
+        .Network => "เปิดระบบเชื่อมต่อไม่ได้"
+        .Collection => "อ่านคำขอไม่ได้ ตรวจสอบไฟล์ .api และ collection.api ในโฟลเดอร์แม่"
+        .Environment => "ไม่พบชุดตัวแปรที่เลือก หรืออ่านไฟล์ไม่ได้"
+    }
+}
+
+priv fn confirm(to: runner.load.engine.Target, args: Args) -> runner.load.engine.Consent
+    needs { std.sys.Stdio } fails { runner.load.engine.Error } {
+    if !args.yes.is_empty() || to.local { return to.consent(args.yes)? }
+    if !std.sys.Stdio.is_tty(0) { fail .Consent }
+    let options = args.options
+    let prompt = "ทดสอบโหลดที่ ${to.authority()} ด้วย ${options.connections} การเชื่อมต่อ"
+    if options.count > 0 { prompt.push(" จำนวน ${options.count} ครั้ง") }
+    if options.duration_ns > 0 { prompt.push(" เป็นเวลา ${ms(options.duration_ns)}") }
+    std.sys.Stdio.eprintln("$prompt ยืนยันหรือไม่ [y/N]")
+    let input = std.bytes.Bytes.with_capacity(128)
+    let n = std.sys.Stdio.read_in(mut input) ?? fail .Consent
+    let line = input.to_str() ?? fail .Consent
+    if n == 0 || !std.text.eq_ignore_ascii_case(line.trim(), "y") { fail .Consent }
+    to.consent(to.authority())?
+}
+
+priv fn watch(ready: std.sync.Channel<bool>, stop: std.sync.Atomic<bool>, done: std.sync.Atomic<bool>)
+    needs { std.sys.Signals } fails { std.sys.IoError } {
+    defer ready.close()
+    let watcher = std.sys.Signals.open([.Int])?
+    defer watcher.close()?
+    let _ = ready.try_send(true)
+    while !done.load(.Acquire) {
+        if std.sys.Signals.wait(watcher, .Some(10_000_000))? is .Some(.Int) {
+            stop.store(true, .Release)
+            break
+        }
+    }
+}
+
+priv fn send(p: runner.load.engine.Prepared, consent: runner.load.engine.Consent, ctl: runner.load.engine.Control)
+    -> model.contract.LoadResult needs { mac.tls.System, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Fs,
+        std.sys.Dns, std.tasks.Tasks, std.sys.Random, std.sys.Clock } fails { runner.load.engine.Error } {
+    if !p.secure() {
+        return provide { net.r#loop.Tcp, net.r#loop.Direct } { runner.load.engine.run(p, consent, ctl)? }
+    }
+    let link = request.send.Link.new()
+    defer link.release()
+    provide { net.r#loop.Tcp, mac.tls.Tls(link.options, link.report) } {
+        runner.load.engine.run(p, consent, runner.load.engine.Control { tls: .Some(link), ..ctl })?
+    }
+}
+
+priv fn load(move a: Args) -> u8 needs { std.sys.Stdio, std.sys.Fs, model.contract.Files, model.contract.Secrets,
+    std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, std.tasks.Tasks, mac.tls.System, std.os.Libc,
+    std.sys.Signals } fails { runner.load.engine.Error, std.sys.IoError } {
+    let path = std.sys.Fs.resolve(a.file) ?? fail .Collection
+    let job = runner.load.engine.job(path, a.env, std.mem.take(mut a.vars))?
+    let p = runner.load.engine.prepare(job)?
+    let consent = confirm(p.destination(), a)?
+    let stop = std.sync.Atomic.new(false)
+    let done = std.sync.Atomic.new(false)
+    let ready = std.sync.Channel.new<bool>(1)
+    defer ready.release()
+    let r = scope {
+        let signal = fork { watch(ready, stop, done)? }
+        let kick = fork { () }
+        let result: Result<model.contract.LoadResult, runner.load.engine.Error> = if ready.recv() ?? false {
+            try send(p, consent, .{ options: a.options, stop })
+        } else { .Err(.Network) }
+        done.store(true, .Release)
+        kick.join_ok()
+        signal.join()?
+        result?
+    }
+    output(p, a, r)?
+}
+
+/// Execute load, returning 0 on success, 1 on a missed condition, 2 on misuse or 3 on startup failure.
+pub fn execute(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, model.contract.Files, model.contract.Secrets,
+    std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, std.tasks.Tasks, mac.tls.System, std.os.Libc, std.sys.Signals } {
+    let .Some(a) = parse(args) else { std.sys.Stdio.eprintln(USAGE); return 2 }
+    try { load(move a)? } catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("เปิดตัวรับสัญญาณหรือเขียนรายงานไม่ได้"); 3 }
+        e => {
+            std.sys.Stdio.eprintln(problem(e))
+            if e is .Consent | .Limits { 2 } else { 3 }
+        }
+    }
+}
