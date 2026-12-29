@@ -9,18 +9,21 @@ priv fn auth(mut r: Reader, n: Option<std.json.DocNode>, usual: model.AuthMode) 
     if !auth.is_object() { warn(mut r, "auth is not an object, so there is no sign-in"); return out }
     let kind = text_at(auth, "type")
     if kind == "inherit" { out.mode = usual }
-    else if kind != "noauth" { out.mode = mode_of(kind) ?? { warn(mut r, "auth of the kind \"${shown(kind)}\" is unknown, so there is no sign-in"); .None } }
+    else if kind != "noauth" {
+        out.mode = mode_of(kind) ?? { warn(mut r, "auth of the kind ${word_at(auth, "type")} is unknown, so there is no sign-in"); .None }
+    }
     start(mut out)
+    check(mut r, auth, "auth", ["type", "noauth", "basic", "bearer", "apikey", "digest", "ntlm", "awsv4", "edgegrid", "oauth1", "oauth2"])
     // Postman keeps what was typed for the other kinds too.
-    let it = auth.fields()
-    while it.next(auth) is .Some(found) {
-        let key = found.key_str()
-        if key == "type" || is_nothing(found.value) { continue }
-        if mode_of(key) is .Some(mode) { fill(mut r, mut out, mode, found.value) }
-        else if key != "noauth" { warn(mut r, "auth.${shown(key)} cannot be kept") }
+    for key in KINDS {
+        if mode_of(key) is .Some(mode) && auth.get(key) is .Some(values) && !is_nothing(values) {
+            fill(mut r, mut out, mode, values, mode == out.mode)
+        }
     }
     out
 }
+
+priv const KINDS: [str; 9] = ["basic", "bearer", "apikey", "digest", "ntlm", "awsv4", "edgegrid", "oauth1", "oauth2"]
 
 /// What Postman does where nothing is said is not always what a new sign-in of ours does.
 priv fn start(mut a: model.Auth) {
@@ -64,7 +67,8 @@ priv fn text_for(values: std.json.DocNode, key: str) -> str { if value_in(slot(v
 
 priv fn typed(values: std.json.DocNode, key: str) -> model.Sensitive { model.Sensitive.from_text(text_for(values, key)) }
 
-priv fn fill(mut r: Reader, mut a: model.Auth, mode: model.AuthMode, v: std.json.DocNode) {
+/// `used` is false for a kind that was typed but is not the one that counts.
+priv fn fill(mut r: Reader, mut a: model.Auth, mode: model.AuthMode, v: std.json.DocNode, used: bool) {
     match mode {
         .Basic => { a.basic = login(v); known(mut r, v, "basic", ["username", "password"]) }
         .Digest => { a.digest = login(v); known(mut r, v, "digest", ["username", "password"]) }
@@ -84,36 +88,62 @@ priv fn fill(mut r: Reader, mut a: model.Auth, mode: model.AuthMode, v: std.json
             }
             known(mut r, v, "awsv4", ["accessKey", "secretKey", "sessionToken", "service", "region"])
         }
-        .EdgeGrid => edge_grid(mut r, mut a, v)
-        .Oauth1 => oauth1(mut r, mut a, v)
-        .Oauth2 => oauth2(mut r, mut a.oauth2, v)
+        .EdgeGrid => edge_grid(mut r, mut a, v, used)
+        .Oauth1 => oauth1(mut r, mut a, v, used)
+        .Oauth2 => oauth2(mut r, mut a.oauth2, v, used)
         _ => {}
     }
 }
 
 priv fn login(v: std.json.DocNode) -> model.Login { model.Login { username: text_for(v, "username"), password: typed(v, "password") } }
 
-/// Reports the values that are not in `keys`.
+/// Reports the values that are not in `keys`, and those that are there twice.
 priv fn known(mut r: Reader, v: std.json.DocNode, kind: str, keys: [str]) {
     if !v.is_array() { check(mut r, v, "auth.$kind", keys); return }
+    let seen: u64 = 0
     let it = v.elems()
     while it.next(v) is .Some(row) {
         if !row.is_object() { warn(mut r, "auth.$kind has a row that is not an object"); continue }
-        let key = text_at(row, "key")
-        if is_one_of(key, keys) || row.get("value") is .None { continue }
-        if row.get("value") is .Some(value) && !is_nothing(value) { warn(mut r, "auth.$kind.${shown(key)} cannot be kept") }
+        check(mut r, row, "auth.$kind", ["key", "value", "type"])
+        let name: Option<str> = if row.get("key") is .Some(said) { said.as_str() } else { .None }
+        let .Some(key) = name else {
+            if row.get("value") is .Some(value) && !is_empty(value) { warn(mut r, "auth.$kind has a value without a name, which was left out") }
+            continue
+        }
+        let at: u64 = 0
+        while at < keys.len() && keys[at] != key { at += 1 }
+        if at < keys.len() {
+            if (seen >> at) & 1 == 1 { warn(mut r, "auth.$kind.$key is there twice, the last one is used") }
+            seen |= 1 << at
+        } else if row.get("value") is .Some(value) && !is_empty(value) { warn(mut r, "auth.$kind.${shown(key)} cannot be kept") }
     }
 }
 
-priv fn edge_grid(mut r: Reader, mut a: model.Auth, v: std.json.DocNode) {
+/// A value that belongs in the Keychain and that the model has no hidden place for.
+priv fn open_text(mut r: Reader, text: str, place: str, used: bool) -> str {
+    if !is_typed(text) { return text.clone() }
+    if used { warn(mut r, "$place is a sign-in, and its value stays in the file as text"); return text.clone() }
+    warn(mut r, "$place is not in use and cannot be hidden, so its value was left out")
+    ""
+}
+
+/// An address in a sign-in, which may have a password or a token in it.
+priv fn address_for(mut r: Reader, v: std.json.DocNode, key: str, kind: str, used: bool) -> str {
+    let url = text_for(v, key)
+    if used { note_address(mut r, url, "auth.$kind.$key", false) }
+    else if blank_address(mut url) { warn(mut r, "auth.$kind.$key is not in use and had a password in it, which was left out") }
+    url
+}
+
+priv fn edge_grid(mut r: Reader, mut a: model.Auth, v: std.json.DocNode, used: bool) {
     let size = text_for(v, "maxBodySize")
-    if !size.is_empty() && (try std.num.parse_f64(size)) is .Err(_) {
+    if !size.is_empty() && !size.contains("{{") && (try std.num.parse_f64(size)) is .Err(_) {
         warn(mut r, "auth.edgegrid.maxBodySize is not a number and was left out")
         size = ""
     }
     a.edge_grid = .{
         access_token: typed(v, "accessToken"), client_token: typed(v, "clientToken"), client_secret: typed(v, "clientSecret")
-        base_url: text_for(v, "baseURL"), nonce: text_for(v, "nonce"), timestamp: text_for(v, "timestamp")
+        base_url: address_for(mut r, v, "baseURL", "edgegrid", used), nonce: text_for(v, "nonce"), timestamp: text_for(v, "timestamp")
         headers_to_sign: text_for(v, "headersToSign"), max_body_size: size
     }
     known(mut r, v, "edgegrid", ["accessToken", "clientToken", "clientSecret", "baseURL", "nonce", "timestamp", "headersToSign", "maxBodySize"])
