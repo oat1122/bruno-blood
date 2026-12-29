@@ -1,0 +1,83 @@
+/// Links and menu picks. AppKit calls the two functions at the end on the main thread, and each writes
+/// one line to a pipe, so a screen loop can wait on the pipe like on any other file descriptor.
+namespace spike_macos.app
+
+@derive(Copy)
+@repr(transparent)
+pub struct Sel { priv raw: u64 }
+
+pub extern service Runtime {
+    priv fn allocate_class(parent: spike_macos.native.Obj, name: std.ffi.CStr, extra: u64) -> Option<spike_macos.native.Obj> = "objc_allocateClassPair"
+    priv fn register_class(cls: spike_macos.native.Obj) = "objc_registerClassPair"
+    priv fn add_ivar(cls: spike_macos.native.Obj, name: std.ffi.CStr, size: u64, log2_align: u8, types: std.ffi.CStr) -> bool = "class_addIvar"
+    priv fn set_ivar(o: spike_macos.native.Obj, name: std.ffi.CStr, value: u64) -> u64 = "object_setInstanceVariable"
+    priv fn get_ivar(o: spike_macos.native.Obj, name: std.ffi.CStr, mut value: u64) -> u64 = "object_getInstanceVariable"
+    priv fn add_link_method(cls: spike_macos.native.Obj, sel: Sel, code: std.ffi.CFn<fn(spike_macos.native.Obj, Sel, spike_macos.native.Obj, spike_macos.native.Obj) -> ()>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    priv fn add_pick_method(cls: spike_macos.native.Obj, sel: Sel, code: std.ffi.CFn<fn(spike_macos.native.Obj, Sel, spike_macos.native.Obj) -> ()>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn selector(name: std.ffi.CStr) -> Sel = "sel_registerName"
+    @c_symbol("bruno_spike_on_link") priv fn link_code() -> std.ffi.CFn<fn(spike_macos.native.Obj, Sel, spike_macos.native.Obj, spike_macos.native.Obj) -> ()>
+    @c_symbol("bruno_spike_on_pick") priv fn pick_code() -> std.ffi.CFn<fn(spike_macos.native.Obj, Sel, spike_macos.native.Obj) -> ()>
+    priv fn pipe(@ptr mut ends: [i32]) -> i32 = "pipe"
+}
+
+pub extern service AppleEvents {
+    @objc_class("NSObject") priv fn object_class() -> spike_macos.native.Obj
+    @objc("new") priv fn new(cls: spike_macos.native.Obj) -> spike_macos.native.Obj
+    @objc_class("NSAppleEventManager") priv fn manager_class() -> spike_macos.native.Obj
+    @objc("sharedAppleEventManager") priv fn manager(cls: spike_macos.native.Obj) -> spike_macos.native.Obj
+    @objc("setEventHandler:andSelector:forEventClass:andEventID:") priv fn handle(m: spike_macos.native.Obj, target: spike_macos.native.Obj, sel: Sel, class_code: u32, id: u32)
+    @objc("paramDescriptorForKeyword:") priv fn param(event: spike_macos.native.Obj, keyword: u32) -> Option<spike_macos.native.Obj>
+    @objc("stringValue") priv fn string_value(d: spike_macos.native.Obj) -> Option<spike_macos.native.Obj>
+    @objc("tag") priv fn tag(item: spike_macos.native.Obj) -> i64
+}
+
+/// 'GURL', both the class and the id of the event macOS sends for a link.
+priv const GET_URL: u32 = 0x4755_524C
+/// '----', the main parameter of an Apple event.
+priv const DIRECT_OBJECT: u32 = 0x2D2D_2D2D
+
+/// The object AppKit calls, and the pipe its lines come out of.
+@derive(Copy)
+pub struct Inbox { pub target: spike_macos.native.Obj, pub read_fd: i32 }
+
+pub fn Inbox.open() -> Inbox needs { Runtime, AppleEvents } fails { spike_macos.native.MacError } {
+    let ends: [i32; 2] = [-1i32, -1i32]
+    if Runtime.pipe(mut ends) != 0 { fail spike_macos.native.MacError { step: "pipe", code: 0 } }
+    let .Some(cls) = Runtime.allocate_class(AppleEvents.object_class(), c"BrunoSpikeInbox", 0) else {
+        fail spike_macos.native.MacError { step: "objc_allocateClassPair", code: 0 }
+    }
+    let ok = Runtime.add_ivar(cls, c"fd", 8, 3, c"Q")
+        && Runtime.add_link_method(cls, Runtime.selector(c"link:reply:"), Runtime.link_code(), c"v@:@@")
+        && Runtime.add_pick_method(cls, Runtime.selector(c"pick:"), Runtime.pick_code(), c"v@:@")
+    if !ok { fail spike_macos.native.MacError { step: "class_addMethod", code: 0 } }
+    Runtime.register_class(cls)
+    let target = AppleEvents.new(cls)
+    let _ = Runtime.set_ivar(target, c"fd", ends[1].to_u64())
+    Inbox { target, read_fd: ends[0] }
+}
+
+/// Asks macOS to hand this process the links it is opened with.
+pub fn Inbox.accept_links(box: Inbox) needs { Runtime, AppleEvents } {
+    let m = AppleEvents.manager(AppleEvents.manager_class())
+    AppleEvents.handle(m, box.target, Runtime.selector(c"link:reply:"), GET_URL, GET_URL)
+}
+
+priv fn send(target: spike_macos.native.Obj, line: str) needs { Runtime, std.os.Libc } {
+    let fd: u64 = 0
+    let _ = Runtime.get_ivar(target, c"fd", mut fd)
+    let _ = std.os.Libc.write(fd.to_i32(), line) ?? 0
+}
+
+@c_fn("bruno_spike_on_link")
+pub fn on_link(this: spike_macos.native.Obj, _cmd: Sel, event: spike_macos.native.Obj, _reply: spike_macos.native.Obj) {
+    provide { Runtime, AppleEvents, spike_macos.native.Foundation, std.os.Libc } {
+        let .Some(d) = AppleEvents.param(event, DIRECT_OBJECT) else { return }
+        let .Some(url) = AppleEvents.string_value(d) else { return }
+        send(this, "link ${spike_macos.native.text(url)}\n")
+    }
+}
+
+@c_fn("bruno_spike_on_pick")
+pub fn on_pick(this: spike_macos.native.Obj, _cmd: Sel, item: spike_macos.native.Obj) {
+    provide { Runtime, AppleEvents, std.os.Libc } { send(this, "menu ${AppleEvents.tag(item)}\n") }
+}
