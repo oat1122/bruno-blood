@@ -78,7 +78,7 @@ The timeline and the detail of a failure show `<hidden>` in these places. The an
 - What a sign-in wrote, marked secret or not, by its place: the header of an API key whatever its name, the parameter of an API key in the query, `X-WSSE`, and `Authorization` after its first word. The same text elsewhere is hidden from 8 characters on, because a shorter one is also part of ordinary words and numbers.
 - A sign-in written into the address.
 
-A secret is found as it is, percent-encoded up to three times (also with `+` for a space), in every escape of JSON (`\/`, `\n`, `\u0041`, pairs of `\u` beyond the first 65536 characters), and in both on top of each other. Each of its characters may be written in another way. Not found is a secret that a server turned into HTML entities, base64 or hex. Only the base64 of a sign-in that this app wrote itself is known.
+A secret is found as it is, percent-encoded up to three times (also with `+` for a space), in every escape of JSON (`\/`, `\n`, `\u0041`, pairs of `\u` beyond the first 65536 characters), and in both on top of each other. Each of its characters may be written in another way. One that was typed percent-encoded is also found decoded, from 8 characters on. Not found is a secret that a server turned into HTML entities, base64 or hex. Only the base64 of a sign-in that this app wrote itself is known.
 
 Where a text is cut, because the timeline shows only the start of it or because the connection broke, everything goes that could be the beginning of a secret.
 
@@ -105,7 +105,7 @@ Cookies that servers set stay visible.
 | `Tls(Handshake)` | everything else: no common version or cipher, no TLS at all, or a rule of macOS such as at most 825 days of validity |
 | `Timeout` in phase `Tls` | the server took the connection and never finished the handshake |
 | `MissingFile` | a CA, certificate or key file is not there or cannot be read |
-| `InvalidRequest` | such a file is there and cannot be used, with the reason: wrong passphrase, a kind of key macOS does not take, a key of another certificate, no regular file (a folder, a pipe, a device), more than 1 MB, or locked with more than 2,000,000 rounds |
+| `InvalidRequest` | such a file is there and cannot be used, with the reason: wrong passphrase, a kind of key macOS does not take, a key of another certificate, no regular file (a folder, a pipe, a device), more than 1 MB, or locked with more than 2,000,000 rounds. Up to that number a key takes less than a second to open; the time limit does not run out meanwhile, a cancel works at once |
 
 A client certificate is PEM with its key (RSA, P-256, P-384 or P-521 as PKCS#1, SEC1 or PKCS#8, also locked with a passphrase) or one PKCS#12 file. Nothing goes through a keychain.
 
@@ -127,7 +127,7 @@ pub fn request.cookie.join(own: str, jar: str) -> str
 
 A cookie for a public ending such as `co.uk`, also written `co.uk.`, is refused by a short built-in list, not by the full public suffix list.
 
-The jar holds at most 180 cookies for one site, which is the name below the public ending with everything under it, and 3,300 together. When there are more, expired ones go first and then those that were set or sent the longest ago.
+The jar holds at most 180 cookies for one site, which is the name below the public ending with everything under it, and 3,300 together. When there are more, expired ones go first, then those without `Secure`, then the others; in each group those that were set or sent the longest ago.
 
 `SameSite` is kept and shown but blocks nothing, because a client has no page a request could come from.
 
