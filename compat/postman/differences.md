@@ -7,7 +7,8 @@ difference, `-` for Bruno and `+` for ours. A new one or one that is gone fails 
 What is not compared: ids, `seq` (Bruno counts again after leaving something out, ours keeps the place in the file), file
 names, the package report, and what scripts say, because ours stay as they are and Bruno translates them. Calls with
 `preserveScripts` compare the scripts too. Of the calls of `processAuth` Bruno's tests recorded no result, so they are in
-`auth_tests.blood` next to the reader. Every place where Bruno had a problem must have a note here, at the same place.
+`auth_tests.blood` next to the reader. Every problem that Bruno had must have a note here about the same thing, at the same
+place. What was typed for a body that is not sent, variables of a request, the type of a variable and the order of files count too.
 
 ## Values that the reference hides
 
