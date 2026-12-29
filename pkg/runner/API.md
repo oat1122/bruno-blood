@@ -31,7 +31,7 @@ run.result(duration_ns, connections, stopped)        // model.contract.LoadResul
 - ส่งชื่อพร้อมพอร์ตให้ตรงกัน ยอมรับข้อความว่างเฉพาะชื่อหรือหมายเลข loopback ที่เขียนตรง ๆ และไม่มีส่วนผู้ใช้ การเปลี่ยนปลายทางต้องขอใหม่
 - `run(p: Prepared, consent: Consent, control: Control) -> model.contract.LoadResult` เรียกจากงานเบื้องหลัง ฟังก์ชันที่อาจล้มเหลวใช้ `fails { Error }`
 - `Options` มี `connections: u32 = 50`, `workers: u32 = 1`, `count: u64`, `duration_ns: u64`, `rate: f64` (ครั้ง/วินาที), `warmup_ns: u64`, `timeout_ns: u64 = 5_000_000_000`
-- ตัวเลือกอื่นเริ่มที่ 0 ระบุจำนวนหรือเวลาอย่างน้อยหนึ่งค่า เมื่อครบเวลาไม่นับงานที่ค้าง อุ่นเครื่องแยกก่อนเริ่มนับ
+- ตัวเลือกอื่นเริ่มที่ 0 ระบุจำนวนหรือเวลาอย่างน้อยหนึ่งค่า เมื่อครบเวลาไม่นับงานที่ค้างเป็นคำตอบหรือความล้มเหลว แต่บอกจำนวนใน `waiting` และเวลาที่รวมการรอใน `with_waiting` อุ่นเครื่องแยกก่อนเริ่มนับ
 - `Control { options: view Options, stop: view std.sync.Atomic<bool>, live: Option<view std.sync.Channel<model.contract.LoadResult>>, tls: Option<view request.send.Link> }`
 - สร้างช่อง `live` ใหม่ทุกรอบ `run` ปิดช่องทุกทางออก รวมถึงเมื่อเริ่มไม่ได้หรือหยุดก่อนเริ่ม ผู้เรียกยังต้อง `release()` เมื่ออ่านจบ
 - ตั้ง `stop` เป็นจริงเพื่อหยุด อ่าน `live` ทุกวินาที เมื่อช่องเต็มจะข้ามการแจ้งครั้งนั้น ผลถัดไปยังมีกราฟสะสมครบ ใช้ค่าคืนจาก `run` เป็นผลสุดท้าย
