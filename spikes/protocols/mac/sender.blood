@@ -1,0 +1,83 @@
+/// The sending rule: bytes handed to the framework count as sent. Only bytes that were *not* taken
+/// may be offered again, so a timeout can never put a request on the wire twice.
+namespace spike_protocols.mac
+
+/// One connection used by one thread at a time, with waits that end.
+pub struct Link {
+    conn: Conn
+    lanes: Vec<Lane>
+    bell: Bell
+    state: u64
+    error: u64
+    /// Bytes handed over whose `sent` event has not come yet.
+    pending: u64
+    inbox: Vec<Event>
+    /// A receive is on its way.
+    asked: bool
+    ended: bool
+}
+
+/// How much one hand-over may take.
+pub const PIECE: u64 = 262144
+
+pub fn Link.open(route: Route) -> Link needs { Mac } {
+    let bell = Bell.open()
+    let lanes: Vec<Lane> = [Lane.open(bell, 64)]
+    let conn = Conn.open(0, route, lanes[0])
+    Link { conn, lanes, bell, state: 0, error: 0, pending: 0, inbox: [], asked: false, ended: false }
+}
+
+/// Takes in what has happened, waiting for at most `until_ns` for something new. False = time is up.
+pub fn Link.step(mut link: Link, until_ns: u64) -> bool needs { Mac } {
+    loop {
+        if link.lanes[0].next() is .Some(event) {
+            if event.kind == STATE { link.state = event.value }
+            if event.kind == SENT { link.pending = 0 }
+            if event.kind == RECEIVED {
+                link.asked = false
+                link.ended = link.ended || event.last
+                link.inbox.push(event)
+            }
+            if event.error != 0 { link.error = event.error }
+            return true
+        }
+        let now = std.perf.now_ns()
+        if now >= until_ns { return false }
+        link.bell.wait(link.lanes, until_ns - now)
+    }
+}
+
+/// Offers `data`. `Some(n)`: the framework took `n` bytes, never offer them again. `None`: none of
+/// `data` was taken, because the connection failed (`link.error`) or time ran out while earlier
+/// bytes were still leaving.
+pub fn Link.offer(mut link: Link, data: [u8], until_ns: u64) -> Option<u64> needs { Mac } {
+    while link.pending > 0 && link.error == 0 {
+        if !link.step(until_ns) { return .None }
+    }
+    if link.error != 0 { return .None }
+    let count = std.num.min(data.len(), PIECE)
+    if count > 0 {
+        let piece = Disp.data(data[0..count], 0, 0)
+        link.pending = count
+        link.conn.send(piece)
+        Disp.release(piece)
+    }
+    .Some(count)
+}
+
+/// Asks for up to `room` bytes, unless a receive is already on its way or waiting to be read.
+pub fn Link.want(mut link: Link, room: u64) needs { Nw } {
+    if link.asked || link.ended || link.inbox.len() > 0 { return }
+    link.asked = true
+    link.conn.receive(room.to_u32())
+}
+
+pub fn Link.close(move link: Link) needs { Mac } {
+    link.conn.cancel()
+    while link.state != CANCELLED { let _ = link.step(std.perf.now_ns() + 1000000000) }
+    let Link { conn, lanes, bell, inbox, .. } = move link
+    for event in inbox { if event.value != 0 { Disp.release(event.value) } }
+    conn.free()
+    for lane in move lanes { lane.close() }
+    bell.close()
+}

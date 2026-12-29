@@ -1,0 +1,75 @@
+namespace spike_protocols
+
+priv fn accept(listener: std.os.Fd, server: tls.TlsServer, alpn: http.TlsAlpn) -> Wire
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, tls.Error, std.os.Errno } {
+    let raw = std.sys.Random.bytes(32)?
+    let seed = [0u8; 32]
+    for i in 0u64..32 { seed[i] = raw[i] }
+    let fd = std.sys.Net.accept(listener)?
+    if alpn is .None { return Wire { socket: .Some(http.Socket.from_fd(move fd)?) } }
+    try { std.sys.Net.set_nonblocking(fd, true)? } catch {
+        e => { std.sys.Net.close_quiet(move fd); fail e }
+    }
+    let hs = tls.io.Handshake.server_manual(server, move fd, seed)
+    let socket = http.Socket.handshake(move hs, until())?
+    assert socket.alpn() == .Some(if alpn is .H2 { "h2" } else { "http/1.1" })
+    Wire { socket: .Some(move socket) }
+}
+
+priv fn dial(port: u16, alpn: http.TlsAlpn) -> Wire
+    needs { http.Tls, std.sys.Net, std.sys.Poll } fails { std.sys.IoError, http.ClientError } {
+    if alpn is .None {
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        return Wire { socket: .Some(http.Socket.from_fd(move fd)?) }
+    }
+    let s = http.Tls.connect_start(port.to_u64(), http.TlsConnectConfig { server_name: "localhost", alpn_h2: alpn is .H2 })?
+    errdefer http.Tls.close(move s)
+    assert http.Tls.handshake_within(s, .Some(8000000000))? == .Some(alpn)
+    Wire { apple: .Some(move s) }
+}
+
+pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random }
+    fails { std.sys.IoError, std.os.Errno, tls.ServerConfigError, tls.Error, http.ClientError,
+        std.Malformed, spike_protocols.mac.BadFile, Fault, http.H2Error, http.WsError, http.WsConnError, grpc.Status, proto.Error } {
+    let peer = std.sys.Env.arg(0) == .Some("peer")
+    let selected = std.sys.Env.arg(1) ?? "all"
+    let known = selected == "loop" || selected == "all"
+    for mode in modes() { if mode.name == selected { known = true } }
+    assert known
+    let cert = std.sys.Fs.read("server.pem")?
+    let key = std.sys.Fs.read("server.key")?
+    let id = tls.ServerIdentity.from_pem(cert, key, ["localhost"])?
+    let server = tls.TlsServer.from_config(tls.ServerConfig { identities: [id], fallback: .Some(0), alpn: ["h2", "http/1.1"] })?
+    defer server.close()
+    provide { std.Unsafe } {
+        provide { spike_protocols.mac.Mac, spike_protocols.mac.Call } {
+            let anchors = spike_protocols.mac.anchors_from_der(std.sys.Fs.read("ca.der")?)?
+            defer spike_protocols.mac.Cf.release(anchors)
+            provide { spike_protocols.mac.AppleTls(anchors) } {
+                if peer {
+                    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+                    defer std.sys.Net.close_quiet(move listener)
+                    std.sys.write_text("port", "${std.sys.Net.local_port(listener)?}")?
+                    for mode in modes() {
+                        if selected != "all" && selected != mode.name { continue }
+                        let wire = accept(listener, server, mode.alpn)?
+                        defer wire.close()
+                        exercise(mut wire, mode, .Server)?
+                    }
+                    if selected == "loop" || selected == "all" { joint_peer(listener, server)? }
+                } else {
+                    let port = std.num.parse_u64(std.sys.Fs.read_text("port") ?? "") ?? 0
+                    assert port > 0 && port <= 65535
+                    for mode in modes() {
+                        if selected != "all" && selected != mode.name { continue }
+                        let wire = dial(port.to_u16(), mode.alpn)?
+                        defer wire.close()
+                        exercise(mut wire, mode, .Client)?
+                    }
+                    if selected == "loop" || selected == "all" { joint_loop(port.to_u16(), anchors)? }
+                }
+            }
+        }
+    }
+}

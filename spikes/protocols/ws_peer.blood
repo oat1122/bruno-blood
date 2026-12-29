@@ -1,0 +1,76 @@
+namespace spike_protocols
+
+priv const LARGE: u64 = 10485760
+
+priv fn upgrade(mut wire: Wire)
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fault } {
+    let rx = std.bytes.Bytes.new()
+    while rx.len() < 16384 {
+        wire.require_bytes(mut rx)?
+        let head = rx.to_str() ?? fail Fault { why: "upgrade ASCII" }
+        if !head.ends_with("\r\n\r\n") { continue }
+        assert head.contains("\r\nX-Spike: s5\r\n")
+        assert head.contains("\r\nSec-WebSocket-Protocol: soap\r\n")
+        for line in head.lines() {
+            let prefix = "Sec-WebSocket-Key: "
+            if line.starts_with(prefix) {
+                let accept = http.websocket_accept_key(line[prefix.len()..line.len()].trim())
+                wire.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\nSec-WebSocket-Protocol: soap\r\n\r\n")?
+                return
+            }
+        }
+        break
+    }
+    fail Fault { why: "upgrade key" }
+}
+
+pub struct Frames { rx: std.bytes.Bytes, at: u64 = 0 }
+
+pub fn Frames.take(mut f: Frames, mut wire: Wire) -> http.WsFrame
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fault } {
+    loop {
+        match http.ws_decode_frame(f.rx.view_of()[f.at..f.rx.len()], LARGE) {
+            .Frame { frame, consumed } => {
+                assert frame.masked && frame.fin
+                f.at += consumed
+                return move frame
+            }
+            .Incomplete => wire.require_bytes(mut f.rx)?,
+            _ => fail Fault { why: "client frame" }
+        }
+    }
+}
+
+priv fn ws_peer(mut wire: Wire, mode: Mode)
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fault } {
+    upgrade(mut wire)?
+    if mode.name.ends_with("drop") { return }
+    let f = Frames { rx: std.bytes.Bytes.new() }
+    for opcode in [1u8, 2u8, 9u8] {
+        let frame = f.take(mut wire)?
+        assert frame.opcode == opcode
+        let reply = http.ws_encode_frame(true, if opcode == 9 { 10u8 } else { opcode }, frame.payload, .None)
+        wire.write(reply.view_of())?
+    }
+    let tx = std.bytes.Bytes.new()
+    http.ws_encode_frame_into(mut tx, false, 1, "split", .None)
+    http.ws_encode_frame_into(mut tx, true, 9, "ping", .None)
+    http.ws_encode_frame_into(mut tx, true, 0, "-text", .None)
+    wire.write(tx.view_of())?
+    let pong = f.take(mut wire)?
+    assert pong.opcode == 10 && std.bytes.eq(pong.payload, "ping")
+    let big = f.take(mut wire)?
+    assert big.opcode == 2 && big.payload.len() == LARGE
+    let reply = http.ws_encode_frame(true, 2, big.payload, .None)
+    wire.write(reply.view_of())?
+    let bye = http.ws_encode_frame(true, 8, [3u8, 232u8, 'b', 'y', 'e'], .None)
+    if mode.name.ends_with("auto") {
+        wire.write(bye.view_of())?
+        let ack = f.take(mut wire)?
+        assert ack.opcode == 8 && ack.payload == [3u8, 232u8]
+        return
+    }
+    let close = f.take(mut wire)?
+    assert close.opcode == 8 && close.payload == [3u8, 232u8, 'b', 'y', 'e']
+    wire.write(bye.view_of())?
+}

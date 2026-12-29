@@ -1,0 +1,107 @@
+namespace spike_protocols
+
+priv fn mask() -> [u8; 4] needs { std.sys.Random } fails { std.os.Errno } {
+    let b = std.sys.Random.bytes(4)?
+    [b[0], b[1], b[2], b[3]]
+}
+
+priv fn upgrade_request() -> http.WsClient needs { std.sys.Random } fails { std.os.Errno, http.WsError } {
+    let random = std.sys.Random.bytes(16)?
+    let nonce = [0u8; 16]
+    for i in 0u64..16 { nonce[i] = random[i] }
+    let headers: [(str, str)] = [("X-Spike", "s5")]
+    http.WsClient.connect("localhost", "/echo", nonce, headers, .Some("soap"),
+        http.WsClientConfig { max_frame_bytes: LARGE, max_message_bytes: LARGE })?
+}
+
+priv fn check_event(e: http.WsEvent, step: u64, mode: Mode) needs { std.sys.Stdio } {
+    if mode.name.ends_with("drop") {
+        assert e is .Closed(.Abnormal)
+        std.sys.Stdio.eprintln("${mode.name} upgraded=soap EOF=Abnormal")
+        return
+    }
+    match step {
+        0 => assert e == .Message(.Text("hello")),
+        1 => assert e == .Message(.Binary([0u8, 255u8])),
+        2 => assert e == .Pong(b"probe"),
+        3 => assert e == .Ping(b"ping"),
+        4 => assert e == .Message(.Text("split-text")),
+        5 => assert e == .Message(.Binary(Vec.filled<u8>(LARGE, 'z'))),
+        6 => {
+            assert e == .Closed(.Clean(.Status { code: 1000, reason: "bye" }))
+            std.sys.Stdio.eprintln("${mode.name} X-Spike=s5 protocol=soap echo=text,binary ping/pong=both fragmented=split-text echo_bytes=$LARGE close=1000/bye")
+        }
+        _ => assert false
+    }
+}
+
+priv fn plain_ws(move sock: http.Socket, mode: Mode)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { http.WsConnError, http.WsError, std.os.Errno, Fault } {
+    let request = try { upgrade_request()? } catch { e => { sock.close(); fail e } }
+    let ws = http.WsConn.from_socket(move sock, move request, until())?
+    defer ws.abort()
+    assert ws.protocol_cloned() == .Some("soap")
+    if !mode.name.ends_with("drop") {
+        ws.send_text("hello", until())?
+        ws.send_binary([0u8, 255u8], until())?
+        ws.send_ping("probe", until())?
+    }
+    for step in 0u64..7 {
+        let e = ws.next_event(until())? ?? fail Fault { why: "missing WS event" }
+        check_event(e, step, mode)
+        if e is .Closed(_) { return }
+        if step == 4 { ws.send_binary(Vec.filled<u8>(LARGE, 'z'), until())? }
+    }
+}
+
+priv fn drive_ws(mut wire: Wire, mode: Mode)
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { http.WsError, std.os.Errno, Fault } {
+    let ws = upgrade_request()?
+    let step: u64 = 0
+    let opened = false
+    let closed = false
+    loop {
+        while ws.has_pending_reply() { assert ws.encode_next_reply(mask()?) }
+        let count = ws.tx_view().len()
+        wire.write(ws.tx_view())?
+        ws.consume_tx(count)
+        if closed {
+            if !mode.name.ends_with("drop") {
+                let tail = std.bytes.Bytes.new()
+                assert wire.read(mut tail, 8000000000)? == .Some(0)
+            }
+            return
+        }
+        let data = std.bytes.Bytes.new()
+        let n = wire.read(mut data, 8000000000)? ?? fail Fault { why: "WS timeout" }
+        let events: Vec<http.WsEvent> = []
+        if n == 0 { ws.on_eof(mut events) } else { ws.receive(data.view_of(), mut events)? }
+        for e in events {
+            if e is .Opened { protocol } {
+                assert !opened && protocol == .Some("soap")
+                opened = true
+                if !mode.name.ends_with("drop") {
+                    ws.send_text("hello", mask()?)?
+                    ws.send_binary([0u8, 255u8], mask()?)?
+                    ws.send_ping("probe", mask()?)?
+                }
+            } else {
+                assert opened
+                check_event(e, step, mode)
+                if step == 4 { send_large(mut ws)? }
+                if step == 5 && !mode.name.ends_with("auto") {
+                    ws.close(.Status { code: 1000, reason: "bye" }, mask()?)?
+                }
+                closed = e is .Closed(_)
+                step += 1
+            }
+        }
+    }
+}
+
+priv fn send_large(mut ws: http.WsClient) needs { std.sys.Random } fails { std.os.Errno, http.WsError } {
+    while ws.has_pending_reply() { assert ws.encode_next_reply(mask()?) }
+    ws.send_binary(Vec.filled<u8>(LARGE, 'z'), mask()?)?
+}

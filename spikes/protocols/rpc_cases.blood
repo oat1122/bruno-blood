@@ -1,0 +1,69 @@
+namespace spike_protocols
+
+priv fn discover(mut s: Session, mut wire: Wire) -> Echo
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Fault, grpc.Status, http.H2Error, proto.Error } {
+    let call = start_call(mut s, REFLECT, grpc.CallOptions {})?
+    send_message(mut s, call, list_services())?
+    let list = pull(mut s, mut wire, mut call)? ?? fail Fault { why: "list_services" }
+    let service = field_text(field_bytes(field_bytes(list, 6)?, 1)?, 1)?
+    send_message(mut s, call, note(4, service))?
+    end_send(mut s, mut call)?
+    let found = pull(mut s, mut wire, mut call)? ?? fail Fault { why: "file_containing_symbol" }
+    let api = reflected(found)?
+    assert api.service == service
+    assert pull(mut s, mut wire, mut call)? is .None
+    check_status(call, .Ok)?
+    api
+}
+
+priv struct Example { method: str, input: Vec<str>, output: Vec<str>, expected: grpc.Code = .Ok }
+
+priv fn examples(api: Echo) -> Vec<Example> {
+    assert api.methods == ["Unary", "Collect", "Expand", "Chat"]
+    [
+        Example { method: api.methods[0].clone(), input: ["hi"], output: ["hi"] },
+        Example { method: api.methods[1].clone(), input: ["a", "b"], output: ["a+b"] },
+        Example { method: api.methods[2].clone(), input: ["c"], output: ["c-1", "c-2"] },
+        Example { method: api.methods[3].clone(), input: ["d", "e"], output: ["d", "e"] },
+        Example { method: "Unary", input: ["bad"], output: [], expected: .InvalidArgument },
+        Example { method: "Unary", input: ["wait"], output: [], expected: .DeadlineExceeded },
+        Example { method: "Chat", input: ["cancel"], output: ["cancel"], expected: .Cancelled },
+    ]
+}
+
+priv fn rpc_client(mut wire: Wire)
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    fails { Fault, grpc.Status, http.H2Error, proto.Error } {
+    let s = session(.Client)
+    let local = echo(schema()?)?
+    let api = discover(mut s, mut wire)?
+    assert api.methods == local.methods && api.service == local.service && api.tag == local.tag
+    std.sys.Stdio.eprintln("grpc TLS/h2 reflection=v1 service=${api.service} methods=${api.methods} echo.proto text_tag=${api.tag.to_u64()}")
+    for example in examples(api) {
+        let path = "/${api.service}/${example.method}"
+        let opts = if example.expected is .DeadlineExceeded { grpc.CallOptions.default().with_timeout_ms(50) } else { grpc.CallOptions {} }
+        let call = start_call(mut s, path, opts)?
+        let values: Vec<str> = []
+        for item in example.input {
+            send_message(mut s, call, note(local.tag, item))?
+            if example.method == "Chat" {
+                let reply = pull(mut s, mut wire, mut call)? ?? fail Fault { why: "chat turn" }
+                values.push(field_text(reply, api.tag)?)
+            }
+        }
+        if example.expected is .Cancelled {
+            call.cancel()
+            s.h2.cancel(call.id, mut s.tx)
+            s.flush(mut wire)?
+        } else {
+            end_send(mut s, mut call)?
+            while pull(mut s, mut wire, mut call)? is .Some(reply) { values.push(field_text(reply, api.tag)?) }
+        }
+        assert values == example.output
+        check_status(call, example.expected)?
+        std.sys.Stdio.eprintln("$path ${example.input} -> $values ${example.expected}")
+    }
+    assert s.next(mut wire)? is .GoAway { last: 15, code: 0 }
+    std.sys.Stdio.eprintln("metadata=x-test,trace-bin,x-end details=google.rpc.Status+Any deadline=50ms peer_resets=2")
+}

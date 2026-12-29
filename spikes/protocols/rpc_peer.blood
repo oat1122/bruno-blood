@@ -1,0 +1,97 @@
+namespace spike_protocols
+
+priv fn details() -> Vec<u8> {
+    let status = proto.Writer.new()
+    status.int32(1, 3)
+    status.string(2, "bad note")
+    let detail = proto.Writer.new()
+    detail.string(1, "type.googleapis.com/local.Note")
+    detail.bytes(2, note(7, "why"))
+    status.message(3, detail.finish())
+    status.finish()
+}
+
+priv fn answer(mut s: Session, id: u32, bytes: [u8]) fails { grpc.Status, http.H2Error } {
+    let frame = grpc.frame_message(bytes, .Identity, grpc.EnvelopeLimits {})?
+    s.h2.send_data(id, frame, false, mut s.tx)?
+}
+
+priv struct Incoming {
+    path: str
+    id: u32
+    parts: Vec<str> = []
+    status: grpc.Status = grpc.Status.ok()
+}
+
+priv fn respond(mut call: Incoming, mut s: Session, data: [u8])
+    needs { std.sys.Fs } fails { Fault, grpc.Status, http.H2Error, proto.Error } {
+    if call.path == REFLECT {
+        answer(mut s, call.id, reflect(schema()?, data)?)?
+        return
+    }
+    let value = field_text(data, 7)?
+    call.parts.push(value.clone())
+    match call.path {
+        "/local.Echo/Unary" => {
+            if value == "bad" { call.status = grpc.Status.invalid_argument("bad note").with_details_bin(details())? }
+            else if value != "wait" { answer(mut s, call.id, data)? }
+        }
+        "/local.Echo/Chat" => answer(mut s, call.id, data)?,
+        "/local.Echo/Collect" => (),
+        "/local.Echo/Expand" => {
+            answer(mut s, call.id, note(7, "$value-1"))?
+            answer(mut s, call.id, note(7, "$value-2"))?
+        }
+        _ => fail Fault { why: "unknown RPC" }
+    }
+}
+
+priv fn serve_call(mut s: Session, mut wire: Wire)
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+    fails { Fault, grpc.Status, http.H2Error, proto.Error } {
+    let .Headers { stream, headers, .. } = s.next(mut wire)? else { fail Fault { why: "RPC headers" } }
+    let head = grpc.parse_request_headers(headers)?
+    assert head.metadata.get("x-test") == .Some("s5")
+    assert head.metadata.get_bin("trace-bin") == .Some([0u8, 255u8])
+    let initial = grpc.response_headers(.Identity, move head.metadata)
+    s.h2.send_headers(stream, move initial, false, mut s.tx)?
+    let call = Incoming { id: stream, path: head.path }
+    let decoder = grpc.Deframer.new(.Identity, grpc.EnvelopeLimits {})
+    loop {
+        match s.next(mut wire)? {
+            .Data { stream: id, bytes, end_stream } => {
+                assert id == stream
+                let messages: Vec<Vec<u8>> = []
+                decoder.feed(bytes, mut messages)?
+                for data in messages { respond(mut call, mut s, data)? }
+                if end_stream {
+                    decoder.finish()?
+                    if call.parts == ["wait"] { assert head.timeout_ns == .Some(50000000); continue }
+                    break
+                }
+            }
+            .Reset { stream: id, code } => {
+                assert id == stream && code == 8
+                assert call.parts == ["wait"] || call.parts == ["cancel"]
+                return
+            }
+            _ => fail Fault { why: "RPC request event" }
+        }
+    }
+    if call.path == "/local.Echo/Collect" {
+        answer(mut s, stream, note(7, std.text.join(call.parts, "+")))?
+    }
+    let trailing = grpc.Metadata.new()
+    trailing.append("x-end", "done")?
+    s.h2.send_trailers(stream, grpc.response_trailers(call.status, move trailing), mut s.tx)?
+    s.flush(mut wire)?
+}
+
+priv fn rpc_peer(mut wire: Wire)
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+    fails { Fault, grpc.Status, http.H2Error, proto.Error } {
+    let s = session(.Server)
+    for _ in 0u64..8 { serve_call(mut s, mut wire)? }
+    s.h2.drain(mut s.tx)
+    s.flush(mut wire)?
+}

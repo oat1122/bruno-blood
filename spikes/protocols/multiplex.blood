@@ -1,0 +1,94 @@
+namespace spike_protocols
+
+priv fn fields() -> Vec<http.H2Field> {
+    [http.H2Field.new(":status", "200"), http.H2Field.new("x-a", "one"),
+     http.H2Field.new("x-b", "two"), http.H2Field.new("x-a", "three")]
+}
+
+priv fn serve_batch(mut wire: Wire)
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Fault, http.H2Error } {
+    let s = session(.Server)
+    let ready: u64 = 0
+    while ready < 101 {
+        match s.next(mut wire)? {
+            .Headers { stream, headers, end_stream } => {
+                let verb = http.h2_text(headers, ":method") ?? ""
+                assert (http.h2_text(headers, ":path") ?? "") == "/$stream"
+                if stream % 4 == 1 { assert verb == "GET" && end_stream; ready += 1 }
+                else { assert verb == "POST" && !end_stream }
+            }
+            .Data { stream, bytes, end_stream } => {
+                assert end_stream && std.bytes.eq(bytes, "post-$stream")
+                ready += 1
+            }
+            _ => fail Fault { why: "unexpected request event" }
+        }
+    }
+    assert s.h2.active() == 101
+    s.h2.reset(1, .Cancel, mut s.tx)
+    for i in 1u32..101 {
+        let id = 203u32 - 2 * i
+        s.h2.send_headers(id, fields(), false, mut s.tx)?
+        s.h2.send_data(id, "reply-$id", false, mut s.tx)?
+        s.h2.send_trailers(id, [http.H2Field.new("x-end", "$id")], mut s.tx)?
+    }
+    s.h2.drain(mut s.tx)
+    s.flush(mut wire)?
+}
+
+priv fn batch(mut wire: Wire, mode: Mode)
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio }
+    fails { Fault, http.H2Error } {
+    let s = session(.Client)
+    let scheme = if mode.alpn is .None { "http" } else { "https" }
+    let before = std.perf.heap_allocs()
+    for i in 0u32..101 {
+        let id = 1 + 2 * i
+        let get = i % 2 == 0
+        let headers: Vec<http.H2Field> = [http.H2Field.new(":method", if get { "GET" } else { "POST" }),
+            http.H2Field.new(":scheme", scheme), http.H2Field.new(":authority", "localhost"),
+            http.H2Field.new(":path", "/$id")]
+        let actual = s.h2.open_stream(move headers, get, mut s.tx)?
+        assert actual == id
+        if !get { s.h2.send_data(id, "post-$id", true, mut s.tx)? }
+    }
+    let allocs = std.perf.heap_allocs() - before
+    let active = s.h2.active()
+    assert active == 101
+    let done: u64 = 0
+    let reset: u32 = 0
+    let phase = Vec.filled<u8>(202, 0)
+    loop {
+        match s.next(mut wire)? {
+            .Reset { stream, code } => { assert stream == 1 && code == 8 && done == 0; reset = stream }
+            .Headers { stream, headers, end_stream } => {
+                assert reset == 1 && !end_stream
+                let expected = fields()
+                assert headers.len() == expected.len()
+                for i in 0..expected.len() {
+                    assert headers[i].name == expected[i].name && headers[i].value == expected[i].value
+                }
+                assert stream <= 201 && phase[stream.to_u64()] == 0
+                phase[stream.to_u64()] = 1
+            }
+            .Data { stream, bytes, end_stream } => {
+                assert !end_stream && std.bytes.eq(bytes, "reply-$stream")
+                assert stream <= 201 && phase[stream.to_u64()] == 1
+                phase[stream.to_u64()] = 2
+            }
+            .Trailers { stream, trailers } => {
+                assert stream <= 201 && phase[stream.to_u64()] == 2
+                assert (http.h2_text(trailers, "x-end") ?? "") == "$stream"
+                phase[stream.to_u64()] = 3
+                done += 1
+            }
+            .GoAway { last, code } => {
+                assert last == 201 && code == 0 && s.h2.draining() && done == 100
+                std.sys.Stdio.eprintln("${mode.name} connections=1 active=$active reset=$reset/8 GET=50 POST=50 replies=$done headers=:status/200,x-a/one,x-b/two,x-a/three trailers=x-end/id GOAWAY=$last/$code enqueue_allocs=$allocs")
+                return
+            }
+            _ => fail Fault { why: "unexpected response event" }
+        }
+    }
+}

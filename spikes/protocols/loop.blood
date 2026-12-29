@@ -1,0 +1,120 @@
+namespace spike_protocols
+
+priv struct Joint {
+    s: Session
+    ws: http.WsClient
+    call: grpc.CallState
+    get: bool = false
+    pong: bool = false
+}
+
+priv fn joint() -> Joint needs { std.sys.Random }
+    fails { http.H2Error, http.WsError, std.os.Errno, grpc.Status } {
+    let s = session(.Client)
+    let headers: Vec<http.H2Field> = [http.H2Field.new(":method", "GET"), http.H2Field.new(":scheme", "https"),
+        http.H2Field.new(":authority", "localhost"), http.H2Field.new(":path", "/ready")]
+    let id = s.h2.open_stream(move headers, true, mut s.tx)?
+    assert id == 1
+    let call = start_call(mut s, "/local.Echo/Unary", grpc.CallOptions {})?
+    send_message(mut s, call, note(7, "loop"))?
+    end_send(mut s, mut call)?
+    Joint { s, ws: upgrade_request()?, call }
+}
+
+priv fn Joint.bytes(mut j: Joint, slot: u64, data: [u8]) needs { std.sys.Random }
+    fails { http.H2Error, http.WsError, grpc.Status, std.os.Errno, Fault } {
+    if slot == 1 {
+        let events: Vec<http.WsEvent> = []
+        j.ws.receive(data, mut events)?
+        for e in events {
+            if e is .Opened { protocol } {
+                assert protocol == .Some("soap")
+                j.ws.send_ping("tick", mask()?)?
+            } else {
+                assert e == .Pong(b"tick") && !j.call.is_finished()
+                j.pong = true
+                j.ws.send_text("tock", mask()?)?
+            }
+        }
+        return
+    }
+    let at: u64 = 0
+    while j.s.h2.receive_stream(data, mut at, mut j.s.tx)? is .Some(event) {
+        match move event {
+            .Headers { stream: 1, headers, end_stream } => {
+                assert end_stream && (http.h2_text(headers, ":status") ?? "") == "200"
+                j.get = true
+            }
+            .Headers { stream: 3, headers, .. } => j.call.apply_initial_headers(grpc.parse_response_headers(headers)?)?,
+            .Data { stream: 3, bytes, .. } => j.call.feed_data(bytes)?,
+            .Trailers { stream: 3, trailers } => j.call.apply_trailers(grpc.parse_trailers(trailers)?),
+            _ => fail Fault { why: "loop response" }
+        }
+    }
+    assert at == data.len()
+}
+
+priv fn submit(conn: spike_protocols.mac.Conn, data: [u8]) needs { spike_protocols.mac.Mac } {
+    if data.len() == 0 { return }
+    let chunk = spike_protocols.mac.Disp.data(data, 0, 0)
+    conn.send(chunk)
+    spike_protocols.mac.Disp.release(chunk)
+}
+
+priv fn joint_loop(port: u16, anchors: u64)
+    needs { spike_protocols.mac.Mac, spike_protocols.mac.Call, std.sys.Stdio, std.sys.Random }
+    fails { std.Malformed, http.H2Error, http.WsError, std.os.Errno, grpc.Status, Fault } {
+    let j = joint()?
+    let routes: Vec<spike_protocols.mac.Route> = []
+    for protocol in ["h2", "http/1.1"] {
+        routes.push(spike_protocols.mac.Route.open(spike_protocols.mac.Wanted {
+            host: "127.0.0.1", port: "$port", server_name: "localhost", anchors, alpn: [protocol.clone()]
+        })?)
+    }
+    let bell = spike_protocols.mac.Bell.open()
+    let lanes = [spike_protocols.mac.Lane.open(bell, 64)]
+    let links: Vec<spike_protocols.mac.Conn> = []
+    links.push(spike_protocols.mac.Conn.open(0, routes[0], lanes[0]))
+    let buffer = Vec.zeroed_u8(65536)
+    let end = std.perf.now_ns() + 8000000000
+    let closed: u64 = 0
+    let stopping = false
+    while closed < links.len() {
+        let now = std.perf.now_ns()
+        assert now < end
+        let .Some(ev) = lanes[0].next() else { bell.wait(lanes, end - now); continue }
+        let slot = ev.slot
+        if ev.kind == spike_protocols.mac.STATE && ev.value == spike_protocols.mac.CANCELLED { closed += 1; continue }
+        if ev.kind == spike_protocols.mac.RECEIVED {
+            let n = spike_protocols.mac.take_bytes(ev, mut buffer)
+            if stopping { continue }
+            assert n > 0
+            j.bytes(slot, buffer[0..n])?
+        } else if !stopping && ev.kind == spike_protocols.mac.STATE {
+            assert ev.value != spike_protocols.mac.WAITING && ev.value != spike_protocols.mac.FAILED
+            if ev.value != spike_protocols.mac.READY { continue }
+            let expected = if slot == 0 { "h2" } else { "http/1.1" }
+            assert links[slot].agreed().alpn == expected
+            if slot == 0 { links.push(spike_protocols.mac.Conn.open(1, routes[1], lanes[0])) }
+        } else { continue }
+        if slot == 0 {
+            submit(links[0], j.s.tx.view_of())
+            j.s.tx.clear()
+        } else {
+            submit(links[1], j.ws.tx_view())
+            j.ws.consume_tx(j.ws.tx_view().len())
+        }
+        if j.call.is_finished() {
+            stopping = true
+            for link in links { link.cancel() }
+        } else if slot == 0 || !j.pong { links[slot].receive(65536) }
+    }
+    assert j.get && j.pong && j.call.take_message() == .Some(note(7, "loop"))
+    assert j.call.terminal_status() is .Some(status) && status.is_ok()
+    assert lanes[0].lost() == 0 && closed == 2
+    for link in move links { link.free() }
+    for route in move routes { route.close() }
+    for lane in move lanes { lane.close() }
+    bell.close()
+    std.sys.Stdio.eprintln("loop=1 bell=1 TLS=2 GET=200 WSS=pong-before-grpc grpc=OK cancelled=$closed lost=0")
+}

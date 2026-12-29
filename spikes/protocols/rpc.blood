@@ -1,0 +1,64 @@
+namespace spike_protocols
+
+priv fn start_call(mut s: Session, path: str, options: grpc.CallOptions) -> grpc.CallState
+    fails { grpc.Status, http.H2Error } {
+    let meta = grpc.Metadata.new()
+    meta.append("x-test", "s5")?
+    meta.append_bytes("trace-bin", [0u8, 255u8])?
+    let opts = grpc.CallOptions { metadata: meta, deadline: options.deadline }
+    let deadline = std.perf.now_ns() + (opts.remaining_ns(0) ?? 8000000000)
+    let headers = grpc.request_headers(path, "https", "localhost", move opts, 0)?
+    let id = s.h2.open_stream(move headers, false, mut s.tx)?
+    grpc.CallState.new(id, deadline, .Identity, grpc.EnvelopeLimits {}, 32, 1048576)
+}
+
+priv fn send_message(mut s: Session, call: grpc.CallState, data: [u8]) fails { grpc.Status, http.H2Error } {
+    let bytes = call.encode_request(data)?
+    s.h2.send_data(call.id, bytes, false, mut s.tx)?
+}
+
+priv fn end_send(mut s: Session, mut call: grpc.CallState) fails { http.H2Error } {
+    s.h2.send_data(call.id, b"", true, mut s.tx)?
+    call.mark_half_closed()
+}
+
+priv fn pull(mut s: Session, mut wire: Wire, mut call: grpc.CallState) -> Option<Vec<u8>>
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { grpc.Status, http.H2Error, Fault } {
+    s.flush(mut wire)?
+    loop {
+        if call.take_message() is .Some(msg) { return .Some(move msg) }
+        if call.is_finished() { return .None }
+        let .Some(event) = next_before(mut s, mut wire, call.deadline)? else {
+            assert std.perf.now_ns() >= call.deadline
+            call.fail_stream(grpc.Status.deadline_exceeded("expired"))
+            s.h2.cancel(call.id, mut s.tx)
+            s.flush(mut wire)?
+            return .None
+        }
+        match move event {
+            .Headers { stream, headers, .. } => {
+                assert stream == call.id
+                call.apply_initial_headers(grpc.parse_response_headers(headers)?)?
+            }
+            .Data { stream, bytes, .. } => { assert stream == call.id; call.feed_data(bytes)? }
+            .Trailers { stream, trailers } => {
+                assert stream == call.id
+                call.apply_trailers(grpc.parse_trailers(trailers)?)
+            }
+            _ => fail Fault { why: "RPC response event" }
+        }
+    }
+}
+
+priv fn check_status(call: grpc.CallState, expected: grpc.Code) fails { Fault } {
+    let status = call.terminal_status() ?? fail Fault { why: "missing grpc-status" }
+    assert status.code == expected
+    if expected is .InvalidArgument {
+        assert status.message == "bad note" && status.details_bin == .Some(details())
+    }
+    if expected is .Ok | .InvalidArgument {
+        assert call.headers.get("x-test") == .Some("s5")
+        assert call.headers.get_bin("trace-bin") == .Some([0u8, 255u8])
+        assert call.trailers.get("x-end") == .Some("done")
+    }
+}
