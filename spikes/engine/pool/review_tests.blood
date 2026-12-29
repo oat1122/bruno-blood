@@ -1,0 +1,220 @@
+namespace spike_engine.pool
+
+@derive(Copy)
+priv struct Turn {
+    send: [u8] = ""
+    read: bool = true
+    pause_ms: i64 = 0
+}
+
+@derive(Copy)
+priv struct Probe {
+    status: u16 = 200
+    length: u64 = 3
+    method: spike_engine.h1.Method = .Other
+    count: u64 = 1
+    timeout_ms: u64 = 1000
+}
+
+priv struct Outcome {
+    report: Report
+    requests: u64
+    connections: u64
+    allocs: u64
+}
+
+priv fn pause(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.Duration { ns: ms * 1_000_000 }) }
+
+priv fn next_peer(listener: std.os.Fd) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Clock } {
+    for _ in 0u64..300 {
+        match try std.sys.Net.accept_nonblocking(listener) {
+            .Ok(fd) => return .Some(move fd),
+            .Err(_) => pause(1),
+        }
+    }
+    .None
+}
+
+priv fn play(listener: std.os.Fd, script: Vec<Vec<Turn>>) -> (u64, u64) needs { std.sys.Net, std.sys.Clock } {
+    let requests: u64 = 0
+    let connections: u64 = 0
+    for turns in script {
+        let .Some(fd) = next_peer(listener) else { return (requests, connections) }
+        defer std.sys.Net.close_quiet(move fd)
+        let _ = try std.sys.Net.set_nonblocking(fd, false)
+        connections += 1
+        for turn in turns {
+            if turn.read {
+                match try request_seen(fd) {
+                    .Ok(true) => { requests += 1 },
+                    _ => break,
+                }
+            }
+            pause(turn.pause_ms)
+            if turn.send.len > 0 { let _ = try std.sys.Net.send(fd, turn.send) }
+        }
+    }
+    (requests, connections)
+}
+
+priv fn probe(p: Probe, script: Vec<Vec<Turn>>) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.os.Libc, std.tasks.Tasks, std.sys.Clock } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let target = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+    let io = spike_engine.r#loop.Connections.open(target, 1)?
+    defer io.shutdown()?
+    let stop = std.sync.Atomic.new(false)
+    let plan = Plan {
+        request: Request { wire: GET, method: p.method, status: p.status, length: p.length }
+        connections: 1, batch: 1, until: std.perf.now_ns() + 1_000_000_000
+        timeout_ns: p.timeout_ms * 1_000_000, per_connection: p.count
+    }
+    scope {
+        let server = fork { play(listener, script) }
+        let kick = fork { () }
+        let before = std.perf.heap_allocs()
+        let result = provide { spike_engine.r#loop.Tcp } { try run(mut io, plan, stop) }
+        let allocs = std.perf.heap_allocs() - before
+        let _ = kick.join()
+        let .Ok((requests, connections)) = server.join() else { assert false; return Outcome { report: Report.new(), requests: 0, connections: 0, allocs: 0 } }
+        Outcome { report: result?, requests, connections, allocs }
+    }
+}
+
+priv fn sized(total: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_bytes("HTTP/1.1 200 OK\r\nContent-Length: ${total - 42}\r\n\r\n")
+    while out.len() < total { out.push_bytes("a") }
+    move out
+}
+
+@timeout(ms: 5000)
+test "review: two responses in one packet are one error, not two successes" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.os.Libc, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let o = probe(Probe { count: 2 }, [[Turn { send: "$OK$OK" }, Turn {}]])?
+        assert o.report.success == 0 && o.report.errors == 1 && o.requests == 1
+    }
+}
+
+@timeout(ms: 5000)
+test "review: a surplus response behind a full read buffer never answers the next request" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.os.Libc, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let one = sized(16384)
+        assert one.len() == 16384
+        let two = std.bytes.Bytes.with_capacity(32768)
+        two.push_bytes(one)
+        two.push_bytes(one)
+        let o = probe(Probe { count: 2, length: 16342, timeout_ms: 200 }, [[Turn { send: two }, Turn {}, Turn {}]])?
+        assert o.report.success <= 1
+    }
+}
+
+@timeout(ms: 5000)
+test "review: one byte per packet with 103, extensions and trailers counts once" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.os.Libc, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let wire: [u8] = "HTTP/1.1 103 Hints\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2;a=\"\\\"\"\r\nab\r\n1\r\nc\r\n0\r\nX: y\r\n\r\n"
+        let turns: Vec<Turn> = []
+        for _ in 0u64..2 {
+            for i in 0u64..wire.len { turns.push(Turn { send: wire[i..i + 1], read: i == 0, pause_ms: 1 }) }
+        }
+        let o = probe(Probe { count: 2 }, [move turns])?
+        assert o.report.success == 2 && o.report.errors == 0 && o.requests == 2 && o.connections == 1
+    }
+}
+
+@timeout(ms: 5000)
+test "review: Connection close in the middle of a run reconnects and counts each once" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.os.Libc, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let last = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 3\r\n\r\nabc"
+        let o = probe(Probe { count: 5 }, [[Turn { send: OK }, Turn { send: last }], [Turn { send: OK }, Turn { send: OK }, Turn { send: OK }]])?
+        assert o.report.success == 5 && o.report.errors == 0 && o.requests == 5 && o.connections == 2
+    }
+}
+
+@timeout(ms: 5000)
+test "review: a server closing a reused connection costs one error and no replay" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.os.Libc, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let o = probe(Probe { count: 3 }, [[Turn { send: OK }, Turn {}]])?
+        assert o.report.success == 1 && o.report.errors == 1 && o.requests == 2 && o.connections == 1
+    }
+}
+
+@timeout(ms: 5000)
+test "review: the slot keeps sending new requests after a lost keep-alive" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.os.Libc, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let o = probe(Probe { count: 3 }, [[Turn { send: OK }, Turn {}], [Turn { send: OK }, Turn { send: OK }]])?
+        std.test.assert_eq("connections", o.connections, 2u64)
+        std.test.assert_eq("successes", o.report.success, 3u64)
+    }
+}
+
+@timeout(ms: 5000)
+test "review: the slot keeps sending new requests after one 500" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.os.Libc, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let bad = "HTTP/1.1 500 NO\r\nContent-Length: 3\r\n\r\nabc"
+        let o = probe(Probe { count: 2 }, [[Turn { send: bad }, Turn { send: OK }, Turn { send: OK }], [Turn { send: OK }, Turn { send: OK }]])?
+        std.test.assert_eq("errors", o.report.errors, 1u64)
+        std.test.assert_eq("successes", o.report.success, 2u64)
+    }
+}
+
+@timeout(ms: 5000)
+test "review: a late answer is never credited and the request is sent once" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.os.Libc, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let o = probe(Probe { count: 2, timeout_ms: 50 }, [[Turn { send: OK, pause_ms: 120 }], [Turn { send: OK }]])?
+        assert o.report.success == 0 && o.report.timeouts == 1 && o.requests == 1
+    }
+}
+
+@timeout(ms: 5000)
+test "review: half a body, 304, HEAD, 204 and a head larger than the read buffer" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.os.Libc, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let half = probe(Probe { count: 1 }, [[Turn { send: "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\na" }]])?
+        assert half.report.success == 0 && half.report.errors == 1 && half.requests == 1
+        let cached = Turn { send: "HTTP/1.1 304 Not Modified\r\nContent-Length: 42\r\n\r\n" }
+        let a = probe(Probe { count: 3, status: 304, length: 0 }, [[cached, cached, cached]])?
+        assert a.report.success == 3 && a.report.errors == 0 && a.requests == 3 && a.connections == 1
+        let head = Turn { send: "HTTP/1.1 200 OK\r\nContent-Length: 65536\r\n\r\n" }
+        let b = probe(Probe { count: 3, length: 0, method: .Head }, [[head, head, head]])?
+        assert b.report.success == 3 && b.report.errors == 0 && b.requests == 3
+        let big = std.bytes.Bytes.with_capacity(24000)
+        big.push_bytes("HTTP/1.1 200 OK\r\n")
+        for _ in 0u64..20 {
+            big.push_bytes("X-Pad: ")
+            for _ in 0u64..100 { big.push_bytes("0123456789") }
+            big.push_bytes("\r\n")
+        }
+        big.push_bytes("Content-Length: 3\r\n\r\nabc")
+        let c = probe(Probe { count: 2 }, [[Turn { send: big }, Turn { send: big }]])?
+        assert c.report.success == 2 && c.report.errors == 0 && c.requests == 2
+    }
+}
+
+@timeout(ms: 5000)
+test "review: a 204 that carries Content-Length 0 is a success" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.os.Libc, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let o = probe(Probe { status: 204, length: 0 }, [[Turn { send: "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n" }]])?
+        std.test.assert_eq("errors", o.report.errors, 0u64)
+        std.test.assert_eq("successes", o.report.success, 1u64)
+    }
+}
+
+priv fn reconnects(n: u64) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.os.Libc, std.tasks.Tasks, std.sys.Clock } fails { std.sys.IoError } {
+    let script: Vec<Vec<Turn>> = []
+    for _ in 0u64..n { script.push([Turn { send: "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 3\r\n\r\nabc" }]) }
+    probe(Probe { count: n }, script)?
+}
+
+@timeout(ms: 9000)
+test "review: a reconnecting run allocates no more for 60 requests than for 10" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.os.Libc, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let a = reconnects(10)?
+        let b = reconnects(60)?
+        assert a.report.success == 10 && b.report.success == 60
+        std.test.assert_eq("hot responses measured by the report", b.report.hot, 0u64)
+        std.test.assert_eq("allocations", b.allocs, a.allocs)
+    }
+}
