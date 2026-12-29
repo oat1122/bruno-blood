@@ -1,0 +1,136 @@
+namespace spike_engine.pool
+
+priv const GET: str = "GET /test HTTP/1.1\r\nHost: localhost\r\n\r\n"
+priv const OK: str = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc"
+
+@derive(Copy, Eq)
+priv enum Mode { Respond, Reconnect, Timeout, Stop }
+
+@derive(Copy)
+priv struct Scenario {
+    mode: Mode = .Respond
+    reply: [u8] = OK
+    count: u64 = 1
+}
+
+priv fn request_seen(fd: std.os.Fd) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let rx = std.bytes.Bytes.with_capacity(256)
+    while rx.len() < GET.len() {
+        if std.sys.Net.recv_upto(fd, mut rx, 256)? == 0 { return false }
+    }
+    std.bytes.eq(rx, GET)
+}
+
+priv fn peer(listener: std.os.Fd, scenario: Scenario, stop: std.sync.Atomic<bool>) -> u64
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    let accepts = if scenario.mode is .Reconnect { scenario.count } else { 1u64 }
+    let seen: u64 = 0
+    for _ in 0u64..accepts {
+        let fd = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move fd)
+        for _ in 0u64..(scenario.count / accepts) {
+            if !request_seen(fd)? { return 0 }
+            seen += 1
+            if scenario.mode is .Stop | .Timeout {
+                let begin = std.perf.now_ns()
+                if scenario.mode is .Stop { stop.store(true, .Release) }
+                let extra = std.bytes.Bytes.new()
+                let n = std.sys.Net.recv_upto(fd, mut extra, 256)?
+                if n > 0 || std.perf.now_ns() - begin >= 200_000_000 { return 0 }
+                return seen
+            }
+            std.sys.Net.send(fd, scenario.reply)?
+        }
+    }
+    seen
+}
+
+priv fn exercise(scenario: Scenario) -> Report
+    needs { std.sys.Net, std.sys.Poll, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let target = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+    let io = spike_engine.r#loop.Connections.open(target, 1)?
+    defer io.shutdown()?
+    let stop = std.sync.Atomic.new(false)
+    let plan = Plan {
+        request: Request { wire: GET, status: 200, length: 3 }
+        connections: 1, batch: 1, until: std.perf.now_ns() + 2_000_000_000
+        timeout_ns: if scenario.mode is .Timeout { 50_000_000 } else { 1_000_000_000 }
+        per_connection: if scenario.mode is .Timeout | .Stop { 0 } else { scenario.count }
+    }
+    scope {
+        let server = fork { peer(listener, scenario, stop)? }
+        let kick = fork { () }
+        let result = provide { spike_engine.r#loop.Tcp } { try run(mut io, plan, stop) }
+        let _ = kick.join()
+        let received = server.join()
+        assert received is .Ok(n) && n == scenario.count
+        let r = result?
+        std.sys.Net.set_nonblocking(listener, true)?
+        match try std.sys.Net.accept_nonblocking(listener) {
+            .Ok(fd) => {
+                std.sys.Net.close_quiet(move fd)
+                assert false
+            },
+            .Err(err) => { assert err.kind is .WouldBlock },
+        }
+        move r
+    }
+}
+
+@timeout(ms: 5000)
+test "real kqueue, socket, parsing and histogram allocate nothing per warm response" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.os.Libc, std.tasks.PoolTasks } {
+        let r = exercise(count: 200)?
+        assert r.success == 200 && r.errors == 0 && r.dials == 1
+        assert r.hot > 100 && r.allocs == 0
+        assert r.latency.percentile(99) > 0
+    }
+}
+
+@timeout(ms: 5000)
+test "an informational response and chunk trailers count once per warm exchange" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.os.Libc, std.tasks.PoolTasks } {
+        let head = "HTTP/1.1 103 Hints\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+        let body = "2;ext=ok\r\nab\r\n1\r\nc\r\n0\r\nX-End: true\r\n\r\n"
+        let reply = "$head$body"
+        let r = exercise(count: 200, reply: reply)?
+        assert r.success == 200 && r.errors == 0 && r.dials == 1
+        assert r.hot > 100 && r.allocs == 0
+    }
+}
+
+@timeout(ms: 5000)
+test "Connection close retires the socket before the next distinct request" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.os.Libc, std.tasks.PoolTasks } {
+        let r = exercise(mode: .Reconnect, count: 3, reply: "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nabc")?
+        assert r.success == 3 && r.errors == 0 && r.dials == 3
+    }
+}
+
+@timeout(ms: 5000)
+test "wrong status, wrong decoded length, truncated response and garbage fail once" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.os.Libc, std.tasks.PoolTasks } {
+        let replies: Vec<str> = [
+            "HTTP/1.1 404 Miss\r\nContent-Length: 3\r\n\r\nabc"
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n0\r\n\r\n"
+            "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\na"
+            "garbage\r\n\r\n"
+        ]
+        for reply in replies {
+            let r = exercise(reply: reply)?
+            assert r.errors == 1 && r.success == 0 && r.dials == 1 && r.timeouts == 0
+        }
+    }
+}
+
+@timeout(ms: 5000)
+test "slow peer sees one request, then EOF within 200 ms on stop or deadline" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.os.Libc, std.tasks.PoolTasks } {
+        let timeout = exercise(mode: .Timeout)?
+        assert timeout.success == 0 && timeout.timeouts == 1 && timeout.errors == 1 && timeout.dials == 1
+        let cancel = exercise(mode: .Stop)?
+        assert cancel.success == 0 && cancel.cancelled == 1 && cancel.errors == 0 && cancel.dials == 1
+    }
+}

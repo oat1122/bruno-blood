@@ -1,0 +1,105 @@
+namespace spike_engine.r#loop
+
+@derive(Copy, Eq)
+priv enum Watch { Dial, Writable, Readable }
+
+@derive(Copy)
+priv struct Link {
+    raw: i32 = -1
+    watch: Watch = .Dial
+}
+
+pub struct Connections {
+    priv target: std.sys.SocketAddr
+    pub queue: std.sys.Poller
+    priv links: Vec<Link>
+    priv cleanup_error: Option<std.sys.IoError> = .None
+}
+
+pub fn Connections.open(target: std.sys.SocketAddr, capacity: u64) -> Connections needs { std.sys.Poll } fails { std.sys.IoError } {
+    Connections { target, queue: std.sys.Poll.open()?, links: Vec.filled<Link>(capacity, Link {}) }
+}
+
+pub fn Connections.capacity(io: Connections) -> u64 { io.links.len() }
+
+pub fn Connections.shutdown(mut io: Connections) needs { std.sys.Poll, std.sys.Net } fails { std.sys.IoError } {
+    for link in mut io.links {
+        if link.raw >= 0 {
+            std.sys.Net.close_quiet(move std.os.from_raw(link.raw))
+            link.raw = -1
+        }
+    }
+    std.sys.Poll.close(mut io.queue)?
+    if io.cleanup_error is .Some(err) { fail err.clone() }
+}
+
+priv fn watch(mut io: Connections, id: std.sys.Token, next: Watch) -> bool needs { std.sys.Poll } {
+    let i = index(id)
+    if io.links[i].watch == next { return true }
+    let interest = if next is .Readable { std.sys.Interest.of(.Readable) } else { std.sys.Interest.of(.Writable) }
+    if (try std.sys.Poll.modify(mut io.queue, io.links[i].raw, id, interest)) is .Err { return false }
+    io.links[i].watch = next
+    true
+}
+
+pub layer Tcp: Transport needs { std.sys.Poll, std.sys.Net, std.os.Libc } {
+    fn start(mut io: Connections, id: std.sys.Token) -> bool {
+        let i = index(id)
+        let link = match try std.sys.Net.connect_start(io.target) {
+            .Ok(.Connected { fd }) => Link { raw: std.os.into_raw(move fd), watch: .Writable },
+            .Ok(.InProgress { fd }) => Link { raw: std.os.into_raw(move fd) },
+            .Err(_) => return false,
+        }
+        let interest = std.sys.Interest.of(.Writable)
+        if (try std.sys.Poll.register(mut io.queue, link.raw, id, interest)) is .Err {
+            std.sys.Net.close_quiet(move std.os.from_raw(link.raw))
+            return false
+        }
+        io.links[i] = link
+        true
+    }
+
+    fn poll(mut io: Connections, mut events: Vec<std.sys.PollEvent>, wait_ns: u64)
+        fails { std.sys.IoError } {
+        let _ = std.sys.Poll.wait(mut io.queue, mut events, .Some(wait_ns))?
+    }
+
+    fn read(mut io: Connections, id: std.sys.Token, mut dst: [u8]) -> Flow {
+        let fd = std.os.from_raw(io.links[index(id)].raw)
+        defer { let _ = std.os.into_raw(move fd) }
+        match try std.os.read(fd, mut dst) {
+            .Ok(0) => .Eof,
+            .Ok(n) => .Bytes(n),
+            .Err(e) if e.code == std.os.EAGAIN => .Wait,
+            .Err(_) => .Failed,
+        }
+    }
+
+    fn write(mut io: Connections, id: std.sys.Token, src: [u8]) -> Flow {
+        let i = index(id)
+        let fd = std.os.from_raw(io.links[i].raw)
+        defer { let _ = std.os.into_raw(move fd) }
+        if io.links[i].watch is .Dial {
+            if (try std.sys.Net.connect_finish(fd)) is .Err { return .Failed }
+            io.links[i].watch = .Writable
+        }
+        let n = try { std.os.Libc.write(io.links[i].raw, src)?.to_u64() } catch {
+            std.os.Errno { code } if code == std.os.EAGAIN || code == std.os.EINTR => 0u64,
+            std.os.Errno { .. } => return .Failed,
+        }
+        let next = if n == src.len { Watch.Readable } else { Watch.Writable }
+        if !watch(mut io, id, next) { return .Failed }
+        if n == 0 { .Wait } else { .Bytes(n) }
+    }
+
+    fn close(mut io: Connections, id: std.sys.Token) {
+        let i = index(id)
+        let raw = io.links[i].raw
+        if raw < 0 { return }
+        if (try std.sys.Poll.deregister(mut io.queue, raw)) is .Err(err) {
+            io.cleanup_error = .Some(err)
+        }
+        std.sys.Net.close_quiet(move std.os.from_raw(raw))
+        io.links[i].raw = -1
+    }
+}

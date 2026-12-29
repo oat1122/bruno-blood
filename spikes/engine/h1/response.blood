@@ -1,0 +1,171 @@
+namespace spike_engine.h1
+
+@derive(Copy)
+pub enum Method { Head, Other }
+
+@derive(Copy)
+pub enum Progress { More, Complete, Invalid }
+
+@derive(Copy)
+priv enum Phase { Status, Headers, Fixed, UntilClose, Size, Data, Cr, Lf, Trailers, Done, Failed }
+
+priv const LINE_MAX: u64 = 8192
+
+pub struct Decoder {
+    priv method: Method
+    priv phase: Phase = .Status
+    priv line: std.bytes.Bytes
+    priv fields: Fields = Fields {}
+    priv metadata: u64 = 0
+    priv interim: u64 = 0
+    priv left: u64 = 0
+    priv status: u16 = 0
+    priv bytes: u64 = 0
+    priv close: bool = false
+    priv previous: std.bytes.Bytes
+    priv previous_bytes: u64 = 0
+    priv previous_status: u16 = 0
+}
+
+pub fn Decoder.new(method: Method) -> Decoder {
+    Decoder { method, line: std.bytes.Bytes.with_capacity(LINE_MAX), previous: std.bytes.Bytes.with_capacity(512) }
+}
+
+pub fn Decoder.reset(mut d: Decoder) {
+    d.line.clear()
+    d.fields = Fields {}
+    d.phase = .Status
+    d.metadata = 0
+    d.interim = 0
+    d.status = 0
+    d.bytes = 0
+    d.close = false
+    d.left = 0
+}
+
+priv fn framing(mut d: Decoder) -> Phase {
+    let framed = d.fields.chunked || d.fields.length is .Some
+    if d.status < 200 {
+        if framed || d.fields.close || d.interim >= 16 { return .Failed }
+        d.interim += 1
+        d.fields = Fields {}
+        return .Status
+    }
+    d.close = d.fields.close
+    if d.status == 204 && framed { return .Failed }
+    if d.method is .Head || d.status == 204 || d.status == 304 { return .Done }
+    if d.fields.chunked { return .Size }
+    if d.fields.length is .Some(n) {
+        d.left = n
+        return if n == 0 { .Done } else { .Fixed }
+    }
+    d.close = true
+    .UntilClose
+}
+
+priv fn line_end(mut d: Decoder) -> Phase {
+    let len = d.line.len()
+    if len == 0 || d.line.byte(len - 1) != 13 { return .Failed }
+    let line = d.line.view_of()[0..len - 1]
+    match d.phase {
+        .Status => {
+            d.status = status_line(line) ?? return .Failed
+            .Headers
+        },
+        .Headers => {
+            if line.len == 0 { return framing(mut d) }
+            if field(mut d.fields, line, .Header) { .Headers } else { .Failed }
+        },
+        .Size => {
+            d.left = chunk_size(line) ?? return .Failed
+            if d.left == 0 { .Trailers } else { .Data }
+        },
+        .Trailers => {
+            if line.len == 0 { return .Done }
+            if field(mut d.fields, line, .Trailer) { .Trailers } else { .Failed }
+        },
+        _ => .Failed,
+    }
+}
+
+priv fn read_line(mut d: Decoder, src: [u8], mut pos: u64) -> Phase {
+    let end = std.bytes.find_byte(src, pos, src.len, 10)
+    if end - pos > LINE_MAX - d.line.len() { return .Failed }
+    if !(d.phase is .Size) {
+        d.metadata += end - pos
+        if d.metadata > 32768 { return .Failed }
+    }
+    d.line.push_bytes(src[pos..end])
+    pos = end
+    if end == src.len { return d.phase }
+    pos += 1
+    let next = line_end(mut d)
+    d.line.clear()
+    next
+}
+
+priv fn body(mut d: Decoder, src: [u8], mut pos: u64) -> Phase {
+    let available = src.len - pos
+    let n = if d.phase is .UntilClose { available } else { std.num.min(available, d.left) }
+    d.bytes = std.u64.checked_add(d.bytes, n) ?? return .Failed
+    pos += n
+    if d.phase is .UntilClose { return .UntilClose }
+    d.left -= n
+    if d.left > 0 { return d.phase }
+    if d.phase is .Fixed { .Done } else { .Cr }
+}
+
+pub fn Decoder.feed(mut d: Decoder, src: [u8]) -> Progress {
+    let first = d.phase is .Status && d.interim == 0 && d.line.is_empty()
+    if first && !d.previous.is_empty() && src.len == d.previous.len() + d.previous_bytes
+        && std.bytes.starts_with(src, d.previous.view_of()) {
+        d.status = d.previous_status
+        d.bytes = src.len - d.previous.len()
+        d.phase = .Done
+        return .Complete
+    }
+    let result = parse(mut d, src)
+    if first && result is .Complete && !d.close && d.interim == 0 && d.fields.length is .Some(n) && n == d.bytes {
+        let end = src.len - d.bytes
+        if end <= d.previous.cap() {
+            d.previous.clear()
+            d.previous.push_bytes(src[0..end])
+            d.previous_status = d.status
+            d.previous_bytes = d.bytes
+        }
+    }
+    result
+}
+
+priv fn parse(mut d: Decoder, src: [u8]) -> Progress {
+    let pos: u64 = 0
+    while pos < src.len {
+        d.phase = match d.phase {
+            .Status | .Headers | .Size | .Trailers => read_line(mut d, src, mut pos),
+            .Fixed | .Data | .UntilClose => body(mut d, src, mut pos),
+            .Cr => {
+                pos += 1
+                if src[pos - 1] == 13 { .Lf } else { .Failed }
+            },
+            .Lf => {
+                pos += 1
+                if src[pos - 1] == 10 { .Size } else { .Failed }
+            },
+            .Done | .Failed => { d.phase = .Failed; return .Invalid },
+        }
+    }
+    match d.phase {
+        .Failed => .Invalid,
+        .Done => .Complete,
+        _ => .More,
+    }
+}
+
+pub fn Decoder.finish(mut d: Decoder) -> Progress {
+    if d.phase is .UntilClose {
+        d.phase = .Done
+        return .Complete
+    }
+    d.phase = .Failed
+    .Invalid
+}

@@ -1,0 +1,112 @@
+namespace ramp
+
+@repr(C)
+priv struct Usage { words: [u64; 18] }
+
+@repr(C)
+priv struct Footprint { words: [u64; 37] }
+
+priv extern service Darwin {
+    fn info(pid: i32, flavor: i32, arg: u64, mut dst: [u8]) -> i32 = "proc_pidinfo"
+    fn usage(pid: i32, flavor: i32, mut out: Footprint) -> i32 = "proc_pid_rusage"
+    fn reap(pid: i32, mut status: std.sys.SpawnStatus, options: i32, mut ru: Usage) -> i32 fails { std.os.Errno } = "wait4"
+}
+
+priv fn sockets(pid: i32, mut buf: [u8]) -> u64 needs { Darwin } {
+    // PROC_PIDLISTFDS returns 8-byte proc_fdinfo records. The second u32 is the type.
+    let size = Darwin.info(pid, 1, 0, mut buf)
+    if size <= 0 || size.to_u64() >= buf.len { return 0 }
+    let count: u64 = 0
+    for i in 0u64..(size.to_u64() / 8) {
+        if buf[i * 8 + 4] == 2 { count += 1 }
+    }
+    count
+}
+
+priv fn pause_batch(pid: i32, mut buf: [u8]) -> u64 needs { Darwin, std.sys.Process, std.sys.Clock } {
+    if (try std.sys.Process.kill(pid.to_u64(), std.os.SIGSTOP)) is .Err { return 0 }
+    std.sys.Clock.sleep(std.time.nanos(300000))
+    let n = sockets(pid, mut buf)
+    if (try std.sys.Process.kill(pid.to_u64(), std.os.SIGCONT)) is .Err { return 0 }
+    n
+}
+
+@derive(Copy)
+priv struct Ramp {
+    batches: u64 = 0
+    largest: u64 = 0
+    seen: u64 = 0
+    elapsed: u64 = 0
+}
+
+priv fn pace(pid: i32, target: u64) -> Ramp needs { Darwin, std.sys.Process, std.sys.Clock } {
+    if target <= 50 { return Ramp { batches: 1, largest: target } }
+    let buf = [0u8; 8192]
+    let r = Ramp {}
+    let start = std.perf.now_ns()
+    while std.perf.now_ns() - start < 1_000_000_000 {
+        let n = sockets(pid, mut buf)
+        if n < r.seen + 24 && n < target { continue }
+        if n < target {
+            n = pause_batch(pid, mut buf)
+            if n <= r.seen { return r }
+        }
+        r.largest = std.num.max(r.largest, n - r.seen)
+        r.batches += 1
+        r.seen = n
+        if n >= target { break }
+    }
+    r.elapsed = std.perf.now_ns() - start
+    r
+}
+
+priv fn measure(cmd: Vec<str>, count: u64) -> u8
+    needs { std.sys.ProcSys, Darwin, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { std.os.Errno, std.sys.IoError } {
+    let child = std.sys.SpawnPid { value: 0 }
+    let env: Vec<str> = ["LC_ALL=C"]
+    let rc = std.sys.ProcSys.spawn_attrs(mut child, cmd[0], .None, .None, cmd, env)?
+    if rc != 0 || child.value < 2 { return 1 }
+    let pid = child.value
+    let r = pace(pid, count)
+    let _ = std.sys.wait_no_reap(std.sys.P_PID, pid, false)?
+    let info = Footprint { words: [0u64; 37] }
+    let read = Darwin.usage(pid, 4, mut info)
+    let ru = Usage { words: [0u64; 18] }
+    let status = std.sys.SpawnStatus { value: 0 }
+    let reaped = Darwin.reap(pid, mut status, 0, mut ru)?
+    if reaped != pid || status.value != 0 { return 1 }
+    // Darwin timeval has 32-bit microseconds. RUSAGE_INFO_V4 word 30 is ri_lifetime_max_phys_footprint.
+    let user = ru.words[0] * 1_000_000 + (ru.words[1] & 0xffffffff)
+    let sys = ru.words[2] * 1_000_000 + (ru.words[3] & 0xffffffff)
+    let switches = ru.words[16] + ru.words[17]
+    let peak = info.words[30]
+    let a = "{\"userUs\":$user,\"sysUs\":$sys,\"switches\":$switches,\"peak\":$peak,\"rss\":${ru.words[4]},"
+    let b = "\"maxBatch\":${r.largest},\"batches\":${r.batches},\"sockets\":${r.seen},\"rampNs\":${r.elapsed}}"
+    std.sys.Stdio.eprintln("$a$b")
+    if read != 0 || peak == 0 || r.largest > 100 || (count > 50 && r.seen < count) { return 1 }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock }
+    fails { std.os.Errno, std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() != 3 { return 2 }
+    let count = std.num.parse_u64(args[1]) ?? return 2
+    let threads = std.num.parse_u64(args[2]) ?? return 2
+    if count < 50 || count > 500 || threads < 1 || threads > 10 { return 2 }
+    if args[0] == "oha" && count > 100 && threads > 2 {
+        std.sys.Stdio.eprintln("Cannot bound oha startup batches above two workers at this concurrency")
+        return 2
+    }
+    let cmd: Vec<str> = match args[0] {
+        "oha" => [
+            "/Volumes/SSD1TB/caches/bench-rivals/dl-oha/oha", "--no-tui", "--output-format", "json"
+            "--http-version", "1.1", "--disable-compression", "-w", "-t", "5s", "-z", "3s"
+            "-c", "$count", "--worker-threads", "$threads", "http://127.0.0.1:18080/fast"
+        ],
+        "engine" => ["spikes/engine/.blood/engine", "$count", "$threads"],
+        _ => return 2,
+    }
+    provide { std.sys.ProcSys, Darwin } { measure(cmd, count)? }
+}

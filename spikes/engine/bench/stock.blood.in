@@ -1,0 +1,125 @@
+namespace spike_engine
+
+priv struct Slot {
+    handle: Option<http.BodyHandle> = .None
+    start: u64 = 0
+    bytes: u64 = 0
+}
+
+priv struct Run {
+    core: http.ClientReactorCore
+    slots: Vec<Slot>
+    request: http.ClientRequest
+    addrs: Vec<str>
+    latency: Histogram
+    end: u64
+    completed: u64 = 0
+}
+
+priv fn start(mut r: Run) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let now = std.sys.Clock.now()
+    match try r.core.config().prepare_request(r.request.clone(), .None, r.addrs) {
+        .Ok(p) => {
+            if (try r.core.submit_open(move p, now)) is .Ok(t) {
+                let i = t.slot.to_u64()
+                if i >= r.slots.len_linear() {
+                    r.slots.reserve(i + 1 - r.slots.len_linear())
+                    while i >= r.slots.len_linear() { r.slots.push_linear(Slot {}) }
+                }
+                r.slots[i].start = now
+                r.slots[i].bytes = 0
+                return
+            }
+        },
+        .Err(_) => (),
+    }
+    assert false
+}
+
+priv fn close_run(move r: Run) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    Vec.drain_with<Slot>(move r.slots) { move s =>
+        if move s.handle is .Some(h) {
+            assert (try r.core.submit_close(move h, .Abort, std.sys.Clock.now())) is .Ok
+        }
+    }
+    r.core.shutdown()
+}
+
+priv fn event(mut r: Run, move ev: http.ReactorEvent)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let now = std.sys.Clock.now()
+    match move ev {
+        .Opened { slot, response, .. } => {
+            let (status, _, body) = http.OpenedResponse.into_parts(move response)
+            assert status == 200
+            assert (try r.core.submit_read(body, 16384, now)) is .Ok
+            let old = std.mem.replace<Option<http.BodyHandle>>(mut r.slots[slot.to_u64()].handle, .Some(move body))
+            if move old is .Some(h) {
+                assert (try r.core.submit_close(move h, .Abort, now)) is .Ok
+                assert false
+            }
+        },
+        .ReadDone { slot, chunk, .. } => {
+            let i = slot.to_u64()
+            r.slots[i].bytes += chunk.data.len()
+            if !chunk.done {
+                if r.slots[i].handle is .Some(h) { assert (try r.core.submit_read(h, 16384, now)) is .Ok }
+                return
+            }
+            assert r.slots[i].bytes == 11
+            let handle = std.mem.replace<Option<http.BodyHandle>>(mut r.slots[i].handle, .None)
+            let .Some(h) = move handle else { assert false; return }
+            assert (try r.core.submit_close(move h, .Graceful, now)) is .Ok(.Closed)
+            r.latency.record(now - r.slots[i].start)
+            r.completed += 1
+            if now < r.end { start(mut r) }
+        },
+        .OpenFailed { err, .. } | .ReadFailed { err, .. } => {
+            std.sys.Stdio.eprintln("${err.describe()} dials=${r.core.dials()} reuses=${r.core.reuses()}")
+            assert false
+        },
+        .Closed { .. } => { assert false },
+    }
+}
+
+pub fn main() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio }
+    fails { std.sys.IoError, http.InvalidHeader } {
+    let args = std.os.args()
+    let c = if args.len() > 0 { std.num.parse_u64(args[0]) ?? 0 } else { 50u64 }
+    assert c > 0 && c <= 500
+    let defaults = args.len() > 1 && args[1] == "defaults"
+    let cfg = http.ClientReactorConfig {
+        allow_http: true, allow_private_ips: true
+        max_idle_per_host: if defaults { 8 } else { c }
+        max_idle_total: if defaults { 64 } else { c }
+    }
+    let req = http.ClientRequest.get("http://127.0.0.1:18080/fast").with_header("Accept", "*/*")?
+    let r = Run {
+        core: http.ClientReactorCore.open(cfg)?, slots: Vec.new_linear<Slot>()
+        request: req.with_header("User-Agent", "oha/1.17.0")?, addrs: ["127.0.0.1"]
+        latency: Histogram.new(), end: 0
+    }
+    defer close_run(move r)
+    let begin = std.sys.Clock.now()
+    r.end = begin + (if defaults { 100_000_000u64 } else { 3_000_000_000u64 })
+    let launched: u64 = 0
+    let before: u64 = 0
+    let warm: u64 = 0
+    while launched < c || r.core.active_count() > 0 {
+        if launched < c && r.completed >= launched {
+            let next = std.num.min(launched + 50, c)
+            for _ in launched..next { start(mut r) }
+            launched = next
+        }
+        if !r.core.has_events() { let _ = r.core.poll_once(.Some(100_000_000))? }
+        Vec.drain_with<http.ReactorEvent>(move r.core.take_events()) { move e => event(mut r, move e) }
+        if before == 0 && r.completed >= 2 * c {
+            warm = r.completed
+            before = std.perf.heap_allocs()
+        }
+    }
+    let ns = std.sys.Clock.now() - begin
+    let allocs = std.perf.heap_allocs() - before
+    let hot = r.completed - warm
+    std.sys.Stdio.write_out("{\"success\":${r.completed},\"ns\":$ns,\"hot\":$hot,\"allocs\":$allocs,\"dials\":${r.core.dials()},\"p50\":${r.latency.percentile(50)},\"p99\":${r.latency.percentile(99)}}\n")?
+}

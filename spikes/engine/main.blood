@@ -1,0 +1,55 @@
+namespace spike_engine
+
+priv const GET: str = "GET /fast HTTP/1.1\r\naccept: */*\r\nuser-agent: oha/1.17.0\r\nhost: 127.0.0.1:18080\r\n\r\n"
+
+priv fn client(plan: spike_engine.pool.Plan, stop: std.sync.Atomic<bool>) -> spike_engine.pool.Report
+    needs { std.sys.Net, std.sys.Poll, std.os.Libc } fails { std.sys.IoError } {
+    let io = spike_engine.r#loop.Connections.open(std.sys.SocketAddr.localhost(18080), plan.connections)?
+    defer io.shutdown()?
+    provide { spike_engine.r#loop.Tcp } { spike_engine.pool.run(mut io, plan, stop)? }
+}
+
+priv fn parallel(plan: spike_engine.pool.Plan, threads: u64, stop: std.sync.Atomic<bool>) -> spike_engine.pool.Report
+    needs { std.sys.Net, std.sys.Poll, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
+    let results = std.tasks.for_n_bounded(threads, threads) { i =>
+        let n = (i + 1) * plan.connections / threads - i * plan.connections / threads
+        let part = spike_engine.pool.Plan { connections: n, ..plan.clone() }
+        try client(part, stop)
+    }
+    let report = spike_engine.pool.Report.new()
+    for result in move results {
+        match move result {
+            .Ok(r) => report.merge(r),
+            .Err(err) => fail err,
+        }
+    }
+    move report
+}
+
+priv fn output(r: spike_engine.pool.Report, ns: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let a = "{\"success\":${r.success},\"ns\":$ns,\"hot\":${r.hot},\"allocs\":${r.allocs},\"dials\":${r.dials},"
+    let b = "\"errors\":${r.errors},\"timeouts\":${r.timeouts},\"cancelled\":${r.cancelled},"
+    std.sys.Stdio.write_out("$a$b\"p50\":${r.latency.percentile(50)},\"p99\":${r.latency.percentile(99)}}\n")?
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let n = if args.len() >= 1 { std.num.parse_u64(args[0]) ?? 0 } else { 50u64 }
+    let threads = if args.len() >= 2 { std.num.parse_u64(args[1]) ?? 0 } else { 1u64 }
+    if args.len() > 2 || n == 0 || n > 500 || threads == 0 || threads > 4 || threads > n {
+        std.sys.Stdio.eprintln("usage: engine [connections 1..500] [workers 1..4]")
+        return 2
+    }
+    let stop = std.sync.Atomic.new(false)
+    let begin = std.perf.now_ns()
+    let plan = spike_engine.pool.Plan {
+        request: spike_engine.pool.Request { wire: GET, status: 200, length: 11 }
+        connections: n, batch: 96 / threads, until: begin + 3_000_000_000
+    }
+    let result = provide { std.os.Libc } {
+        if threads == 1 { client(plan, stop)? }
+        else { provide { std.tasks.PoolTasks } { parallel(plan, threads, stop)? } }
+    }
+    output(result, std.perf.now_ns() - begin)?
+    if result.errors > 0 || result.cancelled > 0 || result.success == 0 || result.allocs > 0 { 1 } else { 0 }
+}
