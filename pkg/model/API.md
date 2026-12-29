@@ -55,6 +55,12 @@ The text format that carries these types is `docs/format.md`.
 
 ## `model.contract`
 
+- **Files that other programs write too** go through `create` and `replace`, which never take the place of something the
+  caller has not seen (`Exists`, `Changed`). `write` replaces whatever is there: only for the app's own files.
+- Call `enter(folder)` for every folder a person chose. Below it no link is followed.
+- `collection.edit` keeps the plan of a change to several files with `remember`, and undoes what is `unfinished` when the
+  collection opens.
+
 | File | Public |
 |---|---|
 | `event` | `SendEvent` = `Started` `Connected` `TlsDone` `RequestSent` `Headers` `Body` `Finished` `Failed` `Cancelled` (`is_last`) |
@@ -73,7 +79,7 @@ tests: `provide { model.contract.Files.Fake } { ... }`.
 
 | Service | Operations | Fake, and what drives it |
 |---|---|---|
-| `Files` | `read` `write` `info` `list` `make_folder` `move_to` `trash` | `Files.Fake` · `FilesControl`: `put` `text_of` `fail_next` `trashed` |
+| `Files` | `read` `write` `create` `replace` `remove` `info` `list` `make_folder` `move_to` `trash` `enter` · plans: `remember` `unfinished` `forget` | `Files.Fake` · `FilesControl`: `put` `text_of` `fail_next` `trashed` |
 | `Transport` | `start` `next` `cancel` | `Transport.Fake` · `TransportControl`: `reply` `reply_once` `requests`; build events with `answer(status, body)` and `refusal(kind, phase)` |
 | `Clock` | `now` `wall` `sleep` | `Clock.Fake` · `ClockControl`: `advance` |
 | `Secrets` | `get` `put` `remove` `keys` | `Secrets.Fake` · `SecretsControl`: `fail_next` |

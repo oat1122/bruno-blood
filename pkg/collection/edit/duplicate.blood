@@ -8,78 +8,94 @@ pub struct Duplicate {
 }
 
 /// Copies the thing at `path`, with its script or everything inside it, to the same folder under a new name. `taken` are
-/// the names of secrets that are in use. Hidden folders and links inside a folder are not copied.
+/// the names of secrets that are in use. Links, hidden folders and `node_modules` inside a folder are not copied.
 pub fn duplicate(path: str, name: str, taken: Vec<str>) -> Duplicate needs { model.contract.Files } fails { Error } {
     let folder = above(path)
     if is_folder(path)? { return duplicate_folder(path, folder, name, taken)? }
-    let target = "$folder/${free_stem(folder, file_name(name), .Pair, "")?}"
-    if path.ends_with(".lua") {
-        copy_bytes(path, "$target.lua")?
-        return Duplicate { path: "$target.lua" }
+    let target = "$folder/${free_stem(folder, file_name(name), endings_of(path, false), "")?}"
+    if !path.ends_with(".api") {
+        let copy = Duplicate { path: "$target${ending_of(path)}" }
+        copy_bytes(path, copy.path)?
+        return copy
     }
     let copy = Duplicate { path: "$target.api" }
-    copy_document(path, copy.path, name, name, taken, mut copy.secrets)?
+    let (text, lua) = copy_texts(path, name, name, taken, mut copy.secrets)?
+    carry_out(new_pair(copy.path, text, lua))?
     copy
 }
 
 priv fn copy_bytes(from: str, to: str) needs { model.contract.Files } fails { Error } {
-    try { model.contract.Files.write(to, model.contract.Files.read(from)?)? } catch { e => fail Error.Disk(e) }
+    try { model.contract.Files.create(to, model.contract.Files.read(from)?)? } catch { e => fail Error.Disk(e) }
 }
 
-/// Writes the document at `from` to `to`, comments included. `name` is its new name, or empty to keep the old one.
-priv fn copy_document(
-    from: str, to: str, name: str, base: str, taken: Vec<str>, mut secrets: Vec<collection.format.SecretCopy>
-) needs { model.contract.Files } fails { Error } {
+/// The document at `from` as the texts of a copy, comments included. `name` is its new name, or empty to keep the old one.
+priv fn copy_texts(from: str, name: str, base: str, taken: Vec<str>, mut secrets: Vec<collection.format.SecretCopy>) -> (str, str)
+    needs { model.contract.Files } fails { Error } {
     let reading = try { collection.open.load(from, mut model.Ids.new())? } catch { p => fail Error.Broken(p) }
+    let plain = reading.plain_secret()
     let document = reading.document
     if !name.is_empty() { set_name(mut document, name) }
     let used = taken.clone()
     for done in secrets { used.push(done.to.clone()) }
+    let named = !collection.format.secrets_in(document.source()).is_empty()
     let copies = collection.format.rename_secrets(mut document, base, used)
-    let text = try { collection.format.write(document)? } catch { e => fail Error.Document(e) }
-    put_pair(to, text, script_of(document).lua)?
+    let text = try { collection.format.write(document)? } catch {
+        // Only when this is `Document` may a broken file be copied as it is: it holds no password, and shares none.
+        collection.format.WriteError.Broken(p) if plain.is_some() || named => fail Error.Broken(plain ?? p)
+        e => fail Error.Document(e)
+    }
     for copy in copies { secrets.push(copy.clone()) }
+    (text, script_of(document).lua)
 }
 
 priv fn duplicate_folder(path: str, folder: str, name: str, taken: Vec<str>) -> Duplicate
     needs { model.contract.Files } fails { Error } {
+    let copy = Duplicate { path: "$folder/${free_stem(folder, file_name(name), FOLDER, "")?}" }
     let draft = new_draft(folder)?
-    fill_folder(path, folder, draft, name, taken) catch {
+    try {
+        let inner = inner_file(path)?
+        copy_document(inner, "${draft.path}/${last_part(inner)}", name, name, taken, mut copy.secrets)?
+        copy_inside(path, draft.path, name, taken, mut copy.secrets)?
+        do_step(.Move { from: draft.path.clone(), to: copy.path.clone() })?
+    } catch {
         e => {
-            let _ = try trash(draft)
+            give_up(draft)
             fail e
         }
     }
+    forget(draft.plan)
+    copy
 }
 
-priv fn fill_folder(path: str, folder: str, draft: str, name: str, taken: Vec<str>) -> Duplicate
-    needs { model.contract.Files } fails { Error } {
-    let copy = Duplicate { path: "$folder/${free_stem(folder, file_name(name), .Folder, "")?}" }
-    let inner = inner_file(path)?
-    copy_document(inner, "$draft/${last_part(inner)}", name, name, taken, mut copy.secrets)?
-    copy_inside(path, draft, name, taken, mut copy.secrets)?
-    move_path(draft, copy.path)?
-    copy
+priv fn copy_document(
+    from: str, to: str, name: str, base: str, taken: Vec<str>, mut secrets: Vec<collection.format.SecretCopy>
+) needs { model.contract.Files } fails { Error } {
+    let (text, lua) = copy_texts(from, name, base, taken, mut secrets)?
+    for step in new_pair(to, text, lua) { do_step(step)? }
 }
 
 priv fn copy_inside(from: str, to: str, base: str, taken: Vec<str>, mut secrets: Vec<collection.format.SecretCopy>)
     needs { model.contract.Files } fails { Error } {
     let there = try { model.contract.Files.list(from)? } catch { e => fail Error.Disk(e) }
-    for info in there {
-        let source = "$from/${info.name}"
-        let target = "$to/${info.name}"
-        if info.kind is .Folder && !info.name.starts_with(".") && info.name != "node_modules" {
-            try { model.contract.Files.make_folder(target)? } catch { e => fail Error.Disk(e) }
-            copy_inside(source, target, "$base ${info.name}", taken, mut secrets)?
-        }
-        // The file of the folder itself is there already, and scripts of documents come with them.
-        if !(info.kind is .File) || look(target)? is .Some(_) { continue }
-        if info.name.ends_with(".api") {
-            copy_document(source, target, "", "$base ${stem_of(info.name)}", taken, mut secrets) catch {
-                Error.Disk(e) => fail Error.Disk(e)
-                // A broken file is copied as it is.
-                _ => copy_bytes(source, target)?
+    // Documents go first, because their scripts come with them.
+    for documents in [true, false] {
+        for info in there {
+            let source = "$from/${info.name}"
+            let target = "$to/${info.name}"
+            if info.kind is .Folder && !documents && !info.name.starts_with(".") && info.name != "node_modules" {
+                do_step(.Draft(target.clone()))?
+                copy_inside(source, target, "$base ${info.name}", taken, mut secrets)?
             }
-        } else { copy_bytes(source, target)? }
+            // The file of the folder itself is there already.
+            if !(info.kind is .File) || info.name.ends_with(".api") != documents || look(target)? is .Some(_) { continue }
+            if !documents {
+                copy_bytes(source, target)?
+                continue
+            }
+            copy_document(source, target, "", "$base ${stem_of(info.name, PAIR)}", taken, mut secrets) catch {
+                Error.Document(collection.format.WriteError.Broken(_)) => copy_bytes(source, target)?
+                e => fail in_file(e, "${last_part(from)}/${info.name}")
+            }
+        }
     }
 }

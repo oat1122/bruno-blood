@@ -1,0 +1,172 @@
+// Unlike in `crash_tests.blood`, the plans count here, and the next start may be interrupted too.
+namespace collection.edit
+
+/// An app that dies when it wants to change something for the `steps`-th time, in a collection or in a plan.
+priv layer Fatal(steps: u64): model.contract.Files needs { model.contract.Files } {
+    let left: Shared<Mutex<u64>> = Shared.new_mutex(steps)
+
+    fn write(path: str, content: [u8]) fails { model.contract.FileError } { live(left, path)?; model.contract.Files.write(path, content)? }
+    fn create(path: str, content: [u8]) fails { model.contract.FileError } { live(left, path)?; model.contract.Files.create(path, content)? }
+    fn replace(path: str, was: [u8], content: [u8]) fails { model.contract.FileError } {
+        live(left, path)?
+        model.contract.Files.replace(path, was, content)?
+    }
+    fn remove(path: str, was: [u8]) fails { model.contract.FileError } { live(left, path)?; model.contract.Files.remove(path, was)? }
+    fn make_folder(path: str) fails { model.contract.FileError } { live(left, path)?; model.contract.Files.make_folder(path)? }
+    fn move_to(from: str, to: str) fails { model.contract.FileError } { live(left, from)?; model.contract.Files.move_to(from, to)? }
+    fn trash(path: str) fails { model.contract.FileError } { live(left, path)?; model.contract.Files.trash(path)? }
+    fn remember(plan: [u8]) -> str fails { model.contract.FileError } { live(left, "")?; model.contract.Files.remember(plan)? }
+    fn forget(name: str) fails { model.contract.FileError } { live(left, name)?; model.contract.Files.forget(name)? }
+    ..
+}
+
+priv fn act(action: u64, mut d: collection.format.Document, order: Vec<model.Item>) needs { model.contract.Files } fails { Error } {
+    match action {
+        7 => save("/shop/One.api", mut d)?
+        8 => delete("/shop/One.api")?
+        9 => { let _ = reorder("/order", order, 0)? }
+        _ => one_step(action)?
+    }
+}
+
+/// Every file with its text, hidden ones too.
+priv fn all_in(folder: str, mut out: Vec<str>) needs { model.contract.Files, model.contract.FilesControl } fails { model.contract.FileError } {
+    for info in model.contract.Files.list(folder)? {
+        let path = "$folder/${info.name}"
+        if info.kind is .Folder { all_in(path, mut out)? } else { out.push("$path\n${text_at(path)}") }
+    }
+}
+
+priv fn everything() -> Vec<str> needs { model.contract.Files, model.contract.FilesControl } fails { model.contract.FileError } {
+    let out: Vec<str> = []
+    for folder in ["/shop", "/order"] { all_in(folder, mut out)? }
+    out.sort()
+    out
+}
+
+priv fn reopen(folder: str) needs { model.contract.Files, std.tasks.Tasks } fails { model.contract.FileError } {
+    let _ = open(folder, mut collection.open.Index.empty(), [], mut model.Ids.new())?
+}
+
+test "a change is whole or undone at the next start, also when that is interrupted" {
+    for action in 0u64..10 {
+        for again in 0u64..5 {
+            let whole: Vec<str> = []
+            for steps in [99u64, 0, 1, 2, 3, 4, 5, 6, 7, 8] {
+                provide { model.contract.Files.Fake, std.tasks.PoolTasks } {
+                    put_shop()
+                    let d = revised()?
+                    let order = unnumbered()?
+                    let before = everything()?
+                    let result = provide { Fatal(steps) } { try act(action, mut d, order) }
+                    let _ = provide { Fatal(again) } { try reopen("/shop") }
+                    reopen("/shop")?
+                    reopen("/order")?
+                    let now = everything()?
+                    if steps == 99 { whole = now.clone() }
+                    assert now == whole || (result.is_err() && now == before)
+                    assert model.contract.Files.unfinished()?.is_empty()
+                }
+            }
+        }
+    }
+}
+
+test "what another program did after the app died stays" {
+    provide { model.contract.Files.Fake, std.tasks.PoolTasks } {
+        put_shop()
+        let d = revised()?
+        let _ = provide { Dying(1) } { try save("/shop/One.api", mut d) }
+        model.contract.FilesControl.put("/shop/One.api", EXTERNAL)
+        reopen("/shop")?
+        assert text_at("/shop/One.api") == EXTERNAL && text_at("/shop/One.lua") == "function tests() end\n"
+        assert model.contract.Files.unfinished()?.is_empty()
+
+        put_shop()
+        let _ = provide { Dying(2) } { try rename("/shop/One.api", "Uno", "") }
+        model.contract.FilesControl.put("/shop/One.lua", "-- theirs\n")
+        reopen("/shop")?
+        assert text_at("/shop/One.lua") == "-- theirs\n" && text_at("/shop/Uno.lua") == "function tests() end\n"
+        assert text_at("/shop/One.api") == ONE
+
+        put_shop()
+        d = revised()?
+        let _ = provide { Dying(1) } { try save("/shop/One.api", mut d) }
+        model.contract.FilesControl.put("/shop/One.lua", "-- edited after\n")
+        reopen("/shop")?
+        assert text_at("/shop/One.api").contains("name: New\n") && text_at("/shop/One.lua") == "-- edited after\n"
+    }
+}
+
+test "a plan waits for its own collection and for a disk that works" {
+    provide { model.contract.Files.Fake, std.tasks.PoolTasks } {
+        put_shop()
+        let _ = unnumbered()?
+        let _ = provide { Dying(1) } { try move_into("/shop/One.api", "/shop/Sub") }
+        reopen("/order")?
+        assert text_at("/shop/Sub/One.lua") != "nothing" && model.contract.Files.unfinished()?.len() == 1
+        model.contract.FilesControl.fail_next("/shop/Sub/One.lua", .Denied)
+        reopen("/shop")?
+        assert text_at("/shop/Sub/One.lua") != "nothing" && model.contract.Files.unfinished()?.len() == 1
+        reopen("/shop")?
+        assert text_at("/shop/One.lua") != "nothing" && model.contract.Files.unfinished()?.is_empty()
+    }
+}
+
+test "a new collection that never got its name goes when its neighbour opens" {
+    provide { model.contract.Files.Fake, std.tasks.PoolTasks } {
+        put_shop()
+        let document: collection.format.Document = .Collection(model.Collection { name: "Next" })
+        let _ = provide { Dying(2) } { try create("", mut document) }
+        let _ = provide { Dying(1) } { try create("/shop", mut document) }
+        assert model.contract.Files.info("/shop/.draft-1")? is .Some(_)
+        reopen("/shop")?
+        assert model.contract.Files.info("/shop/.draft-1")? is .None && model.contract.Files.unfinished()?.is_empty()
+    }
+}
+
+test "only plans of this app version for paths inside the collection are used" {
+    provide { model.contract.Files.Fake, std.tasks.PoolTasks } {
+        put_shop()
+        let _ = model.contract.Files.remember("[{\"Later\":1}]")?
+        let _ = model.contract.Files.remember("{")?
+        let _ = remember([.Write { path: "/shop/../order/A.api", was: .Some("x"), now: "y" }, .Move { from: "/shop/a", to: "/shop/b" }])?
+        reopen("/shop")?
+        assert model.contract.Files.unfinished()?.len() == 3
+    }
+}
+
+priv const SCRIPT: str = "function tests() end\n"
+
+priv fn names_in(folder: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names = [entry.name.clone() for entry in std.sys.Fs.list(folder)?]
+    names.sort()
+    std.text.join(names, " ")
+}
+
+test "a collection behind a link is repaired after the app died at any moment" {
+    for name in ["Uno", "one"] {
+        for steps in 0u64..10 {
+            provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+                let temp = std.r#test.TempDir.with_prefix("repair")?
+                defer std.r#test.TempDir.close_quiet(move temp)
+                let dir = temp.path()
+                std.sys.Fs.make_dir_all("$dir/real")?
+                std.sys.Fs.symlink("$dir/real", "$dir/shop")?
+                std.sys.Fs.write("$dir/real/One.api", std.bytes.of_str(ONE))?
+                std.sys.Fs.write("$dir/real/One.lua", std.bytes.of_str(SCRIPT))?
+                provide { store.disk.Trash.Missing } { provide { store.disk.Disk, store.disk.Journal("$dir/app/journal") } {
+                    reopen("$dir/shop")?
+                    let done = provide { Fatal(steps) } { try rename("$dir/shop/One.api", name, "") }
+                    reopen("$dir/shop")?
+                    let stem = if done.is_ok() { "$name" } else { "One" }
+                    assert names_in("$dir/real")? == "$stem.api $stem.lua"
+                    assert std.sys.Fs.read_text("$dir/real/$stem.api")? == ONE.replace("name: One", "name: $stem")
+                    assert std.sys.Fs.read_text("$dir/real/$stem.lua")? == SCRIPT
+                    assert steps < 5 || done.is_ok()
+                } }
+                assert !std.sys.Fs.exists("$dir/app/journal")? || names_in("$dir/app/journal")?.is_empty()
+            }
+        }
+    }
+}

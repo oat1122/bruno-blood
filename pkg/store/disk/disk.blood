@@ -1,52 +1,112 @@
 namespace store.disk
 
-/// The real disk. A written file is on stable storage before the call returns, and a crash at any moment leaves the
-/// old or the new content, never half of it.
-pub layer Disk: model.contract.Files needs { std.sys.Fs, Trash } {
+/// The real disk: provide it where a program or test starts, inside a `provide` that has a `Trash`.
+pub bundle Disk = { LibSystem, Renames.Mac, Volume }
+
+/// The disk on top of `Renames`. A written file is on stable storage before the call returns, and a crash at any moment
+/// leaves the old or the new content, never half of it. It keeps no plans; `Journal` does.
+pub layer Volume: model.contract.Files needs { std.sys.Fs, Trash, Renames } {
+    let roots: Shared<Mutex<Vec<Root>>> = Shared.new_mutex([])
+
     fn read(path: str) -> Vec<u8> fails { model.contract.FileError } {
-        try { std.sys.Fs.read(path)? } catch { e => fail refused(e, path) }
+        let place = way(roots, path, .Loose)?
+        try { std.sys.Fs.read_regular_bounded_nofollow(place, std.sys.MAX_FILE_LEN)?.into_vec() } catch { e => fail refused(e, path) }
     }
     fn write(path: str, content: [u8]) fails { model.contract.FileError } {
-        // A rename would put a file where the link was, and writing through it could leave the collection.
-        let there = at(path)?
-        if there is .Some(stat) && stat.kind is .Symlink { fail failure(.Other, path, "this is a link to another file") }
+        let place = way(roots, path, .Loose)?
+        let there = at(place, path)?
+        if there is .Some(stat) { only_file(stat, path)? }
         try {
             // `write` keeps the mode bits of the file it replaces, and `write_durable` gives a new one 0644.
-            if there.is_some() { std.sys.Fs.write(path, content.to_vec())? } else { std.sys.Fs.write_durable(path, content, .Stable)? }
+            if there.is_some() { std.sys.Fs.write(place, content.to_vec())? } else { std.sys.Fs.write_durable(place, content, .Stable)? }
         } catch { e => fail refused(e, path) }
     }
+    fn create(path: str, content: [u8]) fails { model.contract.FileError } {
+        let place = way(roots, path, .Strict)?
+        if at(place, path)?.is_some() { fail failure(.Exists, path, "") }
+        try { publish(stage(place, .None, content)?, place)? } catch { e => fail refused(e, path) }
+        settle(place)
+    }
+    fn replace(path: str, was: [u8], content: [u8]) fails { model.contract.FileError } {
+        let place = way(roots, path, .Strict)?
+        let mode = expect(place, path, was)?
+        let done = try { exchange(stage(place, .Some(mode), content)?, place, was, content.to_vec())? } catch { e => fail refused(e, path) }
+        settle(place)
+        if !done { fail failure(.Changed, path, "") }
+    }
+    fn remove(path: str, was: [u8]) fails { model.contract.FileError } {
+        let place = way(roots, path, .Strict)?
+        let _ = expect(place, path, was)?
+        let done = try { take_out(place, was)? } catch { e => fail refused(e, path) }
+        settle(place)
+        if !done { fail failure(.Changed, path, "") }
+    }
     fn info(path: str) -> Option<model.contract.FileInfo> fails { model.contract.FileError } {
-        let .Some(stat) = at(path)? else { return .None }
+        let .Some(stat) = at(way(roots, path, .Loose)?, path)? else { return .None }
         .Some(described(std.path.file_name(path) ?? "", stat))
     }
     fn list(path: str) -> Vec<model.contract.FileInfo> fails { model.contract.FileError } {
-        let entries = try { std.sys.Fs.list(path)? } catch { e => fail refused(e, path) }
+        let place = way(roots, path, .Folder)?
+        let entries = try { std.sys.Fs.list(place)? } catch { e => fail refused(e, path) }
         let found: Vec<model.contract.FileInfo> = Vec.with_capacity(entries.len())
         for entry in entries {
             // It may have gone since the folder was read.
-            if at("$path/${entry.name}")? is .Some(stat) { found.push(described(entry.name, stat)) }
+            if at("$place/${entry.name}", path)? is .Some(stat) { found.push(described(entry.name, stat)) }
         }
         found
     }
     fn make_folder(path: str) fails { model.contract.FileError } {
-        try { std.sys.Fs.make_dir_all(path)? } catch { e => fail refused(e, path) }
+        let place = way(roots, path, .Folder)?
+        try { std.sys.Fs.make_dir_all(place)? } catch { e => fail refused(e, path) }
     }
     fn move_to(from: str, to: str) fails { model.contract.FileError } {
-        let .Some(source) = at(from)? else { fail failure(.NotFound, from, "") }
-        // On a disk that ignores letter case, `a` is already at `A`: renaming one to the other is no clash.
-        if at(to)? is .Some(target) && !(target.inode == source.inode && target.dev == source.dev && source.nlink <= 1) {
-            fail failure(.Exists, to, "")
-        }
-        try { std.sys.Fs.rename(from, to)? } catch { e => fail refused(e, to) }
+        let source = way(roots, from, .Strict)?
+        let target = way(roots, to, .Strict)?
+        if at(source, from)? is .None { fail failure(.NotFound, from, "") }
+        try { rename_new(source, target)? } catch { e => fail refused(e, to) }
+        settle(target)
+        if (std.path.parent(source) ?? "") != (std.path.parent(target) ?? "") { settle(source) }
     }
-    fn trash(path: str) fails { model.contract.FileError } { Trash.put(path)? }
+    fn trash(path: str) fails { model.contract.FileError } {
+        let place = way(roots, path, .Strict)?
+        Trash.put(place) catch { e => fail failure(e.kind, path, e.detail) }
+        settle(place)
+    }
+    fn enter(folder: str) fails { model.contract.FileError } {
+        let place = try { std.sys.Fs.resolve(folder)? } catch { e => fail refused(e, folder) }
+        // `resolve` also answers for a folder that is not there.
+        let .Some(stat) = at(place, folder)? else { fail failure(.NotFound, folder, "") }
+        if !(stat.kind is .Dir) { fail failure(.Other, folder, "this is not a folder") }
+        let name = if folder.ends_with("/") { folder[..folder.len() - 1].clone() } else { folder.clone() }
+        roots.with_mutex { mut all =>
+            for i in 0..all.len() { if all[i].folder == name { let _ = try all.remove(i); break } }
+            all.push(Root { folder: name, place })
+        }
+    }
 }
 
-priv fn at(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { model.contract.FileError } {
-    try { .Some(std.sys.Fs.lstat(path)?) } catch {
+/// What is at `place`, which the caller calls `path`.
+priv fn at(place: str, path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { model.contract.FileError } {
+    try { .Some(std.sys.Fs.lstat(place)?) } catch {
         std.sys.IoError { kind, .. } if kind is .NotFound | .NotDir => .None
         e => fail refused(e, path)
     }
+}
+
+/// Refuses anything but a file. A rename would put a file where a link was, and writing through it could leave the
+/// collection.
+priv fn only_file(stat: std.sys.Stat, path: str) fails { model.contract.FileError } {
+    if stat.kind is .Symlink { fail failure(.Other, path, "this is a link to another file") }
+    if !(stat.kind is .File) { fail failure(.Other, path, "this is not a file") }
+}
+
+/// Refuses unless there is a file that holds `was`, and answers its mode bits.
+priv fn expect(place: str, path: str, was: [u8]) -> u16 needs { std.sys.Fs } fails { model.contract.FileError } {
+    let .Some(stat) = at(place, path)? else { fail failure(.NotFound, path, "") }
+    only_file(stat, path)?
+    let bytes = try { std.sys.Fs.read_regular_bounded_nofollow(place, std.sys.MAX_FILE_LEN)? } catch { e => fail refused(e, path) }
+    if !std.bytes.eq(bytes.view_of(), was) { fail failure(.Changed, path, "") }
+    stat.mode
 }
 
 priv fn described(name: str, stat: std.sys.Stat) -> model.contract.FileInfo {
@@ -56,5 +116,6 @@ priv fn described(name: str, stat: std.sys.Stat) -> model.contract.FileInfo {
         .Symlink => .Link
         _ => .Other
     }
-    model.contract.FileInfo { name: name.clone(), kind, size: stat.len, modified: stat.modified.ns }
+    // A program can put the time of the content back, but not that of the last change to the file.
+    model.contract.FileInfo { name: name.clone(), kind, size: stat.len, modified: std.num.max(stat.modified.ns, stat.changed.ns) }
 }
