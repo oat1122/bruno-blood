@@ -39,5 +39,6 @@ C1 กับ C2 ใช้ผู้เขียนคนเดียวแล้�
 | B4 + B7 + B8 + B10 | ทำอยู่ | C opus max | X | feat/send | – | – | 0 | นำ `brotli` ของ Blood มาไว้ใน `vendor/` |
 | U3 | ทำอยู่ | C opus max | X | feat/u3 | – | – | 0 | – |
 | U1 + U2 + ธีม | รอตรวจ | X astra high | C | feat/w1 | 41c9379 | – | 0 | เทสต์ผ่าน 25/25 ภาพ `docs/design/gallery-blood.png` ผู้ประสานงานดูแล้วตรงแบบ |
-| C3 + U7–U9 โครงหน้าต่าง | ทำอยู่ | X astra max | C | feat/shell | – | – | 0 | ต่อยอดจาก feat/w1 และ feat/c1 ที่ยังไม่ merge |
+| C3 + U7–U9 โครงหน้าต่าง | รอตรวจ | X astra max | C | feat/shell | c496fd5 | – | 0 | เทสต์ 51/51 (ผู้ประสานงานรันซ้ำ) เปิดซ้ำ 135 ms RAM 48 MB CPU 0.08% · **เปิดครั้งแรกหลัง build 563 ms เกินเป้า V1** · หลังเลื่อนหนัก 90.6 MB เกิน 88 |
+| A2 + A3 + A10 นำเข้า Bruno | ทำอยู่ | X astra high | C | feat/bruno | – | – | 0 | นำ `yaml` ของ Blood มาไว้ใน `vendor/` |
 | U23 สร้าง `.app` และไอคอน | รอตรวจ | ผู้ประสานงาน | – | – | 6e8a70e | – | 0 | `tools/mac/app.sh` แอปเปล่า 1.5 MB RAM ตอนนิ่ง 29 MB · ยังไม่มีแถบเมนูและ `bruno://` |
