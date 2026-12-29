@@ -1,0 +1,236 @@
+/// `spike_script bench | threads N | json | hold N | spin | reuse N`
+namespace spike_script
+
+@derive(Copy, Eq, Show)
+pub enum Way { FreshAll, Fresh, Clone, CloneCompile, Reuse, ReuseCollect, VmOnly, CloneOnly }
+
+priv struct Fixture { lib: Library, prelude: lua.Chunk }
+
+priv fn fixture() -> Fixture fails { lua.Error } {
+    let lib = Library.new()?
+    lib.add("main", SCRIPT)?
+    lib.add("same", "local x = 1")?
+    Fixture { lib: move lib, prelude: lua.compile(PRELUDE)? }
+}
+
+@inline(never)
+priv fn keep<T>(_x: T) {}
+
+priv fn sample_reply() -> Reply { Reply { status: 200, body: std.bytes.of_str(BODY) } }
+
+/// Runs `n` scripts one way and answers how many `test` calls passed.
+priv fn go(f: Fixture, way: Way, n: u64) -> u64 needs { Wire, std.tasks.Tasks } fails { lua.Error } {
+    let passed: u64 = 0
+    let limits = lua.Limits.standard()
+    let kept = f.lib.template.clone()
+    for _ in 0..n {
+        let env = Env.new()
+        defer Env.close(move env)
+        let out: Option<Outcome> = match way {
+            .FreshAll => {
+                let vm = prelude_vm(lua.compile(PRELUDE)?, limits)?
+                .Some(run_in(mut vm, f.lib, env, "main", 0, sample_reply()))
+            },
+            .Fresh => {
+                let vm = prelude_vm(f.prelude, limits)?
+                .Some(run_in(mut vm, f.lib, env, "main", 0, sample_reply()))
+            },
+            .Clone => .Some(run_script(f.lib, env, "main", 0, sample_reply())),
+            .CloneCompile => {
+                let chunk = lua.compile(SCRIPT)?
+                keep(chunk)
+                .Some(run_script(f.lib, env, "main", 0, sample_reply()))
+            },
+            .Reuse => .Some(run_in(mut kept, f.lib, env, "main", 0, sample_reply())),
+            .ReuseCollect => {
+                let o = run_in(mut kept, f.lib, env, "main", 0, sample_reply())
+                kept.collect()
+                .Some(move o)
+            },
+            .VmOnly => { let vm = lua.Vm.with_limits(limits)?; keep(vm); .None },
+            .CloneOnly => { let vm = f.lib.template.clone(); keep(vm); .None },
+        }
+        if out is .Some(o) {
+            if o.error is .Some(e) { fail lua.Error.host(e.message) }
+            for r in o.run.results { if r.ok { passed += 1 } }
+        }
+    }
+    passed
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }
+
+priv fn micros(ns: u64, n: u64) -> str {
+    let tenth = ns / (n * 10)
+    "${tenth / 100}.${(tenth / 10) % 10}${tenth % 10}"
+}
+
+priv fn bench(ways: Vec<Way>, n: u64) needs { std.sys.Stdio, Wire, std.tasks.Tasks } fails { lua.Error, std.sys.IoError } {
+    let f = fixture()?
+    say("way            us/script(median) min max   allocs/script  KB/script  passed")?
+    let times: Vec<Vec<u64>> = []
+    for w in ways { times.push([]); let _ = go(f, w, n)? }
+    // One round of each, in turn, so that drift hits all of them.
+    for _ in 0..11 {
+        for k in 0..ways.len() {
+            let t0 = std.perf.now_ns()
+            let _ = go(f, ways[k], n)?
+            times[k].push(std.perf.now_ns() - t0)
+        }
+    }
+    for k in 0..ways.len() {
+        let (a0, b0) = (std.perf.heap_allocs(), std.perf.heap_bytes())
+        let passed = go(f, ways[k], n)?
+        let (a1, b1) = (std.perf.heap_allocs(), std.perf.heap_bytes())
+        times[k].sort()
+        say("${ways[k]}  ${micros(times[k][5], n)}  ${micros(times[k][0], n)}  ${micros(times[k][10], n)}  ${(a1 - a0) / n}  ${(b1 - b0) / n / 1024}  $passed")?
+    }
+}
+
+priv fn threads(workers: u64, n: u64) needs { std.sys.Stdio, std.tasks.Tasks } fails { lua.Error, std.sys.IoError } {
+    let f = fixture()?
+    for way in [Way.Fresh, Way.Clone] {
+        let times: Vec<u64> = []
+        let passed: u64 = 0
+        for _ in 0..12 {
+            let t0 = std.perf.now_ns()
+            let got = std.tasks.run_workers(workers) { _i =>
+                provide { Wire.Off } { try { go(f, way, n)? } catch { _ => 0 } }
+            }
+            times.push(std.perf.now_ns() - t0)
+            passed = 0
+            for g in got { passed += g }
+        }
+        times.sort()
+        let total = workers * n
+        say("$way threads=$workers scripts=$total us/script(wall) ${micros(times[6], total)} min ${micros(times[0], total)}  1000 scripts=${times[6] / total} us  passed=$passed")?
+    }
+}
+
+priv fn json(bytes: u64) needs { std.sys.Stdio, Wire, std.tasks.Tasks } fails { lua.Error, std.sys.IoError, std.json.Bad } {
+    let text = big_json(bytes)
+    let lib = Library.new(lua.Limits { max_steps: 200_000_000, max_tables: 4_000_000, max_mem_bytes: 2_000_000_000 })?
+    lib.add("none", "local x = 1")?
+    lib.add("json", "local b = res.json() if b[10].name ~= 'User number 9' then error('bad') end")?
+    let (p, d, t): (Vec<u64>, Vec<u64>, Vec<u64>) = ([], [], [])
+    let (allocs, kb) = (0u64, 0u64)
+    for _ in 0..11 {
+        let t0 = std.perf.now_ns()
+        let doc = std.json.Doc.parse(text)?
+        let name = if doc.root().at(9) is .Some(u) { if u.get("name") is .Some(s) { s.as_str() ?? "" } else { "" } } else { "" }
+        assert name == "User number 9"
+        let t1 = std.perf.now_ns()
+        let i = import_json(text)?
+        let t2 = std.perf.now_ns()
+        keep(i)
+        let env = Env.new()
+        defer Env.close(move env)
+        let (a0, b0) = (std.perf.heap_allocs(), std.perf.heap_bytes())
+        let r = Reply { status: 200, body: std.bytes.of_str(text) }
+        let t3 = std.perf.now_ns()
+        let o = run_script(lib, env, "json", 0, move r)
+        let t4 = std.perf.now_ns()
+        allocs = std.perf.heap_allocs() - a0
+        kb = (std.perf.heap_bytes() - b0) / 1024
+        if o.error is .Some(e) { fail lua.Error.host(e.message) }
+        p.push(t1 - t0)
+        d.push(t2 - t1)
+        t.push(t4 - t3)
+    }
+    p.sort()
+    d.sort()
+    t.sort()
+    say("bytes=${text.len()} parse+one lookup ${micros(p[5], 1)} us | to lua.Value ${micros(d[5], 1)} us | whole res.json() script ${micros(t[5], 1)} us (min ${micros(t[0], 1)}) allocs=$allocs KB allocated=$kb")?
+}
+
+/// Keeps `n` VMs alive after a script ran in each, for an outside look at the process size.
+priv fn hold(n: u64) needs { std.sys.Stdio, Wire, std.tasks.Tasks } fails { lua.Error, std.sys.IoError } {
+    let f = fixture()?
+    let vms: Vec<lua.Vm> = []
+    for _ in 0..n {
+        let env = Env.new()
+        defer Env.close(move env)
+        let vm = f.lib.template.clone()
+        let _ = run_in(mut vm, f.lib, env, "main", 0, sample_reply())
+        vms.push(move vm)
+    }
+    say("held ${vms.len()}")?
+}
+
+/// Peak memory of one `res.json()` script; `kind` picks how far it goes.
+priv fn json_once(bytes: u64, kind: str) needs { std.sys.Stdio, Wire, std.tasks.Tasks } fails { lua.Error, std.sys.IoError, std.json.Bad } {
+    let text = big_json(bytes)
+    if kind == "doc" {
+        let doc = std.json.Doc.parse(text)?
+        say("doc ${doc.root().len()}")?
+        return
+    }
+    if kind == "text" { say("text ${text.len()}")?; return }
+    let limits = if kind == "standard" { lua.Limits.standard() } else { lua.Limits { max_steps: 200_000_000, max_tables: 4_000_000, max_mem_bytes: 2_000_000_000 } }
+    let lib = Library.new(limits)?
+    lib.add("json", "print(#res.json())")?
+    let env = Env.new()
+    defer Env.close(move env)
+    let o = run_script(lib, env, "json", 0, Reply { status: 200, body: std.bytes.of_str(text) })
+    say("lua ${o.run.prints} ${if o.error is .Some(e) { e.message.clone() } else { "ok" }}")?
+}
+
+/// Time from cancel to the end of the script, worst of 20.
+priv fn cancel() needs { std.sys.Stdio, Wire, std.tasks.Tasks } fails { lua.Error, std.sys.IoError } {
+    for src in ["while true do end", "bru.sleep(10000)", "while true do ('x'):rep(1000000) end", "local s = ('a'):rep(3000) while true do s:find(('a*'):rep(8) .. 'b') end"] {
+        let lib = Library.new(lua.Limits { max_steps: 1_000_000_000, max_mem_bytes: 4_000_000_000 })?
+        lib.add("main", src)?
+        let worst: u64 = 0
+        let last = ""
+        for _ in 0..20 {
+            let env = Env.new()
+            defer Env.close(move env)
+            let (from, ended, text) = scope {
+                let tok = std.tasks.scope_token()
+                let t = fork {
+                    let o = run_script(lib, env, "main", 0, sample_reply())
+                    (std.perf.now_ns(), if o.error is .Some(e) { e.message.clone() } else { "no error" })
+                }
+                try { std.tasks.sleep(std.time.millis(20))? } catch { _ => () }
+                let from = std.perf.now_ns()
+                std.tasks.CancelToken.cancel(tok)
+                let (ended, text) = std.tasks.Task.join_ok(move t)
+                (from, ended, move text)
+            }
+            if ended > from && ended - from > worst { worst = ended - from }
+            last = move text
+        }
+        say("$src | worst ${micros(worst, 1)} us | $last")?
+    }
+}
+
+/// How long the step limit takes to end an endless loop.
+priv fn spin() needs { std.sys.Stdio, Wire, std.tasks.Tasks } fails { lua.Error, std.sys.IoError } {
+    for (name, src) in [("empty loop", "while true do end"), ("arithmetic", "local i = 0 while true do i = i + 1 end"), ("closure call", "local f = function(x) return x end while true do f(1) end"), ("host call", "while true do bru.getVar('x') end"), ("slow pattern", "local s = ('a'):rep(3000) while true do s:find(('a*'):rep(8) .. 'b') end")] {
+        let lib = Library.new()?
+        lib.add("main", src)?
+        let env = Env.new()
+        defer Env.close(move env)
+        let t0 = std.perf.now_ns()
+        let o = run_script(lib, env, "main", 0, sample_reply())
+        let t1 = std.perf.now_ns()
+        say("$name: 10,000,000 steps in ${(t1 - t0) / 1_000_000} ms (${if o.error is .Some(e) { e.message.clone() } else { "no error" }})")?
+    }
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { lua.Error, std.sys.IoError, std.json.Bad, std.Malformed, std.Overflow } {
+    let args = std.os.args()
+    let n: u64 = if args.len() > 1 { std.num.parse_u64(args[1])? } else { 2000 }
+    let mode: str = if args.len() > 0 { args[0].clone() } else { "bench" }
+    provide { std.tasks.PoolTasks, Wire.Off } {
+        if mode == "bench" { bench([.FreshAll, .Fresh, .Clone, .CloneCompile, .VmOnly, .CloneOnly], n)? }
+        else if mode == "reuse" { bench([.Clone, .Reuse, .ReuseCollect], n)? }
+        else if mode == "threads" { threads(n, 2000)? }
+        else if mode == "json" { json(n)? }
+        else if mode == "once" { json_once(n, if args.len() > 2 { args[2].clone() } else { "lua" })? }
+        else if mode == "hold" { hold(n)? }
+        else if mode == "clone" { say("passed ${go(fixture()?, .Clone, n)?}")? }
+        else if mode == "cancel" { cancel()? }
+        else { spin()? }
+    }
+}

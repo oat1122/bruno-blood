@@ -1,0 +1,108 @@
+/// A one-connection-at-a-time HTTP server on localhost, for the network questions.
+namespace spike_script
+
+pub fn serve(listener: std.os.Fd, count: u64) needs { std.sys.Net } {
+    for i in 0..count {
+        let _ = try { serve_one(listener, i)? }
+    }
+}
+
+priv fn serve_one(listener: std.os.Fd, i: u64) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    let rx = std.bytes.Bytes.new()
+    let want: u64 = std.u64.MAX
+    while rx.len() < want {
+        if std.sys.Net.recv_upto(fd, mut rx, 65536)? == 0 { break }
+        want = request_len(rx.to_str() ?? "")
+    }
+    let text = rx.to_str() ?? ""
+    let line = text.lines()[0].clone()
+    if line.contains("/silent") {
+        // Hold the connection until the client goes away.
+        while std.sys.Net.recv_upto(fd, mut rx, 65536)? > 0 {}
+        return
+    }
+    let body = "{\"line\":${std.json.encode(line)},\"got\":${body_of(text)},\"n\":$i,\"none\":null,\"list\":[]}"
+    let head = "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n"
+    std.sys.Net.send(fd, "$head$body")?
+}
+
+priv fn body_of(text: str) -> str {
+    let at = text.find("\r\n\r\n") catch { _ => return "null" }
+    if at + 4 == text.len() { "null" } else { text[at + 4..text.len()].clone() }
+}
+
+priv fn request_len(text: str) -> u64 {
+    let at = text.find("\r\n\r\n") catch { _ => return std.u64.MAX }
+    for l in text.lines() {
+        if l.starts_with("Content-Length: ") { return at + 4 + (std.num.parse_u64(l[16..l.len()].clone()) ?? 0) }
+    }
+    at + 4
+}
+
+test "q2 bru.sendRequest from Lua reaches a localhost server through a service" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, Wire.Local } {
+        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move l)
+        let port = std.sys.Net.local_port(l)?
+        let text = scope {
+            let server = fork { serve(l, 2) }
+            let src = "local base = 'http://127.0.0.1:$port'\n"
+            src.push(r#"
+local a = bru.sendRequest(base .. "/hello")
+local b = bru.sendRequest({ method = "POST", url = base .. "/items", data = { name = "x", tags = bru.array({}), gone = bru.null } })
+test("get", function()
+  expect(a.status).to.equal(201)
+  expect(a.data.line).to.equal("GET /hello HTTP/1.1")
+  expect(a.data.none).to.be.Null()
+  expect(a.data.list).to.be.an("array")
+end)
+test("post", function()
+  expect(b.data.got).to.deep.equal({ name = "x", tags = bru.array({}), gone = bru.null })
+  expect(b.data.n).to.equal(1)
+end)
+local ok, e = pcall(bru.sendRequest, "http://127.0.0.1:1/")
+print(ok, e)
+"#)
+            let o = try { run_one(src, "{}")? }
+            std.tasks.Task.cancel(move server)
+            describe(o?)
+        }
+        assert text == "PASS get\nPASS post\nprint false\tconnection failed: Connection refused\n"
+    }
+}
+
+test "q3 a host call runs another script, two levels deep, and shares variables" {
+    let lib = Library.new()?
+    lib.add("main", r#"
+leak = "main"
+bru.setVar("path", "main")
+local r = bru.runRequest("child")
+test("child", function() expect(r.status).to.equal(200) end)
+print(bru.getVar("path"), leak)
+"#)?
+    lib.add("child", r#"
+local before = leak
+leak = "child"
+bru.setVar("path", bru.getVar("path") .. ">child")
+local r = bru.runRequest("grandchild")
+bru.setVar("path", bru.getVar("path") .. ">" .. r.status .. tostring(before))
+"#)?
+    lib.add("grandchild", "bru.setVar('path', bru.getVar('path') .. '>grandchild')")?
+    lib.add("bad", "local ok, e = pcall(bru.runRequest, 'thrower') print(ok, e)")?
+    lib.add("thrower", "error('boom')")?
+    lib.add("loop", "bru.runRequest('loop')")?
+    provide { std.tasks.PoolTasks, Wire.Off } {
+        let env = Env.new()
+        let got = describe(run_script(lib, env, "main", 0, reply("{}")))
+        got.push(describe(run_script(lib, env, "bad", 0, reply("{}"))))
+        got.push(describe(run_script(lib, env, "loop", 0, reply("{}"))))
+        let _ = std.sync.Mutex.into_inner(move env)
+        assert got == r#"PASS child
+print main>child>grandchild>201nil	main
+print false	thrower: boom
+error ErrorKind.Host: loop: loop: loop: loop: bru.runRequest: nested deeper than 4
+"#
+    }
+}

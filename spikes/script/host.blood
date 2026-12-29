@@ -1,0 +1,157 @@
+/// `lua.Host` for one script run: state lives in Blood, every effect goes through a service.
+namespace spike_script
+
+pub const MAX_NESTED: u64 = 4
+
+pub struct TestResult { pub name: str, pub ok: bool, pub message: str, pub actual: str, pub expected: str }
+
+/// Shared by a run and every run nested in it.
+pub struct Env { pub vars: Map<str, str> }
+
+pub struct Run {
+    pub reply: Reply
+    pub results: Vec<TestResult>
+    pub prints: Vec<str>
+}
+
+pub struct Outcome { pub run: Run, pub error: Option<lua.Error> }
+
+/// Compiled scripts and the VM that already ran the prelude. Read-only once built.
+pub struct Library {
+    pub template: lua.Vm
+    pub scripts: Map<str, lua.Chunk>
+}
+
+pub fn Library.new(limits: lua.Limits = lua.Limits.standard()) -> Library fails { lua.Error } {
+    let prelude = lua.compile(PRELUDE)?
+    Library { template: prelude_vm(prelude, limits)?, scripts: Map.new() }
+}
+
+pub fn prelude_vm(prelude: lua.Chunk, limits: lua.Limits) -> lua.Vm fails { lua.Error } {
+    let vm = lua.Vm.with_limits(limits)?
+    for name in HOST_FNS { vm.register_fn(name)? }
+    let _ = vm.run(prelude)?
+    vm
+}
+
+pub fn Library.add(mut lib: Library, name: str, source: str) fails { lua.Error } {
+    lib.scripts.insert(name.clone(), lua.compile(source)?)
+}
+
+pub fn Env.new() -> std.sync.Mutex<Env> { std.sync.Mutex.new(Env { vars: Map.new() }) }
+
+pub fn Env.close(move env: std.sync.Mutex<Env>) { let _ = std.sync.Mutex.into_inner(move env) }
+
+pub fn run_script(lib: Library, env: std.sync.Mutex<Env>, path: str, depth: u64, move reply: Reply) -> Outcome
+    needs { Wire, std.tasks.Tasks } {
+    let vm = lib.template.clone()
+    run_in(mut vm, lib, env, path, depth, move reply)
+}
+
+pub fn run_in(mut vm: lua.Vm, lib: Library, env: std.sync.Mutex<Env>, path: str, depth: u64, move reply: Reply) -> Outcome
+    needs { Wire, std.tasks.Tasks } {
+    let run = std.sync.Mutex.new(Run { reply: move reply, results: [], prints: [] })
+    let done: Result<lua.Value, lua.Error> = try {
+        let .Some(chunk) = lib.scripts.get_view(path) else { fail lua.Error.host("no script '$path'") }
+        provide { Bru(lib, env, run, depth) } { vm.run_with_host(chunk)? }
+    }
+    Outcome { run: std.sync.Mutex.into_inner(move run), error: (move done).err() }
+}
+
+priv fn text_arg(args: [lua.Value], i: u64, what: str) -> str fails { lua.Error } {
+    if i < args.len() {
+        if lua.Value.to_str(args[i]) is .Some(s) { return s }
+    }
+    fail lua.Error.host("$what must be a string")
+}
+
+priv fn json_arg(args: [lua.Value], i: u64) -> str fails { lua.Error } {
+    if i >= args.len() { return "null" }
+    let out = std.bytes.Bytes.new()
+    export_json(args[i], mut out)?
+    out.to_str() catch { _ => fail lua.Error.host("value is not valid UTF-8") }
+}
+
+priv fn reply_json(r: Reply) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"status\":${r.status},\"data\":")
+    let is_json = try { let _ = std.json.Doc.parse_bytes(r.body)?; true } catch { _ => false }
+    if is_json { out.push_bytes(r.body) } else { std.json.push_str_bytes(mut out, r.body) }
+    out.push_byte('}')
+    out.to_str() ?? "null"
+}
+
+pub layer Bru(lib: view Library, env: view std.sync.Mutex<Env>, run: view std.sync.Mutex<Run>, depth: u64): lua.Host
+    needs { Wire, std.tasks.Tasks } {
+    fn call(name: str, args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+        host_call(lib, env, run, depth, name, args)?
+    }
+    fn print(line: str) { run.with { mut r => r.prints.push(line.clone()) } }
+}
+
+priv fn host_call(
+    lib: Library, env: std.sync.Mutex<Env>, run: std.sync.Mutex<Run>, depth: u64, name: str, args: [lua.Value],
+) -> Vec<lua.Value> needs { Wire, std.tasks.Tasks } fails { lua.Error } {
+    if name == "__get" {
+        let key = text_arg(args, 0, "variable name")?
+        let found: Option<str> = env.with { mut e => e.vars.lookup(key) }
+        let .Some(text) = found else { return [] }
+        return import_json(text)?.into_results()
+    }
+    if name == "__set" {
+        let key = text_arg(args, 0, "variable name")?
+        let text = json_arg(args, 1)?
+        env.with { mut e => e.vars.insert(move key, move text) }
+        return []
+    }
+    if name == "__res" {
+        if text_arg(args, 0, "field")? == "status" { return [.Num(run.with { mut r => r.reply.status }.to_f64())] }
+        return []
+    }
+    if name == "__res_json" {
+        let i = run.with { mut r => import_json(r.reply.body)? }
+        return (move i).into_results()
+    }
+    if name == "__echo" { return import_json(json_arg(args, 0)?)?.into_results() }
+    if name == "__result" {
+        let ok = args.len() > 1 && args[1] is .Bool(true)
+        let r = TestResult {
+            name: text_arg(args, 0, "test name")?,
+            ok,
+            message: if ok { "" } else { text_arg(args, 2, "message")? },
+            actual: if args.len() > 3 { json_arg(args, 3)? } else { "" },
+            expected: if args.len() > 4 { json_arg(args, 4)? } else { "" },
+        }
+        run.with { mut st => st.results.push(move r) }
+        return []
+    }
+    if name == "__sleep" {
+        let ms = if args.len() > 0 { lua.Value.as_i64(args[0]) ?? 0 } else { 0 }
+        std.tasks.sleep(std.time.millis(ms)) catch { _ => fail stopped() }
+        return []
+    }
+    if name == "__send" {
+        let opts = std.json.Value.parse(json_arg(args, 0)?) catch { _ => fail lua.Error.host("bad options") }
+        let call = Call {
+            method: field(opts, "method") ?? "GET",
+            url: field(opts, "url") ?? "",
+            body: if opts.get_view("data") is .Some(d) { d.encode() } else { "" },
+        }
+        return import_json(reply_json(Wire.send(call)?))?.into_results()
+    }
+    if name == "__run" {
+        if depth >= MAX_NESTED { fail lua.Error.host("bru.runRequest: nested deeper than $MAX_NESTED") }
+        let path = text_arg(args, 0, "path")?
+        let out = run_script(lib, env, path, depth + 1, Reply { status: 200 + depth, body: std.bytes.of_str("{}") })
+        if out.error is .Some(e) {
+            if e.kind == .Limit { fail lua.Error { kind: .Limit, message: "$path: ${e.message}" } }
+            fail lua.Error.host("$path: ${e.message}")
+        }
+        return import_json(reply_json(out.run.reply))?.into_results()
+    }
+    fail lua.Error.host("unknown host function '$name'")
+}
+
+priv fn field(v: std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(x) { x.as_str() } else { .None }
+}

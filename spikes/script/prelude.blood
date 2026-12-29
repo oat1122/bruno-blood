@@ -1,0 +1,163 @@
+namespace spike_script
+
+/// Every host function is captured in a local, then removed from `_G`.
+pub const HOST_FNS: [str; 9] = [
+    "__get", "__set", "__res", "__res_json", "__result", "__sleep", "__send", "__run", "__echo",
+]
+
+pub const PRELUDE: str = r#"
+local h_get, h_set, h_res, h_res_json = __get, __set, __res, __res_json
+local h_result, h_sleep, h_send, h_run, h_echo = __result, __sleep, __send, __run, __echo
+__get, __set, __res, __res_json, __result, __sleep, __send, __run, __echo = nil
+local type, tostring, getmetatable, setmetatable = type, tostring, getmetatable, setmetatable
+local pairs, next, error, pcall, rawequal, print = pairs, next, error, pcall, rawequal, print
+local concat, find = table.concat, string.find
+
+local null = setmetatable({}, {
+  __tostring = function() return "null" end,
+  __newindex = function() error("null is read-only") end,
+  __metatable = "null",
+})
+local ArrayMT = { __metatable = "array" }
+
+-- The host cannot send metatables, so it sends plain values and a list of paths to patch.
+local function import(root, patches)
+  if not patches then return root end
+  for i = 1, #patches do
+    local p = patches[i]
+    local n = #p
+    local v = null
+    if p[n] == 1 then v = setmetatable({}, ArrayMT) end
+    if n == 1 then return v end
+    local t = root
+    for j = 1, n - 2 do t = t[p[j]] end
+    t[p[n - 1]] = v
+  end
+  return root
+end
+
+local function export(v)
+  if type(v) ~= "table" then return v end
+  if rawequal(v, null) then return { ["\0"] = 0 } end
+  if next(v) == nil and getmetatable(v) == "array" then return { ["\0"] = 1 } end
+  local out = {}
+  for k, x in pairs(v) do out[k] = export(x) end
+  return out
+end
+
+local function is_array(v)
+  return type(v) == "table" and not rawequal(v, null) and (v[1] ~= nil or getmetatable(v) == "array")
+end
+
+local function kind(v)
+  if v == nil then return "undefined" end
+  if rawequal(v, null) then return "null" end
+  if is_array(v) then return "array" end
+  local t = type(v)
+  if t == "table" then return "object" end
+  return t
+end
+
+local function show(v)
+  if type(v) == "string" then return "'" .. v .. "'" end
+  if kind(v) == "array" then return "[ array ]" end
+  if kind(v) == "object" then return "{ object }" end
+  if v == nil then return "undefined" end
+  return tostring(v)
+end
+
+local function deep(a, b)
+  if rawequal(a, b) then return true end
+  if kind(a) ~= kind(b) or type(a) ~= "table" then return false end
+  for k, x in pairs(a) do if not deep(x, b[k]) then return false end end
+  for k in pairs(b) do if a[k] == nil then return false end end
+  return true
+end
+
+bru = {
+  null = null,
+  array = function(t) return setmetatable(t or {}, ArrayMT) end,
+  getVar = function(k) return import(h_get(k)) end,
+  setVar = function(k, v) h_set(k, export(v)) end,
+  sleep = function(ms) h_sleep(ms) end,
+  runRequest = function(path) return import(h_run(path)) end,
+  sendRequest = function(opts)
+    if type(opts) == "string" then opts = { url = opts } end
+    return import(h_send(export(opts)))
+  end,
+  echo = function(v) return import(h_echo(export(v))) end,
+}
+
+local parsed, body = false, nil
+res = setmetatable({
+  json = function()
+    if not parsed then body = import(h_res_json()); parsed = true end
+    return body
+  end,
+  getStatus = function() return h_res("status") end,
+}, { __index = function(_, k) if k == "body" then return res.json() end return h_res(k) end })
+
+local words = { to = 1, be = 1, been = 1, have = 1, that = 1, is = 1, has = 1, with = 1, at = 1, of = 1, same = 1, deep = 1 }
+local failure = {}
+local checks
+
+local function check(self, ok, text, expected)
+  if self.neg then ok = not ok end
+  if ok then return self end
+  local verb = self.neg and " to not " or " to "
+  -- With the patched VM this is "name:line: " of the caller; the published one gives "".
+  local _, at = pcall(error, "")
+  error(setmetatable({ msg = at .. "expected " .. show(self.v) .. verb .. text, actual = self.v, expected = expected }, failure), 0)
+end
+
+checks = {
+  equal = function(s, x)
+    local a = s.v
+    if s.isdeep then return check(s, deep(a, x), "deeply equal " .. show(x), x) end
+    return check(s, rawequal(a, x), "equal " .. show(x), x)
+  end,
+  eql = function(s, x) return check(s, deep(s.v, x), "deeply equal " .. show(x), x) end,
+  True = function(s) return check(s, s.v == true, "be true", true) end,
+  False = function(s) return check(s, s.v == false, "be false", false) end,
+  Null = function(s) return check(s, rawequal(s.v, null), "be null", null) end,
+  Undefined = function(s) return check(s, s.v == nil, "be undefined") end,
+  exist = function(s) return check(s, s.v ~= nil and not rawequal(s.v, null), "exist") end,
+  a = function(s, t) return check(s, kind(s.v) == t, "be a " .. t, t) end,
+  include = function(s, x)
+    local ok = false
+    if type(s.v) == "string" then ok = find(s.v, x, 1, true) ~= nil
+    elseif type(s.v) == "table" then for _, y in pairs(s.v) do if rawequal(x, y) then ok = true end end end
+    return check(s, ok, "include " .. show(x), x)
+  end,
+  property = function(s, k, x)
+    local got = type(s.v) == "table" and s.v[k] or nil
+    if x == nil then return check(s, got ~= nil, "have property " .. show(k)) end
+    return check(s, deep(got, x), "have property " .. show(k) .. " of " .. show(x), x)
+  end,
+  least = function(s, n) return check(s, s.v >= n, "be at least " .. n, n) end,
+  above = function(s, n) return check(s, s.v > n, "be above " .. n, n) end,
+  below = function(s, n) return check(s, s.v < n, "be below " .. n, n) end,
+  lengthOf = function(s, n) return check(s, #s.v == n, "have length " .. n, n) end,
+}
+checks.an, checks.contain, checks.most = checks.a, checks.include, function(s, n) return check(s, s.v <= n, "be at most " .. n, n) end
+
+local chain = {}
+chain.__index = function(self, k)
+  if k == "v" then return nil end
+  if k == "Not" then self.neg = not self.neg; return self end
+  if words[k] then if k == "deep" then self.isdeep = true end return self end
+  local f = checks[k]
+  if not f then error("unknown assertion '" .. tostring(k) .. "'") end
+  return function(...) return f(self, ...) end
+end
+
+function expect(v) return setmetatable({ v = v, neg = false, isdeep = false }, chain) end
+
+function test(name, fn)
+  local ok, e = pcall(fn)
+  if ok then h_result(name, true)
+  elseif type(e) == "table" and getmetatable(e) == failure then
+    h_result(name, false, e.msg, export(e.actual), export(e.expected))
+  else h_result(name, false, tostring(e)) end
+end
+"#

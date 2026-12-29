@@ -1,0 +1,71 @@
+/// Cancel, limits, error text and isolation with the published `lua` package.
+namespace spike_script
+
+priv fn millis_until_stopped(source: str, limits: lua.Limits) -> (u64, str)
+    needs { std.tasks.Tasks, Wire } fails { lua.Error } {
+    let lib = Library.new(limits)?
+    lib.add("main", source)?
+    let env = Env.new()
+    let cancelled_at = std.sync.Atomic.new(0u64)
+    let (ended, text) = scope {
+        let tok = std.tasks.scope_token()
+        let t = fork { let o = run_script(lib, env, "main", 0, reply("{}")); (std.perf.now_ns(), describe(o)) }
+        try { std.tasks.sleep(std.time.millis(100))? } catch { _ => () }
+        cancelled_at.store(std.perf.now_ns(), std.sync.Ordering.Release)
+        std.tasks.CancelToken.cancel(tok)
+        std.tasks.Task.join_ok(move t)
+    }
+    let _ = std.sync.Mutex.into_inner(move env)
+    let from = cancelled_at.load(std.sync.Ordering.Acquire)
+    (if ended > from { (ended - from) / 1_000_000 } else { 0 }, text)
+}
+
+test "q4 cancel stops a script that waits in a host call, even inside pcall" {
+    provide { std.tasks.PoolTasks, Wire.Off } {
+        let (ms, text) = millis_until_stopped("pcall(bru.sleep, 10000) print('swallowed')", lua.Limits.standard())?
+        assert text == "error ErrorKind.Limit: script cancelled\n"
+        assert ms < 50
+    }
+}
+
+test "q4 cancel does not stop an endless loop in the published package: only the step limit does" {
+    provide { std.tasks.PoolTasks, Wire.Off } {
+        let (_ms, text) = millis_until_stopped("while true do end", lua.Limits { max_steps: 200_000_000 })?
+        assert text == "error ErrorKind.Limit: script exceeded maximum execution steps\n"
+    }
+}
+
+test "q4 limits give an error and the pcall cannot hide it" {
+    provide { std.tasks.PoolTasks, Wire.Off } {
+        let small = lua.Limits { max_steps: 1_000_000, max_mem_bytes: 4_000_000, max_tables: 10_000 }
+        let cases: Vec<(str, str)> = [
+            ("pcall(function() while true do end end)", "script exceeded maximum execution steps"),
+            ("local s = 'x' while true do s = s .. s end", "script exceeded maximum memory limit"),
+            ("local t = {} for i = 1, 1e6 do t[i] = {} end", "script exceeded maximum table count"),
+            ("local function f() return 1 + f() end f()", "stack overflow"),
+            ("string.rep('x', 1e9)", "script exceeded maximum memory limit"),
+        ]
+        for (src, want) in cases {
+            let lib = Library.new(small)?
+            lib.add("main", src)?
+            let env = Env.new()
+            let text = describe(run_script(lib, env, "main", 0, reply("{}")))
+            let _ = std.sync.Mutex.into_inner(move env)
+            assert "$src => $text" == "$src => error ErrorKind.Limit: $want\n"
+        }
+    }
+}
+
+test "q5 what an error says today" {
+    provide { std.tasks.PoolTasks, Wire.Off } {
+        let cases: Vec<(str, str)> = [
+            ("local a = 1\nlocal b = nil\nprint(b.x)", "error ErrorKind.Runtime: attempt to index a nil value\n"),
+            ("\n\nerror('boom')", "error ErrorKind.Runtime: boom\n"),
+            ("\n\nbru.sendRequest('http://127.0.0.1:1/')", "error ErrorKind.Host: network is off\n"),
+            ("\n\nbru.nope()", "error ErrorKind.Runtime: attempt to call field 'nope' (a nil value)\n"),
+        ]
+        for (src, want) in cases { assert "$src => ${describe(run_one(src, "{}")?)}" == "$src => $want" }
+        let bad = try { let _ = lua.compile("local a = 1\nlocal = 2")?; "" } catch { e => "${e.kind} ${e.message}" }
+        assert bad == ("ErrorKind.Syntax [string]:2: expected identifier")
+    }
+}
