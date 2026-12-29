@@ -1,0 +1,137 @@
+namespace collection.open
+
+/// An environment file of a collection.
+@derive(Eq, Show)
+pub struct EnvironmentItem {
+    /// The name inside the file, or the file name when it has none.
+    name: str
+    /// Relative to the collection folder.
+    path: str
+    problem: Option<model.Problem> = .None
+}
+
+/// A collection folder as the sidebar shows it.
+@derive(Eq, Show)
+pub struct Tree {
+    /// The collection folder.
+    folder: str
+    /// The name of the collection, or of its folder when it has none.
+    name: str
+    /// What is wrong with `collection.api`.
+    problem: Option<model.Problem> = .None
+    /// Top to bottom as on screen: each folder is followed by what is in it.
+    items: Vec<model.Item> = []
+    /// By name.
+    environments: Vec<EnvironmentItem> = []
+    /// Links, which are not followed.
+    links: Vec<str> = []
+    /// How many files had to be read, because `index` did not know them.
+    read: u64 = 0
+}
+
+priv struct Job {
+    path: str
+    role: Role
+    size: u64
+    modified: i64
+}
+
+/// Opens the collection in `folder`. A broken file or folder becomes an item with a `problem` and stops nothing.
+/// `index` is what was known from last time and is brought up to date. An item that was in `before` keeps its id.
+pub fn scan(folder: str, mut index: Index, before: Vec<model.Item>, mut ids: model.Ids) -> Tree
+    needs { model.contract.Files, std.tasks.Tasks } fails { model.contract.FileError } {
+    // Fails when the collection folder itself cannot be read.
+    let _ = model.contract.Files.list(folder)?
+    let main = glance_collection(folder)
+    let tree = Tree { folder: folder.clone(), name: main.0.name.clone(), problem: main.0.problem.clone() }
+    if tree.name.is_empty() { tree.name = std.path.file_name(folder) ?? "" }
+    let places = walk(folder, main.1, mut tree.links)
+    let jobs: Vec<Job> = []
+    for place in places { add_jobs(place, mut jobs) }
+    let environments = list_one(folder, "environments")
+    for info in environments.files {
+        if info.kind is .File && stem(info.name, ".api").is_some() { jobs.push(job(environments.path, info, .Environment)) }
+    }
+    tree.read = refresh(folder, mut index, jobs)
+    for j in jobs {
+        if !(j.role is .Environment) { continue }
+        let .Some(known) = index.files.get_view(j.path) else { continue }
+        let name = if known.glance.name.is_empty() { file_stem(j.path) } else { known.glance.name.clone() }
+        tree.environments.push(EnvironmentItem { name, path: j.path.clone(), problem: known.glance.problem.clone() })
+    }
+    tree.environments.sort_by { a, b => a.name.cmp(b.name) }
+    tree.items = arrange(places, index, before, mut ids)
+    tree
+}
+
+priv fn stem(name: str, ending: str) -> Option<str> {
+    if name.starts_with(".") || !name.ends_with(ending) || name.len() == ending.len() { return .None }
+    .Some(name[..name.len() - ending.len()].clone())
+}
+
+/// The file name without folders and ending.
+priv fn file_stem(path: str) -> str {
+    let name = std.path.file_name(path) ?? ""
+    stem(name, ".api") ?? stem(name, ".lua") ?? name
+}
+
+priv fn job(folder: str, info: model.contract.FileInfo, role: Role) -> Job {
+    Job { path: under(folder, info.name), role, size: info.size, modified: info.modified }
+}
+
+/// Reads `collection.api`, which says what to ignore, so it cannot wait for the rest.
+priv fn glance_collection(folder: str) -> (Glance, Vec<str>) needs { model.contract.Files } {
+    let content = try { model.contract.Files.read("$folder/collection.api")? } catch {
+        e => {
+            let none = Glance { kind: .Folder, name: "" }
+            if !(e.kind is .NotFound) { none.problem = .Some(unreadable(e)) }
+            return (none, [])
+        }
+    }
+    let ids = model.Ids.new()
+    let reading = try { collection.format.read(content, mut ids)? } catch { p => return (broken(.Collection, p), []) }
+    let ignore = if reading.document is .Collection(c) { c.config.ignore.clone() } else { [] }
+    (glance(content, .Collection), ignore)
+}
+
+/// The files of one folder that become items or say something about the folder.
+priv fn add_jobs(place: Place, mut jobs: Vec<Job>) {
+    for info in place.files {
+        if !(info.kind is .File) { continue }
+        if stem(info.name, ".api") is .Some(name) {
+            if name == "collection" && place.path.is_empty() { continue }
+            jobs.push(job(place.path, info, if name == "folder" && !place.path.is_empty() { .Folder } else { .Item }))
+        } else if is_shared_script(place, info.name) { jobs.push(job(place.path, info, .Script)) }
+    }
+}
+
+/// A script that belongs to no request, folder or collection.
+priv fn is_shared_script(place: Place, name: str) -> bool {
+    let .Some(own) = stem(name, ".lua") else { return false }
+    if own == (if place.path.is_empty() { "collection" } else { "folder" }) { return false }
+    for info in place.files { if info.kind is .File && info.name == "$own.api" { return false } }
+    true
+}
+
+/// Reads what the index does not know and forgets what is gone. Answers how many files it read.
+priv fn refresh(folder: str, mut index: Index, jobs: Vec<Job>) -> u64 needs { model.contract.Files, std.tasks.Tasks } {
+    let files: Map<str, Known> = Map.with_capacity(jobs.len())
+    let missing: Vec<Job> = []
+    for j in jobs {
+        match index.files.remove(j.path) {
+            .Some(known) if known.size == j.size && known.modified == j.modified => files.insert(j.path.clone(), known)
+            _ => missing.push(j.clone())
+        }
+    }
+    let seen = std.tasks.par_map_dynamic(missing, 8, { j =>
+        try { glance(model.contract.Files.read("$folder/${j.path}")?, j.role) } catch { e => broken(j.role, unreadable(e)) }
+    })
+    for i in 0..missing.len() {
+        let j = missing[i].clone()
+        // A file the disk refused may be readable next time without having changed.
+        let failed = seen[i].problem is .Some(p) && p.kind is .Unreadable
+        files.insert(j.path, Known { size: j.size, modified: if failed { std.i64.MIN } else { j.modified }, glance: seen[i].clone() })
+    }
+    index.files = files
+    missing.len()
+}

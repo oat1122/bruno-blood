@@ -1,0 +1,141 @@
+// Sections whose rows are a list.
+namespace collection.format
+
+/// A type that is one row of a table.
+priv trait Row {
+    /// The marks this row understands.
+    fn marks(environment: bool) -> Vec<str>
+    fn from_raw(mut c: Codec, at: u32, move raw: Raw) -> Self
+    fn to_raw(mut c: Codec, row: Self) -> Raw
+    fn origin(row: Self) -> model.Span
+    fn put(mut row: Self, id: model.Id, origin: model.Span)
+    fn id(row: Self) -> model.Id
+    /// Gives a secret in the row a new name.
+    fn renew(mut _c: Codec, mut _row: Self) { }
+}
+
+/// Where a row or part goes: over the old one at this place in the list, or new.
+priv struct Placed {
+    old: Option<u64>
+    text: str
+}
+
+/// The units of the section that are rows, or only those called `only`.
+priv fn table_units(c: Codec, only: str) -> Vec<u64> {
+    let (from, to) = units_here(c)
+    let out: Vec<u64> = []
+    for i in from..to {
+        let unit = c.doc.units[i]
+        if unit.row.kind is .Row && (only.is_empty() || has_name(c, unit, only)) { out.push(i) }
+    }
+    out
+}
+
+/// A list of rows; `only` is the name every row has, or empty when names are free.
+priv fn table<T: Row + Eq + std.Storable>(mut c: Codec, mut rows: Vec<T>, only: str) {
+    if c.mode is .Fresh {
+        for row in mut rows {
+            if c.renaming is .None { Row.put<T>(mut row, model.Id.none(), model.Span {}) }
+            Row.renew<T>(mut c, mut row)
+        }
+        return
+    }
+    let units = table_units(c, only)
+    if c.mode is .Settle {
+        for i in 0..std.num.min(rows.len(), units.len()) {
+            let id = Row.id<T>(rows[i])
+            Row.put<T>(mut rows[i], id, c.doc.units[units[i]].origin)
+        }
+        return
+    }
+    let known = Row.marks<T>(c.environment)
+    let old: Vec<T> = []
+    for i in units {
+        let unit = c.doc.units[i]
+        let raw = read_raw(mut c, unit, known)
+        let row = Row.from_raw<T>(mut c, unit.row.all.start, move raw)
+        Row.put<T>(mut row, if c.mode is .Read { c.ids.next() } else { model.Id.none() }, unit.origin)
+        old.push(row)
+    }
+    if c.mode is .Read {
+        rows = old
+        return
+    }
+    let origins = [c.doc.units[i].origin for i in units]
+    let places = matched(origins, [Row.origin<T>(row) for row in rows])
+    let out: Vec<Placed> = []
+    for i in 0..rows.len() {
+        let raw = Row.to_raw<T>(mut c, rows[i])
+        check_notes(mut c, raw, known)
+        let text = match places[i] {
+            .Some(k) => {
+                Row.put<T>(mut old[k], Row.id<T>(rows[i]), Row.origin<T>(rows[i]))
+                changed_row(mut c, c.doc.units[units[k]], old[k], rows[i], raw, known)
+            }
+            .None => raw_text(mut c, raw)
+        }
+        out.push(Placed { old: places[i], text })
+    }
+    if units.is_empty() {
+        if c.here.at is .Some(s) { c.here.cursor = c.doc.sections[s].content_end }
+        for row in move out { add_lines(mut c, row.text) }
+        return
+    }
+    let spans = [c.doc.units[i].all for i in units]
+    for k in put_all(mut c, spans, out, .After) {
+        edit(mut c, spans[k].start, spans[k].end, .In, "")
+        c.here.removed += 1
+    }
+    for p in out { if p.old is .None { c.here.added += 1 } }
+}
+
+priv fn changed_row<T: Row + Eq + std.Storable>(mut c: Codec, unit: Unit, old: T, new: T, raw: Raw, known: [str]) -> str {
+    if old == new { return text_of(c, unit.all).to_owned() }
+    let outer = std.mem.take(mut c.here.edits)
+    let was = Row.to_raw<T>(mut c, old)
+    change_raw(mut c, unit, was, raw, known)
+    let edits = std.mem.replace(mut c.here.edits, move outer)
+    render(c.src, unit.all.start, unit.all.end, mut edits, c.nl)
+}
+
+/// For each row, the old place it came from. A place is given out once, so a copied row counts as new.
+priv fn matched(old: Vec<model.Span>, rows: Vec<model.Span>) -> Vec<Option<u64>> {
+    let used = Vec.filled(old.len(), false)
+    let out: Vec<Option<u64>> = []
+    for origin in rows {
+        let low: u64 = 0
+        let high = old.len()
+        while low < high {
+            let middle = (low + high) / 2
+            if old[middle].start < origin.start { low = middle + 1 } else { high = middle }
+        }
+        let hit = origin.exists() && low < old.len() && old[low] == origin && !used[low]
+        if hit { used[low] = true }
+        out.push(if hit { .Some(low) } else { .None })
+    }
+    out
+}
+
+/// Puts `items` over the old parts: the ones that stay share out the places they had, new ones follow the item before
+/// them. Answers the old parts that no item came from.
+priv fn put_all(mut c: Codec, spans: Vec<model.Span>, items: Vec<Placed>, kind: EditKind) -> Vec<u64> {
+    let kept = Vec.filled(spans.len(), false)
+    for item in items { if item.old is .Some(k) { kept[k] = true } }
+    let places = [k for k in 0..spans.len() if kept[k]]
+    let next: u64 = 0
+    let after = if places.is_empty() { spans[0].start } else { spans[places[0]].start }
+    for item in items {
+        if item.old is .None {
+            edit(mut c, after, after, kind, item.text.clone())
+            continue
+        }
+        let span = spans[places[next]]
+        next += 1
+        after = span.end
+        if span.text(c.src) == item.text { continue }
+        let text = item.text.clone()
+        if !ends_with_nl(text) && span.end.to_u64() < c.src.len() { text.push(c.nl) }
+        edit(mut c, span.start, span.end, .In, text)
+    }
+    [k for k in 0..spans.len() if !kept[k]]
+}

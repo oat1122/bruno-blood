@@ -49,9 +49,9 @@ The text format that carries these types is `docs/format.md`.
 | `proxy` `certificate` `openapi` | `Proxy`, `ProxyMode` · `Certificate`, `CertificateFiles` · `OpenapiSync` and its enums |
 | `environment` | `Environment`, `SecretProvider`, `ExternalSecret` |
 | `workspace` | `Workspace`, `Link` |
-| `item` | `Item` (`order`), `ItemKind` — the sidebar list, flat, linked by `parent` |
+| `item` | `Item` (`order`: folders, apps, requests, scripts), `ItemKind` — the sidebar list, flat, linked by `parent` |
 | `problem` | `Problem`, `ProblemKind` |
-| `reserved` | `is_reserved(stem)` — `collection` and `folder`, in any letter case |
+| `reserved` | `is_reserved(stem)` — `collection` `folder` `workspace` `environments` `node_modules` and Windows device names, in any letter case |
 
 ## `model.contract`
 
