@@ -6,7 +6,7 @@ One answer per open tab. The frame keeps a `State`, feeds it the events of a sen
 
 ```blood
 pub fn initial() -> State
-pub fn begin(mut s: State, tab: model.Id, method: model.Method, url: str, now: u64)       // url is shown: no secret in it
+pub fn begin(mut s: State, tab: model.Id, method: model.Method, url: str, now: u64)       // masks the secrets of url itself
 pub fn feed(mut s: State, tab: model.Id, move event: model.contract.SendEvent, now: u64)
 pub fn record(mut s: State, tab: model.Id, move timeline: model.contract.Timeline)
 pub fn checks(mut s: State, tab: model.Id, move tests: Vec<model.contract.TestResult>, move assertions: Vec<model.contract.AssertionResult>)
@@ -53,7 +53,17 @@ if desktop.response.settle(mut s.replies, s.tabs.active, mut slot.sh, mut slot.s
 
 - `settle` must run every turn, also for a tab without an answer: it moves the clock and frees pictures.
 - A closed tab: `forget`. A stopped send: `feed(.Cancelled)`. A new `begin` drops the old answer; late results of its jobs are dropped by themselves.
+- Copy hands over what was on screen when it was pressed, at the next `settle`, even if the values were revealed, the mode changed or a new send began in between.
+- `feed(.Finished)` lays out JSON at once only while the body and its layout stay under `body.SMALL`; else the reply is `.Preparing` until its job is done.
 - Events may come in any number per turn. Take all that wait before drawing: one event per turn makes a 50 MB body slow.
+
+## Secrets
+
+`desktop.response.pane.safe_url(url)` masks `user:password@` and the values of parameters with a secret name, in the query, the path and the fragment, also when they are percent-encoded or in an address inside the address. `safe_text` does it for the addresses in any text, `value_of` for a header. `is_secret(name)` is the one list of names, for headers and parameters. Everything shown, spoken or copied goes through these until the person presses Reveal. The cause of a failed send stays masked.
+
+## Room
+
+The pane works from a width of 160 points on. Where the tabs do not fit they get shorter labels (Body, Head, Time, Tests) and keep their full names for a screen reader; the controls move to a second line. The Headers and Timeline sections draw 500 headers of one message at most; Copy takes all.
 
 ## Layers for `main`
 
