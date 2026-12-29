@@ -1,76 +1,54 @@
-# K2-a measurements, 2026-12-29
+# ผลวัด K2 ของ oha และ server ทดสอบ (2026-12-29)
 
-Apple M4, 10 cores, 16 GB per docs/plan.md §6 and the task brief. macOS 27.0 build 26A428 from sw_vers. Blood 0.0.26 release (--opt 3). oha 1.17.0. The sandbox denied a direct CPU model query.
+Apple M4 10 core, RAM 16 GB, macOS 27.0, Blood 0.0.26 แบบ release, `oha` 1.17.0 ค่ากลางของ 10 รอบ รอบละ 3 วินาที HTTP/1.1 keep-alive คำตอบ 11 byte นับเฉพาะรอบที่ทุกคำตอบเป็น 200 และครบทุก byte
 
-## Reproduce
+## HTTP ธรรมดา (`http-full.json`)
 
-From the worktree root, run each command separately. The scripts acquire tools/queue.sh for measurements and use tools/blood.sh for builds. See [server and datasets](../server/README.md) and [resource and TLS runs](../oha/README.md).
+| worker | connection | req/s (ช่วง) | CPU µs ต่อ request | RAM MB | p50 ms | p99 ms | core ของ `oha` | core ของ server |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 50 | 247186 (97445–274724) | 4.1 | 225 | 0.2 | 0.57 | 1.01 | 1.1 |
+| 1 | 500 | 167906 (60741–248337) | 6 | 152 | 2.65 | 8.68 | 0.98 | 0.88 |
+| 2 | 50 | 212012 (136879–250462) | 8.9 | 208 | 0.21 | 0.54 | 1.89 | 2.22 |
+| 2 | 500 | 250541 (123468–273114) | 7.9 | 231 | 1.92 | 3.5 | 1.96 | 2.29 |
+| 10 | 50 | 210790 (182865–216529) | 21 | 210 | 0.21 | 0.8 | 4.32 | 2.41 |
+| 10 | 500 | 213424 (169538–222317) | 19.9 | 234 | 2.04 | 8.29 | 4.32 | 2.71 |
+
+- ใช้ `oha` แบบ 1 worker เป็นคู่เทียบ เพราะมันใช้ CPU เต็ม 1 core ขณะที่ server ใช้ราว 1 จาก 4 worker คอขวดจึงอยู่ที่ `oha`
+- `oha` 1 worker สองตัวพร้อมกันได้รวม 257,634 (50 connection) และ 270,512 req/s (500 connection) ดู `http-capacity-pairs.json`
+- ค่ากลางระหว่างชุดยังต่างกันเกิน 10% ในบางแถว เพราะเครื่องมีงานอื่น ให้เทียบแบบวัดสลับกันทีละคู่เท่านั้น ห้ามเทียบกับตารางนี้ตรง ๆ
+- `http-capacity.json` และ `http-capacity-confirm.json` เป็นสองชุดก่อนหน้า วัดใน sandbox จึงไม่มี CPU และ RAM
+
+## Connection หลุดที่ 500 เส้น
+
+macOS จำกัดคิวรอ `accept` ไว้ที่ `kern.ipc.somaxconn` ซึ่งเครื่องนี้คือ 128 แม้ server จะขอ 1,024 เส้นที่เปิดพร้อมกันเกินนี้จะถูก kernel ตัด listener ภาษาอื่นที่ไม่ `accept` ก็เหลือ 128 เส้นเท่ากัน ทางแก้โดยไม่แตะค่าระบบคือให้ตัวยิงเปิดทีละไม่เกินราว 100 เส้น
+
+## HTTPS แบบ TLS 1.3 (`tls1.3-full.json`)
+
+server ทดสอบใช้ TLS ของ Blood ที่ `127.0.0.1:18444` `oha` ตรวจ certificate กับ CA ทดสอบ
+
+| worker | connection | req/s (ช่วง) | CPU µs ต่อ request | RAM MB | p50 ms | p99 ms | core ของ `oha` | core ของ server |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 50 | 245553 (204124–248789) | 4.2 | 228 | 0.19 | 0.33 | 1.03 | 0.96 |
+| 1 | 500 | 210373 (172752–219111) | 4.9 | 195 | 2.2 | 3.9 | 1.03 | 0.88 |
+| 2 | 50 | 247833 (226995–259420) | 8.1 | 257 | 0.18 | 0.53 | 2.01 | 2.92 |
+| 2 | 500 | 254834 (220359–271794) | 7.9 | 239 | 1.83 | 3.41 | 2.01 | 2.64 |
+| 10 | 50 | 214516 (209021–217216) | 21.9 | 229 | 0.21 | 0.67 | 4.71 | 2.63 |
+| 10 | 500 | 220023 (211278–221117) | 21.8 | 241 | 2.01 | 6.98 | 4.77 | 2.95 |
+
+`oha` แบบ 1 worker ใช้ CPU เต็ม 1 core ส่วน server ใช้ไม่ถึง 1 core จาก 4 worker จึงใช้แถวนี้เป็นคู่เทียบของ V9
+
+## HTTPS ด้วย `httpd`
+
+`httpd` ของ macOS ใช้วัดความเร็วไม่ได้: ที่ราว 50,000–60,000 req/s ใช้ CPU 6–8 core ขณะที่ `oha` ใช้ไม่ถึง 1 core และปิดบางเส้นที่ยังใช้อยู่เมื่อเปิด 500 เส้น
+
+## ผลที่ไม่นับ
+
+- `disturbed/http-capacity-repeat*`, `disturbed/http-capacity-pairs*`: เครื่องถูกงานอื่นกวนช่วง 15:32:41–15:35:29
+- `disturbed/tls1.2-*`: `httpd` เป็นคอขวด
+- `*-rejected.jsonl`: รอบที่มี error แต่ละรอบถูกวัดใหม่ และไฟล์รวมทุกชุดไว้ด้วยกันโดยไม่ได้ระบุว่ามาจากชุดไหน
+
+## วัดซ้ำ
 
 ```sh
-bench/server/reference.sh
-bench/oha/run.sh http capacity
-bench/oha/run.sh http capacity repeat
-bench/oha/run.sh http capacity pairs
-bench/oha/run.sh http capacity confirm
-jq -s -f bench/oha/compare.jq bench/results/http-capacity.json bench/results/http-capacity-repeat.json
-jq -s -f bench/oha/compare.jq bench/results/http-capacity-repeat.json bench/results/http-capacity-confirm.json
+bench/oha/run.sh http full
 ```
-
-Each five-round batch starts `bench/server/.blood/server 4`. Warm-up and sample commands below use the absolute client in the task. In the sample command, THREADS is 10, 1 or 2 and C is 50 or 500. Pair measurements launch two clients with THREADS=1 and C=25 or 250 apiece. The working set is HTTP/1.1 keep-alive with a fixed 11-byte JSON response. The response counts and bytes in oha's JSON must agree.
-
-```sh
-oha=/Volumes/SSD1TB/caches/bench-rivals/dl-oha/oha
-"$oha" --http-version 1.1 --no-tui --disable-compression -w -t 5s -c 500 -z 1s --output-format quiet http://127.0.0.1:18080/fast
-"$oha" --no-tui --output-format json --http-version 1.1 --disable-compression -w -t 5s -z 3s -c "$C" --worker-threads "$THREADS" http://127.0.0.1:18080/fast
-```
-
-## HTTP medians
-
-Each sweep contains ten accepted 3 s trials per cell. A, B and C are the initial, repeat and confirm runs, in req/s. The last two columns are medians of C's per-run percentiles. The corresponding JSON summaries include every range. The 10% repeatability requirement remains open.
-
-| Workers | Connections | A | B | C | B to C | p50 ms | p99 ms |
-|---:|---:|---:|---:|---:|---:|---:|---:|
-| 1 | 50 | 164290 | 240750 | 254461 | +5.7% | 0.196 | 0.477 |
-| 1 | 500 | 170711 | 202089 | 216759 | +7.3% | 2.044 | 5.452 |
-| 2 | 50 | 193461 | 224761 | 238915 | +6.3% | 0.186 | 0.497 |
-| 2 | 500 | 188404 | 220414 | 247674 | +12.4% | 2.076 | 4.279 |
-| 10 | 50 | 197637 | 206293 | 213885 | +3.7% | 0.217 | 0.685 |
-| 10 | 500 | 190394 | 218786 | 217723 | −0.5% | 1.952 | 7.887 |
-
-Five of six rates changed by more than 10% from A to B (up to 46.5%). From B to C, one rate and three p99s changed by more than 10%. There is no verified cause for the drift. For S7, use one client worker at 500 connections for a provisional matched-worker comparison. Two one-worker processes delivered 11.7% more than C's single worker there. Use 50 connections for diagnostics until CPU sampling establishes headroom. No configuration is certified for V8 or V9.
-
-## Blood comparison
-
-```text
-http.Conn ns/request min=101 median=102 max=129 allocs=0
-bench.server ns/request min=85 median=87 max=109 allocs=0
-```
-
-The fixed workload's dispatch cost fell by 15 ns (14.7%). This is an in-memory comparison. It does not by itself establish network headroom. The release test for the live loop also checks the heap counter across poll, read, dispatch and write after the first request.
-
-## Trial history
-
-The pilot used the same command with one accept per listener wake. It stopped on sample 59 with 18 connection errors. pilot.jsonl and pilot-rejected.jsonl keep those results. After changing to at most 32 accepts per wake, an attempt stopped on sample 19 with 35 resets. A rejected and replaced a 500-connection trial with 42 resets. C rejected and replaced a 500-connection trial with 20 errors. The rejection log is cumulative. Each accepted measurement has only HTTP 200 responses and the expected payload total. No rejected sample contributes to the medians.
-
-The two-client check used two adjacent starts with one worker per process. The median combined rate at 50 connections was 232,400 req/s (202,360–261,124). At 500 it was 242,105 req/s (209,154–270,340). Relative to the second sweep's single one-worker process this is −3.5% and +19.8%. The server sustained higher rates at 500. At 50 this test did not demonstrate headroom over one worker. Variation between sweeps prevents identifying the limiting component from throughput alone.
-
-## Limits of the sandbox
-
-Resource measurements and HTTPS require the coordinator's run. No CPU time or peak footprint is inferred from latency. No TLS performance or protocol negotiation has been verified. The local CA and certificate generation succeeded. The following commands were blocked.
-
-```text
-/usr/bin/time -l true
-time: sysctl kern.clockrate: Operation not permitted
-/usr/sbin/sysctl -n machdep.cpu.brand_string
-sysctl: sysctl fmt -1 1024 1: Operation not permitted
-ps -o pid,etime,command -ax
-zsh:1: operation not permitted: ps
-tools/queue.sh bench/server/https.sh 1.3
-httpd: Could not open configuration file /Volumes/SSD1TB/program-files/ME/_worktrees/bruno-blood/bruno-blood-k2-server/bench/server/httpd.conf: Operation not permitted
-```
-
-## Blood lessons
-
-- The server Handler API needs a complete reply in tx on return. Blocking there would stall all sockets on that worker. A FIFO of equal-delay deadlines and Poll.wait timeouts keeps delayed keep-alive responses off the worker pool.
-- Creating thousands of files with std.sys.write_text incurred an atomic replacement per file. std/sys/fs.blood routes Fs.write through write_atomic. The generator owns an empty destination, so opening with .CreateNew, writing directly and closing avoids that work and fails on a collision.
-- A burst of 500 connects sometimes produced resets. The cause is unconfirmed. Accepting up to 32 per wake did not eliminate them. Retain rejected measurements separately and require complete, error-free client output for every accepted sample.
