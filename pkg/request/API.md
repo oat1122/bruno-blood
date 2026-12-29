@@ -25,11 +25,13 @@ pub fn request.send.collect(request: model.Id, id: model.contract.SendId) -> mod
 
 - `send` and `cancel` never wait, so the UI thread calls them.
 - `next` waits on a worker until there is an event. It gives `None` after the last one. One reader per send. Read to the last event also after `cancel`, because that is when the send is forgotten.
-- Every send has exactly one last event (`is_last()`): `Finished`, `Failed` or `Cancelled`. After `cancel` everything not read yet is dropped and the last event is `Cancelled`, within 50 ms.
+- Every send has exactly one last event (`is_last()`): `Finished`, `Failed` or `Cancelled`. After `cancel` everything not read yet is dropped and the last event is `Cancelled`, within 50 ms, unless the send had ended before: then its own last event stays.
 - Order: `Started`; then per hop `Connected`, `TlsDone` for https, `RequestSent`; then `Headers` and `Body` pieces of the answer that is shown; then the last event. Answers that only lead on (a followed redirect, an answered Digest challenge) appear in the timeline alone.
 - `Started.at` is a reading of `std.perf.now_ns()`. `Finished.timing` adds up the phases of all hops; `total` is measured from the start of the send to its end.
 - `Body` pieces the reader has not taken yet are joined into one, so a slow reader gets fewer and larger ones. A joined piece has at most 1 MB, and nothing limits how many wait.
-- A coded body (`gzip`, `deflate`, `br`, `zstd`, also several on top of each other) is unpacked in steps of well under a millisecond, so `cancel` and the time limit hold in the middle of it. One that unpacks to more than 2 GiB ends the send with `Protocol`.
+- A coded body (`gzip`, `deflate`, `br`, `zstd`, also several on top of each other) is unpacked in steps of well under a millisecond, so `cancel` and the time limit hold in the middle of it. A body of more than 512 MB, coded or not, ends the send with `TooLarge`.
+- Of an answer that only leads on, at most 1 MB of the body is kept for the timeline. `Exchange.body_size` says how large it was.
+- A cancel does not wait for the Keychain, nor for a locked client certificate to be opened. That work ends on its worker and is thrown away: nothing is sent, no cookie is kept, and the worker takes its next send only after that. The timeline has the exchanges that were over by then.
 - `timeline` is complete before the last event is out and is given away once. Of sends nobody asks about the last 256 are kept. See "What is hidden".
 - `collect` waits for the end and builds a `SendResult`, for callers that do not show progress, such as the runner.
 - A send beyond the workers of the hub waits for a free one. `cancel` ends it at once, and it never reaches the server.
@@ -72,9 +74,13 @@ fn sender(hub: request.send.Hub) needs {
 
 The timeline and the detail of a failure show `<hidden>` in these places. The answer itself (`Headers`, `Body`) is given as it came.
 
-- Every secret this send knows, wherever it stands and also percent-encoded, as in a form or escaped as in JSON: `scope.secrets`, secret variables, sign-ins that are marked secret, and what they became once their own placeholders were filled in (`scope.filled`).
+- Every secret this send knows, wherever it stands: `scope.secrets`, secret variables, sign-ins that are marked secret, and what they became once their own placeholders were filled in (`scope.filled`).
 - What a sign-in wrote, marked secret or not, by its place: the header of an API key whatever its name, the parameter of an API key in the query, `X-WSSE`, and `Authorization` after its first word. The same text elsewhere is hidden from 8 characters on, because a shorter one is also part of ordinary words and numbers.
 - A sign-in written into the address.
+
+A secret is found as it is, percent-encoded up to three times (also with `+` for a space), in every escape of JSON (`\/`, `\n`, `\u0041`, pairs of `\u` beyond the first 65536 characters), and in both on top of each other. Each of its characters may be written in another way. Not found is a secret that a server turned into HTML entities, base64 or hex. Only the base64 of a sign-in that this app wrote itself is known.
+
+Where a text is cut, because the timeline shows only the start of it or because the connection broke, everything goes that could be the beginning of a secret.
 
 Cookies that servers set stay visible.
 
@@ -98,8 +104,8 @@ Cookies that servers set stay visible.
 | `Tls(NeedsCertificate)` | the server wants a client certificate, or did not take the one it got |
 | `Tls(Handshake)` | everything else: no common version or cipher, no TLS at all, or a rule of macOS such as at most 825 days of validity |
 | `Timeout` in phase `Tls` | the server took the connection and never finished the handshake |
-| `MissingFile` | a CA, certificate or key file is not there |
-| `InvalidRequest` | such a file is there and cannot be used, with the reason: wrong passphrase, a kind of key macOS does not take, a key of another certificate |
+| `MissingFile` | a CA, certificate or key file is not there or cannot be read |
+| `InvalidRequest` | such a file is there and cannot be used, with the reason: wrong passphrase, a kind of key macOS does not take, a key of another certificate, no regular file (a folder, a pipe, a device), more than 1 MB, or locked with more than 2,000,000 rounds |
 
 A client certificate is PEM with its key (RSA, P-256, P-384 or P-521 as PKCS#1, SEC1 or PKCS#8, also locked with a passphrase) or one PKCS#12 file. Nothing goes through a keychain.
 
@@ -119,18 +125,26 @@ pub fn request.cookie.join(own: str, jar: str) -> str
 
 `Secure` cookies go to https and to this Mac, and as in RFC 6265bis only those two may set one. Plain http from elsewhere can neither replace nor delete such a cookie, nor set one of the same name that would be sent to the same addresses. A `__Secure-` name needs `Secure`; `__Host-` needs `Secure`, a written `Path=/` and no `Domain`. Upper and lower case count as the same there.
 
-A cookie for a public ending such as `co.uk`, also written `co.uk.`, is refused by a short built-in list, not by the full public suffix list. `SameSite` is kept and shown but blocks nothing, because a client has no page a request could come from.
+A cookie for a public ending such as `co.uk`, also written `co.uk.`, is refused by a short built-in list, not by the full public suffix list.
+
+The jar holds at most 180 cookies for one site, which is the name below the public ending with everything under it, and 3,300 together. When there are more, expired ones go first and then those that were set or sent the longest ago.
+
+`SameSite` is kept and shown but blocks nothing, because a client has no page a request could come from.
 
 ## Redirects
 
 ```blood
 pub struct request.redirect.Private { headers: Vec<str>, param: str, value: str }   // what the sign-in and the secrets of this send wrote
-pub fn request.redirect.Trail.new(limit: u32, forward_auth: bool, move own: Private) -> Trail
+pub fn request.redirect.Trail.new(limit: u32, forward_auth: bool, move own: Private) -> Trail   // limit counts up to 100
 pub fn request.redirect.Trail.turn(t: Trail, request: WireRequest, head: ResponseHead) -> Turn   // Stay, Go(url), Refuse(TooMany | Circle | BadAddress)
 pub fn request.redirect.Trail.follow(mut t: Trail, mut request: WireRequest, head: ResponseHead, to: str)
 pub fn request.redirect.same_site(a: str, b: str) -> bool
 ```
 
-301, 302 and 303 turn every method but HEAD into GET without a body; 307 and 308 repeat the request. Another scheme, host or port gets no `Authorization`, `Cookie`, `Host`, `x-amz-*`, common token headers, headers that hold a secret, nor the header a sign-in wrote, whatever its name. When the `Location` repeats the API key of the query, that parameter is left out. `settings.forward_auth` keeps them except `Host`, `x-amz-*` and a sign-in from the address. An answer that is not followed, because of the limit, a circle or a broken `Location`, is the result, and the log says why.
+301, 302 and 303 turn every method but HEAD into GET without a body; 307 and 308 repeat the request. Another scheme, host or port gets no `Authorization`, `Cookie`, `Host`, `x-amz-*`, common token headers, the header a sign-in wrote, whatever its name, nor a header that a secret was filled into. A secret typed as text counts from 8 characters on, because `Content-Type` and others have the letters of a shorter one by chance. When the `Location` repeats the API key of the query, that parameter is left out. `settings.forward_auth` keeps them except `Host`, `x-amz-*` and a sign-in from the address.
+
+Everything else goes along to the other site, as in other clients: a secret that the person put into the path or the query and that the server repeats in `Location`, and the body of a request after 307 or 308 with the secrets in it. The timeline hides them there too.
+
+An answer that is not followed, because of the limit, a circle or a broken `Location`, is the result, and the log says why.
 
 API READY
