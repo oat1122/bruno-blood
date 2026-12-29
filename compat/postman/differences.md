@@ -7,7 +7,7 @@ difference, `-` for Bruno and `+` for ours. A new one or one that is gone fails 
 What is not compared: ids, `seq` (Bruno counts again after leaving something out, ours keeps the place in the file), file
 names, the package report, and what scripts say, because ours stay as they are and Bruno translates them. Calls with
 `preserveScripts` compare the scripts too. Of the calls of `processAuth` Bruno's tests recorded no result, so they are in
-`auth_tests.blood` next to the reader. Every place where Bruno had a problem must have a note here.
+`auth_tests.blood` next to the reader. Every place where Bruno had a problem must have a note here, at the same place.
 
 ## Values that the reference hides
 
@@ -16,9 +16,9 @@ The recorder replaced made-up keys with `G0-FAKE` in the result but not in the i
 ```text
 DIFF e2e/tests/import/postman/fixtures/postman-import-oauth2-implicit-fields.json | "-0 auth clientId = G0-FAKE"
 DIFF e2e/tests/import/postman/fixtures/postman-import-oauth2-implicit-fields.json | "+0 auth clientId = my-client-id-12345"
-DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "+16.1 example 0 url = http://{{url}}/oauth/authorize?client_id=5e4af71a81966cfff3ef6550&response_type=code&state=Pending&redirect_uri=https://example.org"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "+16.1 example 0 url = {{url}}/oauth/authorize?client_id=5e4af71a81966cfff3ef6550&response_type=code&state=Pending&redirect_uri=https://example.org"
 DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-16.1 example 0 url = http://{{url}}/oauth/authorize?client_id=G0-FAKE&response_type=code&state=Pending&redirect_uri=https://example.org"
-DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "+16.1 url = http://{{url}}/oauth/authorize?client_id=5e4af71a81966cfff3ef6550&response_type=code&state=Pending&redirect_uri=https://example.org"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "+16.1 url = {{url}}/oauth/authorize?client_id=5e4af71a81966cfff3ef6550&response_type=code&state=Pending&redirect_uri=https://example.org"
 DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-16.1 url = http://{{url}}/oauth/authorize?client_id=G0-FAKE&response_type=code&state=Pending&redirect_uri=https://example.org"
 DIFF packages/bruno-converters/tests/postman/round-trip/fixtures/Oauth2Folder.postman_collection.json | "-0 auth clientId = G0-FAKE"
 DIFF packages/bruno-converters/tests/postman/round-trip/fixtures/Oauth2Folder.postman_collection.json | "+0 auth clientId = folder-client-id"
@@ -64,7 +64,7 @@ DIFF postman/round-trip/descriptions.spec.js:25 | "+0.2 auth clientId = client-i
 
 ## A limit for redirects
 
-Ours holds a number up to 4294967295. More means the same: no limit.
+Ours holds a number up to 4294967295. A bigger one becomes that, with a note that names the setting.
 
 ```text
 DIFF e2e/tests/import/postman/fixtures/postman-with-max-redirects.json | "-2 maxRedirects = 1e+31"
@@ -123,6 +123,7 @@ DIFF postman/postman-v3-to-bruno/postman-v3-to-bruno.spec.js:56 | "-0 params 0 e
 DIFF postman/postman-v3-to-bruno/postman-v3-to-bruno.spec.js:56 | "-0 params 0 name = debug"
 DIFF postman/postman-v3-to-bruno/postman-v3-to-bruno.spec.js:56 | "-0 params 0 type = query"
 DIFF postman/postman-v3-to-bruno/postman-v3-to-bruno.spec.js:56 | "-0 params 0 value = true"
+DIFF postman/postman-v3-to-bruno/postman-v3-to-bruno.spec.js:56 | "-0 params 1 bare = true"
 DIFF postman/postman-v3-to-bruno/postman-v3-to-bruno.spec.js:56 | "-0 params 1 enabled = true"
 DIFF postman/postman-v3-to-bruno/postman-v3-to-bruno.spec.js:56 | "-0 params 1 name = flag"
 DIFF postman/postman-v3-to-bruno/postman-v3-to-bruno.spec.js:56 | "-0 params 1 type = query"
@@ -137,4 +138,227 @@ DIFF postman/postman-v3-to-bruno/postman-v3-to-bruno.spec.js:62 | "+0 example 0 
 DIFF postman/postman-v3-to-bruno/postman-v3-to-bruno.spec.js:62 | "+0 example 0 method = POST"
 DIFF postman/postman-v3-to-bruno/postman-v3-to-bruno.spec.js:62 | "+0 example 0 name = eg 1"
 DIFF postman/postman-v3-to-bruno/postman-v3-to-bruno.spec.js:62 | "+0 example 0 status = 200"
+```
+
+## A variable in the place of the host
+
+An address without its raw text and without a protocol starts with `http://` in Bruno, also when the host is `{{url}}`, whose
+value mostly has a protocol. Ours starts with the variable, and `http://` is added while sending when the value has none.
+There are 204 of them, all in `postman-url-import-collection.json`, and the test counts them instead of a line for each.
+
+## A sign-in that was typed as a header
+
+`Bearer` and `Basic` become the sign-in of a request that has none of its own, so that the value is hidden in the Keychain.
+
+```text
+DIFF e2e/tests/import/postman/fixtures/postman-v21-wrapped.json | "+0 auth = bearer"
+DIFF e2e/tests/import/postman/fixtures/postman-v21-wrapped.json | "-0 auth = inherit"
+DIFF e2e/tests/import/postman/fixtures/postman-v21-wrapped.json | "+0 auth token = {{token}}"
+DIFF e2e/tests/import/postman/fixtures/postman-v21-wrapped.json | "-0 headers 0 enabled = true"
+DIFF e2e/tests/import/postman/fixtures/postman-v21-wrapped.json | "-0 headers 0 name = Authorization"
+DIFF e2e/tests/import/postman/fixtures/postman-v21-wrapped.json | "-0 headers 0 value = Bearer {{token}}"
+DIFF e2e/tests/import/postman/fixtures/postman-v21.json | "+0 auth = bearer"
+DIFF e2e/tests/import/postman/fixtures/postman-v21.json | "-0 auth = inherit"
+DIFF e2e/tests/import/postman/fixtures/postman-v21.json | "+0 auth token = {{token}}"
+DIFF e2e/tests/import/postman/fixtures/postman-v21.json | "-0 headers 0 enabled = true"
+DIFF e2e/tests/import/postman/fixtures/postman-v21.json | "-0 headers 0 name = Authorization"
+DIFF e2e/tests/import/postman/fixtures/postman-v21.json | "-0 headers 0 value = Bearer {{token}}"
+DIFF e2e/tests/import/postman/fixtures/postman-with-import-issues.json | "+3 auth = bearer"
+DIFF e2e/tests/import/postman/fixtures/postman-with-import-issues.json | "-3 auth = inherit"
+DIFF e2e/tests/import/postman/fixtures/postman-with-import-issues.json | "+3 auth token = {{token}}"
+DIFF e2e/tests/import/postman/fixtures/postman-with-import-issues.json | "-3 headers 1 enabled = true"
+DIFF e2e/tests/import/postman/fixtures/postman-with-import-issues.json | "-3 headers 1 name = Authorization"
+DIFF e2e/tests/import/postman/fixtures/postman-with-import-issues.json | "-3 headers 1 value = Bearer {{token}}"
+DIFF packages/bruno-converters/tests/fixtures/postman-with-import-issues.json | "+3 auth = bearer"
+DIFF packages/bruno-converters/tests/fixtures/postman-with-import-issues.json | "-3 auth = inherit"
+DIFF packages/bruno-converters/tests/fixtures/postman-with-import-issues.json | "+3 auth token = {{token}}"
+DIFF packages/bruno-converters/tests/fixtures/postman-with-import-issues.json | "-3 headers 1 enabled = true"
+DIFF packages/bruno-converters/tests/fixtures/postman-with-import-issues.json | "-3 headers 1 name = Authorization"
+DIFF packages/bruno-converters/tests/fixtures/postman-with-import-issues.json | "-3 headers 1 value = Bearer {{token}}"
+DIFF postman/postman-to-bruno/disabled-system-headers.spec.js:1 | "+0 auth = bearer"
+DIFF postman/postman-to-bruno/disabled-system-headers.spec.js:1 | "-0 auth = inherit"
+DIFF postman/postman-to-bruno/disabled-system-headers.spec.js:1 | "+0 auth token = token"
+DIFF postman/postman-to-bruno/disabled-system-headers.spec.js:1 | "-0 headers 0 enabled = true"
+DIFF postman/postman-to-bruno/disabled-system-headers.spec.js:1 | "-0 headers 0 name = Authorization"
+DIFF postman/postman-to-bruno/disabled-system-headers.spec.js:1 | "-0 headers 0 value = Bearer token"
+DIFF postman/postman-to-bruno/postman-to-bruno.spec.js:25 | "+0 auth = bearer"
+DIFF postman/postman-to-bruno/postman-to-bruno.spec.js:25 | "-0 auth = inherit"
+DIFF postman/postman-to-bruno/postman-to-bruno.spec.js:25 | "+0 auth token = token123"
+DIFF postman/postman-to-bruno/postman-to-bruno.spec.js:25 | "-0 headers 2 enabled = true"
+DIFF postman/postman-to-bruno/postman-to-bruno.spec.js:25 | "-0 headers 2 name = Authorization"
+DIFF postman/postman-to-bruno/postman-to-bruno.spec.js:25 | "-0 headers 2 value = Bearer token123"
+DIFF postman/postman-to-bruno/transform-description.spec.js:7 | "+0 auth = bearer"
+DIFF postman/postman-to-bruno/transform-description.spec.js:7 | "-0 auth = inherit"
+DIFF postman/postman-to-bruno/transform-description.spec.js:7 | "+0 auth token = token"
+DIFF postman/postman-to-bruno/transform-description.spec.js:7 | "-0 headers 0 description = Authorization header description"
+DIFF postman/postman-to-bruno/transform-description.spec.js:7 | "-0 headers 0 enabled = true"
+DIFF postman/postman-to-bruno/transform-description.spec.js:7 | "-0 headers 0 name = Authorization"
+DIFF postman/postman-to-bruno/transform-description.spec.js:7 | "-0 headers 0 value = Bearer token"
+```
+
+## A sign-in in a saved response
+
+It is a record that nobody sends, so its value is left empty, with one note for each saved response.
+
+```text
+DIFF e2e/tests/import/postman/fixtures/postman-import-binary-body-mode.json | "-0 example 0 params 0 value = 12345"
+DIFF e2e/tests/import/postman/fixtures/postman-import-binary-body-mode.json | "+0 example 0 url = https://api.com/users?X-API-KEY="
+DIFF e2e/tests/import/postman/fixtures/postman-import-binary-body-mode.json | "-0 example 0 url = https://api.com/users?X-API-KEY=12345"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-0.0 example 0 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-0.0 example 1 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-0.0 example 2 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-0.1 example 0 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-0.1 example 1 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-0.1 example 2 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-0.2 example 0 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-0.2 example 1 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-0.3 example 0 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-0.3 example 1 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-0.3 example 2 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-0.4 example 0 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-0.4 example 1 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-1.0 example 0 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-1.1 example 0 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-1.2 example 0 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-1.2 example 1 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-1.3 example 0 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-1.3 example 1 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-10.0 example 0 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-10.0 example 1 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-10.0 example 2 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-10.1 example 0 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-10.1 example 1 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-10.2 example 0 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-10.2 example 1 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-10.3 example 0 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-10.3 example 1 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-11.0 example 0 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-11.0 example 1 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-11.0 example 2 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-11.1 example 0 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-11.1 example 1 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-11.2 example 0 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-11.2 example 1 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-11.3 example 0 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-11.3 example 1 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-12.0 example 0 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-12.0 example 1 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-12.1 example 0 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-12.2 example 0 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-12.2 example 1 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-12.3 example 0 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-12.3 example 1 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-12.4 example 0 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-12.4 example 1 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-12.5 example 0 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-12.5 example 1 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-12.6 example 0 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-13.0 example 0 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-13.1 example 0 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-13.1 example 1 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-13.2 example 0 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-13.2 example 1 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-13.2 example 2 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-14.0 example 0 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-14.1 example 0 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-14.1 example 1 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-15.0 example 0 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-15.0 example 1 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-15.0 example 2 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-15.0 example 3 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-15.1 example 0 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-15.1 example 1 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-15.1 example 2 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-15.2 example 0 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-15.2 example 1 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-15.3 example 0 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-15.3 example 1 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-15.3 example 2 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-15.4 example 0 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-15.4 example 1 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-16.0 example 0 headers 0 value = Bearer <token>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-16.1 example 0 headers 0 value = Bearer <token>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-16.2 example 0 headers 0 value = Bearer <token>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-16.3 example 0 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-2.0 example 0 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-2.0 example 1 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-2.1 example 0 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-2.1 example 1 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-2.1 example 2 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-3.0 example 0 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-3.0 example 1 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-3.1 example 0 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-3.1 example 1 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-3.1 example 2 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-3.2 example 0 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-3.2 example 1 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-3.3 example 0 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-3.3 example 1 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-3.4 example 0 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-3.4 example 1 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-3.4 example 2 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-3.5 example 0 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-3.6 example 0 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-4.0 example 0 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-4.0 example 1 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-4.0 example 2 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-4.1 example 0 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-4.1 example 1 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-4.1 example 2 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-4.2 example 0 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-4.2 example 1 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-5.0 example 0 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-5.0 example 1 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-5.1 example 0 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-5.1 example 1 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-5.2 example 0 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-5.2 example 1 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-5.3 example 0 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-5.3 example 1 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-6.0 example 0 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-7.0 example 0 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-7.0 example 1 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-7.1 example 0 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-7.1 example 1 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-7.1 example 2 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-7.2 example 0 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-7.2 example 1 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-7.3 example 0 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-7.3 example 1 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-7.3 example 2 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-8.0 example 0 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-8.0 example 1 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-8.1 example 0 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-8.1 example 1 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-8.2 example 0 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-8.2 example 1 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-8.3 example 0 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-8.3 example 1 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-8.4 example 0 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-8.4 example 1 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-8.4 example 2 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-9.0 example 0 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-9.1 example 0 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-9.1 example 1 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-9.2 example 0 headers 0 value = Basic <credentials>"
+DIFF e2e/tests/import/postman/fixtures/postman-url-import-collection.json | "-9.3 example 0 headers 0 value = Basic <credentials>"
+```
+
+## Rows that the address does not have
+
+The address counts, so the other rows are off, with a note. Bruno sends them. When the address has no `?` ours sends them too.
+
+```text
+DIFF postman/postman-to-bruno/postman-to-bruno.spec.js:20 | "+0 params 1 enabled = false"
+DIFF postman/postman-to-bruno/postman-to-bruno.spec.js:20 | "-0 params 1 enabled = true"
+DIFF postman/postman-to-bruno/postman-to-bruno.spec.js:20 | "+0 params 2 enabled = false"
+DIFF postman/postman-to-bruno/postman-to-bruno.spec.js:20 | "-0 params 2 enabled = true"
+```
+
+## A secret variable without a value
+
+Bruno makes an ordinary variable of it. Ours stays a secret.
+
+```text
+DIFF postman/postman-v3-to-bruno/postman-v3-to-bruno.spec.js:30 | "+ vars 1 secret = true"
 ```
