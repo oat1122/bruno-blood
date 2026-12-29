@@ -1,0 +1,87 @@
+namespace runner.batch
+
+priv fn examine(a: Attempt, run: Run) -> Review needs { Steps } {
+    if a.result is .Some(r) && r.outcome is .Answered(answer) {
+        return Steps.after(a.job, Reply { answer, captures: a.needs.captures }, step(run, a.at))
+    }
+    Review {}
+}
+
+priv fn rejected(a: Attempt, review: Review) -> bool {
+    let .Some(result) = a.result else { return false }
+    !result.passed() || review.outcome.error.is_some() || review.outcome.tests.any({ t => t.status is .Failed }) ||
+        a.before.tests.any({ t => t.status is .Failed }) || review.assertions.any({ t => t.status is .Failed })
+}
+
+priv fn check(mut a: Attempt, run: Run, mut s: State) -> Review needs {
+    Steps, Reports, request.send.Sends, request.cookie.Cookies, std.tasks.Tasks
+} {
+    if a.overlap { s.summary.overlapped += 1 }
+    if stale(a) && !run.stop.requested() {
+        Reports.emit(.Waiting { at: a.at, why: .Cookies })
+        s.summary.resent += 1
+        again(mut a, run, mut s)
+        return examine(a, run)
+    }
+    let review = examine(a, run)
+    if a.overlap && a.job.request.method.is_safe() && rejected(a, review) && !run.stop.requested() {
+        Reports.emit(.Waiting { at: a.at, why: .Retry })
+        s.summary.retried += 1
+        again(mut a, run, mut s)
+        review = examine(a, run)
+        if a.result.is_some() && !rejected(a, review) && !s.summary.alone.contains(a.at.request) {
+            s.summary.alone.push(a.at.request)
+        }
+    }
+    review
+}
+
+priv fn follow(run: Run, mut s: State, next: model.contract.NextRequest) needs { Reports } {
+    if !s.summary.stopped.is_empty() { return }
+    if next is .Stop { end(mut s, "stopExecution"); return }
+    let .Named(name) = next else { return }
+    let .Some(target) = run.suite.entries.find_index({ e => e.request.name == name }) else {
+        s.summary.problems.push("Could not find request with name '$name'")
+        return
+    }
+    s.jumps += 1
+    if s.jumps > 10_000 { end(mut s, "Too many jumps, possible infinite loop"); return }
+    while s.index < target {
+        skip(mut s, place(run, s.round, s.index), "setNextRequest")
+        s.index += 1
+    }
+    if target < s.index {
+        for i in target..s.index { s.book.slots[i] = .Waiting }
+        s.book.next = target
+    }
+    s.index = target
+}
+
+priv fn settle(move a: Attempt, run: Run, mut s: State) needs {
+    Steps, Reports, request.send.Sends, request.cookie.Cookies, std.tasks.Tasks
+} {
+    s.index = a.at.index + 1
+    let review = check(mut a, run, mut s)
+    let after = review.outcome
+    let next = if after.next is .Following { a.before.next.clone() } else { after.next.clone() }
+    let stop = a.before.stop || after.stop
+    let failed = false
+    if a.result.take() is .Some(result) {
+        store(a, result)
+        remember(mut s.summary, after.changes)
+        s.summary.problems.append_move(move review.problems)
+        script_tests(mut after, .PostResponse)
+        result.tests.append_move(move a.before.tests)
+        result.tests.append_move(move after.tests)
+        result.assertions = move review.assertions
+        failed = !result.passed()
+        publish(mut s, a.at, move result)
+    } else {
+        let reason = if a.reason.is_empty() { "cancelled" } else { a.reason.clone() }
+        skip(mut s, a.at, reason)
+    }
+    if run.stop.requested() { end(mut s, "cancelled") }
+    else if stop { end(mut s, "stopExecution") }
+    else if failed && run.options.bail { end(mut s, "bail") }
+    follow(run, mut s, next)
+}

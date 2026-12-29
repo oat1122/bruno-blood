@@ -1,0 +1,102 @@
+namespace runner.batch
+
+priv struct Log {
+    states: Vec<Phase> = []
+    waits: Vec<Wait> = []
+    running: Vec<Place> = []
+    rows: Vec<model.contract.SendResult> = []
+    reasons: Vec<str> = []
+}
+
+priv layer Recorder(log: std.sync.Mutex<Log>): Reports {
+    fn emit(move event: Event) {
+        log.with { mut out =>
+            match move event {
+                .State(phase) => out.states.push(phase)
+                .Waiting { why, .. } => out.waits.push(why)
+                .Running(at) => out.running.push(at)
+                .Result { result, reason, .. } => {
+                    out.rows.push(move result)
+                    out.reasons.push(move reason)
+                }
+            }
+        }
+    }
+}
+
+priv struct Case { summary: Summary, log: Log }
+
+priv fn execute(suite: runner.plan.Suite, options: Options, stop: Stop) -> Case needs {
+    Steps, request.send.Sends, request.cookie.Cookies, std.tasks.Tasks
+} {
+    let log = std.sync.Mutex.new(Log {})
+    let summary = recorded(Run { suite, options, stop, rounds: options.rounds }, log)
+    Case { summary: move summary, log: log.into_inner() }
+}
+
+priv fn recorded(r: Run, log: std.sync.Mutex<Log>) -> Summary needs {
+    Steps, request.send.Sends, request.cookie.Cookies, std.tasks.Tasks
+} {
+    provide { Recorder(log) } { run(r.suite, r.options, r.stop) }
+}
+
+priv fn example(suite: runner.plan.Suite, options: Options) -> Case needs {
+    Steps, request.send.Sends, request.cookie.Cookies, std.tasks.Tasks
+} {
+    let stop = Stop.new()
+    defer stop.release()
+    execute(suite, options, stop)
+}
+
+priv fn list(paths: Vec<str>) -> runner.plan.Suite {
+    let ids = model.Ids.new()
+    let suite = runner.plan.Suite {}
+    for path in paths {
+        suite.entries.push(.{ request: .{ id: ids.next(), name: path.clone(), url: "http://127.0.0.1/$path" } })
+    }
+    suite
+}
+
+priv struct Call {
+    status: u16
+    pos: u8 = 0
+    start: u64
+    url: str
+}
+
+priv layer Stub: request.send.Sends {
+    let calls: Shared<Mutex<Vec<Call>>> = Shared.new_mutex([])
+    fn send(move job: request.send.Job) -> model.contract.SendId {
+        let scope = request.vars.Scope { layers: request.prepare.visible(job.request, job.context, job.layers) }
+        let url = scope.render(job.request.url.clone(), .Text)
+        calls.with_mutex { mut rows =>
+            let first = !rows.any({ r => r.url == url })
+            let status: u16 = if url.ends_with("/fail") || (first && url.ends_with("/flaky")) { 409 } else { 200 }
+            let start: u64 = if url.ends_with("/queued") { 5000 } else { 10 }
+            rows.push(Call { status, start, url: move url })
+            model.contract.SendId.from_number(rows.len())
+        }
+    }
+    fn next(id: model.contract.SendId) -> Option<model.contract.SendEvent> {
+        calls.with_mutex { mut rows =>
+            let i = id.number() - 1
+            rows[i].pos += 1
+            if rows[i].url.ends_with("/closed") && rows[i].pos == 2 {
+                rows[i].pos = 4
+                return .Some(.Failed { failure: .{ kind: .Closed }, timing: .{ total: 500 } })
+            }
+            match rows[i].pos {
+                1 => .Some(.Started { at: rows[i].start })
+                2 => .Some(.Headers(.{ status: rows[i].status }))
+                3 => .Some(.Body(std.bytes.of_str("{\"key\":42}")))
+                4 => .Some(.Finished { timing: .{ total: 500 }, wire_size: 10, trailers: [] })
+                _ => .None
+            }
+        }
+    }
+    fn cancel(_id: model.contract.SendId) {}
+    fn timeline(id: model.contract.SendId) -> model.contract.Timeline {
+        let url = calls.with_mutex { rows => rows[id.number() - 1].url.clone() }
+        model.contract.Timeline { exchanges: [.{ sent: .{ method: .Get, url: move url } }] }
+    }
+}

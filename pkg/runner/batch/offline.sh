@@ -1,0 +1,30 @@
+#!/bin/bash
+set -eu
+root=$PWD
+base=$root/pkg/runner/batch
+src=/Volumes/SSD1TB/caches/blood-src/v0.0.26/pkg
+mkdir -p "$base/.blood"
+stage=$(mktemp -d "$base/.blood/offline.XXXXXX")
+trap 'rm -rf "$stage"' EXIT
+trap 'exit 1' INT TERM HUP
+
+mkdir -p "$stage/pkg/runner/batch"
+cp -R pkg/{request,model,net,store,convert,collection,script} vendor/{lua,yaml,brotli} "$src/verify" "$src/regex" "$stage/pkg/"
+sed -i '' 's/, source: .Blood//' "$stage/pkg/script/package.blood"
+printf 'Workspace { members: ["pkg/*"], toolchain: "0.0.26" }\n' > "$stage/workspace.blood"
+cp -R pkg/runner/plan "$stage/pkg/runner/"
+cp "$base"/*.blood "$stage/pkg/runner/batch/"
+for file in "$base"/*.blood.in; do cp "$file" "$stage/pkg/runner/batch/$(basename "$file" .in)"; done
+awk '
+    /^    deps:/ && !/name: "script"/ { sub(/]$/, ", Dep { name: \"script\" }]") }
+    /^}/ { print "    test_deps: [Dep { name: \"verify\" }]" }
+    { print }
+' pkg/runner/package.blood > "$stage/pkg/runner/package.blood"
+
+cd "$stage"
+case ${1:-test} in
+    test) "$root/tools/blood.sh" test pkg/runner --release --show-output ;;
+    check|lint) "$root/tools/blood.sh" "$1" pkg/runner ;;
+    build) "$root/tools/blood.sh" build runner.batch.main --opt 3 -o "$base/.blood/client" ;;
+    *) exit 2 ;;
+esac

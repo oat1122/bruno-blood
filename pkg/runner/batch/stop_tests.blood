@@ -1,0 +1,94 @@
+namespace runner.batch
+
+priv fn hanging(listener: std.os.Fd, stop: Stop) -> u64 needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    assert read(fd).is_some()
+    std.sys.Net.send(fd, reply(200, "ok", ""))?
+    assert read(fd).is_some()
+    std.sys.Net.send(fd, "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nhalf")?
+    std.sys.Clock.sleep(std.time.nanos(10_000_000))
+    let start = std.perf.now_ns()
+    stop.cancel()
+    assert read(fd).is_none()
+    start
+}
+
+priv fn live(hub: request.send.Hub, suite: runner.plan.Suite, stop: Stop) -> Case needs {
+    request.cookie.Cookies, std.tasks.Tasks, Steps
+} {
+    provide { request.send.Sends.Live(hub) } { execute(suite, Options { per_host: 2 }, stop) }
+}
+
+@timeout(ms: 5000)
+test "stop cancels a partial response and hub queue within 200 ms, preserving a completed request and skipping the tail" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, Steps.Checks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let suite = list(["done", "half", "queued", "later"])
+        for row in mut suite.entries { row.request.url = "http://127.0.0.1:$port/${row.request.name}" }
+        suite.entries[0].request.method = .Post
+        let hub = request.send.Hub.new(1)
+        defer hub.release()
+        let stop = Stop.new()
+        defer stop.release()
+        scope {
+            let names = fork { request.send.resolve(hub) }
+            let worker = fork { staff(hub) }
+            let peer = fork { hanging(listener, stop)? }
+            let result = live(hub, suite, stop)
+            let ended = std.perf.now_ns()
+            hub.stop()
+            names.join_ok()
+            worker.join_ok()
+            let started = peer.join()?
+            assert ended - started < 200_000_000
+            assert result.log.states == [.Idle, .Running, .Stopping, .Done]
+            assert result.log.rows.len() == 4
+            assert result.log.rows[0].passed()
+            for i in 1u64..3 { assert result.log.rows[i].outcome is .Failed(f) && f.kind is .Cancelled }
+            assert result.log.rows[3].outcome is .Skipped
+        }
+    }
+}
+
+priv layer Cut(stop: Stop, at: Phase): Reports {
+    fn emit(move event: Event) {
+        if at != .Running && event is .State(phase) && phase == at { stop.cancel() }
+        if at is .Running && event is .Waiting { why: .Delay, .. } { stop.cancel() }
+    }
+}
+
+priv fn interrupt(stop: Stop, at: Phase) -> Summary needs { Steps, request.cookie.Cookies, request.send.Sends, std.tasks.Tasks } {
+    let suite = list(["one", "two"])
+    if at is .Running {
+        return provide { Cut(stop, at) } { run(suite, Options { delay_ms: 5000 }, stop) }
+    }
+    provide { Cut(stop, at) } { run(suite, Options { bail: true }, stop) }
+}
+
+test "delay applies only between sends and stop wakes it immediately" {
+    provide { Trial } {
+        let two = example(list(["one", "two"]), Options { delay_ms: 15 })
+        assert two.summary.elapsed_ns >= 15_000_000 && two.log.waits == [.Queue, .Queue, .Delay]
+        let stop = Stop.new()
+        defer stop.release()
+        let out = interrupt(stop, .Running)
+        assert out.elapsed_ns < 200_000_000 && out.passed == 1 && out.skipped == 1
+    }
+}
+
+test "stop at idle, again while stopping, and after done is idempotent" {
+    provide { Trial } {
+        for at in [Phase.Idle, .Stopping, .Done] {
+            let stop = Stop.new()
+            defer stop.release()
+            if at is .Stopping { stop.cancel() }
+            let result = interrupt(stop, at)
+            stop.cancel()
+            if at is .Done { assert result.passed == 2 && result.stopped.is_empty() }
+            else { assert result.skipped == 2 && result.stopped == "cancelled" }
+        }
+    }
+}
