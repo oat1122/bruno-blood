@@ -65,10 +65,12 @@ priv fn settle_plan(plan: Plan, mut left: Vec<collection.open.Leftover>) -> bool
             return model.contract.Files.info(path)? is .None || (try model.contract.Files.trash(path)) is .Ok(_)
         }
         let states = states_of(plan)?
+        // The steps were done in order, so behind one that is still to be done nothing is ours.
+        let ours = states.find_index({ state => state is .Todo }) ?? states.len()
         // What was replaced or deleted cannot come back, so such a change goes on to its end.
         let onwards = false
-        for i in 0..states.len() { if states[i] is .Done && is_final(plan, i) { onwards = true } }
-        if onwards { finish(plan, states, mut left)? } else if !states.all({ state => state is .Done }) { take_back(plan, states, mut left)? }
+        for i in 0..ours { if states[i] is .Done && is_final(plan, i) { onwards = true } }
+        if onwards { finish(plan, states, mut left)? } else if !states.all({ state => state is .Done }) { take_back(plan, states, ours, mut left)? }
         true
     } catch {
         e => {
@@ -85,40 +87,76 @@ priv fn finish(plan: Plan, states: Vec<State>, mut left: Vec<collection.open.Lef
     for i in 0..states.len() {
         if states[i] is .Foreign { left.push(changed(place_of(plan.steps[i]))) }
         if !(states[i] is .Todo) { continue }
-        let .Err(e) = try go_on(plan.steps[i]) else { continue }
+        let .Err(e) = try go_on(plan, i) else { continue }
         if !is_conflict(e) { fail e }
         left.push(changed(e.path))
     }
 }
 
-priv fn go_on(step: Step) needs { model.contract.Files } fails { model.contract.FileError } {
-    match step {
-        .Write { path, now, .. } => match content_at(path)? {
-            .Some(was) => model.contract.Files.replace(path, was, now)?
-            .None => model.contract.Files.create(path, now)?
+/// Does a step that was still to be done when the plan was looked at. Another program may have been there since, so all of
+/// this looks again, and then changes nothing but what it has just seen.
+priv fn go_on(plan: Plan, at: u64) needs { model.contract.Files } fails { model.contract.FileError } {
+    let mark = plan.marks[at]
+    match plan.steps[at] {
+        .Write { path, now, .. } => {
+            let there = content_at(path)?
+            // After the reading: then what was read is what the plan had found.
+            still(path, mark)?
+            match there {
+                .Some(was) => model.contract.Files.replace(path, was, now)?
+                .None => model.contract.Files.create(path, now)?
+            }
         }
-        .Move { from, to } => model.contract.Files.move_to(from, to)?
-        .Trash { path, .. } => model.contract.Files.trash(path)?
+        .Move { from, to } => carry(from, to, mark.id)?
+        .Trash { path, .. } => {
+            // A script stays with a request that has come back.
+            for step in plan.steps[..at] { if step is .Trash { path: first, .. } && id_of(first)? != 0 { fail conflict(first) } }
+            still(path, mark)?
+            model.contract.Files.trash(path)?
+        }
         .Draft(_) => {}
     }
 }
 
+/// Fails unless `path` is as the step with this mark found it.
+priv fn still(path: str, mark: Mark) needs { model.contract.Files } fails { model.contract.FileError } {
+    // Without the time, a change within the file would go unseen.
+    if (mark.there && mark.modified == 0) || !is_untouched(path, mark)? { fail conflict(path) }
+}
+
+/// Moves the thing `id`. If something else had taken its place at the last moment, that goes back.
+priv fn carry(from: str, to: str, id: u64) needs { model.contract.Files } fails { model.contract.FileError } {
+    if !is_at(from, id)? { fail conflict(from) }
+    model.contract.Files.move_to(from, to)?
+    if id_of(to)? == id { return }
+    fail conflict(if (try model.contract.Files.move_to(to, from)) is .Ok(_) { from } else { to })
+}
+
+priv fn conflict(path: str) -> model.contract.FileError { model.contract.FileError { kind: .Changed, path: path.clone() } }
+
 /// Undoes what was done, the last step first. It stops where another program was, so that a request and its script stay
-/// together.
-priv fn take_back(plan: Plan, states: Vec<State>, mut left: Vec<collection.open.Leftover>) needs { model.contract.Files }
+/// together. Only the first `ours` steps can be done.
+priv fn take_back(plan: Plan, states: Vec<State>, ours: u64, mut left: Vec<collection.open.Leftover>) needs { model.contract.Files }
     fails { model.contract.FileError } {
     for k in 0..states.len() {
         let i = states.len() - 1 - k
         if states[i] is .Foreign {
             let place = place_of(plan.steps[i])
             left.push(changed(place))
-            if model.contract.Files.info(place)? is .Some(_) { return }
+            if i < ours && model.contract.Files.info(place)? is .Some(_) { return }
         }
-        if !(states[i] is .Done) { continue }
-        let .Err(e) = try undo_one(plan.steps[i]) else { continue }
+        if i >= ours || !(states[i] is .Done) { continue }
+        let .Err(e) = try undo_step(plan, i) else { continue }
         if !is_conflict(e) { fail e }
         left.push(changed(e.path))
         return
+    }
+}
+
+priv fn undo_step(plan: Plan, at: u64) needs { model.contract.Files } fails { model.contract.FileError } {
+    match plan.steps[at] {
+        .Move { from, to } => carry(to, from, plan.marks[at].id)?
+        step => undo_one(step)?
     }
 }
 
@@ -157,8 +195,7 @@ priv fn state_of(plan: Plan, at: u64, before: Vec<State>) -> State needs { model
         }
         .Move { from, to } => if is_at(to, mark.id)? { .Done } else if is_at(from, mark.id)? { .Todo } else { .Foreign }
         .Trash { path, .. } => {
-            let now = id_of(path)?
-            if now == 0 || (mark.id != 0 && now != mark.id) { .Done } else if is_untouched(path, mark)? { .Todo } else { .Foreign }
+            if id_of(path)? == 0 { .Done } else if is_untouched(path, mark)? { .Todo } else { .Foreign }
         }
         .Draft(_) => .Done
     }

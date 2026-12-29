@@ -1,0 +1,186 @@
+namespace collection.edit
+
+priv const OTHER_LUA: str = "function tests() return 3 end\n"
+
+priv layer EditedDuringRecovery: model.contract.Files needs { model.contract.Files } {
+    let reads: Shared<Mutex<u64>> = Shared.new_mutex(0u64)
+    fn read(path: str) -> Vec<u8> fails { model.contract.FileError } {
+        if path == "/shop/One.lua" && reads.with_mutex({ mut n => n += 1; n }) == 2 {
+            model.contract.Files.write(path, OTHER_LUA)?
+        }
+        model.contract.Files.read(path)?
+    }
+    ..
+}
+
+test "recovery respects an edit between checking the script and finishing the pair" {
+    provide { model.contract.Files.Fake, std.tasks.PoolTasks } {
+        put_shop()
+        let d = revised()?
+        let stalled = provide { Dying(1) } { try save("/shop/One.api", mut d) }
+        assert stalled.is_err() && text_at("/shop/One.lua") == SCRIPT
+        assert text_at("/shop/One.api").contains("name: New")
+        let tree = provide { EditedDuringRecovery } {
+            open("/shop", mut collection.open.Index.empty(), [], mut model.Ids.new())?
+        }
+        let left = std.text.join([item.path.clone() for item in tree.left], ",")
+        assert "${text_at("/shop/One.lua")}left=$left" == "${OTHER_LUA}left=One.lua"
+        assert tree.left == [collection.open.Leftover { path: "One.lua" }]
+    }
+}
+
+test "a replacement request before the first trash operation keeps its script" {
+    provide { model.contract.Files.Fake, std.tasks.PoolTasks } {
+        put_shop()
+        let stalled = provide { Fatal(1) } { try delete("/shop/One.api") }
+        assert stalled.is_err() && model.contract.Files.unfinished()?.len() == 1
+        assert text_at("/shop/One.api") == ONE && text_at("/shop/One.lua") == SCRIPT
+        model.contract.FilesControl.put("/shop/One.api", EXTERNAL)
+        let tree = open("/shop", mut collection.open.Index.empty(), [], mut model.Ids.new())?
+        assert text_at("/shop/One.api") == EXTERNAL
+        let left = std.text.join([item.path.clone() for item in tree.left], ",")
+        assert "${text_at("/shop/One.lua")} left=$left" == "$SCRIPT left=One.api"
+        assert tree.left.any({ item => item.path == "One.api" })
+    }
+}
+
+test "undoing a failed move cannot pair a displaced script with another request silently" {
+    provide { model.contract.Files.Fake, std.tasks.PoolTasks } {
+        put_shop()
+        let _ = provide { Dying(1) } { try move_into("/shop/One.api", "/shop/Sub") }
+        model.contract.FilesControl.put("/shop/Sub/One.api", EXTERNAL)
+        let tree = open("/shop", mut collection.open.Index.empty(), [], mut model.Ids.new())?
+        assert text_at("/shop/Sub/One.api") == EXTERNAL
+        assert text_at("/shop/One.lua") == SCRIPT || tree.left.any({ item => item.path == "Sub/One.api" })
+    }
+}
+
+test "retry finishes a pair after no space and reports the exact file until then" {
+    provide { model.contract.Files.Fake, std.tasks.PoolTasks } {
+        put_shop()
+        let d = revised()?
+        let _ = provide { Dying(1) } { try save("/shop/One.api", mut d) }
+        let tree = provide { FullAt(0) } { open("/shop", mut collection.open.Index.empty(), [], mut model.Ids.new())? }
+        assert tree.problem.is_some() && tree.left.len() == 1
+        assert tree.left[0].path == "One.lua" && tree.left[0].error is .Some(e) && e.kind is .NoSpace
+        assert model.contract.Files.unfinished()?.len() == 1
+        let again = open("/shop", mut collection.open.Index.empty(), [], mut model.Ids.new())?
+        assert again.left.is_empty() && again.problem.is_none() && model.contract.Files.unfinished()?.is_empty()
+        assert text_at("/shop/One.api").contains("name: New") && text_at("/shop/One.lua") == script_of(d).lua
+    }
+}
+
+test "a script edited after the crash survives and is named exactly once" {
+    provide { model.contract.Files.Fake, std.tasks.PoolTasks } {
+        put_shop()
+        let d = revised()?
+        let _ = provide { Dying(1) } { try save("/shop/One.api", mut d) }
+        model.contract.FilesControl.put("/shop/One.lua", OTHER_LUA)
+        let tree = open("/shop", mut collection.open.Index.empty(), [], mut model.Ids.new())?
+        assert tree.left == [collection.open.Leftover { path: "One.lua" }]
+        assert text_at("/shop/One.lua") == OTHER_LUA && model.contract.Files.unfinished()?.is_empty()
+        assert open("/shop", mut collection.open.Index.empty(), [], mut model.Ids.new())?.left.is_empty()
+    }
+}
+
+/// Another program that writes to `victim` right before the call number `turn` of the recovery.
+priv layer Meddler(victim: str, turn: u64, calls: Shared<Mutex<u64>>): model.contract.Files needs { model.contract.Files } {
+    fn read(path: str) -> Vec<u8> fails { model.contract.FileError } { meddle(victim, turn, calls)?; model.contract.Files.read(path)? }
+    fn info(path: str) -> Option<model.contract.FileInfo> fails { model.contract.FileError } { meddle(victim, turn, calls)?; model.contract.Files.info(path)? }
+    fn list(path: str) -> Vec<model.contract.FileInfo> fails { model.contract.FileError } { meddle(victim, turn, calls)?; model.contract.Files.list(path)? }
+    fn create(path: str, content: [u8]) fails { model.contract.FileError } { meddle(victim, turn, calls)?; model.contract.Files.create(path, content)? }
+    fn replace(path: str, was: [u8], content: [u8]) fails { model.contract.FileError } {
+        meddle(victim, turn, calls)?
+        model.contract.Files.replace(path, was, content)?
+    }
+    fn remove(path: str, was: [u8]) fails { model.contract.FileError } { meddle(victim, turn, calls)?; model.contract.Files.remove(path, was)? }
+    fn move_to(from: str, to: str) fails { model.contract.FileError } { meddle(victim, turn, calls)?; model.contract.Files.move_to(from, to)? }
+    fn trash(path: str) fails { model.contract.FileError } { meddle(victim, turn, calls)?; model.contract.Files.trash(path)? }
+    ..
+}
+
+priv fn meddle(victim: str, turn: u64, calls: Shared<Mutex<u64>>) needs { model.contract.Files } fails { model.contract.FileError } {
+    if calls.with_mutex({ mut n => n += 1; n }) == turn { model.contract.Files.write(victim, OTHER_LUA)? }
+}
+
+test "whatever another program writes, and whenever during a recovery, is still there" {
+    let tried: u64 = 0
+    for (action, names) in [
+        ("save", ["One.api", "One.lua"]), ("rename", ["Uno.api", "Uno.lua"]), ("move", ["Sub/One.api", "Sub/One.lua"])
+        ("move", ["One.api", "One.lua"]), ("delete", ["One.api", "One.lua"]), ("create", ["New.api", "New.lua"]), ("duplicate", ["Copy.api", "Copy.lua"])
+    ] { for name in names { for cut in 0u64..4 { for turn in 1u64..100 {
+        let calls: Shared<Mutex<u64>> = Shared.new_mutex(0u64)
+        defer Shared.release_mutex(move calls)
+        provide { model.contract.Files.Fake, std.tasks.PoolTasks } {
+            put_shop()
+            model.contract.Files.make_folder("/bin")?
+            let d = revised()?
+            let _ = provide { Bin, Dying(cut) } { try perform(action, mut d, []) }
+            let left = provide { Bin, Meddler("/shop/$name", turn, calls) } { recover("/shop") }
+            if calls.with_mutex({ mut n => n }) < turn { break }
+            tried += 1
+            let all: Vec<str> = []
+            for folder in ["/shop", "/bin"] { all_in(folder, mut all)? }
+            let kept = all.any({ file => file.ends_with(OTHER_LUA) })
+            assert "$action $cut $name $turn $kept" == "$action $cut $name $turn true"
+            // Somewhere else than where it was written, it is in the Trash or the person hears of it.
+            assert text_at("/shop/$name") == OTHER_LUA || !left.is_empty() || all.any({ file => file.starts_with("/bin") && file.ends_with(OTHER_LUA) })
+        }
+    } } } }
+    assert tried > 100
+}
+
+test "a file that appears where a recovery was to make one stays" {
+    provide { model.contract.Files.Fake, std.tasks.PoolTasks } {
+        put_shop()
+        let files: Vec<Replacement> = [.{ path: "/shop/One.api", was: ONE.clone(), text: EXTERNAL.clone() }, .{ path: "/shop/new.lua", was: "", text: SCRIPT.clone() }]
+        let _ = provide { Dying(1) } { replace(files) }
+        assert text_at("/shop/One.api") == EXTERNAL && text_at("/shop/new.lua") == "nothing"
+        for turn in 1u64..30 {
+            let calls: Shared<Mutex<u64>> = Shared.new_mutex(0u64)
+            defer Shared.release_mutex(move calls)
+            provide { model.contract.Files.Fake } {
+                put_shop()
+                let _ = provide { Dying(1) } { replace(files) }
+                let left = provide { Meddler("/shop/new.lua", turn, calls) } { recover("/shop") }
+                if calls.with_mutex({ mut n => n }) < turn { break }
+                assert text_at("/shop/new.lua") == OTHER_LUA
+                assert left.is_empty() || left == [collection.open.Leftover { path: "new.lua" }]
+            }
+        }
+    }
+}
+
+test "what another program made before the first step of a change stays as it is" {
+    provide { model.contract.Files.Fake, std.tasks.PoolTasks } {
+        put_shop()
+        let files: Vec<Replacement> = [.{ path: "/shop/One.api", was: ONE.clone(), text: EXTERNAL.clone() }, .{ path: "/shop/One.lua", was: SCRIPT.clone(), text: OTHER_LUA.clone() }]
+        let _ = provide { Fatal(1) } { replace(files) }
+        assert model.contract.Files.unfinished()?.len() == 1
+        // The same text as in the plan does not make it ours: the step before it was never done.
+        model.contract.FilesControl.put("/shop/One.lua", OTHER_LUA)
+        reopen("/shop")?
+        assert text_at("/shop/One.api") == ONE && text_at("/shop/One.lua") == OTHER_LUA
+        assert model.contract.Files.unfinished()?.is_empty()
+    }
+}
+
+/// Another program that writes between the last look at a file and the making of the plan.
+priv layer EditedBeforePlan: model.contract.Files needs { model.contract.Files } {
+    fn info(path: str) -> Option<model.contract.FileInfo> fails { model.contract.FileError } {
+        if path == "/shop/One.lua" { model.contract.Files.write(path, OTHER_LUA)? }
+        model.contract.Files.info(path)?
+    }
+    ..
+}
+
+test "a change that another program overtook is refused before its first step" {
+    provide { model.contract.Files.Fake, std.tasks.PoolTasks } {
+        put_shop()
+        let files: Vec<Replacement> = [.{ path: "/shop/One.api", was: ONE.clone(), text: EXTERNAL.clone() }, .{ path: "/shop/One.lua", was: SCRIPT.clone(), text: "-- mine\n" }]
+        let (count, error) = provide { EditedBeforePlan, Dying(1) } { replace(files) }
+        assert count == 0 && error == .Some(Error.Changed("/shop/One.lua"))
+        reopen("/shop")?
+        assert text_at("/shop/One.api") == ONE && text_at("/shop/One.lua") == OTHER_LUA
+    }
+}
