@@ -1,0 +1,93 @@
+/// Running a script: what it may use, and what stops it.
+namespace script.engine
+
+/// For a script together with those it runs inside itself.
+@derive(Copy, Eq)
+pub struct Limits {
+    pub steps: u64 = 1_000_000_000
+    /// Bytes that each of them may hold, as the VM counts them. The process may need 1.8 times that.
+    pub memory: u64 = 134_217_728
+    /// Calls inside calls.
+    pub calls: u64 = 10_000
+    /// Bytes that `print` may write.
+    pub printed: u64 = 1_048_576
+}
+
+/// Memory that all scripts running at the same time take theirs from. Counted as `Limits.memory` is.
+pub struct Memory {
+    priv pool: lua.Pool
+}
+
+pub fn Memory.new(bytes: u64 = 536_870_912) -> Memory { Memory { pool: lua.Pool.new(bytes) } }
+
+/// How much running scripts hold now.
+pub fn Memory.used(m: Memory) -> u64 { m.pool.used() }
+
+/// How many scripts may be running inside each other, below the first one.
+pub const MAX_INSIDE: u64 = 4
+
+/// What a script and those inside it used so far.
+priv struct Spent {
+    steps: std.sync.Atomic<u64>
+    printed: std.sync.Atomic<u64>
+}
+
+/// What one run may use and what stops it: `stop`, or cancelling the task it runs in.
+@derive(Copy)
+pub struct Run {
+    priv stop: view std.sync.Atomic<bool>
+    priv memory: view Memory
+    pub limits: Limits
+    priv depth: u64
+    priv spent: Option<view Spent>
+}
+
+pub fn Run.new(stop: view std.sync.Atomic<bool>, memory: view Memory, limits: Limits = Limits {}) -> Run {
+    Run { stop, memory, limits, depth: 0, spent: .None }
+}
+
+priv fn raised(flag: std.sync.Atomic<bool>) -> bool { flag.load(.Acquire) }
+
+/// A host function that takes long asks this at least every 20 ms, and then returns or fails.
+pub fn Run.stopped(r: Run) -> bool { raised(r.stop) || std.tasks.scope_cancelled() }
+
+/// For a script that a host function runs inside the one that called it.
+pub fn Run.inside(r: Run) -> Run { Run { depth: r.depth + 1, ..r } }
+
+/// Run `script` on a fresh copy of `template`. What it returns is dropped.
+pub fn run(template: Template, script: Script, how: Run) needs { Host } fails { Failure } {
+    let _ = start(template, script, how, false)?
+}
+
+/// As `run`, for the first value that the script returns.
+pub fn eval(template: Template, script: Script, how: Run) -> lua.Value needs { Host } fails { Failure } {
+    start(template, script, how, true)?
+}
+
+priv fn start(template: Template, script: Script, how: Run, keep: bool) -> lua.Value needs { Host } fails { Failure } {
+    if how.depth > MAX_INSIDE { fail limit("scripts run each other more than $MAX_INSIDE deep", script.name) }
+    let first = Spent { steps: std.sync.Atomic.new(0u64), printed: std.sync.Atomic.new(0u64) }
+    let spent: view Spent = how.spent ?? first
+    let vm = copy_of(template, left(how.limits, spent))
+    vm.watch(how.stop, how.memory.pool) catch { e => fail limit(e.message, script.name) }
+    defer {
+        add(spent, vm.spent())
+        vm.unwatch()
+    }
+    provide { Bridge(Run { spent: .Some(spent), ..how }) } {
+        vm.run_traced(script.chunk, keep) catch { f => fail failure_of(move f, script.name) }
+    }
+}
+
+priv fn left(limits: Limits, spent: Spent) -> Limits {
+    Limits {
+        steps: std.u64.saturating_sub(limits.steps, spent.steps.load(.Relaxed)),
+        printed: std.u64.saturating_sub(limits.printed, spent.printed.load(.Relaxed)),
+        ..limits
+    }
+}
+
+priv fn add(spent: Spent, used: (u64, u64)) {
+    let _ = spent.steps.fetch_add(used.0, .Relaxed)
+    let _ = spent.printed.fetch_add(used.1, .Relaxed)
+}
