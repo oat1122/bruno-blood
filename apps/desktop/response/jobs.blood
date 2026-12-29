@@ -1,0 +1,107 @@
+namespace desktop.response
+
+/// Work for a worker, which borrows nothing.
+pub enum Job {
+    Prepare { tab: model.Id, turn: u64, bytes: Vec<u8>, content_type: str }
+    Save { path: str, bytes: Vec<u8> }
+}
+
+/// The result of a job, for `finish`.
+pub enum Done {
+    Prepared { tab: model.Id, turn: u64, ready: desktop.response.body.Ready }
+    Saved { path: str, problem: str }
+}
+
+/// Small bodies are ready in the same turn, large ones and pictures never hold up the window.
+priv fn finish_body(mut s: State, i: u64) {
+    let bytes = std.mem.take(mut s.replies[i].arrived).into_vec()
+    let content_type = s.replies[i].header("content-type")
+    if bytes.len() <= desktop.response.body.SMALL && !(desktop.response.body.kind_of(bytes, content_type) is .Image) {
+        s.replies[i].body.show(desktop.response.body.prepare(move bytes, content_type))
+        s.replies[i].stage = .Done
+        return
+    }
+    s.replies[i].stage = .Preparing
+    s.pending.push(.Prepare { tab: s.replies[i].tab, turn: s.replies[i].turn, bytes, content_type })
+}
+
+/// Work that waits for a worker. Ask for it once every turn, on the UI thread, because it may ask where to save.
+pub fn jobs(mut s: State) -> Vec<Job> needs { SavePanel } {
+    for i in 0..s.replies.len() {
+        if !std.mem.take(mut s.replies[i].saves) { continue }
+        let raw = s.replies[i].body.ready.raw()
+        let .Some(path) = SavePanel.choose(file_name(s.replies[i])) else { continue }
+        let bytes = std.bytes.Bytes.with_capacity(raw.len)
+        bytes.push_bytes(raw)
+        s.pending.push(.Save { path, bytes: bytes.into_vec() })
+    }
+    std.mem.take(mut s.pending)
+}
+
+/// Runs on a worker.
+pub fn perform(move job: Job) -> Done needs { model.contract.Files, desktop.response.body.Pictures } {
+    match move job {
+        .Prepare { tab, turn, bytes, content_type } => {
+            let ready = desktop.response.body.prepare(move bytes, content_type)
+            if ready.kind is .Image { ready.picture = desktop.response.body.Pictures.decode(ready.bytes) }
+            .Prepared { tab, turn, ready }
+        }
+        .Save { path, bytes } => {
+            let problem = try { model.contract.Files.write(path, bytes)?; "" } catch {
+                model.contract.FileError { kind, .. } => match kind {
+                    .Denied => "ไม่มีสิทธิ์เขียนที่นี่"
+                    .NoSpace => "ดิสก์เต็ม"
+                    .NotFound => "ไม่มีโฟลเดอร์นี้แล้ว"
+                    _ => "เขียนไฟล์ไม่ได้"
+                }
+            }
+            .Saved { path, problem }
+        }
+    }
+}
+
+/// Takes the result back on the UI thread, and returns what to tell the person. A result for an answer that is gone
+/// is dropped.
+pub fn finish(mut s: State, move done: Done) -> Option<widget.control.Notice> {
+    match move done {
+        .Prepared { tab, turn, ready } => {
+            let .Some(i) = s.find(tab) else { return .None }
+            if s.replies[i].turn != turn { return .None }
+            s.replies[i].body.show(move ready)
+            s.replies[i].stage = .Done
+            .None
+        }
+        .Saved { path, problem } => {
+            let name = (std.path.file_name(path) ?? "")
+            if problem.is_empty() { .Some(.Success("บันทึก $name แล้ว")) } else { .Some(.Error("บันทึก $name ไม่ได้: $problem")) }
+        }
+    }
+}
+
+/// The name the server gives, or one that fits the kind of body.
+priv fn file_name(r: Reply) -> str {
+    let given = r.header("content-disposition")
+    let at = std.bytes.find(given, 0, given.len(), "filename=\"")
+    if at < given.len() {
+        let from = at + 10
+        let name = given[from..std.bytes.find_byte(given, from, given.len(), '"')]
+        let base = (std.path.file_name(name) ?? "")
+        if !base.is_empty() && !base.starts_with(".") { return base.clone() }
+    }
+    match r.body.ready.kind {
+        .Json => "response.json"
+        .Markup => if r.header("content-type").contains("html") { "response.html" } else { "response.xml" }
+        .Text => "response.txt"
+        .Image => image_name(r.body.ready.bytes)
+        .Binary => "response.bin"
+    }
+}
+
+priv fn image_name(bytes: Vec<u8>) -> str {
+    match bytes[0] {
+        0x89 => "response.png"
+        0xFF => "response.jpg"
+        'G' => "response.gif"
+        _ => "response.webp"
+    }
+}

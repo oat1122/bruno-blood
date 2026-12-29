@@ -1,0 +1,94 @@
+namespace desktop.response
+
+/// A request was sent from `tab`: drops the old answer and starts the clock at `now`. `url` is shown as it is, so it
+/// must not hold a secret.
+pub fn begin(mut s: State, tab: model.Id, method: model.Method, url: str, now: u64) {
+    let shown = if s.find(tab) is .Some(i) { s.replies[i].shown } else { Tab.Response }
+    forget(mut s, tab)
+    s.turns += 1
+    s.now = now
+    let sent = model.contract.SentRequest { method: method.clone(), url: url.clone() }
+    s.replies.push(Reply { tab, started: now, turn: s.turns, shown, last: model.contract.Exchange { sent } })
+}
+
+/// The tab is closed, or its request is another one now.
+pub fn forget(mut s: State, tab: model.Id) {
+    let .Some(i) = s.find(tab) else { return }
+    s.old.append_move(s.replies[i].body.take_pictures())
+    s.replies.retain { r => r.tab != tab }
+}
+
+/// Takes the next event of the exchange that `begin` announced. `now` is the clock given to `begin`.
+pub fn feed(mut s: State, tab: model.Id, move event: model.contract.SendEvent, now: u64) {
+    let .Some(i) = s.find(tab) else { return }
+    if !s.replies[i].is_busy() { return }
+    let at = now.saturating_sub(s.replies[i].started)
+    match move event {
+        .Started { .. } => {}
+        .Connected { remote, reused } => s.replies[i].log(at, .Connect, if reused { "ใช้การเชื่อมต่อเดิมกับ $remote" } else { "ต่อกับ $remote แล้ว" })
+        .TlsDone { version, protocol } => s.replies[i].log(at, .Tls, "$version $protocol")
+        .RequestSent { bytes } => s.replies[i].log(at, .Info, "ส่งแล้ว ${desktop.response.pane.size(bytes)}")
+        .Headers(head) => {
+            s.replies[i].stage = .Receiving
+            // The length is a claim of the server, so it only helps up to a limit.
+            let hint = std.text.parse_u64(head.header("content-length") ?? "") ?? 0
+            s.replies[i].arrived = std.bytes.Bytes.with_capacity(std.num.min(hint, 67108864))
+            s.replies[i].last.head = .Some(move head)
+        }
+        .Body(bytes) => {
+            s.replies[i].arrived.push_bytes(bytes)
+            s.replies[i].last.body_size += bytes.len()
+        }
+        .Finished { timing, wire_size, .. } => {
+            s.replies[i].last.timing = timing
+            s.replies[i].wire = wire_size
+            finish_body(mut s, i)
+        }
+        .Failed { failure, timing } => {
+            s.replies[i].last.timing = timing
+            s.replies[i].last.failure = .Some(move failure)
+            s.replies[i].stage = .Failed
+            s.replies[i].arrived = std.bytes.Bytes.new()
+        }
+        .Cancelled { timing } => {
+            s.replies[i].last.timing = timing
+            s.replies[i].stage = .Cancelled
+            s.replies[i].arrived = std.bytes.Bytes.new()
+        }
+    }
+}
+
+priv fn Reply.log(mut r: Reply, at: u64, kind: model.contract.LogKind, move text: str) {
+    r.last.log.push(model.contract.LogLine { at, kind, text })
+}
+
+/// Everything that went over the network for the send, redirects and sign-ins included.
+pub fn record(mut s: State, tab: model.Id, move timeline: model.contract.Timeline) {
+    if s.find(tab) is .Some(i) { s.replies[i].timeline = move timeline }
+}
+
+/// The results of the tests and assertions of the send.
+pub fn checks(mut s: State, tab: model.Id, move tests: Vec<model.contract.TestResult>, move assertions: Vec<model.contract.AssertionResult>) {
+    let .Some(i) = s.find(tab) else { return }
+    s.replies[i].tests = move tests
+    s.replies[i].assertions = move assertions
+}
+
+/// Applies one message of the pane that shows `tab`.
+pub fn on(mut s: State, tab: model.Id, move msg: Msg, mut c: ui.Cmds<Msg>) -> Action {
+    let .Some(i) = s.find(tab) else { return .None }
+    match move msg {
+        .Tab(shown) => s.replies[i].shown = shown
+        .Cancel => return .Cancel
+        .Reveal => s.replies[i].open = !s.replies[i].open
+        .Copy => s.replies[i].copies = true
+        .Past(m) => desktop.response.timeline.on(mut s.replies[i].past, m)
+        .Body(m) => {
+            let child = ui.Cmds.new<desktop.response.body.Msg>()
+            let action = desktop.response.body.on(mut s.replies[i].body, move m, mut child)
+            child.drain { move effect => c.push(effect.map { move msg => Msg.Body(move msg) }) }
+            if action is .Save { s.replies[i].saves = true }
+        }
+    }
+    .None
+}

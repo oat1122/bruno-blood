@@ -7,11 +7,11 @@ One text editor or read-only viewer. The parent keeps a `State`, draws it, passe
 - Place it: `v.scope("body", body_msg) { mut child => widget.editor.core.draw(s.body, mut child, colors) }`. It fills the room it gets.
 - Messages: `.Body(m) => scoped(mut c, body_msg) { mut child => widget.editor.core.on(mut s.body, move m, mut child) }`. `scoped` is the helper of `apps/desktop/shell/update.blood`, because Blood 0.0.26 refuses `c.scope` when the parent's message owns text.
 - Clicks and hovering on marks: look at `m` before it is passed on, `if m is .Clicked { id } { .. }`. Patterns such as `.Body(.Clicked { id })` beside `.Body(m)` do not compile.
-- Read the text: `s.body.text()`, needed again only when `s.body.revision()` has changed.
+- Read the text: `s.body.text()`. It copies the whole text, so call it when the request is sent or saved; `s.body.revision()` tells whether the text has changed since. Do it after `settle`: while `on` runs, the keys of this turn are not in the text yet.
 - Set the text: `s.body.set_text(new)` keeps the caret and undo; `s.body = widget.editor.core.State.new(new)` starts over.
 - Options: `s.body.options.read_only = true`, also `wrap`, `numbers`, `size`, `row_h`, `undo`. They may change at any time.
-- Language: the `Grammar` given to `settle`, `widget.editor.core.tint.json()` (marks `{{name}}` too) or `widget.editor.core.tint.plain()`. It may differ from turn to turn. It is not kept in `State`, because `ui.app.Runner` refuses functions in the app's state.
-- Read-only over a borrowed text: keep a `State.new("")` and call `settle_over(mut s.answer, text, rev, ..)` in place of `settle`. The text is never copied. A new `rev` means other text, shown from its start; with the same `rev` the text may only have grown, as while a response arrives. `selection()` counts in the borrowed text; `text()`, `len()` and `slice()` do not see it.
+- Language: the `Grammar` given to `settle`, `widget.editor.core.tint.json()` (marks `{{name}}` too) or `widget.editor.core.tint.plain()`. It may differ from turn to turn. It is not kept in `State`, because `ui.app.Runner` refuses functions in the app's state. The text is coloured anew when the `id` of the grammar changes.
+- Read-only over a borrowed text: keep a `State.new("")` and call `settle_over(mut s.answer, text, rev, ..)` in place of `settle`. The text is never copied. A new `rev` means other text, shown from its start; with the same `rev` the text may only have grown, as while a response arrives. `selection()` counts in the borrowed text; `text()`, `len()` and `slice()` do not see it. `settle`, `set_text` and `replace` end the borrowing.
 - Marks: `s.body.set_marks([widget.editor.core.pane.Mark { from, to, id, color, look: .Underline }])`. Edits move them along until the next `set_marks`.
 - Popups: `place_of(offset)` and `caret()` give a place counted from the corner of the editor.
 
