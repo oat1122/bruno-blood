@@ -35,5 +35,6 @@ C1 กับ C2 ใช้ผู้เขียนคนเดียวแล้�
 | C1 + C2 | ทำอยู่ | C opus max | X | feat/c1 | – | – | 0 | – |
 | B5 | ทำอยู่ | X astra max | C | feat/b5 | – | – | 0 | – |
 | U3 | ทำอยู่ | C opus max | X | feat/u3 | – | – | 0 | – |
-| U1 + U2 + ธีม | ทำอยู่ | X astra high | C | feat/w1 | – | – | 0 | – |
+| U1 + U2 + ธีม | รอตรวจ | X astra high | C | feat/w1 | 41c9379 | – | 0 | เทสต์ผ่าน 25/25 ภาพ `docs/design/gallery-blood.png` ผู้ประสานงานดูแล้วตรงแบบ |
+| C3 + U7–U9 โครงหน้าต่าง | ทำอยู่ | X astra max | C | feat/shell | – | – | 0 | ต่อยอดจาก feat/w1 และ feat/c1 ที่ยังไม่ merge |
 | U23 สร้าง `.app` และไอคอน | รอตรวจ | ผู้ประสานงาน | – | – | 6e8a70e | – | 0 | `tools/mac/app.sh` แอปเปล่า 1.5 MB RAM ตอนนิ่ง 29 MB · ยังไม่มีแถบเมนูและ `bruno://` |

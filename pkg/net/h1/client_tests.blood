@@ -1,0 +1,88 @@
+namespace net.h1
+
+@timeout(ms: 5000)
+test "localhost fallback and a second send share the socket and stream exact header bytes" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Dns.Live } {
+        let call = Call { host: "localhost" }
+        let reply = "HTTP/1.1 103\r\nLink:\t <x>  \r\n\r\nHTTP/1.1 200\r\nX-d: a\r\nx-D:b\r\nTransfer-Encoding: Chunked\r\n\r\n1;z=a\r\na\r\n"
+        let end = "3\r\nb\x00c\r\n0\r\nX-T:\tend \r\n\r\n"
+        let logs = local([call.clone(), move call], [[Turn { reply }, Turn { expect: "", reply: end, delay_ms: 10 }, Turn {}]])?
+        assert logs[0].outcome.fault is .None && logs[1].outcome.fault is .None
+        assert logs[0].statuses == [103u16, 200u16]
+        assert std.bytes.eq(logs[0].fields, "Link:\t <x>  \nX-d: a\nx-D:b\nTransfer-Encoding: Chunked\n+X-T:\tend \n")
+        assert logs[0].chunks >= 2 && std.bytes.eq(logs[0].body, "ab\x00c")
+        let t = logs[0].outcome.times
+        assert t.resolve > 0 && t.connect > 0 && t.tls == 0 && t.first_byte >= t.connect && t.body > 0 && t.total >= t.first_byte
+        assert logs[1].outcome.reused && !logs[1].outcome.retried && logs[1].outcome.times.connect == 0
+    }
+}
+
+@timeout(ms: 5000)
+test "custom method, duplicate headers and binary memory body stay in order" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Dns.Live } {
+        let call = Call { method: "REPORT", body: .Memory("a\x00b"), headers: [
+            Header { name: "X-Tag", value: "1" }, Header { name: "x-tag", value: "2" }
+        ] }
+        let wire = "REPORT / HTTP/1.1\r\nX-Tag: 1\r\nx-tag: 2\r\nHost: test\r\nContent-Length: 3\r\n\r\na\x00b"
+        let logs = local([move call], [[Turn { expect: wire }]])?
+        assert logs[0].outcome.fault is .None && logs[0].outcome.accepted == wire.len()
+        assert std.bytes.eq(logs[0].body, "ok")
+    }
+}
+
+@timeout(ms: 5000)
+test "100 Continue releases a chunked upload, final refusal never pulls a piece" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Dns.Live } {
+        let call = Call { method: "POST", body: .Chunks, headers: [Header { name: "Expect", value: "100-continue" }], pieces: ["abc", "de"] }
+        let head = "POST / HTTP/1.1\r\nExpect: 100-continue\r\nHost: test\r\nTransfer-Encoding: chunked\r\n\r\n"
+        let yes = "HTTP/1.1 103 Hints\r\n\r\nHTTP/1.1 100 Continue\r\nContent-Length: 4\r\n\r\n"
+        let no = "HTTP/1.1 417\r\nContent-Length: 0\r\n\r\n"
+        let logs = local([call.clone(), move call], [[
+            Turn { expect: head, reply: yes }, Turn { expect: "3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n" }, Turn { expect: head, reply: no }
+        ]])?
+        assert logs[0].sent == 2 && logs[0].statuses == [103u16, 100u16, 200u16]
+        assert logs[1].sent == 0 && logs[1].outcome.status == 417 && logs[1].outcome.fault is .None
+        assert logs[1].outcome.accepted == head.len()
+    }
+}
+
+@timeout(ms: 5000)
+test "fixed length chunk producer sends only the promised bytes" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Dns.Live } {
+        let call = Call { method: "PUT", body: .Chunks, headers: [Header { name: "Content-Length", value: "5" }], pieces: ["hi", "123"] }
+        let wire = "PUT / HTTP/1.1\r\nContent-Length: 5\r\nHost: test\r\n\r\nhi123"
+        let logs = local([move call], [[Turn { expect: wire }]])?
+        assert logs[0].sent == 2 && logs[0].outcome.fault is .None
+    }
+}
+
+@timeout(ms: 5000)
+test "bracketed and bare IPv6 literals, default and nonstandard Host ports" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Dns.Live } {
+        for host in ["[::1]", "::1"] {
+            let logs = exercise([Call { host: host.clone() }], [[Turn {}]], std.sys.SocketAddr.localhost_v6(0))?
+            assert logs[0].outcome.status == 200 && logs[0].outcome.fault is .None
+            let r = Request { key: net.pool.Key { host: host.clone(), port: 8030 }, method: "GET", target: "/" }
+            assert std.bytes.eq(prepare(r)?.head, "GET / HTTP/1.1\r\nHost: [::1]:8030\r\n\r\n")
+            r.key.port = 80
+            assert std.bytes.eq(prepare(r)?.head, "GET / HTTP/1.1\r\nHost: [::1]\r\n\r\n")
+        }
+    }
+}
+
+@timeout(ms: 5000)
+test "HEAD, 204 and 304 ignore lengths then HTTP/1.0 streams up to EOF" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Dns.Live } {
+        let logs = local([Call { method: "HEAD" }, Call {}, Call {}, Call {}], [[
+            Turn { expect: "HEAD / HTTP/1.1\r\nHost: test\r\n\r\n", reply: "HTTP/1.1 200\r\nContent-Length: 77\r\n\r\n" },
+            Turn { reply: "HTTP/1.1 204\r\nContent-Length: 2\r\n\r\n" },
+            Turn { reply: "HTTP/1.1 304\r\nContent-Length: 9\r\n\r\n" },
+            Turn { reply: "HTTP/1.0 200\r\n\r\nbye" }
+        ]])?
+        for out in logs { assert out.outcome.fault is .None }
+        assert logs[0].outcome.status == 200 && logs[0].chunks == 0
+        assert logs[1].outcome.status == 204 && logs[1].chunks == 0
+        assert logs[2].outcome.status == 304 && logs[2].chunks == 0
+        assert std.bytes.eq(logs[3].body, "bye")
+    }
+}

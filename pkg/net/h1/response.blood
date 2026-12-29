@@ -1,0 +1,180 @@
+namespace net.h1
+
+/// Response body semantics of the prepared request.
+@derive(Copy)
+pub enum Method { Head, Other }
+
+/// Framing result for a single, unpipelined message.
+@derive(Copy)
+pub enum Progress { More, Complete, Invalid }
+
+@derive(Copy)
+priv enum Phase { Status, Headers, Fixed, UntilClose, Size, Data, Cr, Lf, Trailers, Done, Failed }
+
+priv const METADATA_MAX: u64 = 65536
+
+/// Streaming state with bounded metadata and no body storage.
+pub struct Decoder {
+    priv fault: Fault = .Framing
+    priv legacy: bool = false
+    priv continued: bool = false
+    priv method: Method
+    priv phase: Phase = .Status
+    priv line: std.bytes.Bytes
+    priv fields: Fields = Fields {}
+    priv metadata: u64 = 0
+    priv interim: u64 = 0
+    priv left: u64 = 0
+    priv status: u16 = 0
+    priv bytes: u64 = 0
+    priv close: bool = false
+    priv previous: std.bytes.Bytes
+    priv previous_bytes: u64 = 0
+    priv previous_status: u16 = 0
+}
+
+/// Allocate a reusable decoder for one method class.
+pub fn Decoder.new(method: Method) -> Decoder {
+    Decoder { method, line: std.bytes.Bytes.with_capacity(8192), previous: std.bytes.Bytes.with_capacity(512) }
+}
+
+/// Begin another response on this slot, retaining scratch space.
+pub fn Decoder.reset(mut d: Decoder) {
+    d.fault = .Framing
+    d.continued = false
+    d.legacy = false
+    d.line.clear()
+    d.fields = Fields {}
+    d.phase = .Status
+    d.metadata = 0
+    d.interim = 0
+    d.status = 0
+    d.bytes = 0
+    d.close = false
+    d.left = 0
+}
+
+priv fn framing(mut d: Decoder) -> Phase {
+    if d.status < 200 {
+        if d.interim >= 16 { return reject(mut d, .HeadersTooLarge) }
+        if d.status == 100 { d.continued = true }
+        d.interim += 1
+        d.fields = Fields {}
+        return .Status
+    }
+    d.close = d.fields.close || (d.legacy && !d.fields.keep_alive)
+    if d.method is .Head || d.status == 204 || d.status == 304 { return .Done }
+    if d.fields.chunked { return .Size }
+    if d.fields.length is .Some(n) {
+        d.left = n
+        return if n == 0 { .Done } else { .Fixed }
+    }
+    d.close = true
+    .UntilClose
+}
+
+priv fn reject(mut d: Decoder, fault: Fault) -> Phase {
+    d.fault = fault
+    .Failed
+}
+
+priv fn line_end(mut d: Decoder, emit: Event -> bool) -> Phase {
+    let len = d.line.len()
+    if len == 0 || d.line.byte(len - 1) != 13 { return reject(mut d, .Framing) }
+    let line = d.line.view_of()[0..len - 1]
+    match d.phase {
+        .Status => {
+            d.status = status_line(line) ?? return reject(mut d, .Status)
+            d.legacy = line[7] == 48
+            if !emit(.Status(d.status)) { return reject(mut d, .Cancelled) }
+            .Headers
+        },
+        .Headers | .Trailers => {
+            if line.len == 0 {
+                if d.phase is .Trailers { return .Done }
+                if !emit(.Headers(d.status)) { return reject(mut d, .Cancelled) }
+                return framing(mut d)
+            }
+            let at = std.bytes.find_byte(line, 0, line.len, 58)
+            if at == line.len { return reject(mut d, .Header) }
+            let pair = Header { name: line[0..at], value: line[at + 1..line.len] }
+            let section = if d.phase is .Headers { Section.Header } else { Section.Trailer }
+            if field(mut d.fields, pair, section) is .Some(err) { return reject(mut d, err) }
+            if !emit(if d.phase is .Headers { Event.Header(pair) } else { Event.Trailer(pair) }) {
+                return reject(mut d, .Cancelled)
+            }
+            d.phase
+        },
+        .Size => {
+            d.left = chunk_size(line) ?? return reject(mut d, .Chunk)
+            if d.left == 0 { .Trailers } else { .Data }
+        },
+        _ => .Failed,
+    }
+}
+
+priv fn read_line(mut d: Decoder, src: [u8], mut pos: u64) -> bool {
+    let end = std.bytes.find_byte(src, pos, src.len, 10)
+    let size = end - pos
+    if !(d.phase is .Size) { d.metadata += size }
+    if size > METADATA_MAX - d.line.len() || d.metadata > METADATA_MAX {
+        d.phase = reject(mut d, .HeadersTooLarge)
+        return false
+    }
+    let part = src[pos..end]
+    let cr = std.bytes.find_byte(part, 0, size, 13)
+    if (size > 0 && d.line.len() > 0 && d.line.byte(d.line.len() - 1) == 13)
+        || cr < size && cr + 1 < size || std.bytes.find_byte(part, 0, size, 0) < size {
+        d.phase = reject(mut d, .Framing)
+        return false
+    }
+    d.line.push_bytes(part)
+    pos = end
+    if end == src.len { return false }
+    pos += 1
+    true
+}
+
+priv fn body(mut d: Decoder, src: [u8], mut pos: u64) -> Phase {
+    let available = src.len - pos
+    let n = if d.phase is .UntilClose { available } else { std.num.min(available, d.left) }
+    d.bytes = std.u64.checked_add(d.bytes, n) ?? return reject(mut d, .Length)
+    pos += n
+    if d.phase is .UntilClose { return .UntilClose }
+    d.left -= n
+    if d.left > 0 { return d.phase }
+    if d.phase is .Fixed { .Done } else { .Cr }
+}
+
+priv fn parse(mut d: Decoder, src: [u8], emit: Event -> bool) -> Progress {
+    let pos: u64 = 0
+    while pos < src.len {
+        match d.phase {
+            .Status | .Headers | .Size | .Trailers => {
+                if read_line(mut d, src, mut pos) {
+                    d.phase = line_end(mut d, emit)
+                    d.line.clear()
+                }
+            },
+            .Fixed | .Data | .UntilClose => {
+                let start = pos
+                d.phase = body(mut d, src, mut pos)
+                if !emit(.Body(src[start..pos])) { d.phase = reject(mut d, .Cancelled) }
+            },
+            .Cr | .Lf => {
+                let cr = d.phase is .Cr
+                if src[pos] != (if cr { 13u8 } else { 10u8 }) { d.phase = reject(mut d, .Chunk) }
+                else { d.phase = if cr { .Lf } else { .Size } }
+                pos += 1
+            },
+            .Done => { d.phase = reject(mut d, .Surplus) },
+            .Failed => return .Invalid,
+        }
+        if d.phase is .Failed { return .Invalid }
+    }
+    match d.phase {
+        .Failed => .Invalid,
+        .Done => .Complete,
+        _ => .More,
+    }
+}

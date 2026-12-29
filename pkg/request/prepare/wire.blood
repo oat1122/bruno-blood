@@ -1,0 +1,73 @@
+namespace request.prepare
+
+/// Parents in outer-to-inner order. Put inherited environments and runtime values in Scope.
+pub struct Context {
+    collection: model.Collection = model.Collection {}
+    folders: Vec<model.Folder> = []
+    environment: model.Environment = model.Environment {}
+    root: str = ""
+    options: model.contract.WireOptions = model.contract.WireOptions {}
+}
+
+/// A request that cannot be serialized safely.
+@derive(Copy, Eq, Show)
+pub enum Error { Address, Header, Graphql, File, Multipart, Protocol, Auth, Entropy }
+
+/// Select the closest explicit authentication mode, including None.
+pub fn effective(r: model.Request, ctx: Context) -> view model.Auth from { r, ctx } {
+    if r.auth.mode != .Inherit { return r.auth }
+    let i = ctx.folders.len()
+    while i > 0 {
+        i -= 1
+        let auth: view model.Auth = ctx.folders[i].defaults.auth
+        if auth.mode != .Inherit { return ctx.folders[i].defaults.auth }
+    }
+    ctx.collection.defaults.auth
+}
+
+/// Prepare one exchange. Scope retains reference diagnostics and the advanced generator.
+pub fn wire(r: model.Request, ctx: Context, mut scope: request.vars.Scope) -> model.contract.WireRequest
+    needs { std.sys.Random, std.sys.Clock } fails { Error } {
+    if r.kind is .Grpc | .WebSocket { fail .Protocol }
+    if scope.unix_ms == 0 {
+        let bytes = std.sys.Random.bytes(8) ?? { fail .Entropy }
+        if bytes.len() != 8 { fail .Entropy }
+        scope.rng = std.rand.seeded(std.bytes.load_u64_le(bytes, 0))
+    }
+    scope.unix_ms = std.num.max(0i64, std.time.wall_ns() / 1000000).to_u64()
+    let count = scope.layers.len()
+    defer scope.layers.truncate(count)
+    bind_layers(r, ctx, mut scope)
+    let url = address(r, mut scope)?
+    let headers = merged(r, ctx, mut scope)?
+    let options = ctx.options.clone()
+    options.timeout_ms = match r.settings.timeout {
+        .Never => 0
+        .Millis(ms) => ms
+        .Inherit => options.timeout_ms
+    }
+    let version = if r.kind == .Graphql { ctx.collection.config.graphql_version } else { ctx.collection.config.http_version }
+    if version != .Inherit { options.version = version }
+    let result = model.contract.WireRequest { method: r.method.clone(), url, headers, options }
+    fill_body(mut result, Payload { body: r.body, root: ctx.root }, mut scope)?
+    request.auth.basic.apply(mut result, effective(r, ctx), mut scope) ?? { fail .Auth }
+    defaults(mut result.headers, r.settings, result.options.version)
+    result
+}
+
+/// Recreate the original variable layers when answering a Digest challenge.
+pub fn challenge(r: model.Request, ctx: Context, move scope: request.vars.Scope) -> request.auth.basic.Digest fails { Error } {
+    let auth = effective(r, ctx)
+    if auth.mode != .Digest { fail .Auth }
+    bind_layers(r, ctx, mut scope)
+    request.auth.basic.Digest { login: auth.digest.clone(), scope }
+}
+
+priv fn bind_layers(r: model.Request, ctx: Context, mut scope: request.vars.Scope) {
+    scope.layers.push(.{ level: .Collection, variables: ctx.collection.defaults.pre_vars.clone() })
+    scope.layers.push(.{ level: .Environment, name: ctx.environment.name.clone(), variables: ctx.environment.variables.clone() })
+    for f in ctx.folders {
+        scope.layers.push(.{ level: .Folder, variables: f.defaults.pre_vars.clone() })
+    }
+    scope.layers.push(.{ level: .Request, variables: r.pre_vars.clone() })
+}

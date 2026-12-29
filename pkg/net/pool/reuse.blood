@@ -1,0 +1,43 @@
+namespace net.pool
+
+priv fn reached_limit(w: Worker) -> bool {
+    w.plan.max_errors != 0 && w.report.errors >= w.plan.max_errors
+}
+
+priv fn dispatch_ready(mut w: Worker, mut io: net.r#loop.Connections, events: Vec<std.sys.PollEvent>) needs { net.r#loop.Transport } {
+    // Level-triggered readiness checks all parked connections in one syscall before reuse.
+    for e in events {
+        let i = net.r#loop.index(e.token)
+        if i < w.slots.len() && w.slots[i].state is .Idle && w.slots[i].id == e.token {
+            release(mut w, mut io, i)
+        }
+    }
+    let full = events.len() >= std.sys.POLL_BATCH || io.queue.was_interrupted()
+    let parked = w.parked
+    w.parked = 0
+    for j in 0u64..std.num.max(parked, events.len()) {
+        // A single dispatch parks at most one slot, so consume its old position first.
+        let i = if j < parked { w.idle[j] } else { 0u64 }
+        if j < events.len() { dispatch(mut w, mut io, events[j]) }
+        if j >= parked { continue }
+        if w.slots[i].state is .Closed {
+            w.waiting.push_back(i)
+            continue
+        }
+        let now = std.perf.now_ns()
+        if now >= w.plan.until || reached_limit(w) {
+            release(mut w, mut io, i)
+            continue
+        }
+        if full {
+            w.scratch.clear()
+            if !(net.r#loop.Transport.read(mut io, w.slots[i].id, mut w.scratch) is .Wait) {
+                release(mut w, mut io, i)
+                w.waiting.push_back(i)
+                continue
+            }
+        }
+        begin(mut w.slots[i], now)
+        if !send(mut w.slots[i], mut io, w.plan.request.wire) { failed(mut w, mut io, i) }
+    }
+}

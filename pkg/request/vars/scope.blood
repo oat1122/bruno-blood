@@ -1,0 +1,123 @@
+namespace request.vars
+
+/// Caller-supplied layers, per-send entropy and secret access. Later peers win.
+pub struct Scope {
+    layers: Vec<model.contract.VarLayer> = []
+    secrets: Vec<(str, model.Secret)> = []
+    unlock: fn(model.Sensitive) -> Option<str> = default_unlock()
+    dynamic: fn(move str, u64, u64) -> Option<str> = default_dynamic()
+    rng: std.rand.Rng = std.rand.seeded(0)
+    unix_ms: u64 = 0
+    uses: Vec<Use> = []
+}
+
+priv fn default_unlock() -> fn(model.Sensitive) -> Option<str> { locked }
+priv fn default_dynamic() -> fn(move str, u64, u64) -> Option<str> { request.fake.generate }
+priv fn locked(_value: model.Sensitive) -> Option<str> { .None }
+
+/// Resolve a credential only at the wire boundary, refusing missing secrets.
+pub fn Scope.credential(mut s: Scope, value: model.Sensitive) -> Option<str> {
+    if value is .Plain(text) { return .Some(s.render(text.clone(), .Text)) }
+    unlock(s, value)
+}
+
+priv fn unlock(s: Scope, value: model.Sensitive) -> Option<str> {
+    if value is .Stored(name) {
+        for pair in s.secrets {
+            if pair.0 == name { return (s.unlock)(model.Sensitive.Unsaved(pair.1.clone())).clone() }
+        }
+    }
+    (s.unlock)(value).clone()
+}
+
+priv enum Replacement { Template(str), Literal(str) }
+
+priv fn lookup(s: Scope, name: str) -> Option<Replacement> {
+    if name.starts_with("?") && (name.len() == 1 || std.text.trim_view(name[1..]) != name[1..]) {
+        return .None
+    }
+    if name.starts_with("process.env.") { return exact(s, name[12..], .Process) }
+    if exact(s, name, .Normal) is .Some(v) { return .Some(move v) }
+    let dot = std.bytes.find_byte2(name, 0, name.len(), 46, 91)
+    if dot == name.len() { return .None }
+    let .Template(root) = exact(s, name[..dot], .Object)? else { return .None }
+    let parsed = std.json.Value.parse(root) ?? { return .None }
+    let leaf = descend(parsed, name[dot..])?
+    .Some(.Template(leaf.as_str() ?? leaf.encode()))
+}
+
+priv fn descend(value: std.json.Value, path: str) -> Option<view std.json.Value> from { value } {
+    let node: view std.json.Value = value
+    let at: u64 = 0
+    while at < path.len() {
+        let bracket = path.byte(at) == 91
+        if !bracket && path.byte(at) != 46 { return .None }
+        let start = at + 1
+        let end = if bracket { std.bytes.find_byte(path, start, path.len(), 93) }
+            else { std.bytes.find_byte2(path, start, path.len(), 46, 91) }
+        if bracket && end == path.len() { return .None }
+        let key = path[start..end]
+        if node.is_array() {
+            let index = std.num.parse_u64(key) ?? { return .None }
+            node = node.at_view(index)?
+        } else if bracket && key.len() >= 2 && (key.byte(0) == 39 || key.byte(0) == 34)
+            && key.byte(0) == key.byte(key.len() - 1) {
+            node = node.get_view(key[1..key.len() - 1])?
+        } else {
+            node = node.get_view(key)?
+        }
+        at = if bracket { end + 1 } else { end }
+    }
+    .Some(node)
+}
+
+@derive(Copy)
+priv enum Source { Normal, Object, Process }
+
+priv fn exact(s: Scope, name: str, source: Source) -> Option<Replacement> {
+    let best = model.contract.VarLevel.Global
+    let winner: Option<(u64, u64)> = .None
+    for i in 0u64..s.layers.len() {
+        let layer = s.layers[i]
+        if layer.level < best || (layer.level is .Process) != (source is .Process) { continue }
+        let secret = false
+        for j in 0u64..layer.variables.len() {
+            let row = layer.variables[j]
+            if !row.enabled || row.name != name { continue }
+            if secret && row.secret is .None && layer.level is .Environment | .Global { continue }
+            best = layer.level
+            secret = row.secret is .Some(_)
+            winner = .Some((i, j))
+        }
+        if name == "__name__" && layer.level is .Environment | .Global && !layer.name.is_empty() {
+            winner = .Some((i, layer.variables.len()))
+            best = layer.level
+        }
+    }
+    let indices = winner?
+    let layer = s.layers[indices.0]
+    let .Some(row) = layer.variables.get_view(indices.1) else { return .Some(.Template(layer.name.clone())) }
+    if source is .Object && row.data_type != .Object { return .None }
+    if row.secret is .Some(value) {
+        if value is .Plain(text) { return .Some(.Template(text.clone())) }
+        return .Some(.Literal(unlock(s, value)?))
+    }
+    .Some(.Template(typed(row)))
+}
+
+priv fn typed(row: model.Variable) -> str {
+    if row.data_type == .Object {
+        if (try std.json.Value.parse(row.value)) is .Ok(value) && (value.is_object() || value.is_array()) {
+            return value.encode()
+        }
+    }
+    if row.data_type == .Number {
+        if (try std.num.parse_f64(row.value.trim())) is .Ok(n) && std.f64.is_finite(n) {
+            if n == 0.0 { return "0" }
+            let encoded = std.json.Value.from_f64(n).encode()
+            if encoded.ends_with(".0") { return encoded[..encoded.len() - 2].clone() }
+            return encoded
+        }
+    }
+    row.value.clone()
+}

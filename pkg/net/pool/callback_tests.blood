@@ -1,0 +1,69 @@
+namespace net.pool
+
+priv layer Callback(wake: std.sys.Waker): net.r#loop.Transport needs { std.sys.Poll } {
+    let current: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let sent: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+
+    fn start(mut _io: net.r#loop.Connections, id: std.sys.Token) -> bool {
+        current.store(id.raw, .Release)
+        true
+    }
+
+    fn poll(mut io: net.r#loop.Connections, mut events: Vec<std.sys.PollEvent>, wait_ns: u64)
+        fails { std.sys.IoError } {
+        let _ = std.sys.Poll.wait(mut io.queue, mut events, .Some(wait_ns))?
+        for event in mut events {
+            assert event.token == std.sys.WAKE_TOKEN
+            let read = sent.load(.Acquire)
+            event = std.sys.PollEvent {
+                token: std.sys.Token { raw: current.load(.Acquire) }
+                readable: read, writable: !read, hangup: false, error: false
+            }
+        }
+    }
+
+    fn write(mut _io: net.r#loop.Connections, id: std.sys.Token, src: [u8]) -> net.r#loop.Flow {
+        assert id.raw == current.load(.Acquire) && std.bytes.eq(src, GET) && !sent.load(.Acquire)
+        sent.store(true, .Release)
+        wake.wake()
+        .Bytes(src.len)
+    }
+
+    fn read(mut _io: net.r#loop.Connections, id: std.sys.Token, mut dst: std.bytes.Bytes) -> net.r#loop.Flow {
+        assert id.raw == current.load(.Acquire) && sent.load(.Acquire)
+        let reply: [u8] = OK
+        assert dst.cap() >= reply.len
+        dst.push_bytes(reply)
+        .Bytes(reply.len)
+    }
+
+    fn close(mut _io: net.r#loop.Connections, id: std.sys.Token) {
+        assert id.raw == current.load(.Acquire)
+        current.store(0, .Release)
+    }
+}
+
+@timeout(ms: 3000)
+test "a callback layer can drive the entire worker through its shared kqueue waker" {
+    provide { std.sys.Poll.Live, std.sys.Net.Live, std.tasks.PoolTasks } {
+        let io = net.r#loop.Connections.open(std.sys.SocketAddr.localhost(0), 1)?
+        defer io.shutdown()?
+        let wake = io.queue.waker(std.sys.WAKE_TOKEN)?
+        defer wake.release()
+        let plan = Plan {
+            request: Request { wire: GET, status: 200, length: 3 }
+            connections: 1, batch: 1, until: std.perf.now_ns() + 1_000_000_000
+            per_connection: 1, timeout_ns: 500_000_000
+        }
+        let stop = std.sync.Atomic.new(false)
+        scope {
+            let open = fork { wake.wake() }
+            let kick = fork { () }
+            let result = provide { Callback(wake) } { try run(mut io, plan, stop) }
+            let _ = kick.join()
+            let _ = open.join()
+            let r = result?
+            assert r.success == 1 && r.errors == 0 && r.dials == 1 && r.cancelled == 0
+        }
+    }
+}
