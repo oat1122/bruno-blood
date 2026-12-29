@@ -1,0 +1,147 @@
+namespace net.decode.br
+
+/// How many symbols of a context map count as one part.
+priv const SYMBOLS: u64 = 1024
+
+/// Read the next part of a head and say in `d` what follows. When the input runs out in it, nothing has
+/// changed but the bits and what came to the cells.
+priv fn read_part(mut d: Decoder, src: [u8]) fails { net.decode.Error } {
+    let part = d.part
+    match part {
+        .Window => {
+            let bits = window_bits(mut d.flow.bits, src)?
+            if short(d.flow.bits) { return }
+            d.window = 1u64 << bits
+            d.flow.reach = d.window - 16
+            d.part = .Head
+        }
+        .Head => read_head(mut d, src)?
+        .Types(kind) => read_types(mut d, src, kind)?
+        .Shape => {
+            shape(mut d.flow.bits, src, mut d.plan)
+            if !short(d.flow.bits) { d.part = .Map(LITERAL) }
+        }
+        .Map(kind) => {
+            let (trees, zeros, code) = map_head(mut d.flow.bits, src, mut d.plan.cells)?
+            if short(d.flow.bits) { return }
+            d.draft.trees[kind] = trees
+            d.draft.zeros = zeros
+            d.draft.code = code
+            d.draft.size = d.plan.types[kind] * (if kind == LITERAL { 64u64 } else { 4u64 })
+            d.part = .Symbols(kind)
+        }
+        .Order(kind) => {
+            let moved = take(mut d.flow.bits, src, 1) == 1
+            if short(d.flow.bits) { return }
+            if moved { reorder(mut d.draft.map) }
+            keep_map(mut d, kind)
+        }
+        .Codes(kind) => {
+            let start = read_code(mut d.flow.bits, src, alphabet(d.plan, kind), mut d.plan.cells)?
+            if short(d.flow.bits) { return }
+            d.draft.starts.push(start.to_u32())
+            if d.draft.starts.len() < d.draft.trees[kind] { return }
+            settle(mut d.plan, mut d.draft, kind)
+            d.part = if kind == DISTANCE { .Data } else { .Codes(kind + 1) }
+        }
+        .Tail => {
+            align(mut d.flow.bits, src)?
+            if back(mut d.flow.bits) < src.len { fail .Invalid }
+            d.part = .Done
+        }
+        _ => {}
+    }
+}
+
+priv fn window_bits(mut b: Bits, src: [u8]) -> u64 fails { net.decode.Error } {
+    if take(mut b, src, 1) == 0 { return 16 }
+    let more = take(mut b, src, 3)
+    if more != 0 { return 17 + more }
+    let less = take(mut b, src, 3)
+    if less == 1 { fail .Invalid }
+    if less == 0 { 17 } else { 8 + less }
+}
+
+/// What kind of meta-block follows and how long it is (RFC 7932, 9.2).
+priv fn read_head(mut d: Decoder, src: [u8]) fails { net.decode.Error } {
+    let last = take(mut d.flow.bits, src, 1) == 1
+    let empty = last && take(mut d.flow.bits, src, 1) == 1
+    let size: u64 = 0
+    let part = Part.Tail
+    if !empty {
+        let digits = take(mut d.flow.bits, src, 2) + 4
+        if digits == 7 {
+            if take(mut d.flow.bits, src, 1) != 0 { fail .Invalid }
+            let bytes = take(mut d.flow.bits, src, 2)
+            if bytes > 0 { size = number(mut d.flow.bits, src, bytes, 8, 1)? }
+            part = .Skip
+        } else {
+            size = number(mut d.flow.bits, src, digits, 4, 4)?
+            part = if !last && take(mut d.flow.bits, src, 1) == 1 { .Raw } else { .Types(LITERAL) }
+        }
+        if part is .Skip | .Raw { align(mut d.flow.bits, src)? }
+    }
+    if short(d.flow.bits) { return }
+    if !(part is .Skip) && size > d.limit - d.flow.total { fail .Limit }
+    d.last = last
+    d.part = part
+    d.flow.left = size
+    d.flow.next = .Command
+    d.plan.cells.clear()
+}
+
+/// A length less one in `count` digits of `bits` bits. The last one is not zero when there are more than `least`.
+priv fn number(mut b: Bits, src: [u8], count: u64, bits: u64, least: u64) -> u64 fails { net.decode.Error } {
+    let value = take(mut b, src, count * bits)
+    if count > least && value >> ((count - 1) * bits) == 0 { fail .Invalid }
+    value + 1
+}
+
+/// How many types of blocks a kind has, and how the first one is told from the next.
+priv fn read_types(mut d: Decoder, src: [u8], kind: u64) fails { net.decode.Error } {
+    let types = some(mut d.flow.bits, src)
+    let type_code: u64 = 0
+    let count_code: u64 = 0
+    let count = NEVER
+    if types > 1 {
+        type_code = read_code(mut d.flow.bits, src, types + 2, mut d.plan.cells)?
+        count_code = read_code(mut d.flow.bits, src, COUNTS.len, mut d.plan.cells)?
+        fill(mut d.flow.bits, src)
+        count = block_count(mut d.flow.bits, d.plan.cells, count_code)
+    }
+    if short(d.flow.bits) { return }
+    d.plan.types[kind] = types
+    d.plan.type_code[kind] = type_code
+    d.plan.count_code[kind] = count_code
+    d.flow.count[kind] = count
+    d.flow.now[kind] = 0
+    d.flow.before[kind] = 1
+    d.part = if kind == DISTANCE { .Shape } else { .Types(kind + 1) }
+}
+
+/// Read some symbols of a context map.
+priv fn symbols(mut d: Decoder, src: [u8], kind: u64) -> Turn fails { net.decode.Error } {
+    if d.draft.trees[kind] == 1 {
+        d.draft.map = Vec.filled(d.draft.size, 0u8)
+        keep_map(mut d, kind)
+        return .On
+    }
+    if !map_symbols(mut d.flow.bits, src, d.plan.cells, mut d.draft, SYMBOLS)? { return .Short }
+    if d.draft.map.len() == d.draft.size {
+        d.plan.cells.truncate(d.draft.code)
+        d.part = .Order(kind)
+    }
+    .On
+}
+
+priv fn keep_map(mut d: Decoder, kind: u64) {
+    let map = std.mem.replace(mut d.draft.map, [])
+    if kind == LITERAL {
+        d.draft.literal = move map
+        d.part = .Map(DISTANCE)
+        return
+    }
+    d.draft.distance = move map
+    d.draft.trees[COMMAND] = d.plan.types[COMMAND]
+    d.part = .Codes(LITERAL)
+}

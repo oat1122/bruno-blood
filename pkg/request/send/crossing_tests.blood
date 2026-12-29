@@ -1,0 +1,134 @@
+/// A sign-in stays with the site it is for, and nobody can read it in the timeline.
+namespace request.send
+
+priv fn shop_key(s: Stage) -> Job {
+    let one = asking(s, "/one")
+    one.auth = model.Auth { mode: .ApiKey, api_key: .{ name: "X-Shop-Key", value: .Plain("{{key}}"), place: .Header } }
+    Job { request: one, context: request.prepare.Context { root: "/c", environment: model.Environment { name: "Live", variables: [variable("key", "made-up-key")] } } }
+}
+
+test "an API key of the sign-in does not follow a redirect to another site" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let script = Script { connections: [
+            [reply("302 Found", "Location: http://localhost:PORT/two\r\n", "")], [reply("200 OK", "", "")]
+        ] }
+        let heard = stage(1, script, { s => assert answer_of(whole_send(s, shop_key(s))).head.status == 200 })?
+        assert heard[0].contains("X-Shop-Key: made-up-key\r\n")
+        assert !heard[1].contains("made-up-key")
+    }
+}
+
+test "a bearer token built from the same plain variable stays behind" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let script = Script { connections: [
+            [reply("302 Found", "Location: http://localhost:PORT/two\r\n", "")], [reply("200 OK", "", "")]
+        ] }
+        let heard = stage(1, script, { s =>
+            let job = shop_key(s)
+            job.request.auth = model.Auth { mode: .Bearer, bearer: .Plain("{{key}}") }
+            assert answer_of(whole_send(s, job)).head.status == 200
+        })?
+        assert heard[0].contains("made-up-key") && !heard[1].contains("made-up-key")
+    }
+}
+
+test "the key of a sign-in is hidden in the timeline as every other sign-in is" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let _ = stage(1, Script { connections: [[reply("200 OK", "", "")]] }, { s =>
+            let text = shown(whole_send(s, shop_key(s)))
+            assert !text.contains("made-up-key")
+        })?
+    }
+}
+
+/// Every way to sign in that can be sent today, and what the first site has to hear of it.
+priv fn sign_ins() -> Vec<(model.Auth, str)> {
+    let login = model.Login { username: "ann", password: .Plain("{{key}}") }
+    let basic = std.enc.base64_str("ann:made-up-key", .Standard)
+    [
+        (model.Auth { mode: .Basic, basic: login.clone() }, "\r\nAuthorization: Basic $basic\r\n")
+        (model.Auth { mode: .Bearer, bearer: .Plain("{{key}}") }, "\r\nAuthorization: Bearer made-up-key\r\n")
+        (model.Auth { mode: .Digest, digest: login.clone() }, "\r\nAuthorization: Digest username=\"ann\"")
+        (model.Auth { mode: .Wsse, wsse: login }, "\r\nX-WSSE: UsernameToken Username=\"ann\"")
+        (model.Auth { mode: .ApiKey, api_key: .{ name: "X-{{shop}}-Key", value: .Plain("{{key}}") } }, "\r\nX-Shop-Key: made-up-key\r\n")
+        (model.Auth { mode: .ApiKey, api_key: .{ name: "cookie", value: .Plain("{{key}}") } }, "\r\ncookie: made-up-key; jar=1\r\n")
+        (model.Auth { mode: .ApiKey, api_key: .{ name: "{{shop}} key", value: .Plain("{{key}}"), place: .Query } }, " /one?a=1&Shop+key=made-up-key HTTP/1.1\r\n")
+        (model.Auth { mode: .EdgeGrid, edge_grid: .{ access_token: .Plain("{{key}}"), client_token: .Plain("{{key}}"), client_secret: .Plain("{{key}}") } },
+            "\r\nAuthorization: EG1-HMAC-SHA256 client_token=made-up-key;")
+        (model.Auth { mode: .None }, "\r\nAuthorization: Basic $basic\r\n")
+    ]
+}
+
+/// Sends with one sign-in. The server repeats the key in everything it can say, and the way leads to another site.
+priv fn crossed(auth: model.Auth, forward: bool) -> (Vec<str>, str) needs {
+    std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.tasks.Tasks, model.contract.Secrets
+} fails { std.sys.IoError } {
+    let basic = if auth.mode is .Basic | .None { std.enc.base64_str("ann:made-up-key", .Standard) } else { "" }
+    let echo = "X-Echo: made-up-key $basic\r\n"
+    let repeated = if auth.api_key.place is .Query { "&shop+key=other&Shop%20key=made-up-key&back=%2F%3Fk%3Dmade-up-key" } else { "" }
+    let leaving = reply("307 Temporary Redirect", "Location: http://localhost:PORT/two?page=2$repeated\r\n$echo", "it is made-up-key $basic")
+    let first: Vec<Vec<Act>> = if auth.mode is .Digest { [reply("401 Unauthorized", CHALLENGE, ""), move leaving] } else { [move leaving] }
+    let text = ""
+    provide { request.cookie.Cookies.Memory } {
+        let heard = stage(1, Script { connections: [move first, [reply("200 OK", "", "")]] }, { s =>
+            let one = asking(s, "/one?a=1")
+            if auth.mode is .None { one.url = "http://ann:{{key}}@127.0.0.1:${s.port}/one?a=1" }
+            one.auth = auth.clone()
+            one.settings.forward_auth = forward
+            request.cookie.Cookies.keep("http://127.0.0.1/", ["jar=1"])
+            let context = request.prepare.Context { environment: model.Environment { variables: [variable("key", "made-up-key"), variable("shop", "Shop")] } }
+            text = shown(whole_send(s, Job { request: one, context }))
+        })?
+        (move heard, move text)
+    }
+}
+
+test "no sign-in crosses to another site or can be read in the timeline, whatever its kind" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake } {
+        for (auth, wanted) in sign_ins() {
+            let (heard, text) = crossed(auth, false)?
+            assert heard[heard.len() - 2].contains(wanted)
+            let there = std.text.ascii_lower_str(heard[heard.len() - 1])
+            let query = if auth.api_key.place is .Query { "&shop+key=other" } else { "" }
+            assert there.starts_with("get /two?page=2$query http/1.1\r\n")
+            for word in ["made-up", "authorization", "x-wsse", "x-shop-key", "cookie", std.text.ascii_lower_str(std.enc.base64_str("ann:made-up-key", .Standard))] {
+                assert !there.contains(word)
+            }
+            assert text.contains("<hidden>") && !text.contains("made-up") && !text.contains(std.enc.base64_str("ann:made-up-key", .Standard))
+        }
+    }
+}
+
+test "a sign-in goes along to another site when the person allows it" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake } {
+        for (auth, _) in sign_ins() {
+            if auth.mode is .None | .Digest { continue }
+            let (heard, text) = crossed(auth, true)?
+            let there = heard[heard.len() - 1]
+            let key = if auth.mode is .Basic { std.enc.base64_str("ann:made-up-key", .Standard) } else if auth.mode is .Wsse { "X-WSSE: " } else { "made-up-key" }
+            assert there.contains(key) && !text.contains("made-up")
+        }
+    }
+}
+
+test "a short key is hidden where the sign-in put it and nowhere else" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        for place in [model.KeyPlace.Header, .Query] {
+            let script = Script { connections: [[reply("302 Found", "Location: /b?page=7&no=7\r\nNo: 7\r\n", "<a href=\"/b?a=7&amp;no=7\">"), reply("200 OK", "", "")]] }
+            let _ = stage(1, script, { s =>
+                let one = asking(s, "/a?page=7")
+                one.auth = model.Auth { mode: .ApiKey, api_key: .{ name: "no", value: .Plain("7"), place } }
+                let done = whole_send(s, Job { request: one })
+                let hops = done.timeline.exchanges
+                assert answer_of(done).head.status == 200 && hops[0].sent.url.contains("/a?page=7")
+                if place is .Query {
+                    assert hops[0].sent.url.ends_with("/a?page=7&no=<hidden>") && hops[1].sent.url.ends_with("/b?page=7&no=<hidden>")
+                    assert hops[0].body == std.bytes.of_str("<a href=\"/b?a=7&amp;no=<hidden>\">")
+                } else {
+                    assert hops[0].sent.headers.any { h => h.name == "no" && h.value == "<hidden>" }
+                    assert hops[0].head is .Some(head) && head.header("no") == .Some("<hidden>")
+                }
+            })?
+        }
+    }
+}
