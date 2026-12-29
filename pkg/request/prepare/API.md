@@ -6,9 +6,12 @@ Start with `request.vars.Scope {}`. Set its `layers` to the global environment, 
 request.prepare.wire(r: model.Request, ctx: Context, mut scope: request.vars.Scope)
     -> model.contract.WireRequest needs { std.sys.Random, std.sys.Clock } fails { Error }
 request.prepare.effective(r: model.Request, ctx: Context) -> view model.Auth from { r, ctx }
+request.prepare.prompts(r: model.Request, ctx: Context, layers: Vec<model.contract.VarLayer>) -> Vec<str>
 request.prepare.challenge(r: model.Request, ctx: Context, move scope: request.vars.Scope)
     -> request.auth.basic.Digest fails { Error }
 ```
+
+`prompts` names each `{{?name}}` the send would use and nobody gave a value for. Ask for them, and send with a layer of level `Prompt` that has them under their name with the question mark.
 
 Use one scope per send. The sender supplies any preloaded `(name, model.Secret)` pairs in `scope.secrets` and a function `unlock: fn(model.Sensitive) -> Option<str>` that opens an Unsaved value only for dispatch. The default denies access. Leave the callback unset for UI inspection. A missing named credential fails authentication. An unresolved template reference remains in the text. Keep the resulting WireRequest away from logs and history.
 
