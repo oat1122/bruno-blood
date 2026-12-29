@@ -1,0 +1,89 @@
+/// Leaving https for http, and a CA file that changes.
+namespace mac.tls
+
+/// Hears one plain request, answers it and gives what it heard.
+priv fn hear_one(listener: std.os.Fd, over: std.sync.Atomic<bool>) -> str needs { std.sys.Net, std.sys.Clock } {
+    while !over.load(.Acquire) {
+        let .Ok(fd) = try std.sys.Net.accept_nonblocking(listener) else {
+            nap(1)
+            continue
+        }
+        defer std.sys.Net.close_quiet(move fd)
+        let rx = std.bytes.Bytes.new()
+        while !over.load(.Acquire) && std.bytes.find(rx.view_of(), 0, rx.len(), "\r\n\r\n") >= rx.len() {
+            if (try std.sys.Net.recv_upto(fd, mut rx, 65536)) is .Err(_) { nap(1) }
+        }
+        let _ = try std.sys.Net.send(fd, OK)
+        return std.text.from_utf8_lossy(rx.view_of())
+    }
+    ""
+}
+
+test "a redirect from https to http takes no sign-in and no secret header along" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, std.Unsafe } {
+        provide { System } {
+            let dir = std.r#test.TempDir.new()?
+            defer { let _ = try dir.close() }
+            let d = dir.path()
+            material(d)?
+            model.contract.Secrets.put(.{ folder: d.clone(), name: "word" }, model.Secret.new("made-up"))?
+            let echo = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move echo)
+            std.sys.Net.set_nonblocking(echo, true)?
+            let open = std.sys.Net.local_port(echo)?
+            std.sys.Fs.write("$d/ok", std.bytes.of_str("HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:$open/plain\r\nSet-Cookie: s=cookie-of-tls; Secure\r\nSet-Cookie: t=for-all\r\nContent-Length: 0\r\n\r\n"))?
+            let server = serve(d, "server", "-HTTP")?
+            defer stop(move server)
+            let text = ""
+            let shown = ""
+            stage({ hub =>
+                let context = request.prepare.Context { root: d.clone(), options: .{ ca_path: "$d/ca.pem", timeout_ms: 1500 } }
+                let one = model.Request { url: "https://ann:made-up@127.0.0.1:${server.port}/ok" }
+                one.auth = model.Auth { mode: .ApiKey, api_key: .{ name: "X-Shop", value: .Stored("word"), place: .Header } }
+                let over = std.sync.Atomic.new(false)
+                scope {
+                    let plain = fork { hear_one(echo, over) }
+                    shown = "${whole_send(hub, request.send.Job { request: one, context })}"
+                    over.store(true, .Release)
+                    text = plain.join_ok()
+                }
+            })
+            assert text.starts_with("GET /plain HTTP/1.1\r\n")
+            assert !text.contains("made-up") && !text.contains("Authorization")
+            assert !shown.contains("made-up")
+        }
+    }
+}
+
+test "a CA file that was replaced is read again for the next send" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, std.Unsafe } {
+        provide { System } {
+            let dir = std.r#test.TempDir.new()?
+            defer { let _ = try dir.close() }
+            let d = dir.path()
+            material(d)?
+            authority(d, "other")?
+            std.sys.Fs.write("$d/now.pem", std.bytes.of_str(std.sys.Fs.read_text("$d/ca.pem")?))?
+            let server = serve(d, "server", "-tls1_3")?
+            defer stop(move server)
+            let url = "https://127.0.0.1:${server.port}/"
+            let other = std.sys.Fs.read_text("$d/other.pem")?
+            let written = false
+            let gone = false
+            stage({ hub =>
+                let options = model.contract.WireOptions { ca_path: "$d/now.pem", timeout_ms: 3000 }
+                let first = begin(hub, get("${url}one", options))
+                assert !heard(mut server, "GET /one HTTP/1.1\r\n").is_empty()
+                let _ = try server.child.write_all(std.bytes.of_str(OK))
+                assert last(follow(hub, first)) is .Finished { .. }
+                written = (try std.sys.Fs.write("$d/now.pem", std.bytes.of_str(other))) is .Ok(_)
+                let why = reason(send(hub, get("${url}two", options)))
+                assert why is .Some(f) && f.kind is .Tls(.UnknownIssuer)
+                gone = (try std.sys.Fs.remove("$d/now.pem")) is .Ok(_)
+                let missing = reason(send(hub, get("${url}three", options)))
+                assert missing is .Some(f) && f.kind is .MissingFile
+            })
+            assert written && gone
+        }
+    }
+}

@@ -28,9 +28,12 @@ pub fn request.send.collect(request: model.Id, id: model.contract.SendId) -> mod
 - Every send has exactly one last event (`is_last()`): `Finished`, `Failed` or `Cancelled`. After `cancel` everything not read yet is dropped and the last event is `Cancelled`, within 50 ms.
 - Order: `Started`; then per hop `Connected`, `TlsDone` for https, `RequestSent`; then `Headers` and `Body` pieces of the answer that is shown; then the last event. Answers that only lead on (a followed redirect, an answered Digest challenge) appear in the timeline alone.
 - `Started.at` is a reading of `std.perf.now_ns()`. `Finished.timing` adds up the phases of all hops; `total` is measured from the start of the send to its end.
-- `Body` pieces the reader has not taken yet are joined into one, so a slow reader gets fewer and larger ones. Nothing limits how much waits.
-- `timeline` is complete before the last event is out and is given away once. Of sends nobody asks about the last 256 are kept. Every secret in it is replaced by `<hidden>`, also percent-encoded or escaped; `Authorization` keeps only its first word. Cookies stay visible.
+- `Body` pieces the reader has not taken yet are joined into one, so a slow reader gets fewer and larger ones. A joined piece has at most 1 MB, and nothing limits how many wait.
+- A coded body (`gzip`, `deflate`, `br`, `zstd`, also several on top of each other) is unpacked in steps of well under a millisecond, so `cancel` and the time limit hold in the middle of it. One that unpacks to more than 2 GiB ends the send with `Protocol`.
+- `timeline` is complete before the last event is out and is given away once. Of sends nobody asks about the last 256 are kept. See "What is hidden".
 - `collect` waits for the end and builds a `SendResult`, for callers that do not show progress, such as the runner.
+- A send beyond the workers of the hub waits for a free one. `cancel` ends it at once, and it never reaches the server.
+- Sends and workers that wait take no processor time: `cancel` and `Hub.stop` wake the worker they mean.
 
 ## Waking the window without polling
 
@@ -65,12 +68,23 @@ fn sender(hub: request.send.Hub) needs {
 - One `request.cookie.Cookies` and one `model.contract.Secrets` for the whole app, provided around `run`: `request.cookie.Cookies.Memory` keeps the cookies until the app ends. The secrets come from the Keychain layer of `mac`, in tests from `model.contract.Secrets.Fake`.
 - `request.send.Exchanges(hub)` supplies `model.contract.Transport` from the same workers: one exchange of a prepared `WireRequest`, without cookies, redirects or a timeline.
 
+## What is hidden
+
+The timeline and the detail of a failure show `<hidden>` in these places. The answer itself (`Headers`, `Body`) is given as it came.
+
+- Every secret this send knows, wherever it stands and also percent-encoded, as in a form or escaped as in JSON: `scope.secrets`, secret variables, sign-ins that are marked secret, and what they became once their own placeholders were filled in (`scope.filled`).
+- What a sign-in wrote, marked secret or not, by its place: the header of an API key whatever its name, the parameter of an API key in the query, `X-WSSE`, and `Authorization` after its first word. The same text elsewhere is hidden from 8 characters on, because a shorter one is also part of ordinary words and numbers.
+- A sign-in written into the address.
+
+Cookies that servers set stay visible.
+
 ## What decides what
 
 - Time limit: `request.settings.timeout`, else `context.options.timeout_ms`; 0 is no limit. It counts for each exchange, with the name lookup.
 - Secrets: a `Stored` name is asked for only when the request uses it, first in `job.secrets`, then in `model.contract.Secrets`, always by its whole key. That is `{ folder: context.root, environment: its name, name }` for a variable of an environment, `folder: job.workspace` for one of a global environment, and an empty `environment` for everything else, such as sign-ins and the passphrase of a certificate. A missing one ends the send with `MissingSecret` and its name.
+- Digest: of all challenges in the `WWW-Authenticate` lines of a 401 the strongest one this app can answer is taken (`request.auth.basic.select_digest`), and the request goes out once more with it. Only the site where the send started gets one, unless `settings.forward_auth` is set.
 - Client certificate: the first enabled one in `collection.config.certificates` whose domain fits the address of the hop. `*` stands for any text and a port may follow. One in `context.options` is offered to the first site only.
-- TLS: `context.options` has `verify_tls`, `ca_path` (PEM, added to the authorities of this Mac, or used alone when `system_cas` is off) and a client certificate with its passphrase. The files are read again for every connection, and a changed one gets a new connection.
+- TLS: `context.options` has `verify_tls`, `ca_path` (PEM, added to the authorities of this Mac, or used alone when `system_cas` is off) and a client certificate with its passphrase. The files are read again for every connection. Another file, content or passphrase gets a new connection, and an empty file is refused instead of counting as none.
 - `collection.config.proxy`: `Off` drops `context.options.proxy`; `Custom` is refused with B16.
 - Refused with the number of their work item: proxy B16, HTTP/2 only B17, OAuth 2.0 B15, AWS and OAuth 1.0 B13, NTLM B14, gRPC B20, WebSocket B21.
 
@@ -103,17 +117,20 @@ pub shareable service request.cookie.Cookies {
 pub fn request.cookie.join(own: str, jar: str) -> str
 ```
 
-`Secure` cookies go to https and to this Mac. A cookie for a public ending such as `co.uk` is refused by a short built-in list, not by the full public suffix list. `SameSite` is kept and shown but blocks nothing, because a client has no page a request could come from.
+`Secure` cookies go to https and to this Mac, and as in RFC 6265bis only those two may set one. Plain http from elsewhere can neither replace nor delete such a cookie, nor set one of the same name that would be sent to the same addresses. A `__Secure-` name needs `Secure`; `__Host-` needs `Secure`, a written `Path=/` and no `Domain`. Upper and lower case count as the same there.
+
+A cookie for a public ending such as `co.uk`, also written `co.uk.`, is refused by a short built-in list, not by the full public suffix list. `SameSite` is kept and shown but blocks nothing, because a client has no page a request could come from.
 
 ## Redirects
 
 ```blood
-pub fn request.redirect.Trail.new(limit: u32, forward_auth: bool, move private_headers: Vec<str>) -> Trail
+pub struct request.redirect.Private { headers: Vec<str>, param: str, value: str }   // what the sign-in and the secrets of this send wrote
+pub fn request.redirect.Trail.new(limit: u32, forward_auth: bool, move own: Private) -> Trail
 pub fn request.redirect.Trail.turn(t: Trail, request: WireRequest, head: ResponseHead) -> Turn   // Stay, Go(url), Refuse(TooMany | Circle | BadAddress)
 pub fn request.redirect.Trail.follow(mut t: Trail, mut request: WireRequest, head: ResponseHead, to: str)
 pub fn request.redirect.same_site(a: str, b: str) -> bool
 ```
 
-301, 302 and 303 turn every method but HEAD into GET without a body; 307 and 308 repeat the request. Another scheme, host or port gets no `Authorization`, `Cookie`, `Host`, `x-amz-*`, common token headers or headers that hold a secret; `settings.forward_auth` keeps them except `Host`, `x-amz-*` and a sign-in from the address. An answer that is not followed, because of the limit, a circle or a broken `Location`, is the result, and the log says why.
+301, 302 and 303 turn every method but HEAD into GET without a body; 307 and 308 repeat the request. Another scheme, host or port gets no `Authorization`, `Cookie`, `Host`, `x-amz-*`, common token headers, headers that hold a secret, nor the header a sign-in wrote, whatever its name. When the `Location` repeats the API key of the query, that parameter is left out. `settings.forward_auth` keeps them except `Host`, `x-amz-*` and a sign-in from the address. An answer that is not followed, because of the limit, a circle or a broken `Location`, is the result, and the log says why.
 
 API READY

@@ -1,0 +1,131 @@
+/// Brotli (RFC 7932), decoded in small steps, so that a stream can be stopped at any moment.
+namespace net.decode.br
+
+/// How much one step gives at most.
+priv const STEP: u64 = 65536
+/// How many parts of the stream one step goes through at most.
+priv const PARTS: u64 = 128
+
+/// What comes next in the stream. The number is the kind that a part is about.
+@derive(Copy)
+priv enum Part {
+    Window
+    Head
+    Skip
+    Raw
+    Types(u64)
+    Shape
+    Map(u64)
+    Symbols(u64)
+    Order(u64)
+    Codes(u64)
+    Data
+    Tail
+    Done
+}
+
+/// A stream on its way. It keeps its last window of output, at most 32 MB.
+pub struct Decoder {
+    priv limit: u64
+    priv part: Part = .Window
+    priv flow: Flow = .{}
+    priv plan: Plan = .{}
+    priv draft: Draft = .{}
+    priv history: Vec<u8> = []
+    priv window: u64 = 0
+    priv last: bool = false
+}
+
+/// A stream that may give `limit` bytes.
+pub fn Decoder.new(limit: u64) -> Decoder { .{ limit } }
+
+/// The stream has ended.
+pub fn Decoder.done(d: Decoder) -> bool { d.part is .Done }
+
+/// Add up to 64 KB to `out`. Gives how much of `src` is used, and whether it takes more input to go on.
+pub fn Decoder.step(mut d: Decoder, src: [u8], mut out: Vec<u8>) -> (u64, bool) fails { net.decode.Error } {
+    slide(mut d)
+    let before = d.history.len()
+    let short = work(mut d, src, before + STEP)?
+    out.push_bytes(d.history.view_of()[before..])
+    let used = back(mut d.flow.bits)
+    d.flow.bits.at = 0
+    (used, short)
+}
+
+/// Keep only the window once as much is older than it.
+priv fn slide(mut d: Decoder) {
+    let old = d.history.len().saturating_sub(d.window)
+    if old < d.window || old < 3 * STEP { return }
+    d.history.copy_within(0, old, d.window)
+    d.history.truncate(d.window)
+}
+
+/// Go through the stream part by part until the history is `full`. True when the input ran out first.
+priv fn work(mut d: Decoder, src: [u8], full: u64) -> bool fails { net.decode.Error } {
+    for _ in 0..PARTS {
+        if d.history.len() >= full { return false }
+        let turn = match d.part {
+            .Done => { return false }
+            .Data => data(mut d, src, full)
+            .Raw => raw(mut d, src, full)
+            .Skip => skip(mut d, src)
+            .Symbols(kind) => symbols(mut d, src, kind)?
+            _ => whole(mut d, src)?
+        }
+        match turn {
+            .On => {}
+            .Full => { return false }
+            .Short => { return true }
+            .Bad => { fail .Invalid }
+        }
+    }
+    false
+}
+
+/// A part that is read only when all of it is there. Past the end the input reads as zeros, so what looks
+/// wrong in it may just not be here yet.
+priv fn whole(mut d: Decoder, src: [u8]) -> Turn fails { net.decode.Error } {
+    let bits = d.flow.bits
+    let cells = d.plan.cells.len()
+    try { read_part(mut d, src)? } catch { e => { if !short(d.flow.bits) { fail e } } }
+    if !short(d.flow.bits) { return .On }
+    d.flow.bits = bits
+    d.plan.cells.truncate(cells)
+    .Short
+}
+
+/// The data of a meta-block is over.
+priv fn close(mut d: Decoder) -> Turn {
+    d.part = if d.last { .Tail } else { .Head }
+    .On
+}
+
+priv fn data(mut d: Decoder, src: [u8], full: u64) -> Turn {
+    let history = std.mem.replace(mut d.history, [])
+    let turn = Turn.On
+    let room = std.num.min(full - history.len(), d.flow.left + WORD_ROOM)
+    let _ = history.write_spare_u8(room, { mut w => turn = run(mut d.flow, d.plan, src, mut w) })
+    d.history = move history
+    if turn is .On { close(mut d) } else { turn }
+}
+
+/// Bytes that are written as they are.
+priv fn raw(mut d: Decoder, src: [u8], full: u64) -> Turn {
+    let from = back(mut d.flow.bits)
+    let count = std.num.min(std.num.min(d.flow.left, src.len - from), full - d.history.len())
+    d.history.push_bytes(src[from..from + count])
+    d.flow.bits.at = from + count
+    d.flow.left -= count
+    d.flow.total += count
+    if d.flow.left == 0 { close(mut d) } else if d.flow.bits.at == src.len { .Short } else { .Full }
+}
+
+/// Bytes that are not part of the output.
+priv fn skip(mut d: Decoder, src: [u8]) -> Turn {
+    let from = back(mut d.flow.bits)
+    let count = std.num.min(d.flow.left, src.len - from)
+    d.flow.bits.at = from + count
+    d.flow.left -= count
+    if d.flow.left == 0 { close(mut d) } else { .Short }
+}
