@@ -87,3 +87,44 @@ The review of the spike found these. The engine cannot see them.
 ## Not here
 
 A Lua function cannot be called after its script has ended, because the VM is gone. `req.onFail(fn)` and the hooks of gRPC need that.
+
+## script.value
+
+Install `script.value.module()` before modules that call `json.wrap`. Compile the library once with the template. The `Json` layer reserves `require("script.value")` for the conversion code, loaded on first use in each VM.
+
+```blood
+let template = script.engine.Template.new([script.value.module()], seed)?
+let lib = script.value.library()?
+provide { script.engine.Host.Nothing, script.value.Json(lib) } {
+    script.engine.run(template, program, how)?
+}
+```
+
+```blood
+fn module() -> script.engine.Module
+fn library() -> script.engine.Script fails { script.engine.Failure }
+layer Json(lib: view script.engine.Script): script.engine.Host needs { script.engine.Host }
+fn decode(text: [u8]) -> lua.Value fails { script.engine.Failure }
+fn encode(value: lua.Value, root: str = "body", indent: u64 = 0) -> str fails { script.engine.Failure }
+fn results(text: [u8], run: Option<script.engine.Run> = .None) -> Vec<lua.Value> fails { script.engine.Failure }
+enum Step { Key(str), Index(u64) }
+fn at(text: [u8], path: [Step]) -> Option<lua.Value> fails { script.engine.Failure }
+```
+
+- `decode` and `encode` convert host values. `at(text, [.Key("a"), .Index(0), .Key("c")])` selects one value without building the rest. Source indexes start at zero. Missing paths give `.None` and JSON null gives `.Some`. Duplicate names keep the last value in the first position.
+- To expose JSON to Lua, return `script.value.results(text, .Some(c.run))?` in the host and use `json.wrap(host.body)` in the module. In a running script the equivalent is `json.value(host.body())`. The wrapper restores null identity and numeric metatables. It also joins pieces of deep trees across the VM's 512-level limit. Direct host calls and `engine.eval` still have that limit.
+- Lua has `json.decode(text)`, `json.encode(value [, indent])`, `json.array(t)` and `null`. Arrays start at one. An unmarked empty table encodes as `{}`. A marked empty list encodes as `[]`. The marker is visible as the boolean key `true` in `pairs`. Boolean keys are reserved for the bridge. `nil` encodes as JSON null. Indentation is clamped to 0–10 spaces.
+- Objects retain field order. JSON containers may nest 1,000 deep. Errors from `json.encode` use paths such as `body.items[3].price`. Raw table entries are read without invoking user metamethods.
+- A number matching its double's shortest decimal is an ordinary Lua number, including negative zero. Its spelling can change, e.g. `1.00` becomes `1`. Other numbers keep their original bytes for `tostring` and encoding. Arithmetic produces an ordinary double. Two such boxed numbers compare by their nearest doubles. Lua 5.1 only dispatches comparison metamethods between tables. For comparison with a plain number use `x + 0 > 3` or `x + 0 == 3`. Direct mixed equality is false and mixed ordering raises an error.
+
+Release measurements on Apple M4, 2026-12-30. Reproduce with `QUEUE_WAIT=600 tools/queue.sh alone tools/blood.sh test --release --show-output --tag slow pkg/script/value/speed_tests.blood`.
+
+| Operation | Median | Range |
+|---|---:|---:|
+| Extra time per run with json installed | 678 ns | 498–2,379 ns |
+| Extra heap allocation per run | 3,248 bytes | 3,248–3,248 bytes |
+| `decode` 1,069,814 bytes | 2.704 ms | 2.671–3.850 ms |
+| `encode` 1,069,814 bytes | 3.457 ms | 3.430–4.736 ms |
+| `at` last count in 10,695,815 bytes | 5.789 ms | 5.735–7.378 ms |
+
+The module delta uses 21 alternating pairs of 500 fresh runs of `local x=1`. The other measurements cover the Blood functions over 11 runs with synthetic product records. They exclude VM handover and the Lua walkers.
