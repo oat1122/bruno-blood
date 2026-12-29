@@ -10,16 +10,17 @@
 | K1 | เสร็จ | ผู้ประสานงาน (แผนให้ X) | – | main | – | – | – | 0 | `.claude/knowledge/compile-cost.md` |
 | K2 server + `oha` | เสร็จ | X astra high | C opus high | – | e32bc24 | bfcea32 | – | 1 | `bench/results/README.md` ผู้ตรวจพบบั๊ก 2 ข้อ แก้แล้วเทสต์ผ่าน 8 รอบติด |
 | K2 server TLS 1.3 | เสร็จ | X astra high | ผู้ประสานงาน | – | b7146e0 | b7146e0 | – | 1 | `check-tls13.sh` ตรงทุก byte, `bench/results/tls1.3-full.json` |
-| K2 วัด Bruno | ทำอยู่ | C opus high | X | feat/k2-bruno | 90786e4 | – | subagent | 0 | V1–V3 วัดแล้ว เหลือ V4–V7 |
-| S1 ทาง A | รอสรุป | C opus max | – | feat/s1-a | e1ce120 | – | – | 0 | T1a–T1f ผ่าน ยกเว้น proxy ของ framework |
-| S1 ทาง B | รอสรุป | X astra max | – | feat/s1-b | a6229d6 | – | – | 0 | T1a–T1e ผ่าน กำลังวัด TLS 1.3 |
-| S2 ทาง A | ทำอยู่ | C opus max | – | feat/s2-a | – | – | subagent | 0 | – |
-| S2 ทาง B | รอสรุป | X astra max | – | feat/s2-b | e89514d | – | – | 0 | V6 ผ่านแบบไม่เปิดหน้าต่าง |
-| S3 | ทำอยู่ | X astra high | C | feat/s3 | – | – | codex exec | 0 | – |
-| S4 | รอตรวจ | C opus high | X | feat/s4 | 9956b11 | – | – | 0 | ผู้ประสานงานรันซ้ำ 11/11 |
-| S5 | ทำอยู่ | X astra high | C | feat/s5 | – | – | codex exec | 0 | – |
-| S6 | รอตรวจ | C opus high | X | feat/s6 | 87c4512 | – | – | 0 | ผู้ประสานงานรันซ้ำ 8/8 |
-| S7 | ทำอยู่ | X astra max | C | feat/s7 | – | – | codex exec | 0 | – |
-| S8, G0 | รอ | – | – | – | – | – | – | 0 | S8 รอ S7, G0 รอช่องว่าง |
+| K2 วัด Bruno | เสร็จ | C opus high | X astra high | – | ce96430 | e4a16c0 | – | 1 | ผู้ประสานงานคำนวณค่ากลางซ้ำจากแถวดิบตรงกัน V7 สองชุดมี 2 รอบ เพราะจอล็อก |
+| S1 ทาง A | เสร็จ เลือกทางนี้ | C opus max | เทียบกับทาง B | feat/s1-a | 1180be1 | – | – | 0 | T1a–T1f ผ่าน ยกเว้น proxy ของ framework ที่เราทำเอง |
+| S1 ทาง B | เสร็จ | X astra max | เทียบกับทาง A | feat/s1-b | a6229d6 | – | – | 0 | T1a–T1e ผ่าน |
+| S2 ทาง A | เสร็จ เลือกเป็นฐาน | C opus max | X astra high | feat/s2-a | 8b8597d | 60f8f27 | – | 0 | ผู้ประสานงานวัดซ้ำ 60,000 เฟรม เทสต์ผู้ตรวจล้ม 11 ส่งต่อให้ U3 · เหลือให้ user พิมพ์ไทยจริง |
+| S2 ทาง B | เสร็จ ใช้บางส่วน | X astra max | เทียบกับทาง A | feat/s2-b | e89514d | – | – | 0 | ใช้ caret และข้อความพิมพ์ค้าง |
+| S3 | เสร็จ | X astra high | C opus high | feat/s3 | 549662a | c608f80 | – | 0 | ผู้ประสานงานวัดซ้ำ 5 รอบ เทสต์ผู้ตรวจล้ม 12 ส่งต่อให้ C3, U2, U8, U9 |
+| S4 | เสร็จ | C opus high | X astra high | feat/s4 | 30dd127 | 9956b11 | – | 0 | ผู้ประสานงานรันซ้ำ 11/11 เทสต์ผู้ตรวจล้ม 9 ส่งต่อให้ D1–D4 |
+| S5 | เสร็จ | X astra high | C opus high | feat/s5 | 0382b88 | aec1a75 | – | 0 | เทสต์ผู้ตรวจผ่าน 30 ล้ม 10 ส่งต่อให้ B17, B20, B21 |
+| S6 | เสร็จ | C opus high | X astra high | feat/s6 | 3bb58a9 | 87c4512 | – | 0 | ผู้ประสานงานรันซ้ำ 8/8 เทสต์ผู้ตรวจล้ม 3 ส่งต่อให้ A8, B13, B14 · เหลือให้ user ดูแถบเมนู |
+| S7 | เสร็จ | X astra max | C opus high | feat/s7 | 4641a56 | 9bd550a | – | 0 | ผู้ประสานงานวัดซ้ำ 10 คู่ ผ่าน V8 เทสต์ผู้ตรวจล้ม 6 ส่งต่อให้ B5, L1 |
+| S8 | ทำอยู่ | C opus max | X | feat/s8 | – | – | subagent | 0 | – |
+| G0 | ทำอยู่ | X astra high | ผู้ประสานงาน | feat/g0 | 5fb0a8d | – | Colab | 4 | รอบสุดท้ายกำลังรัน |
 
 หมายเหตุ: ชิ้น `bench/stats` ถูก merge ก่อนผลตรวจออก ซึ่งผิดขั้นตอนข้อ 5 ผลตรวจออกมาแล้วโค้ดจริงผ่านทุกเทสต์ใหม่ ครั้งต่อไปรอผลตรวจก่อน

@@ -9,3 +9,8 @@
 - [TLS ของ macOS](macos-network-framework.md) — หน้าต่างถามรหัส proxy, state `waiting`, เปิดหลายเส้นช้า
 - [ไฟล์ PAC](macos-pac.md) — `SOCKS5` หายไป, `CFNetworkAgent` กิน CPU
 - [เข้ารหัสและ Keychain](macos-crypto-keychain.md) — `SIGBUS` ตอนเซ็น, `SecItemAdd` ได้ `100001`, ชื่อบัญชีทับกัน
+- [package `lua`](lua-package.md) — ลูปไม่หยุดเมื่อยกเลิก, error ไม่บอกบรรทัด, เลขใหญ่เพี้ยน
+- [หน้าต่างของ `ui`](ui-window.md) — RAM 80 MB หลังวาด, ลากแล้วผิดแถว, `CAP_FILE_DROP`
+- [ช่องแก้โค้ด](code-editor.md) — ข้อความหายหลังยกเลิก IME, `view_escapes`, สีผิดเมื่อกระโดดกลางไฟล์
+- [HTTP/2, WebSocket, gRPC](http2-ws-grpc.md) — `EnhanceYourCalm`, ไบต์สุดท้ายหาย, gRPC ได้ `Internal` แทนสถานะจริง
+- [เครื่องยนต์ส่ง HTTP/1.1](http-engine.md) — ต่อสายใหม่บ่อยผิดปกติ, `kevent64` กิน CPU, นับคำตอบผิดตัว
