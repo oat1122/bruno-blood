@@ -1,0 +1,47 @@
+# Read a Bruno collection
+
+```blood
+namespace collection.exchange.bruno
+pub fn read(path: str, mut ids: model.Ids) -> Import needs { model.contract.Files } fails { model.Problem }
+pub struct Import {
+    collection: model.Collection
+    entries: Vec<Entry>
+    environments: Vec<model.Environment>
+    dotenv_names: Vec<str>
+    report: Vec<Issue>
+}
+pub struct Entry { item: model.Item, document: convert.bru.Document, source_path: str }
+pub struct Issue { path: str, problem: model.Problem }
+
+namespace convert.bru
+pub enum Kind { Request, Folder, Collection, Environment, Workspace }
+pub enum Document {
+    Request(model.Request)
+    Folder(model.Folder)
+    Collection(model.Collection)
+    Environment(model.Environment)
+    Workspace(model.Workspace)
+    App(model.AppFile)
+    Script(model.ScriptFile)
+}
+pub struct Read { document: Document, warnings: Vec<model.Problem> }
+pub fn read(text: str, kind: Kind, mut ids: model.Ids) -> Read fails { model.Problem }
+pub fn configure(text: str, mut result: Read, mut ids: model.Ids) fails { model.Problem }
+
+namespace convert.yml
+pub fn read(text: str, kind: convert.bru.Kind, mut ids: model.Ids) -> convert.bru.Read fails { model.Problem }
+```
+
+Pass a collection directory and the caller's id generator. Root failures stop the import.
+Read the report for skipped children, plain secrets requiring Keychain storage, unmapped fields
+and JavaScript awaiting translation. Treat JavaScript checks as `NotRun`.
+Entries are linked by `item.parent` (none at root), ordered within each parent, with new sequence
+numbers. `item.path` is a proposed relative destination, `source_path` identifies the input.
+No files are written. All documents have empty destination source. Keep the import untrusted.
+
+The folder reader prefers `opencollection.yml`, otherwise it requires `bruno.json`.
+It skips symbolic links and limits a file to 8 MiB, all file reads to 128 MiB and directory
+nesting to 20. The text readers also limit YAML depth to 48 and BRU input to 100,000 lines.
+Run `sh compat/formats.sh` to compare both readers and exercise the folder importer.
+
+API READY

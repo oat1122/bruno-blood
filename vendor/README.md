@@ -3,3 +3,4 @@
 | โฟลเดอร์ | ใช้ที่ |
 |---|---|
 | `brotli/` | `pkg/net/decode/` |
+| `yaml/` | `pkg/convert/yml/` |
