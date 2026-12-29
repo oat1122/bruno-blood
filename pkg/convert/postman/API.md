@@ -25,8 +25,8 @@ it, and `parent` is `Id.none()` directly in the collection.
 - Scripts are in `Script.javascript`, letter for letter, one for each moment. Nothing here runs or translates them.
 - A password, token, key or secret is `Unsaved`, for the Keychain; one in a sign-in that is only `{{name}}` stays as it is. A
   variable that is secret in Postman stays secret, also without a value. Kinds of sign-in that are not in use are kept too.
-- `Authorization: Bearer` or `Basic`, else `name:password@` in the address, becomes the sign-in of a request that has none. Other
-  rows and addresses that look like a sign-in stay as text, with a warning; in a saved response their values are left empty.
+- `Authorization: Bearer` or `Basic`, else `name:password@` in the address, becomes the sign-in of a request that has none. What
+  else looks like one, or is secret in Postman, stays as text with a warning; saved responses and unused sign-ins lose it.
 - The address counts where its rows say something else. Rows and bodies that are off stay off.
 - A request without a method and a thing of an unknown kind are left out with a warning; the rest is still read.
 - About 500 folders can be inside each other. The text is untrusted.
