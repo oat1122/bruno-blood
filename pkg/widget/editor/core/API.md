@@ -15,13 +15,23 @@ One text editor or read-only viewer. The parent keeps a `State`, draws it, passe
   - With `wrap = false`, Home, End, Cmd+Backspace and Cmd+Delete go by the real line, with wrapping by the row. A line longer than 32 KB is still drawn as several rows, and Up and Down go by those.
 - Language: the `Grammar` given to `settle`, `widget.editor.core.tint.json()` (marks `{{name}}` too) or `widget.editor.core.tint.plain()`. It may differ from turn to turn. It is not kept in `State`, because `ui.app.Runner` refuses functions in the app's state. The text is coloured anew when the `id` of the grammar changes.
 - Read-only over a borrowed text: keep a `State.new("")` and call `settle_over(mut s.answer, text, rev, ..)` in place of `settle`. The text is never copied. A new `rev` means other text: the caret, the selection, the scroll and the keys that still waited for the old text are gone, so call `select` after the `settle_over` that brought the new `rev`. With the same `rev` the text may only have grown, as while a response arrives. `selection()` counts in the borrowed text; `text()`, `len()` and `slice()` do not see it. `settle`, `set_text` and `replace` end the borrowing.
-- While a long borrowed text is still being read (32 MB per turn, `settle_over` returns true): Cmd+A followed by Cmd+C copies the whole text as it is at that moment, in the same turn. `selection()` and the picture show the new selection only when the text is read that far. Other keys wait until then, and a click takes the waiting selection back.
+- While a long borrowed text is still being read (32 MB per turn, `settle_over` returns true): Cmd+A followed by Cmd+C copies the whole text as it is at that moment, in the same turn. `selection()` and the picture show the new selection only when the text is read that far. What comes behind a selection that waits:
+  - A click, a drag, Cmd+A, Cmd+Up, Cmd+Down and `select` decide the selection by themselves. They take its place at once, together with the keys that wait behind it. A Cmd+C among those keys still copies its own selection: the text is read to its end for that, in the same turn.
+  - Arrows, words, rows and pages go on from it, so they wait, and Cmd+C behind them does too.
+  - Shift+click reads the text to its end in the same turn, because its place on the screen is only right now.
+  - The wheel, the scrollbar and the focus act at once and leave it waiting.
+- `select` in a borrowed text takes effect in the next `settle_over`, after the keys that came before it.
 - Marks: `s.body.set_marks([widget.editor.core.pane.Mark { from, to, id, color, look: .Underline }])`. They count in the text as it is after every `replace` and `set_text` before the call. Later edits move them along until the next `set_marks`. A new `rev` does not remove them.
+- Hovering ends when its mark goes away: with every `set_marks`, also one with the same marks, with an edit, `replace` or `set_text` that takes the text of the mark, and with a new `rev`. A hover that was not announced yet is not announced any more. After `Hovered`, `Unhovered` comes with the next move of the pointer, key or turn of the wheel over the editor, because only messages can tell the parent. So a parent that changes the marks closes its popup itself, and calls `set_marks` only when they changed.
 - Popups: `place_of(offset)` and `caret()` give a place counted from the corner of the editor.
 
 ## What the host does
 
 - Every turn, as the last thing before the next `Runner.next`: call `settle` or `settle_over` for each editor. Whatever else changes the app's state, such as an arriving response, goes before it. For an editor that is not on screen the call costs next to nothing.
+- An editor that left the screen in this turn, because the person changed the tab, still needs its `settle` before its text is read. It does the keys, the clipboard and the composed text as usual, so `text()` is what the person made. Without a scene node these differ:
+  - Up, Down, Home, End and the page keys fold rows for the size the editor had when it was last on screen. One that never was on screen has no width: there every character is a row.
+  - Nothing is drawn. The colours, `caret()`, `place_of` and the scrolling to the caret follow in the first `settle` after it is back.
+  - A composed text is confirmed as it was, like when the focus leaves.
 - `scope` is the full id of the editor's scope: all container keys from the root, the same as `v.scope_id()` inside the scope.
 - Wake: when any call returned true, `r.wake_now()`. Without it a new editor stays empty until the next event. Make all the calls first, because `settle(..) || settle(..)` skips the second one.
 - Focus: a click does it. From code: `c.focus(widget.editor.core.focus_id(scope))` in the parent's own `on`.
