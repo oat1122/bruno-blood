@@ -1,0 +1,121 @@
+namespace convert.openapi
+
+priv struct Security {
+    schemes: u32
+    scheme: u32 = 0
+    inherit: str = ""
+    promoted: bool = false
+}
+
+priv fn security(d: Spec, ops: Vec<Operation>, config: ImportOptions) -> Security {
+    let schemes = if d.swagger { get(d, d.root, "securityDefinitions") } else { get(d, get(d, d.root, "components"), "securitySchemes") }
+    let out = Security { schemes }
+    for req in fields(d, get(d, d.root, "security")) {
+        let name = key_of(d, req.id)
+        let scheme = get(d, schemes, name)
+        if scheme == 0 { continue }
+        out.scheme = scheme
+        if config.options.auth is .Collection { out.inherit = name }
+        return out
+    }
+    if config.options.auth is .Request || schemes == 0 { return out }
+    let used = std.BTreeSet.new<str>()
+    let shared = ""
+    for op in ops {
+        let name = key_of(d, first(d, get(d, op.id, "security")))
+        if !name.is_empty() { used.insert(name.clone()); shared = name }
+    }
+    if used.len() != 1 { shared = "" }
+    if config.current is .Some(identity) && !d.swagger {
+        let matches = [f.key.clone() for f in fields(d, schemes) if auth_key(d, f.id) == identity]
+        if matches.len() == 1 { shared = matches[0].clone() }
+        else if !matches.contains(shared) { shared = "" }
+    }
+    let scheme = get(d, schemes, shared)
+    if scheme == 0 || shared.is_empty() { return out }
+    let promoted = Security { schemes, scheme, inherit: shared, promoted: true }
+    if d.swagger && !ops.any({ op => can_inherit(d, first(d, get(d, op.id, "security")), promoted) }) { return out }
+    promoted
+}
+
+priv fn auth_key(d: Spec, n: u32) -> str {
+    match word(d, n, "type") {
+        "http" => field(d, n, "scheme")
+        "apiKey" => "apikey:${word(d, n, "name")}:${if word(d, n, "in") == "query" { "queryparams" } else { "header" }}"
+        "oauth2" => "oauth2:${oauth(d, n, 0).grant}"
+        _ => ""
+    }
+}
+
+priv fn can_inherit(d: Spec, req: u32, auth: Security) -> bool {
+    let scheme = auth.scheme
+    if auth.inherit.is_empty() || auth.inherit != key_of(d, req) { return false }
+    if !d.swagger || word(d, scheme, "type") != "oauth2" { return true }
+    let scopes = get(d, scheme, "scopes")
+    let selected = fields(d, first(d, req))
+    selected.len() == 0 || (selected.len() == fields(d, scopes).len() && selected.all { s => get(d, scopes, scalar(d, s.id)) != 0 })
+}
+
+priv fn apply_auth(mut d: Spec, id: u32, mut q: model.Request) {
+    let rules = get(d, id, "security")
+    let req = first(d, rules)
+    let name = key_of(d, req)
+    let off = if kind(d, rules) is .Array {
+        fields(d, rules).all { f => kind(d, f.id) is .Object && fields(d, f.id).len() == 0 }
+    } else { d.auth.promoted }
+    if off { q.auth.mode = .None }
+    if can_inherit(d, req, d.auth) || name.is_empty() { return }
+    let scheme = get(d, d.auth.schemes, name)
+    if scheme == 0 { return }
+    let auth = sign_in(d, scheme, first(d, req))
+    if auth.mode is .None { return }
+    q.auth = auth
+    if q.auth.mode is .ApiKey {
+        let pair = model.Pair { id: d.ids.next(), name: q.auth.api_key.name.clone(), value: "{{apiKey}}", description: field(d, scheme, "description") }
+        match word(d, scheme, "in") {
+            "query" => q.query_params.push(move pair)
+            "header" | "cookie" => q.headers.push(move pair)
+            _ => {}
+        }
+    }
+}
+
+priv fn sign_in(d: Spec, n: u32, scopes: u32) -> model.Auth {
+    let ty = word(d, n, "type")
+    if ty == "apiKey" {
+        let key = model.ApiKey { name: field(d, n, "name"), value: .Plain("{{apiKey}}"), place: if word(d, n, "in") == "query" { .Query } else { .Header } }
+        return .{ mode: .ApiKey, api_key: key }
+    }
+    if ty == "oauth2" { return .{ mode: .Oauth2, oauth2: oauth(d, n, scopes) } }
+    let login = model.Login { username: "{{username}}", password: .Plain("{{password}}") }
+    let scheme = if ty == "http" { field(d, n, "scheme") } else if d.swagger && ty == "basic" { "basic" } else { "" }
+    match scheme {
+        "basic" => .{ mode: .Basic, basic: login }
+        "digest" => .{ mode: .Digest, digest: login }
+        "bearer" => .{ mode: .Bearer, bearer: .Plain("{{token}}") }
+        _ => .{ mode: .None }
+    }
+}
+
+priv fn oauth(d: Spec, n: u32, requested: u32) -> model.Oauth2 {
+    let flows = get(d, n, "flows")
+    let key = if d.swagger { field(d, n, "flow") } else {
+        for k in ["authorizationCode", "implicit", "password"] { if has(d, flows, k) { break k.clone() } } else { "clientCredentials" }
+    }
+    let flow = if d.swagger { n } else { get(d, flows, key) }
+    let scopes = if d.swagger && fields(d, requested).len() > 0 { requested } else { get(d, flow, "scopes") }
+    let names = [if kind(d, scopes) is .Array { text(d, f.id) } else { f.key.clone() } for f in fields(d, scopes)]
+    model.Oauth2 {
+        grant: match key {
+            "authorizationCode" | "accessCode" => .AuthorizationCode
+            "implicit" => .Implicit
+            "password" => .Password
+            _ => .ClientCredentials
+        }
+        authorization_url: otherwise(field(d, flow, "authorizationUrl"), "{{oauth_authorize_url}}")
+        token_url: otherwise(field(d, flow, "tokenUrl"), "{{oauth_token_url}}")
+        refresh_url: otherwise(field(d, flow, "refreshUrl"), "{{oauth_refresh_url}}")
+        callback_url: "{{oauth_callback_url}}", client_id: "{{oauth_client_id}}", client_secret: .Plain("{{oauth_client_secret}}")
+        scope: std.text.join(names, " "), state: "{{oauth_state}}", credentials: .BasicHeader, auto_fetch: false, auto_refresh: true
+    }
+}

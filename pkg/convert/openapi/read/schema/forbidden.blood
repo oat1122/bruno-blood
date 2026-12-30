@@ -1,0 +1,140 @@
+namespace convert.openapi
+
+priv struct Ban {
+    values: Vec<u32> = []
+    types: Vec<str> = []
+    groups: Vec<Vec<str>> = []
+}
+
+priv fn matches(d: Spec, v: u32, t: str) -> bool {
+    match t {
+        "integer" => kind(d, v) is .Number && numeric(d, v) == numeric(d, v).to_i64().to_f64()
+        "number" => kind(d, v) is .Number
+        "string" => kind(d, v) is .String
+        "boolean" => kind(d, v) is .Bool
+        "null" => kind(d, v) is .Null
+        "object" => kind(d, v) is .Object
+        "array" => kind(d, v) is .Array
+        _ => false
+    }
+}
+
+priv fn required(d: Spec, n: u32) -> Vec<str> { [text(d, f.id) for f in fields(d, get(d, n, "required"))] }
+
+priv fn forbidden(mut d: Spec, id: u32) -> Ban {
+    let out = Ban {}
+    let stack: Vec<u32> = [id]
+    let seen = Set.new<u32>()
+    while !stack.is_empty() && seen.len() < 2048 {
+        let n = stack.pop() ?? { break }
+        if !seen.insert(n) || d.reading.len() >= 12 || !d.reading.insert(n) { continue }
+        let own = if get(d, n, "allOf") != 0 {
+            let v = copy_of(d, n)
+            put(mut v, "oneOf", 0)
+            put(mut v, "anyOf", 0)
+            let new_id = add(mut d, move v)
+            flatten(mut d, new_id, mut Context {})
+        } else { n }
+        d.reading.remove(n)
+        let ts = types(d, own)
+        let values = allowed(d, own)
+        let keys = required(d, own)
+        if !values.is_empty() {
+            for v in values { if ts.is_empty() || ts.any({ t => matches(d, v, t) }) { out.values.push(v) } }
+        } else if !keys.is_empty() { out.groups.push(move keys) }
+        else if !ts.is_empty() { out.types.append_move(move ts) }
+        else {
+            stack.append_move(members(d, n, "oneOf"))
+            stack.append_move(members(d, n, "anyOf"))
+        }
+    }
+    out
+}
+
+priv fn blocked(t: str, ban: Ban) -> bool { ban.types.contains(t) || (t == "integer" && ban.types.contains("number")) }
+
+priv fn denied(d: Spec, v: u32, ban: Ban) -> bool {
+    includes(d, ban.values, v) || ban.types.any { t => matches(d, v, t) }
+}
+
+priv fn violates(d: Spec, v: u32, ban: Ban) -> bool {
+    denied(d, v, ban) || (kind(d, v) is .Object && ban.groups.any { group => group.all { key => get(d, v, key) != 0 } })
+}
+
+priv fn ruled_out(d: Spec, n: u32, ban: Ban) -> bool {
+    let values = allowed(d, n)
+    if !values.is_empty() { return values.all { v => denied(d, v, ban) } }
+    let ts = types(d, n)
+    let keys = required(d, n)
+    (!ts.is_empty() && ts.all { t => blocked(t, ban) }) || ban.groups.any { group => group.all { key => keys.contains(key) } }
+}
+
+priv fn constrain(mut d: Spec, n: u32) -> u32 {
+    let ban = forbidden(mut d, get(d, n, "not"))
+    let out = copy_of(d, n)
+    put(mut out, "not", 0)
+    for key in ["example", "default"] {
+        let v = get(d, n, key)
+        if v != 0 && violates(d, v, ban) { put(mut out, key, 0) }
+    }
+    for key in ["enum", "examples"] {
+        let list = get(d, n, key)
+        if kind(d, list) != .Array { continue }
+        let kept = [f.id for f in fields(d, list) if !violates(d, f.id, ban)]
+        put(mut out, key, if kept.is_empty() { 0 } else { array(mut d, kept) })
+    }
+    if !ban.types.is_empty() {
+        let own = types(d, n)
+        let kept = [t.clone() for t in own if !blocked(t, ban)]
+        if own.len() > 1 && !kept.is_empty() { put(mut out, "type", type_node(mut d, kept)) }
+        if own.is_empty() && !structured(d, n) && !out.fields.any({ f => f.key == "example" || f.key == "enum" }) {
+            for t in ["string", "integer", "boolean", "object", "array"] {
+                if !blocked(t, ban) { put(mut out, "type", string(mut d, t)); break }
+            }
+        }
+    }
+    if !ban.groups.is_empty() {
+        let keys = required(d, n)
+        let props = copy_of(d, get(d, n, "properties"))
+        for group in ban.groups {
+            if !group.all({ key => props.fields.any { f => f.key == key } }) { continue }
+            let i = group.len()
+            while i > 0 { i -= 1; if !keys.contains(group[i]) { put(mut props, group[i], 0); break } }
+        }
+        if get(d, n, "properties") != 0 { put(mut out, "properties", add(mut d, move props)) }
+    }
+    let id = add(mut d, move out)
+    d.origins.insert(id, cycle_key(d, n))
+    d.bans.insert(id, move ban)
+    id
+}
+
+priv fn substitute(mut d: Spec, n: u32, value: u32) -> u32 {
+    let .Some(ban) = d.bans.lookup(n) else { return value }
+    if !denied(d, value, ban) { return value }
+    let ts = types(d, n)
+    if ts.is_empty() { ts.push("string") }
+    for t in ts {
+        if blocked(t, ban) { continue }
+        if t == "string" {
+            for s in ["string", "value", "example", "text"] {
+                let v = string(mut d, s)
+                if !denied(d, v, ban) { return v }
+            }
+        } else if t == "null" {
+            let v = add(mut d, Value { kind: .Null })
+            if !denied(d, v, ban) { return v }
+        } else if t == "boolean" {
+            for s in ["true", "false"] {
+                let v = add(mut d, Value { kind: .Bool, scalar: s.clone() })
+                if !denied(d, v, ban) { return v }
+            }
+        } else if t == "integer" || t == "number" {
+            for i in 1..ban.values.len()+3 {
+                let v = add(mut d, Value { kind: .Number, scalar: "$i" })
+                if !denied(d, v, ban) { return v }
+            }
+        }
+    }
+    value
+}
