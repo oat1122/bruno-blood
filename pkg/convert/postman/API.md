@@ -37,3 +37,34 @@ every request a path that macOS, Windows and Linux accept. The path of an issue 
 `sh compat/postman.sh` compares the results with those of Bruno; `compat/postman/differences.md` explains what differs.
 
 API READY
+
+## Write
+
+```blood
+namespace convert.postman
+pub struct Whole { collection: model.Collection, entries: Vec<Entry> = [] }
+pub struct Written { text: str, warnings: Vec<Warning> }
+pub fn write(whole: Whole) -> Written
+
+namespace collection.exchange.postman
+pub fn write(folder: str, to: str) -> Vec<collection.exchange.bruno.Issue>
+    needs { model.contract.Files } fails { model.Problem }
+```
+
+Pass the collection and entries from `read` with their parent IDs intact. The writer orders siblings
+with `model.Item.order` and emits Collection v2.1 JSON. Its UUID is derived from the exported bytes
+with the ID zeroed. Changing an ID in memory or a hidden value does not change the file.
+
+Stored and unsaved credentials, secret variables and recognizable literal sign-ins are blank.
+A `PlainSecret` warning identifies each redaction. The writer never opens the Keychain, reads a
+referenced file or runs a script. JavaScript stays verbatim. Post-response code and JavaScript
+tests share Postman's test event. One warning counts omitted Lua files. Other warnings identify
+unsupported requests and settings by place. Check free text such as scripts and bodies before sharing.
+
+The file API reads the saved collection at an absolute folder path, including adjacent Lua files.
+It creates a new file at the absolute destination only after reading the collection successfully.
+An existing destination, an unreadable document or a disk error fails the call. Show the returned
+issues even when the file was created. Environments are separate from a collection export.
+
+Run `sh compat/postman-write.sh` for the recorded writer and round trips. W3 in
+`docs/differences.md` describes the differences.

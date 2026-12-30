@@ -1,0 +1,152 @@
+namespace convert.postman
+
+priv fn exported(move q: model.Request) -> Written {
+    write(Whole { collection: .{ name: "Shop" }, entries: [Entry { document: .Request(move q) }] })
+}
+
+test "a secret never reaches output, warnings, reference discovery or the ID" {
+    let q = model.Request {
+        name: "order", url: "http://localhost?token=made-up"
+        auth: .{ mode: .Basic, basic: .{ password: .Stored("made-up") }, bearer: .Unsaved(model.Secret.new("made-up")) }
+        pre_vars: [model.Variable { name: "login", value: "{{made-up}}", secret: .Some(.Plain("made-up")) }]
+        headers: [model.Pair { name: "Authorization", value: "Bearer made-up", enabled: false }]
+        source: "made-up"
+    }
+    let a = exported(q.clone())
+    assert a.warnings.len() == 5
+    assert !a.text.contains("made-up") && !std.text.show(a.warnings).contains("made-up")
+    q.auth.basic.password = .Stored("other")
+    q.auth.bearer = .Unsaved(model.Secret.new("different"))
+    q.pre_vars[0].value = "changed"
+    assert a.text == exported(move q).text
+    let out = read(a.text, mut model.Ids.new())?
+    assert out.entries[0].document is .Request(r) && r.pre_vars[0].secret.is_some() && r.auth.basic.password.is_empty()
+}
+
+test "inheriting keeps inactive credentials out and reports each secret" {
+    let file = exported(.{ name: "Order", auth: .{
+        mode: .Inherit, basic: .{ username: "{{inactive}}", password: .Stored("made-up") }, bearer: .Stored("other")
+    } })
+    assert !file.text.contains("made-up") && !file.text.contains("inactive") && !file.text.contains("other")
+    assert file.warnings.len() == 3
+    assert file.warnings[1].problem.kind is .PlainSecret && file.warnings[2].problem.kind is .PlainSecret
+    let back = read(file.text, mut model.Ids.new())?
+    assert back.entries[0].document is .Request(r) && r.auth.mode is .Inherit
+}
+
+test "folder links, stable order and warnings for omitted kinds, tests and Lua" {
+    let ids = model.Ids.new()
+    let id = ids.next()
+    let data = Whole {
+        collection: .{ name: "Shop", defaults: .{ script: .{ lua: "never" } } }
+        entries: [
+            Entry { parent: id, document: .Request(.{ name: "B", seq: model.Seq.new(1) }) }
+            Entry { parent: id, document: .Request(.{ name: "A", seq: model.Seq.new(1), script: .{ lua: "never" } }) }
+            Entry { document: .Request(.{ name: "first", seq: model.Seq.new(1) }) }
+            Entry { document: .Folder(.{ name: "Orders", id }) }
+            Entry { parent: id, document: .Request(.{ name: "rpc", kind: .Grpc }) }
+            Entry { document: .Request(.{ name: "socket", kind: .WebSocket }) }
+        ]
+    }
+    let file = write(data)
+    assert file.warnings.len() == 3
+    assert file.warnings[0].place == "Orders / rpc" && file.warnings[1].place == "socket"
+    assert file.warnings[2].problem.detail.contains("2 Lua")
+    assert !file.text.contains("never")
+    let found = read(file.text, mut model.Ids.new())?
+    assert found.entries.len() == 4
+    assert found.entries[0].document is .Folder(f) && found.entries[1].parent == f.id
+    assert found.entries[1].document is .Request(a) && a.name == "A"
+    assert found.entries[2].document is .Request(b) && b.name == "B"
+}
+
+test "raw JavaScript and saved responses retain newlines, path variables and disabled rows" {
+    let q = model.Request {
+        name: "สั่ง", docs: "lines\n\"\\", url: "http://localhost:80/:n?flag"
+        path_params: [model.Pair { name: "n", value: "1", enabled: false, description: "id" }]
+        query_params: [model.Pair { name: "flag", bare: true }]
+        body: .{ mode: .Multipart, parts: [model.Part { name: "file", value: .Files(["a", "b"]), enabled: false, content_type: "image/png" }] }
+        settings: .{ encode_url: false, follow_redirects: false, forward_auth: true, max_redirects: 0, omit_headers: ["accept"] }
+        script: .{ javascript: [model.JavaScript { phase: .PreRequest, code: "a\r\nb\n" }] }
+        examples: [model.Example { name: "answer", description: "note", response: .{ body: "{}", headers: [model.Pair { name: "Content-Type", value: "application/json" }] } }]
+    }
+    let file = exported(q.clone())
+    assert file.warnings.is_empty() && file.text.contains("\"disableBodyPruning\":true")
+    let back = read(file.text, mut model.Ids.new())?
+    let .Request(r) = back.entries[0].document else { assert false; return }
+    assert r.script == q.script && r.settings == q.settings && r.docs == q.docs && r.url == q.url
+    assert r.query_params[0].bare && !r.path_params[0].enabled && r.path_params[0].description == "id"
+    assert r.body.parts[0].value == q.body.parts[0].value && !r.body.parts[0].enabled
+    assert r.examples[0].description == "note" && r.examples[0].response.body == "{}"
+}
+
+@tag("slow")
+@timeout(ms: 60000)
+test "write 5000 Postman requests within 100 ms" {
+    let source = read(shop(5000), mut model.Ids.new())?
+    let data = Whole { collection: source.collection, entries: source.entries }
+    let times: Vec<u64> = []
+    for _ in 0..10 {
+        let start = std.perf.now_ns()
+        let file = write(data)
+        times.push((std.perf.now_ns() - start) / 1000)
+        assert file.warnings.is_empty() && file.text.len() > 4000000
+    }
+    times.sort()
+    provide { std.sys.Host } { std.sys.Stdio.write_out("5000 requests (us) min=${times[0]} median=${(times[4] + times[5]) / 2} max=${times[9]}\n")? }
+    assert (times[4] + times[5]) / 2 <= 100000
+}
+
+test "a collection ID is stable across loads but changes with public content" {
+    let c = Whole { collection: .{ name: "shop", docs: "{{host}} {{host}} {{name}}" } }
+    let first = write(c)
+    let back = read(first.text, mut model.Ids.new())?
+    assert back.collection.defaults.pre_vars.len() == 2
+    assert first.text == write(.{ collection: back.collection, entries: back.entries }).text
+    c.collection.docs = "changed"
+    let second = write(c)
+    let a = parsed(first.text)?
+    let b = parsed(second.text)?
+    let id = text_at(a.root().get("info") ?? a.root(), "_postman_id")
+    assert std.Uuid.parse(id)?.version() == 8 && id != text_at(b.root().get("info") ?? b.root(), "_postman_id")
+}
+
+test "all shared sign-ins keep their variables and options through export" {
+    let a = model.Auth {
+        basic: .{ username: "test", password: .Plain("{{pass}}") }, digest: .{ username: "test", password: .Plain("{{pass}}") }
+        bearer: .Plain("{{token}}"), api_key: .{ name: "X-Key", value: .Plain("{{key}}"), place: .Query }
+        ntlm: .{ domain: "local", username: "test", password: .Plain("{{pass}}") }
+        edge_grid: .{ access_token: .Plain("{{a}}"), client_token: .Plain("{{b}}"), client_secret: .Plain("{{c}}"), max_body_size: "50" }
+        aws: .{ secret_access_key: .Plain("{{key}}"), session_token: .Plain("{{token}}"), region_name: "local" }
+        oauth1: .{ method: .RsaSha256, private_key: .Text(.Plain("{{key}}")), version: "1.0", place: .Query, body_hash: true }
+        oauth2: .{ pkce: true, client_secret: .Plain("{{secret}}"), token_prefix: "", token_place: .Query }
+    }
+    for kind in KINDS {
+        a.mode = mode_of(kind) ?? .None
+        let file = exported(.{ name: "request", auth: a.clone() })
+        let result = read(file.text, mut model.Ids.new())?
+        assert result.entries[0].document is .Request(q) && q.auth == a
+        assert file.warnings.is_empty()
+    }
+}
+
+test "the deepest supported folder chain still opens" {
+    let first = read(nested(500, r#"{"name":"last","request":{"method":"GET","url":"http://localhost"}}"#), mut model.Ids.new())?
+    let file = write(.{ collection: first.collection, entries: first.entries })
+    let back = read(file.text, mut model.Ids.new())?
+    assert back.entries.len() == 501 && back.entries[500].document is .Request(q) && q.name == "last"
+}
+
+test "disabled body, templates with colons, IPv6 and an unselected file" {
+    let q = model.Request {
+        name: "Disabled", url: "http://[::1]:5000/{{vault:user}}?next=http://localhost/path"
+        body: .{ json: "{\"text\":\"{{vault:user}}\"}", files: [model.BodyFile { path: "not-selected.txt" }] }
+    }
+    let file = exported(move q)
+    assert !file.text.contains("not-selected.txt") && file.text.contains("\"port\":\"5000\"")
+    assert file.text.contains("\"host\":[\"[::1]\"]")
+    let back = read(file.text, mut model.Ids.new())?
+    assert back.entries[0].document is .Request(r) && r.body.mode is .None && r.body.json.contains("{{vault:user}}")
+    let next = exported(.{ url: "{{vault:host}}/orders?next=http://localhost/" })
+    assert next.text.contains("\"host\":[\"{{vault:host}}\"]") && next.text.contains("\"path\":[\"orders\"]")
+}
