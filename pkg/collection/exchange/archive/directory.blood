@@ -1,0 +1,102 @@
+namespace collection.exchange.archive
+
+/// A rejected archive or a failure creating the new directory.
+@derive(Copy, Eq, Show)
+pub enum Error { Invalid, Encrypted, Method, Link, Path, Collision, Limit, Size, Checksum, Nested, Disk, Cleanup }
+
+priv const SHORT: u64 = 65535
+priv const LONG: u64 = 4294967295
+priv const MAX_FILES: u64 = 16384
+priv const MAX_TOTAL: u64 = 134217728
+
+priv fn short(b: [u8], i: u64) -> u64 { std.bytes.load_u16_le(b, i).to_u64() }
+priv fn word(b: [u8], i: u64) -> u64 { std.bytes.load_u32_le(b, i).to_u64() }
+
+@derive(Copy)
+priv struct Directory { start: u64, count: u64, end: u64 }
+
+priv fn directory(b: [u8]) -> Directory fails { Error } {
+    if b.len() > 268435456 { fail .Limit }
+    if b.len() < 22 { fail .Invalid }
+    let i = b.len() - 22
+    let found: Option<u64> = .None
+    while true {
+        if word(b, i) == 0x06054b50 && i + 22 + short(b, i + 20) == b.len() {
+            if found.is_some() { fail .Invalid }
+            found = .Some(i)
+        }
+        if i == 0 || b.len() - i >= 22 + SHORT { break }
+        i -= 1
+    }
+    let .Some(at) = found else { fail .Invalid }
+    if word(b, at + 4) != 0 { fail .Invalid }
+    let d = Directory { start: word(b, at + 16), count: short(b, at + 10), end: at }
+    let size = word(b, at + 12)
+    if at >= 20 && word(b, at - 20) == 0x07064b50 {
+        if at < 76 || word(b, at - 16) != 0 || word(b, at - 4) != 1 { fail .Invalid }
+        let z = std.bytes.load_u64_le(b, at - 12)
+        if z > at - 76 || word(b, z) != 0x06064b50 || std.bytes.load_u64_le(b, z + 4) != at - z - 32 { fail .Invalid }
+        if std.bytes.load_u64_le(b, z + 16) != 0 { fail .Invalid }
+        let count = std.bytes.load_u64_le(b, z + 32)
+        if count != std.bytes.load_u64_le(b, z + 24) { fail .Invalid }
+        d.count = resolved(d.count, count, SHORT)?
+        d.start = resolved(d.start, std.bytes.load_u64_le(b, z + 48), LONG)?
+        size = resolved(size, std.bytes.load_u64_le(b, z + 40), LONG)?
+        d.end = z
+    }
+    let _ = resolved(short(b, at + 8), d.count, SHORT)?
+    if d.start > d.end || size != d.end - d.start { fail .Invalid }
+    if d.count > MAX_FILES { fail .Limit }
+    d
+}
+
+priv fn resolved(small: u64, large: u64, marker: u64) -> u64 fails { Error } {
+    if small != marker && small != large { fail .Invalid }
+    large
+}
+
+priv struct Record {
+    entry: Entry
+    key: str = ""
+    local: u64
+    start: u64 = 0
+    crc: u32
+    method: u64
+    flags: u64
+    name_at: u64
+    length: u64
+    ignored: bool = false
+}
+
+priv fn records(b: [u8]) -> Vec<Record> fails { Error } {
+    let d = directory(b)?
+    let rows: Vec<Record> = []
+    let at = d.start
+    let total: u64 = 0
+    for _ in 0..d.count {
+        if at + 46 > d.end || word(b, at) != 0x02014b50 { fail .Invalid }
+        let name_at = at + 46
+        let length = short(b, at + 28)
+        let extra = name_at + length
+        let stop = extra + short(b, at + 30)
+        let next = stop + short(b, at + 32)
+        if next > d.end { fail .Invalid }
+        if length > 1024 { fail .Limit }
+        let row = central(b, at, b[extra..stop])?
+        total += row.entry.size
+        if total > MAX_TOTAL { fail .Limit }
+        rows.push(move row)
+        at = next
+    }
+    if at != d.end { fail .Invalid }
+    rows.sort_by { a, c => a.local.cmp(c.local) }
+    if rows.is_empty() && d.start != 0 || !rows.is_empty() && rows[0].local != 0 { fail .Invalid }
+    for i in 0..rows.len() {
+        let end = if i + 1 < rows.len() { rows[i + 1].local } else { d.start }
+        if end > d.start { fail .Invalid }
+        let start = local_start(b, rows[i], end)?
+        rows[i].start = start
+    }
+    arrange(mut rows)?
+    rows
+}
