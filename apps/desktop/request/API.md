@@ -244,6 +244,7 @@ The Examples section edits the saved answers of an HTTP or GraphQL request (`mod
 
 - The message on screen is the one that is sent. `Message.selected` marks it when there are several. To look at another one is no edit, so the mark reaches the file with the next change that is saved.
 - Every message has its own editor and its own undo, for as long as the request is open. One that was changed from elsewhere starts a new one.
+
 ## GraphQL
 
 `desktop.request.graphql` draws the panel with the schema. It owns neither the query nor the schema: it gets both with each message and answers with a wish.
