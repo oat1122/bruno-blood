@@ -1,0 +1,126 @@
+// What the scripts of one send share when they send, run and work with cookies.
+namespace runner.pipeline
+
+/// What the scripts of a request did outside of it, kept from `before` to `after`.
+@derive(Copy)
+priv struct Spent {
+    sent: u64 = 0
+    /// Nanoseconds that they may still wait for servers.
+    left: u64 = PATIENCE
+}
+
+/// The same while a phase runs, for the request and all that its scripts run.
+priv struct Tally {
+    sent: std.sync.Atomic<u64>
+    left: std.sync.Atomic<u64>
+    exchanges: std.sync.Mutex<Vec<model.contract.Exchange>>
+}
+
+/// Of a loop that never ends the servers should not feel more than this.
+priv const MOST: u64 = 100
+/// Waiting costs no steps, so nothing else ends a script that waits for one slow server after another.
+priv const PATIENCE: u64 = 600_000_000_000
+
+priv fn tally_of(s: Spent) -> Tally {
+    Tally { sent: std.sync.Atomic.new(s.sent), left: std.sync.Atomic.new(s.left), exchanges: std.sync.Mutex.new(Vec.new<model.contract.Exchange>()) }
+}
+
+priv fn settle_up(move t: Tally) -> (Spent, Vec<model.contract.Exchange>) {
+    let Tally { sent, left, exchanges } = move t
+    (Spent { sent: sent.load(.Acquire), left: left.load(.Acquire) }, std.sync.Mutex.into_inner(move exchanges))
+}
+
+/// How many sends there are with this one.
+priv fn one_more(t: Tally) -> u64 { t.sent.fetch_add(1, .AcqRel) + 1 }
+
+priv fn patience_of(t: Tally) -> u64 { t.left.load(.Acquire) }
+
+priv fn waited(t: Tally, ns: u64) { t.left.store(t.left.load(.Acquire).saturating_sub(ns), .Release) }
+
+priv fn keep_rows(t: Tally, move rows: Vec<model.contract.Exchange>) { t.exchanges.with { mut list => list.append_move(move rows) } }
+
+/// Where a request stands among those that scripts run inside of each other.
+@derive(Copy)
+priv struct Nest {
+    /// The files of the ones that wait for it and its own, from the outer one on.
+    chain: view Vec<str>
+    tally: view Tally
+    /// Missing for the outer one.
+    how: Option<script.engine.Run> = .None
+}
+
+@derive(Copy)
+priv struct Desk {
+    /// One job: the request as it goes out, with what the scripts changed before this phase.
+    base: view std.sync.Mutex<Vec<request.send.Job>>
+    visit: Visit
+    nest: Nest
+}
+
+/// Whether a script may ask for something outside of its request.
+priv fn reaches(l: Levels) -> bool { l.all.any({ level => level.facts.touched.opaque }) }
+
+/// None when the scripts may not leave their request.
+priv fn desk_at(base: view std.sync.Mutex<Vec<request.send.Job>>, visit: Visit, nest: Option<Nest>) -> Option<Desk> {
+    nest.map { move n => Desk { base, visit, nest: n } }
+}
+
+/// A request inside of another runs in the memory of that one. Nobody knows how much the ones that scripts run will need.
+priv fn notes_for(l: Levels, bodies: u64, nest: Option<Nest>) -> Notes {
+    if nest.is_none() { return notes_with(share_of(l.all, bodies)) }
+    if nest is .Some(n) && n.how.is_some() { notes_with(0) } else { notes_with(LARGEST) }
+}
+
+/// The changes of a phase that is over.
+priv fn note_changes(act: Act, changes: Vec<model.contract.VarChange>) {
+    let .Some(desk) = act.desk else { return }
+    if !changes.is_empty() { desk.base.with { mut jobs => runner.batch.take_in(mut jobs[0], changes) } }
+}
+
+/// The job with what the running script changed so far.
+priv fn job_now(d: Desk, scene: Scene) -> request.send.Job {
+    let job = d.base.with { jobs => jobs[0].clone() }
+    let (changes, secrets) = scene.state.with { s => (s.outcome.changes.clone(), s.secrets.clone()) }
+    runner.batch.take_in(mut job, changes)
+    job.private_values.append_move(move secrets)
+    job
+}
+
+/// Sends a job for a script and notes what went over the network.
+priv fn deliver(d: Desk, scene: Scene, move job: request.send.Job) -> Delivery needs { Outside } fails { script.engine.Failure } {
+    if one_more(d.nest.tally) > MOST { fail script.engine.refusal("The scripts of one request can send $MOST requests. This is one more.") }
+    let run = job.snapshot.is_some()
+    let began = std.perf.now_ns()
+    let left = patience_of(d.nest.tally)
+    let out = Outside.deliver(move job, d.visit.stop, began + left)
+    waited(d.nest.tally, std.perf.now_ns() - began)
+    if out.veil is .Some(v) { cover_more(scene.shade, v, run) }
+    write_down(d, scene, out)
+    if raised(d.visit.stop) || std.tasks.scope_cancelled() { fail halted() }
+    if out.result.outcome is .Failed(f) && f.kind is .Cancelled {
+        out.result.outcome = .Failed(.{ kind: .Timeout, detail: "The scripts of one request can wait ${PATIENCE / 60_000_000_000} minutes for servers." })
+    }
+    out
+}
+
+priv fn write_down(d: Desk, scene: Scene, out: Delivery) {
+    let rows = out.result.timeline.exchanges.clone()
+    let count = rows.len()
+    for row in mut rows { row.cause = .Script(PHASES[scene.phase]) }
+    if count > 0 && out.result.outcome is .Answered(a) {
+        rows[count - 1].body = shown_start(scene.shade, a, out.veil)
+        rows[count - 1].body_size = a.body.len()
+    }
+    keep_rows(d.nest.tally, move rows)
+}
+
+/// As much of a body as the timeline shows, without secrets.
+priv fn shown_start(s: Shade, a: model.contract.Response, veil: Option<request.send.Veil>) -> Vec<u8> {
+    let end = std.num.min(a.body.len(), request.send.SHOWN)
+    let cut = end < a.body.len()
+    let kind = a.head.header("content-type") ?? ""
+    let out = a.body[..end].to_vec()
+    if veil is .Some(v) { out = if cut { v.start(out) } else { v.bytes(out, kind) } }
+    s.cover.with { c => if c.veil is .Some(v) { out = if cut { v.start(out) } else { v.bytes(out, kind) } } }
+    out
+}

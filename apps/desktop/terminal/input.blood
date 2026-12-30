@@ -1,0 +1,108 @@
+namespace desktop.terminal
+
+priv fn key(k: ui.KeyIn) -> Option<vt.Key> {
+    .Some(match k {
+        .Enter => vt.Key.Enter
+        .Tab => .Tab
+        .Space => .Char(32)
+        .Escape => .Escape
+        .Backspace => .Backspace
+        .Insert => .Insert
+        .Delete => .Delete
+        .Home => .Home
+        .End => .End
+        .PageUp => .PageUp
+        .PageDown => .PageDown
+        .Left => .Left
+        .Right => .Right
+        .Up => .Up
+        .Down => .Down
+        .Char { ch } => .Char(ch)
+        .F { n } => .F(n)
+        .Hotkey { .. } => return .None
+    })
+}
+
+priv fn button(b: ui.Button) -> vt.MouseButton {
+    match b { .Left => .Left, .Right => .Right, .Middle => .Middle }
+}
+
+priv fn listen(id: u64, move event: ui.InputEvent) -> ui.Reply<Msg> {
+    let m = event.mods
+    match event.kind {
+        .Key { key: k, .. } => {
+            if m.cmd {
+                if k is .Char { ch } && (ch == 'f' || ch == 'F') { return .Send(.Find) }
+                return match ui.edit_key(k, m) { .Paste => .Send(.Paste), .Copy => .Send(.Copy), _ => .Pass }
+            }
+            if m.ctrl && k is .Char { ch: 96 } || m.shift && k is .Tab { return .Pass }
+        }
+        .KeyUp { .. } if m.cmd => return .Pass
+        .Mods => return .Pass
+        _ => {}
+    }
+    .Send(.Input { id, event: move event })
+}
+
+priv fn translate(p: ui.terminal.PaneState, e: ui.InputEvent) -> Option<ui.terminal.PaneInput> {
+    let mods = vt.KeyMods { ctrl: e.mods.ctrl, shift: e.mods.shift, super_key: e.mods.cmd, alt: e.mods.opt }
+    let (x_pt, y_pt) = (e.x, e.y)
+    let (col, row) = p.metrics.hit_cell(x_pt, y_pt, p.snap.size)
+    match e.kind {
+        .Key { key: k, repeat } => .Some(.Key(.{ key: key(k)?, mods, action: if repeat { .Repeat } else { .Press } }))
+        .KeyUp { key: k } => .Some(.Key(.{ key: key(k)?, mods, action: .Release }))
+        .Text { text } => .Some(.Commit { text: text.clone(), composed: p.ime is .Preedit { .. } })
+        .Composing { text, caret } => .Some(.Preedit { text: text.clone(), cursor: caret })
+        .Down { button: b, clicks } => .Some(.PointerDown { button: button(b), col, row, x_pt, y_pt, mods,
+            clicks: match clicks { 1 => .Single, 2 => .Double, _ => .Triple } })
+        .Up { button: b } => .Some(.PointerUp { button: button(b), col, row, x_pt, y_pt, mods })
+        .Move => .Some(.PointerMove { col, row, x_pt, y_pt, mods })
+        .Wheel { dy, precise, .. } if dy != 0.0 => {
+            let delta = std.num.clamp((if precise { dy / p.metrics.cell_h } else { dy }), -16.0, 16.0).to_i64()
+            let delta_lines = if delta != 0 { -delta } else if dy > 0.0 { -1i64 } else { 1i64 }
+            .Some(.Scroll { delta_lines, col, row, x_pt, y_pt, mods })
+        }
+        .Focus => .Some(.Focus(true))
+        .Blur => .Some(.Focus(false))
+        _ => .None
+    }
+}
+
+priv fn web(url: str) -> bool {
+    if !url.starts_with("https://") && !url.starts_with("http://") { return false }
+    if url.len() > 2048 || url.contains("@") || url.contains("\\") { return false }
+    for c in url.chars() { if c < 33 || c > 126 { return false } }
+    true
+}
+
+priv fn apply_input(mut s: State, i: u64, input: ui.terminal.PaneInput) {
+    let id = s.sessions[i].id
+    let actions: Vec<ui.terminal.PaneAction> = []
+    s.sessions[i].pane.handle_input(input, s.now, mut actions)
+    for action in move actions {
+        match move action {
+            .SendBytes(data) if s.sessions[i].exit.is_empty() => s.pending.push(.Write { id, data: move data })
+            .CopyText(text) if input is .Copy => s.copy = .Some(move text)
+            .OpenLink(.Url(url)) if input is .PointerDown { mods, .. } && mods.super_key && web(url) => s.question = .Some(.Link(url.clone()))
+            _ => {}
+        }
+    }
+}
+
+priv fn paste(mut s: State, i: u64, text: str) {
+    if text.is_empty() || !s.sessions[i].exit.is_empty() { return }
+    if text.len() > 1_048_576 { s.warning = "วางได้ครั้งละไม่เกิน 1 MB"; return }
+    if s.sessions[i].pane.overlay is .Find(_) { apply_input(mut s, i, .Paste(text.clone())); return }
+    let bracketed = s.sessions[i].pane.term.modes().bracketed_paste
+    if vt.check_paste(text) is .Unsafe { has_control, .. } {
+        if has_control { s.warning = "วางไม่ได้ · มีอักขระควบคุม"; return }
+        if !bracketed { s.question = .Some(.Paste(text.clone())); return }
+    }
+    send_paste(mut s, text, bracketed)
+}
+
+priv fn send_paste(mut s: State, text: str, bracketed: bool) {
+    let data = std.bytes.Bytes.new()
+    vt.encode_paste_into(text, bracketed, mut data)
+    s.pending.push(.Write { id: s.active, data: move data })
+}
