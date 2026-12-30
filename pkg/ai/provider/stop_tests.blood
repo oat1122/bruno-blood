@@ -1,0 +1,125 @@
+namespace ai.provider
+
+/// Cancels a question after `ms`, or at its first text when that is 0, and gives its events with the time from the cancel to
+/// the end in ns.
+priv fn cancelled(s: Stage, q: Question, ms: i64) -> (Vec<Event>, u64) needs { model.contract.Secrets, std.sys.Clock, std.tasks.Tasks } {
+    provide { request.send.Exchanges(s.hub), Assistant.Live(s.desk) } {
+        Assistant.set(turned_on())
+        let id = Assistant.ask(q.clone())
+        if ms > 0 { return cancel_later(id, ms) }
+        let out: Vec<Event> = []
+        while Assistant.next(id) is .Some(event) {
+            let text = event is .Text(_)
+            out.push(event)
+            if text { break }
+        }
+        let began = std.perf.now_ns()
+        Assistant.cancel(id)
+        out.append_move(rest_of(id))
+        (move out, std.perf.now_ns() - began)
+    }
+}
+
+priv fn cancel_later(id: AskId, ms: i64) -> (Vec<Event>, u64) needs { Assistant, std.sys.Clock, std.tasks.Tasks } {
+    scope {
+        let reader = fork { (rest_of(id), std.perf.now_ns()) }
+        nap(ms)
+        let began = std.perf.now_ns()
+        Assistant.cancel(id)
+        let (events, end) = reader.join_ok()
+        (move events, std.num.max(end, began) - began)
+    }
+}
+
+priv fn cancel_with(plan: Vec<Vec<Act>>, ms: i64) -> (Vec<Event>, u64, u64) needs {
+    std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.tasks.Tasks
+    model.contract.Secrets, request.cookie.Cookies
+} fails { std.sys.IoError } {
+    let events: Vec<Event> = []
+    let took = 0u64
+    let heard = stage(plan) { s =>
+        if (try local(s.port, .Messages)) is .Ok(p) {
+            let (e, t) = cancelled(s, plain(p, "Hello"), ms)
+            events = move e
+            took = t
+        }
+    }?
+    (move events, took, heard.len())
+}
+
+test "a cancel is felt while the provider says nothing, between pieces, and before the next try" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let (a, a_ns, _) = cancel_with([[.Hold]], 100)?
+        assert a == [.Failed(.{ kind: .Cancelled })] && a_ns < 500_000_000
+
+        let text = named([r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":"Half"}}"#])
+        let (b, b_ns, _) = cancel_with([[.Say("$STREAM$text"), .Hold]], 0)?
+        assert b == [.Text("Half"), .Failed(.{ kind: .Cancelled })] && b_ns < 500_000_000
+
+        let busy = no("529 Overloaded", "retry-after: 9\r\n", error_body("overloaded_error"))
+        let (c, c_ns, tries) = cancel_with([busy.clone(), busy.clone()], 300)?
+        assert c == [.Failed(.{ kind: .Cancelled })] && c_ns < 500_000_000 && tries == 1
+    }
+}
+
+test "silence ends an answer, before it began and in the middle" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let began = std.perf.now_ns()
+        let (a, tries) = talk_with(.Messages, [[.Hold], [.Hold]], turned_on(300))?
+        let took = std.perf.now_ns() - began
+        assert a == [.Failed(.{ kind: .Silent })] && tries.len() == 1
+        assert took >= 300_000_000 && took < 2_000_000_000
+
+        let text = named([r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":"Half"}}"#])
+        let (b, _) = talk_with(.Messages, [[.Say("$STREAM$text"), .Hold]], turned_on(300))?
+        assert b == [.Text("Half"), .Failed(.{ kind: .Silent })]
+    }
+}
+
+test "a slow provider that shows signs of life is not silent" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let acts: Vec<Act> = [.Say(STREAM.clone())]
+        for _ in 0..8 {
+            acts.push(.Say("event: ping\ndata: {\"type\":\"ping\"}\n\n"))
+            acts.push(.Pause(100))
+        }
+        acts.push(.Say(anthropic_answer()))
+        let (events, _) = talk_with(.Messages, [acts], turned_on(400))?
+        assert is_the_sample(events)
+    }
+}
+
+test "nothing goes out while the assistant is off" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let plan: Vec<Vec<Act>> = [[.Say("$STREAM${anthropic_answer()}")]]
+        let (events, heard) = talk_with(.Messages, plan, Setup {})?
+        assert events == [.Failed(.{ kind: .Off })] && heard.is_empty()
+        let refused: Option<Failure> = .None
+        let asked = stage(plan) { s =>
+            if (try local(s.port, .Messages)) is .Ok(p) { refused = models_of(s, p, Setup {}).err() }
+        }?
+        assert refused == .Some(.{ kind: .Off }) && asked.is_empty()
+    }
+}
+
+/// Asks, turns the assistant off after 100 ms and reads the rest.
+priv fn turned_off(s: Stage, q: Question) -> Vec<Event> needs { model.contract.Secrets, std.sys.Clock, std.tasks.Tasks } {
+    provide { request.send.Exchanges(s.hub), Assistant.Live(s.desk) } {
+        Assistant.set(turned_on())
+        let id = Assistant.ask(q.clone())
+        scope {
+            let reader = fork { rest_of(id) }
+            nap(100)
+            Assistant.set(Setup {})
+            reader.join_ok()
+        }
+    }
+}
+
+test "turning the assistant off ends what is under way" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let events: Vec<Event> = []
+        let _ = stage([[.Hold]]) { s => if (try local(s.port, .Messages)) is .Ok(p) { events = turned_off(s, plain(p, "Hello")) } }?
+        assert events == [.Failed(.{ kind: .Cancelled })]
+    }
+}

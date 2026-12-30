@@ -1,0 +1,92 @@
+namespace ai.provider
+
+/// What an error of a provider means, by its codes and never by its words, which change.
+priv fn meaning(code: str) -> Option<FailureKind> {
+    match code {
+        "authentication_error" | "invalid_api_key" => .Some(.KeyRefused)
+        "permission_error" => .Some(.NotAllowed)
+        "billing_error" | "insufficient_quota" | "credit_balance_exhausted" | "enforced_spend_limit_reached" => .Some(.Quota)
+        "organization_spend_limit_exceeded" | "project_spend_limit_exceeded" | "api_key_spend_limit_exceeded" => .Some(.Quota)
+        "organization_usage_limit_exceeded" => .Some(.Quota)
+        "not_found_error" | "model_not_found" => .Some(.UnknownModel)
+        "request_too_large" | "context_length_exceeded" => .Some(.TooLong)
+        "rate_limit_error" | "rate_limit_exceeded" | "slow_down" => .Some(.RateLimited { wait_ms: .None })
+        "overloaded_error" | "server_is_overloaded" | "service_unavailable_error" => .Some(.Overloaded)
+        _ => .None
+    }
+}
+
+/// What a status means when the body has no code that says more.
+priv fn meaning_of_status(status: u16, explained: bool) -> FailureKind {
+    match status {
+        401 => .KeyRefused
+        402 => .Quota
+        403 => .NotAllowed
+        // A provider explains itself. Any other server only does not know the path.
+        404 => if explained { .UnknownModel } else { .Address }
+        413 => .TooLong
+        429 => .RateLimited { wait_ms: .None }
+        503 | 529 => .Overloaded
+        _ => {
+            if status >= 300 && status < 400 { return .Redirected }
+            if status >= 500 || status == 408 { .Server } else { .Rejected }
+        }
+    }
+}
+
+/// The error in an event or in the body of an answer. Written as an object, as a text, or without anything around it.
+priv fn trouble_in(c: std.json.Cursor, status: u16 = 0) -> Failure {
+    let e = object_at(c, "error") ?? c
+    let detail = text_at(e, "message")
+    if detail.is_empty() { detail = text_at(c, "error") }
+    let finer = if object_at(e, "details") is .Some(more) { text_at(more, "error_code") } else { "" }
+    let usual: FailureKind = if status == 0 { .Server } else { meaning_of_status(status, !detail.is_empty()) }
+    for code in [finer, text_at(e, "code"), text_at(e, "type")] {
+        if meaning(code) is .Some(kind) { return Failure { kind, detail, status } }
+    }
+    Failure { kind: usual, detail: move detail, status }
+}
+
+/// An answer that is no 200.
+priv fn refused(head: model.contract.ResponseHead, body: [u8]) -> Failure {
+    let f = Failure { kind: meaning_of_status(head.status, false), status: head.status }
+    let c = std.json.Cursor.new(body)
+    if (try { c.kind()? is .Object } catch { std.json.Bad { .. } => false }) { f = trouble_in(c, head.status) }
+    if f.kind is .RateLimited { .. } { f.kind = .RateLimited { wait_ms: wait_told(head) } }
+    f
+}
+
+/// Milliseconds to wait, if the provider says so in one of the ways that count from now.
+priv fn wait_told(head: model.contract.ResponseHead) -> Option<u64> {
+    if head.header("retry-after-ms") is .Some(text) && (try std.num.parse_f64(text.trim())) is .Ok(ms) && ms >= 0.0 { return .Some(ms.to_u64()) }
+    if head.header("retry-after") is .Some(text) && (try std.num.parse_f64(text.trim())) is .Ok(s) && s >= 0.0 { return .Some((s * 1000.0).to_u64()) }
+    .None
+}
+
+priv const RETRIES: u64 = 2
+
+/// A person does not wait longer than this without being told.
+priv const PATIENCE_MS: u64 = 10_000
+
+/// How long to wait before asking again, `None` when nobody may.
+priv fn again_after(head: model.contract.ResponseHead, f: Failure, tries: u64) -> Option<u64> {
+    if tries >= RETRIES || f.kind is .Quota { return .None }
+    let allowed = head.status == 408 || head.status == 409 || head.status == 429 || head.status >= 500
+    match head.header("x-should-retry") ?? "" {
+        "true" => { allowed = true }
+        "false" => { allowed = false }
+        _ => {}
+    }
+    if !allowed { return .None }
+    let wait = wait_told(head) ?? usual_wait(tries)
+    if wait > PATIENCE_MS { .None } else { .Some(wait) }
+}
+
+/// Half a second, then one, each up to a quarter more, so that many who were turned away together do not come back together.
+priv fn usual_wait(tries: u64) -> u64 {
+    let base = 500u64 << tries
+    base + std.perf.now_ns() % (base / 4)
+}
+
+/// Whether nobody at the other end can have begun an answer, so asking again costs nothing twice.
+priv fn never_arrived(kind: model.contract.FailureKind) -> bool { kind is .Refused | .Unreachable | .Closed }

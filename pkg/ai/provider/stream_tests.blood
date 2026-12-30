@@ -1,0 +1,177 @@
+namespace ai.provider
+
+priv fn silent_talk(format: Format) -> Talk fails { Failure } {
+    let p = Provider { id: "test", name: "Test", format, place: place_of("http://127.0.0.1:1/v1")? }
+    talk_of(plain(p, "Hello"), turned_on())
+}
+
+priv fn drained(mut t: Talk) -> Vec<Event> {
+    let out: Vec<Event> = []
+    while t.ready.pop_front() is .Some(e) { out.push(e) }
+    out
+}
+
+test "an answer over a real connection has the same events in all three formats" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        for format in FORMATS {
+            let (events, heard) = talk_with(format, [[.Say("$STREAM${sample(format)}")]])?
+            assert is_the_sample(events)
+            assert heard.len() == 1
+        }
+    }
+}
+
+test "an answer that arrives byte by byte is the same" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        for format in FORMATS {
+            let (events, _) = talk_with(format, [[.Say(STREAM.clone()), .Drip(sample(format))]])?
+            assert is_the_sample(events)
+        }
+    }
+}
+
+test "a stream may be cut at any byte" {
+    for format in FORMATS {
+        let data = std.bytes.of_str(sample(format))
+        for cut in 0..data.len() {
+            let t = silent_talk(format)?
+            take_in(mut t, data.view_of()[..cut])
+            take_in(mut t, data.view_of()[cut..])
+            if !is_the_sample(drained(mut t)) { std.test.fail_msg("$format cut at $cut") }
+        }
+    }
+}
+
+test "a stream that ends early is a failure wherever it ends" {
+    let cuts = 0u64
+    for format in FORMATS {
+        let text = sample(format)
+        // Without the mark at its end a chat is still whole once it gave a reason.
+        let whole = if format is .ChatCompletions { std.bytes.find(text, 0, text.len(), "\"tool_calls\"}]}") } else { text.len() - 20 }
+        let at = 0u64
+        while at < whole {
+            let t = silent_talk(format)?
+            take_in(mut t, std.bytes.of_str(text).view_of()[..at])
+            fall(mut t, .{ kind: .Broken })
+            let events = drained(mut t)
+            assert kind_of(events) == .Some(.Broken)
+            assert !events.any({ e => e is .Call(_) }) && endings(events) == 1
+            at += 7
+            cuts += 1
+        }
+    }
+    assert cuts > 300
+}
+
+test "a connection that closes in the middle is told, and what had come is given out" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        for format in FORMATS {
+            let text = sample(format)
+            let half = std.bytes.find(text, 0, text.len(), "you") - 40
+            let start = text[..text.floor_char_boundary(half)].clone()
+            let (events, heard) = talk_with(format, [[.Say("$STREAM$start")]])?
+            assert kind_of(events) == .Some(.Broken)
+            assert heard.len() == 1
+        }
+    }
+}
+
+test "an error in the middle of a stream ends it without a second try" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let started = named([
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Half"}}"#
+            r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#
+        ])
+        let (a, heard) = talk_with(.Messages, [[.Say("$STREAM$started")], [.Say("$STREAM${anthropic_answer()}")]])?
+        assert text_of(a) == "Half" && kind_of(a) == .Some(.Overloaded) && heard.len() == 1
+
+        let chat = chunks([r#"{"choices":[{"index":0,"delta":{"content":"Half"}}]}"#, r#"{"error":{"code":502,"message":"Upstream"},"choices":[{"index":0,"delta":{},"finish_reason":"error"}]}"#])
+        let (b, _) = talk_with(.ChatCompletions, [[.Say("$STREAM$chat")]])?
+        assert text_of(b) == "Half" && failure_of(b) == .Some(.{ kind: .Server, detail: "Upstream" })
+
+        let failed = named([
+            r#"{"type":"response.output_text.delta","output_index":0,"delta":"Half"}"#
+            r#"{"type":"response.failed","response":{"status":"failed","error":{"code":"rate_limit_exceeded","message":"Slow"}}}"#
+        ])
+        let (c, _) = talk_with(.Responses, [[.Say("$STREAM$failed")]])?
+        assert text_of(c) == "Half" && kind_of(c) == .Some(.RateLimited { wait_ms: .None })
+
+        let plain_error = named([r#"{"type":"error","code":"context_length_exceeded","message":"Long","param":null,"sequence_number":1}"#])
+        let (d, _) = talk_with(.Responses, [[.Say("$STREAM$plain_error")]])?
+        assert kind_of(d) == .Some(.TooLong)
+    }
+}
+
+test "reasons to stop" {
+    let stops: Vec<(str, Option<EndReason>, Option<FailureKind>)> = [
+        ("end_turn", .Some(.Done), .None), ("stop_sequence", .Some(.Done), .None), ("max_tokens", .Some(.Length), .None)
+        ("model_context_window_exceeded", .Some(.Length), .None), ("something_new", .Some(.Other), .None)
+        ("refusal", .None, .Some(.Declined)), ("schema_enforcement_failed", .None, .Some(.Broken))
+    ]
+    for (reason, why, failure) in stops {
+        let t = silent_talk(.Messages)?
+        // A call that was cut off, or that the model did not want run.
+        take_in(mut t, named([
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t","name":"list","input":{}}}"#
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"a\": 1"}}"#
+            "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"$reason\"}}"
+            r#"{"type":"message_stop"}"#
+        ]))
+        let events = drained(mut t)
+        assert !events.any({ e => e is .Call(_) }) && kind_of(events) == failure
+        if why is .Some(wanted) {
+            assert events[events.len() - 1] is .Finished { .. }
+            if events[events.len() - 1] is .Finished { why: got, .. } { assert got == wanted }
+            assert reply_of(events).raw.is_empty()
+        }
+    }
+}
+
+test "a model that declines is a failure with its words" {
+    let t = silent_talk(.Responses)?
+    take_in(mut t, named([
+        r#"{"type":"response.refusal.delta","output_index":0,"delta":"I can't "}"#, r#"{"type":"response.refusal.delta","output_index":0,"delta":"help."}"#
+        r#"{"type":"response.completed","response":{"status":"completed"}}"#
+    ]))
+    assert failure_of(drained(mut t)) == .Some(.{ kind: .Declined, detail: "I can't help." })
+    let u = silent_talk(.Responses)?
+    take_in(mut u, named([r#"{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"content_filter"}}}"#]))
+    assert kind_of(drained(mut u)) == .Some(.Declined)
+    let v = silent_talk(.ChatCompletions)?
+    take_in(mut v, chunks([r#"{"choices":[{"index":0,"delta":{},"finish_reason":"content_filter"}]}"#]))
+    assert kind_of(drained(mut v)) == .Some(.Declined)
+}
+
+test "arguments that are no JSON come as a damaged call" {
+    let t = silent_talk(.ChatCompletions)?
+    take_in(mut t, chunks([
+        r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"id":"a","function":{"name":"list","arguments":"{\"x\": "}}]}}]}"#
+        r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"id":"b","function":{"name":"list","arguments":"[1]"}}]}}]}"#
+        r#"{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#, "[DONE]"
+    ]))
+    let calls = reply_of(drained(mut t)).calls()
+    assert calls.len() == 2 && calls[0].damaged && calls[1].damaged && calls[1].id == "b"
+}
+
+test "an event that is no JSON, or has no end, breaks the answer" {
+    for format in FORMATS {
+        let t = silent_talk(format)?
+        take_in(mut t, "data: {\"type\": \"mess\n\n")
+        assert kind_of(drained(mut t)) == .Some(.Broken)
+    }
+    let t = silent_talk(.Messages)?
+    let block = Vec.filled<u8>(1_000_000, 97)
+    for _ in 0..17 { take_in(mut t, block) }
+    assert kind_of(drained(mut t)) == .Some(.Broken)
+}
+
+test "an answer that cannot be sent back is a failure, not one without its thinking" {
+    let t = silent_talk(.Messages)?
+    t.draft.blocks.push(Block { index: 0, kind: .Thinking, start: "{\"type\":" })
+    t.draft.end = .Some(.Done)
+    t.draft.over = true
+    hand_out(mut t)
+    let events = drained(mut t)
+    assert kind_of(events) == .Some(.Broken) && endings(events) == 1
+}
