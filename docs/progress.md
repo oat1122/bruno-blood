@@ -77,7 +77,7 @@ C1 กับ C2 ใช้ผู้เขียนคนเดียวแล้�
 | U10 แท็บ Script และ Tests | แก้รอบสามแล้ว รอตรวจซ้ำ | ผู้ประสานงาน (C) | X astra high | feat/app | ba7e6ea | 3 | บอกบรรทัดที่ผิดและเติมคำสั่ง ตรวจสคริปต์ 64 KB ใน 1.07 ms |
 | B13 เซ็นแบบ AWS และ OAuth 1.0 | รอตรวจ | ผู้ประสานงาน (C) | X | feat/app | – | 0 | ตรงกับตัวอย่างของ AWS และ RFC 5849 · RSA ตรงกับ `openssl` · server ในเครื่องคำนวณซ้ำจากที่ได้รับแล้วตรง |
 | J2 แปลง JavaScript เป็น Lua | รอตรวจ | X astra max | C | feat/app | 5e4d897 | 0 | ผลตรงกับ Node 24 ใน 169 สคริปต์และ 9,320 คู่ตัวดำเนินการ · สคริปต์ของ Bruno 348/348 แปลงและคอมไพล์ผ่าน |
-| J3 แปลงคำสั่งของ Bruno และ Postman | กำลังแก้ | C opus max | X astra max | feat/commands | 879b941 | 1 | ผู้ตรวจพบเทสต์ที่ผ่านทั้งที่ควรตก 13 แบบ |
+| J3 แปลงคำสั่งของ Bruno และ Postman | กำลังแก้รอบสาม | C opus max | X astra max | feat/commands | a6608d8 | 2 | สคริปต์จริง 1,428 ชุดคอมไพล์ได้ทุกชุด |
 | D17 + D19 ประวัติการส่ง | แก้แล้ว รอตรวจซ้ำ | ผู้ประสานงาน (C) | X astra high | feat/app | ba7e6ea | 1 | ผู้ตรวจพบ cookie และค่าที่สะท้อนเป็น Base64 ในไฟล์ แก้แล้ว · เขียนหลังคำตอบขึ้นจอหนึ่งรอบ · คำตอบที่ขาดกลางทางเปิดกลับมาเป็น "ไม่สำเร็จ" · 4 MB แรกของ body |
 | X10 ค้นหา ⌘K | แก้แล้ว รอตรวจซ้ำ | ผู้ประสานงาน (C) | X astra high | feat/app | ba7e6ea | 1 | เปิดหน้า 3.5 ms พิมพ์หนึ่งครั้ง 2.7 ms ที่ 5,000 request · ค้นคำไทยได้ทุกรูปการเขียน · ดัชนีไม่เก็บ userinfo กับ fragment · เหลือค้นในเนื้อไฟล์และหา collection ในเครื่อง |
 | W5 + W6 นำเข้า OpenAPI และ Swagger | แก้แล้ว รอตรวจซ้ำ | X astra max | C opus high | feat/app | 76cbde2 | 1 | แก้ครบ 14 ข้อ เทสต์ 269/269 · ตรงกับต้นแบบ 1,029 จาก 1,033 ชุด ที่เหลืออธิบายได้ · 5,000 operation 24–80 ms |
@@ -92,14 +92,15 @@ C1 กับ C2 ใช้ผู้เขียนคนเดียวแล้�
 | D16 รันสคริปต์ตอนกดส่ง และแท็บ Tests ของ response | รอตรวจ | ผู้ประสานงาน (C) | X | feat/app | 50796d8 | 0 | ผล 5,000 รายการไม่ทำให้เฟรมใดเกิน 7.5 ms · สคริปต์อ่านค่าลับไม่ได้จนกว่าจะเชื่อถือ collection |
 | W4 นำเข้า Insomnia | รอตรวจ | C opus high | X | feat/insomnia | ff3fa4a | 0 | v4 และ v5 · gRPC กับ WebSocket ยังนำเข้าไม่ได้ |
 | B21 WebSocket | แก้สองรอบแล้ว รอตรวจซ้ำครั้งสุดท้ายเฉพาะตอนปิดสาย | X astra high | C opus high | feat/websocket | d1750fd | 2 | เทสต์ 87/87 |
-| V11 หน้า WebSocket | แก้ผลตรวจ 12 ข้อแล้ว รอตรวจซ้ำ | ผู้ประสานงาน (C) | X astra high | fix/socket | `8bf903a` | 1 | เทสต์กับ server จริงบนเครื่อง: ต่อ ส่ง รับ ตัด และปิดแอป · ยังไม่มีหน้า gRPC · ภาพ `docs/design/screens/websocket.png` และ `response-socket*.png` |
-| V12 คำตอบแบบ event | แก้ผลตรวจ 6 จาก 7 ข้อแล้ว รอตรวจซ้ำ ข้อ Content-Type ซ้ำอยู่ใน fix/h2 | ผู้ประสานงาน (C) | X astra high | fix/socket | `8bf903a` | 1 | เวลาจำกัดหยุดที่หัวของคำตอบ ทั้ง HTTP/1.1 และ HTTP/2 · รับ 10,000 event 12 ms · ภาพ `docs/design/screens/response-events*.png` |
+| V11 หน้า WebSocket | ตรวจซ้ำแล้ว ปิด 11 จาก 19 ข้อ กำลังแก้ 9 ข้อ | ผู้ประสานงาน (C) | X astra high | fix/socket2 | `8bf903a` | 2 | ที่อยู่ที่แสดงมาจากคำขอจริงและปิดค่าลับแล้ว |
+| V12 คำตอบแบบ event | ตรวจซ้ำแล้ว กำลังแก้พร้อม V11 · ข้อ Content-Type ซ้ำอยู่ใน fix/h2 | ผู้ประสานงาน (C) | X astra high | fix/socket2 | `8bf903a` | 2 | 200,000 event 8.4 ms |
 | B17 HTTP/2 | ตรวจแล้ว กำลังแก้ 18 ข้อ | C opus max | X astra max | fix/h2 | 924d001 | 0 | ใช้ได้ทั้งส่งทีละตัว รันชุด และยิงโหลด · 1,000 GET ที่เซิร์ฟเวอร์ใช้เวลา 20 ms: HTTP/1.1 16 การเชื่อมต่อ 1.67 วิ, HTTP/2 การเชื่อมต่อเดียว 0.25 วิ · ยิงโหลด HTTP/1.1 ต่างจากเดิมไม่เกิน 1% · ยังไม่ได้ลองกับเซิร์ฟเวอร์ในอินเทอร์เน็ต |
-| B18 schema และตรวจ query ของ GraphQL | ตรวจแล้ว กำลังแก้ | ผู้ประสานงาน (C) | X | fix/graphql | 3a6a922 | 0 | อ่าน introspection และ SDL · ตรวจ เติมคำ ติ๊กเลือก และจัดบรรทัดโดยไม่แตะคอมเมนต์ |
-| V10 หน้า GraphQL | ตรวจแล้ว กำลังแก้ | ผู้ประสานงาน (C) | X | fix/graphql | 3a6a922 | 0 | แผง schema ข้าง query · ภาพ `docs/design/screens/graphql*.png` |
+| B18 schema และตรวจ query ของ GraphQL | แก้แล้ว รอตรวจซ้ำ | ผู้ประสานงาน (C) | X | fix/graphql | ae08779 | 1 | อ่าน introspection และ SDL · ตรวจ เติมคำ |
+| V10 หน้า GraphQL | แก้แล้ว รอตรวจซ้ำ | ผู้ประสานงาน (C) | X | fix/graphql | ae08779 | 1 | เฟรมช้าสุด 7.5 ms กับ 5,000 types · ภาพ `docs/design/screens/graphql*.png` |
 | V13 ตัวอย่างคำตอบ | แก้ผลตรวจ 12 ข้อแล้ว รอตรวจซ้ำ อีก 4 ข้อเรื่องปิดค่าลับอยู่ใน fix/pipe2 | ผู้ประสานงาน (C) | X | feat/examples | 602c813, 294ee7c | 1 | แท็บ Examples เก็บจากคำตอบ แก้ และลองส่ง · ค่าลับและ cookie เป็น `<hidden>` · ภาพ `docs/design/screens/request-examples-*.png` |
-| X7 หน้า Git | รอตรวจ | ผู้ประสานงาน (C) | X | feat/git-page | 8e905f2, d6a9139, 16752f6, fcbc859 | 2 | เทสต์กับ Git จริงในโฟลเดอร์ชั่วคราว: commit, branch, ส่ง, ดึง, ไฟล์ชนกัน, clone แล้วเปิด collection ข้างใน · ตรวจสองรอบ แก้แล้ว รอตรวจซ้ำเฉพาะที่แก้ |
-| B19 อ่าน `.proto` และ descriptor | กำลังเขียน | X astra high | C | feat/proto | – | 0 | – |
+| X7 หน้า Git และ clone | ตรวจแล้ว กำลังแก้ 20 ข้อ | ผู้ประสานงาน (C) | X astra high | fix/git4 | 8e905f2, d6a9139, 16752f6, fcbc859 | 3 | เทสต์กับ Git จริงในโฟลเดอร์ชั่วคราว |
+| B19 อ่าน `.proto` และ descriptor | รอตรวจ | X astra high | C | feat/proto | 554a484 | 0 | เทสต์ 22/22 · อ่าน 11 ไฟล์ 113 µs |
+| W8 นำเข้าไฟล์เดียวของ Bruno (OpenCollection, JSON) และ environment หลายตัว | รอตรวจ | ผู้ประสานงาน (C) | X | feat/bundle | 9d1d49c | 0 | ไฟล์ของต้นแบบ 11 ไฟล์อ่านได้ครบ |
 
 ## ผลวัดของแอปล่าสุด
 
