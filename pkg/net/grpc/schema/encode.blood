@@ -1,0 +1,116 @@
+namespace net.grpc.schema
+
+/// Convert one JSON request into an unframed protobuf message.
+pub fn encode(book: Book, message: str, json: str) -> std.bytes.Bytes fails { model.Problem } {
+    if json.len() > MAX_BYTES { fail problem("JSON too large") }
+    let v = std.json.decode_value_bytes(json, MAX_DEPTH) catch { e => fail problem("$$: ${e.format_in(json)}") }
+    write_message(Writer { book }, message, v) catch { e => fail problem("$$${e.detail}") }
+}
+
+@derive(Copy) priv struct Writer { book: view Book, depth: u64 = 0 }
+@derive(Copy) priv struct Item { kind: view str, number: u64, value: view std.json.Value, present: bool = true }
+
+priv fn write_message(w: Writer, kind: str, v: std.json.Value) -> std.bytes.Bytes fails { model.Problem } {
+    if w.depth >= MAX_DEPTH { fail problem(": message too deep") }
+    let .Some(.Msg(i)) = w.book.types.get_cloned(kind) else { fail problem(": unknown message $kind") }
+    let nested = Writer { book: w.book, depth: w.depth + 1 }
+    if special(kind) {
+        let converted = to_fields(nested, kind, v)?
+        return write_object(nested, w.book.messages[i], converted)?
+    }
+    write_object(nested, w.book.messages[i], v)?
+}
+
+priv fn write_object(w: Writer, m: Message, v: std.json.Value) -> std.bytes.Bytes fails { model.Problem } {
+    let .Object { keys, values } = v else { fail problem(": expected object for ${m.name}") }
+    let dst = std.bytes.Bytes.new()
+    let seen = std.BTreeMap.new<u64, bool>()
+    let groups = std.BTreeMap.new<str, bool>()
+    for j in 0u64..keys.len() {
+        let key = keys.get(j)
+        let value = values.get(j)
+        let i = m.names.get_cloned(key) ?? fail problem(".$key: unknown field")
+        let f = m.fields[i]
+        if value.is_null() && f.kind != "google.protobuf.Value" && f.kind != "google.protobuf.NullValue" { continue }
+        if seen.contains(i) { fail problem(".$key: duplicate field") }
+        seen.insert(i, true)
+        if !f.oneof.is_empty() {
+            if groups.contains(f.oneof) { fail problem(".$key: multiple values for oneof ${f.oneof}") }
+            groups.insert(f.oneof.clone(), true)
+        }
+        write_field(mut dst, w, Member { f, value }) catch { e => fail problem(".$key${e.detail}") }
+        if dst.len() > MAX_BYTES { fail problem(".$key: message too large") }
+    }
+    for i in 0u64..m.fields.len() {
+        if m.fields[i].required && !seen.contains(i) { fail problem(".${m.fields[i].name}: required") }
+    }
+    dst
+}
+
+@derive(Copy) priv struct Member { f: view Field, value: view std.json.Value }
+
+priv fn write_field(mut dst: std.bytes.Bytes, w: Writer, member: Member) fails { model.Problem } {
+    let f = member.f
+    let v = member.value
+    if !f.map_key.is_empty() {
+        let .Object { keys, values } = v else { fail problem(": expected map") }
+        for i in 0u64..keys.len() {
+            let key = keys.get(i)
+            let entry = std.bytes.Bytes.new()
+            let k = if f.map_key == "bool" {
+                if key != "true" && key != "false" { fail problem("[$key]: expected boolean key") }
+                std.json.Value.Bool { value: key == "true" }
+            } else { string_value(key.clone()) }
+            write_item(mut entry, w, Item { kind: f.map_key, number: 1, value: k }) catch { e => fail problem("[$key]${e.detail}") }
+            write_item(mut entry, w, Item { kind: f.kind, number: 2, value: values.get(i) }) catch { e => fail problem("[$key]${e.detail}") }
+            put_blob(mut dst, f.number, entry)
+        }
+    } else if f.repeated {
+        let .List { items } = v else { fail problem(": expected array") }
+        let packed = std.bytes.Bytes.new()
+        for i in 0u64..items.len() {
+            let item = Item { kind: f.kind, number: if f.packed { 0 } else { f.number }, value: items.get(i) }
+            if f.packed {
+                write_item(mut packed, w, item) catch { e => fail problem("[$i]${e.detail}") }
+            } else { write_item(mut dst, w, item) catch { e => fail problem("[$i]${e.detail}") } }
+        }
+        if !packed.is_empty() { put_blob(mut dst, f.number, packed) }
+    } else {
+        write_item(mut dst, w, Item { kind: f.kind, number: f.number, value: v, present: f.presence })?
+    }
+}
+
+priv fn write_item(mut dst: std.bytes.Bytes, w: Writer, item: Item) fails { model.Problem } {
+    let v = item.value
+    let kind = item.kind
+    if kind == "string" || kind == "bytes" {
+        let text = v.as_str_view() ?? fail problem(": expected $kind")
+        if !text.is_empty() || item.present {
+            if kind == "string" { put_blob(mut dst, item.number, text) }
+            else { put_blob(mut dst, item.number, unbase(text)?) }
+        }
+        return
+    }
+    let wire = wire_type(w.book, kind)
+    if wire == 2 {
+        let nested = write_message(w, kind, v)?
+        put_blob(mut dst, item.number, nested)
+        return
+    }
+    let n = get_number(w.book, kind, v) catch { e => fail problem(": ${e.detail}") }
+    if n == 0 && !item.present { return }
+    if item.number > 0 { put_var(mut dst, item.number * 8 + wire) }
+    match wire {
+        1 => dst.push_u64_le(n),
+        5 => dst.push_u32_le(n.to_u32()),
+        _ => put_var(mut dst, n)
+    }
+}
+
+priv fn unbase(text: str) -> Vec<u8> fails { model.Problem } {
+    let url = text.contains("-") || text.contains("_")
+    let alphabet: std.enc.Base64 = if text.ends_with("=") {
+        if url { .Url } else { .Standard }
+    } else if url { .UrlNoPad } else { .StandardNoPad }
+    std.enc.base64_decode_vec(text, alphabet) catch { _ => fail problem(": invalid base64") }
+}

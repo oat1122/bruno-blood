@@ -1,0 +1,144 @@
+namespace net.grpc.schema
+
+/// Parse and link a complete in-memory set of sources, in any order.
+pub fn read(files: [File]) -> Book fails { model.Problem } {
+    if files.len() > 2048 { fail problem("too many files") }
+    let draft = Draft {}
+    let size = 0u64
+    for file in files {
+        size += file.text.len() + file.path.len()
+        if size > MAX_BYTES || file.path.len() > 1024 { fail issue(file.path, 1, "schema too large") }
+        parse_file(mut draft, file)?
+    }
+    finish(move draft)?
+}
+
+priv fn parse_file(mut d: Draft, file: File) fails { model.Problem } {
+    let p = Parser { path: file.path.clone(), src: file.text.clone(), file: d.units.len(), unit: Unit { path: file.path.clone() } }
+    if p.src.starts_with("\u{feff}") { p.at = 3 }
+    advance(mut p)?
+    if p.token == "syntax" || p.token == "edition" {
+        let edition = p.token == "edition"
+        advance(mut p)?
+        expect(mut p, "=")?
+        let version = quoted(mut p)?
+        if edition {
+            if version != "2023" && version != "2024" { fail bad(p, "unsupported edition $version") }
+            p.unit.syntax = "editions"
+        } else {
+            if version != "proto2" && version != "proto3" { fail bad(p, "unsupported syntax $version") }
+            p.unit.explicit = version != "proto3"
+            p.unit.syntax = version
+        }
+        expect(mut p, ";")?
+    }
+    while !p.token.is_empty() {
+        if accept(mut p, ";")? { continue }
+        if accept(mut p, "package")? {
+            if !p.scope.is_empty() || p.token == "." { fail bad(p, "invalid package") }
+            p.scope = dotted(mut p)?
+            expect(mut p, ";")?
+        } else if accept(mut p, "import")? {
+            if p.token == "weak" || p.token == "public" { advance(mut p)? }
+            let line = p.line
+            let path = quoted(mut p)?
+            if path.len() > 1024 || p.unit.imports.len() >= 2048 { fail bad(p, "too many or too long imports") }
+            p.unit.imports.push((path, line))
+            expect(mut p, ";")?
+        } else if accept(mut p, "option")? {
+            if p.token == "features" {
+                let name = dotted(mut p)?
+                if name == "features.field_presence" {
+                    expect(mut p, "=")?
+                    p.unit.explicit = p.token != "IMPLICIT"
+                }
+            }
+            skip_until(mut p, ";", 0)?
+        } else if p.token == "service" { parse_service(mut p, mut d.book)? }
+        else { declaration(mut p, mut d.book, 0)? }
+        type_limit(d.book)?
+    }
+    d.units.push(move p.unit)
+}
+
+priv fn type_limit(b: Book) fails { model.Problem } {
+    if b.services.len() + b.enums.len() + b.messages.len() > 16384 { fail problem("too many declarations") }
+}
+
+priv fn declaration(mut p: Parser, mut b: Book, depth: u64) fails { model.Problem } {
+    if depth >= MAX_DEPTH { fail bad(p, "nested messages too deep") }
+    let site = Site { file: p.file, line: p.line }
+    if accept(mut p, "enum")? {
+        let short = ident(mut p)?
+        let e = EnumType { name: qualify(p.scope, short), site }
+        expect(mut p, "{")?
+        while !accept(mut p, "}")? {
+            if accept(mut p, ";")? { continue }
+            if p.token == "option" || p.token == "reserved" { skip_until(mut p, ";", 0)?; continue }
+            let key = ident(mut p)?
+            expect(mut p, "=")?
+            let sign = if accept(mut p, "-")? { "-" } else { "" }
+            let n = std.num.parse_i64("$sign${p.token}") catch { _ => fail bad(p, "expected enum number") }
+            if n != n.to_i32().to_i64() || e.values.len() >= MAX_FIELDS { fail bad(p, "enum limit exceeded") }
+            e.values.push((key, n.to_i32()))
+            advance(mut p)?
+            if accept(mut p, "[")? { skip_until(mut p, "]", 0)? }
+            expect(mut p, ";")?
+        }
+        b.enums.push(move e)
+        return
+    }
+    expect(mut p, "message")?
+    let parent = p.scope.clone()
+    let short = ident(mut p)?
+    p.scope = qualify(parent, short)
+    if p.scope.len() > 512 { fail bad(p, "name too long") }
+    let m = Message { name: p.scope.clone(), site }
+    expect(mut p, "{")?
+    while !accept(mut p, "}")? {
+        if accept(mut p, ";")? { continue }
+        if p.token == "option" || p.token == "reserved" || p.token == "extensions" { skip_until(mut p, ";", 0)? }
+        else if p.token == "message" || p.token == "enum" { declaration(mut p, mut b, depth + 1)?; type_limit(b)? }
+        else if accept(mut p, "oneof")? {
+            let group = ident(mut p)?
+            expect(mut p, "{")?
+            while !accept(mut p, "}")? {
+                if p.token == "option" { skip_until(mut p, ";", 0)? }
+                else { parse_field(mut p, mut m, group)? }
+            }
+        } else { parse_field(mut p, mut m, "")? }
+    }
+    p.scope = parent
+    b.messages.push(move m)
+}
+
+priv fn parse_service(mut p: Parser, mut b: Book) fails { model.Problem } {
+    let site = Site { file: p.file, line: p.line }
+    let comment = p.comment.clone()
+    advance(mut p)?
+    let name = ident(mut p)?
+    let s = Service { name: qualify(p.scope, name), comment, site }
+    expect(mut p, "{")?
+    while !accept(mut p, "}")? {
+        if accept(mut p, ";")? { continue }
+        if p.token == "option" { skip_until(mut p, ";", 0)?; continue }
+        let doc = p.comment.clone()
+        let line = p.line
+        expect(mut p, "rpc")?
+        let method = ident(mut p)?
+        expect(mut p, "(")?
+        let client_streaming = accept(mut p, "stream")?
+        let input = dotted(mut p)?
+        expect(mut p, ")")?
+        expect(mut p, "returns")?
+        expect(mut p, "(")?
+        let server_streaming = accept(mut p, "stream")?
+        let output = dotted(mut p)?
+        expect(mut p, ")")?
+        if accept(mut p, "{")? { skip_until(mut p, "}", 0)? } else { expect(mut p, ";")? }
+        if !p.trailing.is_empty() { doc = p.trailing.clone() }
+        if s.methods.len() >= MAX_FIELDS { fail bad(p, "too many methods") }
+        s.methods.push(Method { path: "/${s.name}/$method", input, output, comment: doc, line, client_streaming, server_streaming })
+    }
+    b.services.push(move s)
+}
