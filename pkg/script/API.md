@@ -177,7 +177,7 @@ test("status and body", function()
 end)
 ```
 
-- `test(name, fn)` records completed calls in order. Assertion failures and ordinary errors both have status `Failed`. Only ordinary errors set `script_error`. The line comes from the caught error or the call to `test` on success. An assertion outside a test propagates to `script.trace.text`. Bruno's `test.js` has no `test.skip`.
+- `test(name, fn)` records completed calls in order. Assertion failures and ordinary errors both have status `Failed`. Only ordinary errors set `script_error`. The line comes from the caught error or the call to `test` on success. An assertion outside a test propagates to `script.trace.text`. Use `test.skip(name, fn)` to record a skipped test without invoking its function.
 - A run that loaded `js` tests as JavaScript does. A promise that `fn` gives back is waited for. Names that every list, text or object has count as fields. Lengths compare as `==` does. What only fails in Lua, such as `1 + nil`, does not count as thrown.
 - A failed assertion that a script catches is a table with `name`, `message`, `actual`, `expected` and `showDiff`, as far as chai fills them.
 - `expect(value [, message])`, `expect.fail([message])` and `expect.fail(actual, expected [, message])`. Every chain ends with a call. Lua reserves `not`, `and`, `true`, `false` and `nil`. Write `Not`, `And`, `True()`, `False()` and `Nil()`. Unknown words suggest the nearest spelling.
@@ -199,7 +199,7 @@ end)
 - What chai refuses to compare fails, also behind `Not`: `empty`, `include` or a length of nil or a number, `property` of nil, `members` of no list, an order check of a text. So `expect(body.missing).to.Not.include("a")` does not pass.
 - A table can say more about itself in its metatable, as the values of `script.ported` do. `__type` is the name for `a`. `__inside` is a function that gives what the table holds, for deep equality, or `true` if it equals only itself.
   Two values of the type `date` also have an order, by the first thing that they hold.
-- `throw([substring])` checks a Lua error message. In a run that loaded `js` it also takes an error, `js.Error` or a class of the script, and a text behind it. Lua has no RegExp objects. `match` accepts a JavaScript pattern string, bare or delimited like `"/a.c/i"`. It is read as JavaScript reads it, by `script.ported.pattern`, and searched by `script.check.run` with `Matches`. A pattern that cannot be read that way fails the test and says why. Flags `i m s u` affect matching, `y` anchors the start, `d g` need no extra state for a single search. Missing values never match. `finds(raw, input)` tells other packages whether such a pattern finds something. `assert.*` is outside D4. `jsonSchema` belongs to D5.
+- `throw([substring])` checks a Lua error message. In a run that loaded `js` it also takes an error, `js.Error` or a class of the script, and a text behind it. Lua has no RegExp objects. `match` accepts a JavaScript pattern string, bare or delimited like `"/a.c/i"`. It is read as JavaScript reads it, by `script.ported.pattern`, and searched by `script.check.run` with `Matches`. A pattern that cannot be read that way fails the test and says why. Flags `i m s u` affect matching, `y` anchors the start, `d g` need no extra state for a single search. Missing values never match. `finds(raw, input)` tells other packages whether such a pattern finds something. `assert.*` is outside D4. See [additional assertions](expect/API.md) for `jsonSchema`, class, descriptor and change checks.
 
 ### Limits and cost
 
@@ -390,3 +390,29 @@ Release medians on 2026-12-31 using
 | Require and check `js.truth(0)` | 7.130 µs | 60,120 bytes |
 | Require and check `js.add(3,4)` | 8.025 µs | 60,880 bytes |
 | Require and check `js.get({x=1},"x")` | 8.059 µs | 61,528 bytes |
+
+## script.api.libs and script.schema
+
+Install `script.api.libs.module() -> script.engine.Module` before `script.ported.module()` in the template for scripts using `require`. Build `script.api.libs.library() -> Library fails { script.engine.Failure }` once. Supply `script.api.libs.Runtime(lib, file.clone(), how)` over `script.engine.Host` and `script.api.libs.Source`. The runner provides both source operations. The validator loads through `script.expect.Tests`, which compiles `script.schema.library() -> script.engine.Script fails { script.engine.Failure }` once and handles pattern searches.
+
+Use `local hash = require("hash")`. Each VM initializes a requested library once. Only an explicit `require("js")` changes field access. The [import contract](../convert/js/api/LIBRARIES.md) lists arguments and examples.
+
+| Name | Lua calls |
+|---|---|
+| hash | `md5`, `sha1`, `sha224`, `sha256`, `sha384`, `sha512` take `(text [, format])`. The `hmac_` variants take `(text, key [, format])`. Formats are hex, raw and base64. |
+| aes | `encrypt(text, passphrase)` and `decrypt(text, passphrase)` use CryptoJS salted AES-256-CBC. This legacy format has no authentication. |
+| base64 | `encode(text [, "url"])` and `decode(text)` accept byte strings. |
+| hex | `encode(text)` and `decode(text)` convert bytes and hexadecimal. |
+| random | `bytes(count)` reads system randomness. |
+| uuid | `v4()` and `nanoid([size])` use system randomness. |
+| jwt | `sign(payload, key [, options] [, callback])`, `verify(token, key [, options] [, callback])` support HS256. `decode(token)` does no verification. |
+| xml | `parse(text [, options] [, callback])` handles `explicitArray` and `trim`. DTDs and external entities are forbidden. |
+| date | `format([pattern])` formats local wall time with moment tokens. |
+| path | `join(...)`, `basename(path [, ending])`, `dirname(path)`, `extname(path)` use slash paths. |
+| query | `parse(text [, between [, equals]])` and `write(table [, between [, equals]])` preserve repeated values. |
+| lodash | `chunk(list, size)` and `capitalize(text)`. |
+| schema | `validate(value, schema [, options])` and `compile(schema [, options])(value)` return booleans. `errors` and `error` hold all failures and the first failure, respectively, or nil. |
+
+Bare file names start at the collection root. `./` and `../` start beside the caller. The extension defaults to `.lua`. Reads are limited to 100 attempts and 1 MiB per file. Random output and XML input are limited to 1 MiB, XML to 128 levels and 20,000 elements. SHA-256 accepts up to 16 MiB, other byte operations up to 2 MiB. A run can spend at most 64 MiB of host work, including 16 units per byte of Lua source.
+
+Schema checks resolve references in the supplied document only. They support `coerceTypes`, `useDefaults`, `removeAdditional` and `validateFormats`. Changes affect the supplied table. Unknown keywords raise a compile error. Validation stops at 128 levels or 2,000 errors.
