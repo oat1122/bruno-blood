@@ -40,9 +40,9 @@ priv const SENDS: u64 = 8
 /// Threads that wait for answers. More than the sends, so that a slow answer does not hide a quick one behind it.
 priv const READERS: u64 = 32
 
-/// Takes jobs until the queue closes. Each result wakes the window through `writer`.
+/// Takes the jobs for the disk until the queue closes. Each result wakes the window through `writer`.
 priv fn worker(work: std.sync.Channel<desktop.shell.Job>, replies: std.sync.Channel<desktop.shell.Completion>, writer: std.os.Fd)
-    needs { desktop.catalog.Catalog, request.send.Sends, model.contract.Files, desktop.response.body.Pictures, desktop.settings.Store, store.history.History, std.sys.Net, std.sys.Random, std.sys.Clock } {
+    needs { desktop.catalog.Catalog, model.contract.Files, desktop.response.body.Pictures, desktop.settings.Store, store.history.History, std.sys.Net, std.sys.Random, std.sys.Clock } {
     while (try work.recv()) is .Ok(job) {
         let known: Option<desktop.shell.Completion> = match job {
             .Past { from, past } => .Some(desktop.shell.keep_sent(.Sent { from, past: past.clone() }))
@@ -62,15 +62,38 @@ priv fn worker(work: std.sync.Channel<desktop.shell.Job>, replies: std.sync.Chan
     }
 }
 
-/// The workers of the window. Waiting for a server must not hold up opening and saving files. They have a scope of their
-/// own for the same reason as `senders`.
-priv fn workers(files: std.sync.Channel<desktop.shell.Job>, sends: std.sync.Channel<desktop.shell.Job>, replies: std.sync.Channel<desktop.shell.Completion>, writer: std.os.Fd)
-    needs { desktop.catalog.Catalog, request.send.Sends, model.contract.Files, desktop.response.body.Pictures, desktop.settings.Store, store.history.History, std.tasks.Tasks, std.sys.Net, std.sys.Random, std.sys.Clock } {
+/// Takes sends until the queue closes. Waiting for a server must not hold up opening and saving files.
+priv fn reader(kit: Option<view runner.pipeline.Kit>, scripts: desktop.shell.Halts, work: std.sync.Channel<desktop.shell.Job>, replies: std.sync.Channel<desktop.shell.Completion>, writer: std.os.Fd)
+    needs { request.send.Sends, std.tasks.Tasks, std.sys.Net, std.sys.Clock } {
+    while (try work.recv()) is .Ok(job) {
+        desktop.shell.carry(kit, scripts, move job) { move result =>
+            if replies.send(move result) is .Ok(_) { let _ = try std.sys.Net.send(writer, [1u8]) }
+        }
+    }
+}
+
+/// Everyone who waits for servers. What their scripts run on is made once, beside the opening of the window.
+priv fn crews(q: Queue, stop: std.sync.Atomic<bool>, home: str)
+    needs { mac.tls.System, request.send.Sends, model.contract.Files, model.contract.Secrets, request.cookie.Cookies, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Dns, std.tasks.Tasks, std.sys.Random, std.sys.Clock } {
+    match move try runner.pipeline.Kit.new() {
+        .Ok(kit) => {
+            staffed(.Some(kit), q, stop, home)
+            kit.release()
+        }
+        .Err(_) => staffed(.None, q, stop, home)
+    }
+}
+
+priv fn staffed(kit: Option<view runner.pipeline.Kit>, q: Queue, stop: std.sync.Atomic<bool>, home: str)
+    needs { mac.tls.System, request.send.Sends, model.contract.Files, model.contract.Secrets, request.cookie.Cookies, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Dns, std.tasks.Tasks, std.sys.Random, std.sys.Clock } {
     scope {
-        let disk = fork { worker(files, replies, writer) }
-        let readers = [fork { worker(sends, replies, writer) } for _ in 0..READERS]
-        disk.join_ok()
+        let readers = [fork { reader(kit, q.scripts, q.sends, q.replies, q.writer) } for _ in 0..READERS]
+        let runs = fork { senders(q.loads, stop, q.runs, .{ kit, halts: q.halts, home }, q.replies, q.writer) }
+        let searches = fork { if kit is .Some(k) { k.serve() } }
         for task in move readers { task.join_ok() }
+        runs.join_ok()
+        if kit is .Some(k) { k.stop() }
+        searches.join_ok()
     }
 }
 
@@ -86,11 +109,11 @@ priv fn loader(work: std.sync.Channel<desktop.load.Job>, stop: std.sync.Atomic<b
 
 priv fn brake(stop: std.sync.Atomic<bool>, on: bool) { stop.store(on, .Release) }
 
-/// Runs folders, one at a time. The number of a run on `halts` ends it.
-priv fn batches(work: std.sync.Channel<desktop.runner.Job>, halts: std.sync.Channel<u64>, home: str, replies: std.sync.Channel<desktop.shell.Completion>, writer: std.os.Fd)
+/// Runs folders, one at a time.
+priv fn batches(work: std.sync.Channel<desktop.runner.Job>, tools: desktop.runner.Tools, replies: std.sync.Channel<desktop.shell.Completion>, writer: std.os.Fd)
     needs { mac.tls.System, model.contract.Files, model.contract.Secrets, request.cookie.Cookies, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Dns, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
     while (try work.recv()) is .Ok(job) {
-        desktop.runner.work(move job, halts, home) { move done =>
+        desktop.runner.work(move job, tools) { move done =>
             if replies.send(.Ran(move done)) is .Ok(_) { let _ = try std.sys.Net.send(writer, [1u8]) }
         }
     }
@@ -98,12 +121,12 @@ priv fn batches(work: std.sync.Channel<desktop.runner.Job>, halts: std.sync.Chan
 
 /// The load tests and the runs. They have a scope of their own, because Blood 0.0.26 refuses to build a third task with
 /// the needs of `courier` in one scope, although `check` passes.
-priv fn senders(loads: std.sync.Channel<desktop.load.Job>, stop: std.sync.Atomic<bool>, runs: std.sync.Channel<desktop.runner.Job>, halts: std.sync.Channel<u64>, home: str,
+priv fn senders(loads: std.sync.Channel<desktop.load.Job>, stop: std.sync.Atomic<bool>, runs: std.sync.Channel<desktop.runner.Job>, tools: desktop.runner.Tools,
     replies: std.sync.Channel<desktop.shell.Completion>, writer: std.os.Fd)
     needs { mac.tls.System, model.contract.Files, model.contract.Secrets, request.cookie.Cookies, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Dns, std.tasks.Tasks, std.sys.Random, std.sys.Clock } {
     scope {
         let tests = fork { loader(loads, stop, replies, writer) }
-        let folders = fork { batches(runs, halts, home, replies, writer) }
+        let folders = fork { batches(runs, tools, replies, writer) }
         tests.join_ok()
         folders.join_ok()
     }
@@ -135,6 +158,7 @@ priv struct Queue {
     stop: view std.sync.Atomic<bool>
     runs: view std.sync.Channel<desktop.runner.Job>
     halts: view std.sync.Channel<u64>
+    scripts: view desktop.shell.Halts
     replies: view std.sync.Channel<desktop.shell.Completion>
     cookies: view std.sync.Channel<desktop.cookie.Work>
     reader: view std.os.Fd
@@ -197,7 +221,8 @@ priv fn window(mut s: desktop.shell.State, queue: Queue, mut measure: desktop.sh
                 if queue.cookies.send(work.clone()) is .Err(_) { return }
                 continue
             }
-            let to = if job is .Follow { .. } { queue.sends } else { queue.files }
+            if job is .Halt(run) { queue.scripts.halt(run); continue }
+            let to = if job is .Follow { .. } | .Play { .. } { queue.sends } else { queue.files }
             if to.send(move job) is .Err(_) { return }
         }
         for job in move desktop.load.jobs(mut s.load) {
@@ -232,18 +257,22 @@ priv fn run(mut measure: desktop.shell.Measurement, move given: Vec<(str, str)>,
     defer runs.release()
     let halts = std.sync.Channel.new<u64>(0)
     defer halts.release()
+    let scripts = desktop.shell.Halts.new(READERS)
+    defer scripts.release()
+    let queue = Queue { files, sends, folders, loads, stop, runs, halts, scripts, replies, cookies, reader, writer }
     scope {
-        let desks = fork { workers(files, sends, replies, writer) }
+        let desk = fork { worker(files, replies, writer) }
         let couriers = [fork { courier(hub)? } for _ in 0..SENDS]
         let names = [fork { request.send.resolve(hub) } for _ in 0..2]
         let others = fork { watcher(folders, replies, writer) }
-        let runs_and_loads = fork { senders(loads, stop, runs, halts, hub.home, replies, writer) }
-        let outcome = try window(mut s, Queue { files, sends, folders, loads, stop, runs, halts, replies, cookies, reader, writer }, mut measure)
+        let crews = fork { crews(queue, stop, hub.home) }
+        let outcome = try window(mut s, queue, mut measure)
         desktop.shell.shutdown(mut s)
         stop.store(true, .Release)
         loads.close()
         halts.close()
         runs.close()
+        scripts.close()
         // Before waiting for anyone, because the person may switch the machine off.
         let kept = try desktop.session.Store.write(desktop.shell.snapshot(s))
         if desktop.shell.unsaved_settings(s) is .Some(values) { let _ = keep(values) }
@@ -251,9 +280,9 @@ priv fn run(mut measure: desktop.shell.Measurement, move given: Vec<(str, str)>,
         files.close()
         sends.close()
         hub.stop()
-        desks.join_ok()
+        desk.join_ok()
         others.join_ok()
-        runs_and_loads.join_ok()
+        crews.join_ok()
         for task in move names { task.join_ok() }
         let broken: Option<std.sys.IoError> = .None
         for task in move couriers { if task.join() is .Err(e) { broken = .Some(e) } }

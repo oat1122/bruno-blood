@@ -12,11 +12,14 @@ pub fn record(mut s: State, tab: model.Id, move timeline: model.contract.Timelin
 pub fn begin_token(mut s: State, tab: model.Id, aim: request.send.Aim, url: str, now: u64) // a job that only asks for a token or clears it
 pub fn awaits(s: State, address: str) -> bool                                             // a send still waits for the browser there
 pub fn lost_token(timeline: model.contract.Timeline) -> bool                              // the Keychain did not take a new token
-pub fn checks(mut s: State, tab: model.Id, move tests: Vec<model.contract.TestResult>, move assertions: Vec<model.contract.AssertionResult>)
+pub fn expect_checks(mut s: State, tab: model.Id)                                         // scripts will look at the answer
+pub fn checks(mut s: State, tab: model.Id, move found: desktop.response.pane.Findings)     // tests, assertions, what was printed, problems
+pub fn hold(mut s: State, tab: model.Id, move why: Held)                                  // the request did not go out: Stopped, Skipped, Broken(why), Question(name)
+pub fn replace_body(mut s: State, tab: model.Id, move bytes: Vec<u8>)                     // what a script put in the place of the body
 pub fn forget(mut s: State, tab: model.Id)                                                // tab closed
 
 pub fn show(s: State, mut v: ui.View<Msg>, t: widget.theme.Theme, tab: model.Id, size: ui.Size)
-pub fn on(mut s: State, tab: model.Id, move msg: Msg, mut c: ui.Cmds<Msg>) -> Action      // None | Cancel | Visit(address) | Bring(address)
+pub fn on(mut s: State, tab: model.Id, move msg: Msg, mut c: ui.Cmds<Msg>) -> Action      // None | Cancel | Visit(address) | Bring(address) | Trust
 pub fn settle<M>(mut s: State, tab: model.Id, mut sh: ui.Window, mut scene: ui.Scene<M>, t: widget.theme.Theme, scope: ui.Id) -> bool
     needs { ui.WindowHost, widget.editor.core.rows.Shape }                                // true: r.wake_now()
 pub fn wakeup(s: State, tab: model.Id) -> Option<u64>                                     // for sh.at while waiting
@@ -55,6 +58,8 @@ if desktop.response.settle(mut s.replies, s.tabs.active, mut slot.sh, mut slot.s
 ```
 
 - `settle` must run every turn, also for a tab without an answer: it moves the clock and frees pictures.
+- `Cancel` also comes while scripts still look at an answer that is here. `Trust`: the person lets the scripts of this collection read secrets.
+- The results of the scripts are drawn by `pane.Results`, which cuts them into lines and draws only those in sight. The runner page uses it too: `pane.results(found)`, then `settle` once a turn and `draw`.
 - `Visit`: open the address in the browser, but look at `awaits` just before, because the tab may be closed by then. `Bring`: pass the address to `Sends.answer`. An empty one asks for the address to open while the port of the callback is taken.
 - A closed tab: `forget`. A stopped send: `feed(.Cancelled)`. A new `begin` drops the old answer; late results of its jobs are dropped by themselves.
 - Copy hands over what was on screen when it was pressed, at the next `settle`, even if the values were revealed, the mode changed, a new send began or the tab was closed in between.

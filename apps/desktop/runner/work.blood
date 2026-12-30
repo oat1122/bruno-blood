@@ -12,6 +12,8 @@ pub struct Source {
     workspace: str = ""
     send_cookies: bool = true
     store_cookies: bool = true
+    /// The person lets the scripts of this collection read secrets.
+    trusted: bool = false
 }
 
 pub enum Job {
@@ -19,7 +21,7 @@ pub enum Job {
     List { run: u64, items: Vec<model.Item>, selection: runner.plan.Selection }
     /// Reads the files.
     Load { run: u64, source: Source, selection: runner.plan.Selection }
-    Fire { run: u64, suite: runner.plan.Suite, options: runner.batch.Options }
+    Fire { run: u64, suite: runner.plan.Suite, options: runner.batch.Options, trusted: bool }
     /// Ends the run under way. The window does it, because the worker is busy.
     Halt(u64)
 }
@@ -48,23 +50,29 @@ priv const CREW: u64 = 32
 /// On the channel of the halts it says that the run is over. No run has this number.
 priv const OVER: u64 = 0
 
-/// Does one job. `post` hands the results to the window as they come. The number of a run on `halts` ends it early. `home` has the AWS profiles.
-pub fn work(move job: Job, halts: std.sync.Channel<u64>, home: str = "", post: |move Done| -> ()) needs {
+/// What a run gets from the app. `kit` is being served; without it no script can run, so nothing is sent.
+@derive(Copy)
+pub struct Tools {
+    kit: Option<view runner.pipeline.Kit>
+    /// The number of a run on it ends that run early.
+    halts: view std.sync.Channel<u64>
+    /// Has the AWS profiles.
+    home: view str
+}
+
+/// Does one job. `post` hands the results to the window as they come.
+pub fn work(move job: Job, tools: Tools, post: |move Done| -> ()) needs {
     mac.tls.System, model.contract.Files, model.contract.Secrets, request.cookie.Cookies
     std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Dns, std.sys.Random, std.sys.Clock, std.tasks.Tasks
 } {
     match move job {
         .Halt(_) => {}
-        .Fire { run, suite, options } => {
-            let kit = match try runner.pipeline.Kit.new() {
-                .Ok(kit) => move kit
-                .Err(e) => {
-                    post(.Ended { run, now: 0, total: .{ stopped: true, problems: ["เตรียมตัวรันสคริปต์ไม่สำเร็จ · ${e.message}"] }, changes: [] })
-                    return
-                }
+        .Fire { run, suite, options, trusted } => {
+            let .Some(kit) = tools.kit else {
+                post(.Ended { run, now: 0, total: .{ stopped: true, problems: ["เตรียมตัวรันสคริปต์ไม่สำเร็จ ปิดแล้วเปิดแอปใหม่"] }, changes: [] })
+                return
             }
-            defer kit.release()
-            crewed(.{ run, suite, options, home, kit, rights: .{ time: runner.pipeline.now() } }, halts, post)
+            crewed(.{ run, suite, options, home: tools.home, kit, rights: .{ time: runner.pipeline.now(), trusted } }, tools.halts, post)
         }
         other => { if answer(move other) is .Some(done) { post(move done) } }
     }
@@ -89,12 +97,9 @@ priv fn crewed(order: Order, halts: std.sync.Channel<u64>, post: |move Done| -> 
     defer hub.release()
     scope {
         let crew = fork { hands(hub) }
-        let searches = fork { order.kit.serve() }
         through(hub, order, halts, post)
         hub.stop()
-        order.kit.stop()
         crew.join_ok()
-        searches.join_ok()
     }
 }
 
@@ -169,7 +174,7 @@ priv fn fire(order: Order, halts: std.sync.Channel<u64>, post: |move Done| -> ()
     let summary = watched(order, halts, stop, board, start, post)
     let now = std.perf.now_ns() - start
     post(.Progress { run: order.run, now, steps: std.sync.Mutex.into_inner(move board) })
-    post(.Ended { run: order.run, now, total: total_of(summary), changes: move summary.changes })
+    post(.Ended { run: order.run, now, total: total_of(summary, order.suite), changes: move summary.changes })
 }
 
 /// Tells how the run goes until it is over. It is a function of its own because Blood 0.0.26 refuses `post` after a `scope`.
@@ -211,7 +216,7 @@ priv layer Log(board: std.sync.Mutex<Vec<Step>>, start: u64, count: u64): runner
             .State(_) | .Waiting { why: .Queue, .. } => return
             .Waiting { at, why } => (at, What.Waiting(why))
             .Running(at) => (at, What.Running)
-            .Result { at, result, reason } => (at, What.Over(row_of(move result, reason)))
+            .Result { at, result, reason, printed } => (at, What.Over(row_of(move result, reason, move printed)))
         }
         board.with { mut steps => steps.push(Step { row: at.round.to_u64() * count + at.index, now, what: move what }) }
     }
@@ -220,10 +225,10 @@ priv layer Log(board: std.sync.Mutex<Vec<Step>>, start: u64, count: u64): runner
 /// The longest piece of a body that is kept.
 priv const PIECE: u64 = 2000
 
-priv fn row_of(move result: model.contract.SendResult, reason: str) -> Row {
+priv fn row_of(move result: model.contract.SendResult, reason: str, move printed: Vec<str>) -> Row {
     let passed = result.passed()
     let model.contract.SendResult { outcome, timeline, tests, assertions, .. } = move result
-    let report = Report { reason: reason.clone(), tests: move tests, assertions: move assertions }
+    let report = Report { reason: reason.clone(), found: .{ tests, assertions, printed } }
     let row = Row { mark: if passed { .Passed } else { .Failed } }
     // The answer itself still has the keys that the address was sent with; the timeline has them hidden.
     for x in timeline.exchanges { if x.cause is .Request | .Redirect { report.url = x.sent.url.clone() } }
@@ -246,9 +251,10 @@ priv fn row_of(move result: model.contract.SendResult, reason: str) -> Row {
     row
 }
 
-priv fn total_of(s: runner.batch.Summary) -> Total {
+priv fn total_of(s: runner.batch.Summary, suite: runner.plan.Suite) -> Total {
     Total {
+        tests: s.tests, tests_passed: s.tests_passed
         elapsed: s.elapsed_ns, beside: s.overlap_percent, serial: s.serial
-        stopped: s.stopped == "cancelled", bailed: s.stopped == "bail", problems: s.problems.clone()
+        stopped: s.stopped == "cancelled", bailed: s.stopped == "bail", problems: ["${suite.entries[p.at.index].request.name}: ${p.message}" for p in s.issues]
     }
 }
