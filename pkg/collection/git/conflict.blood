@@ -8,6 +8,8 @@ pub struct Sides {
     theirs: Option<str>
     marked: Option<str>
     priv path: str
+    /// Who may read, write and run the working file.
+    priv mode: Option<u16> = .None
 }
 
 priv fn version(repo: Repo, oid: str) -> str needs { Git } fails { Problem } {
@@ -49,12 +51,20 @@ pub fn conflict(repo: Repo, path: str) -> Sides needs { Git, std.sys.Fs } fails 
         }
     }
     sides.marked = working_text(repo, path)?
+    if (try std.sys.Fs.stat("${repo.root}/$path")) is .Ok(stat) { sides.mode = .Some(stat.mode) }
     sides
 }
 
 /// Atomically replace the reviewed conflict and stage just that file. When somebody wrote a line into it that neither side has and
 /// `text` leaves out, a copy goes to the Trash first.
 pub fn resolve(repo: Repo, reviewed: Sides, text: str) needs { Git, std.sys.Fs, model.contract.Files } fails { Problem } {
+    let held = hold(repo)?
+    defer let_go(held)
+    provide { OnCopy(held.copy) } { write_resolved(repo, reviewed, text)? }
+    publish(held)?
+}
+
+priv fn write_resolved(repo: Repo, reviewed: Sides, text: str) needs { Git, std.sys.Fs, model.contract.Files } fails { Problem } {
     let path = still(repo, reviewed)?
     let file = "${repo.root}/$path"
     try {
@@ -63,7 +73,10 @@ pub fn resolve(repo: Repo, reviewed: Sides, text: str) needs { Git, std.sys.Fs, 
             if marked != text { model.contract.Files.replace(file, marked, text)? }
         } else { model.contract.Files.create(file, text)? }
     } catch { e => fail if e.kind is .Changed | .Exists | .NotFound { dirty() } else { io_problem() } }
-    change(repo.root, ["add", "--", path])?
+    let print = fingerprint(repo, path)
+    change(repo.root, ["add", "--", path.clone()])?
+    // Somebody else may have saved the file before Git read it.
+    if print.is_none() || fingerprint(repo, path) != print || working_text(repo, path)? != .Some(text.clone()) { fail outdated() }
 }
 
 /// The Trash gets the text under a name of its own, because the file stays.
@@ -71,7 +84,7 @@ priv fn keep_copy(file: str, text: str) needs { model.contract.Files } fails { m
     for n in 1..100 {
         let copy = if n == 1 { "$file (before merge)" } else { "$file (before merge $n)" }
         model.contract.Files.create(copy, text) catch { e => { if e.kind is .Exists { continue }; fail e } }
-        return model.contract.Files.trash(copy)?
+        return model.contract.Files.trash(copy) catch { e => { let _ = try model.contract.Files.remove(copy, text); fail e } }
     }
     fail model.contract.FileError { kind: .Exists, path: file.clone() }
 }
@@ -82,14 +95,26 @@ priv fn loses_words(s: Sides, marked: str, text: str) -> bool {
     for version in [s.base.clone() ?? "", s.ours.clone() ?? "", s.theirs.clone() ?? "", text.clone()] {
         for line in version.split("\n") { let _ = kept.insert(line.clone()) }
     }
-    marked.split("\n").any({ line => !kept.contains(line) && !["<<<<<<<", "|||||||", "=======", ">>>>>>>"].any({ mark => line.starts_with(mark) }) })
+    let part = 0u64
+    for line in marked.split("\n") {
+        // A line that looks like one of Git's own is that only where Git puts it.
+        let next = if part == 0 && line.starts_with("<<<<<<< ") { 1u64 } else if part == 1 && line.starts_with("||||||| ") { 2 }
+            else if (part == 1 || part == 2) && line.trim_end() == "=======" { 3 } else if part == 3 && line.starts_with(">>>>>>> ") { 0 } else { 4 }
+        if next < 4 { part = next } else if !kept.contains(line) { return true }
+    }
+    false
 }
 
 /// Agree with the side that deleted the reviewed file. What is left of it goes to the Trash.
 pub fn resolve_deleted(repo: Repo, reviewed: Sides) needs { Git, std.sys.Fs, model.contract.Files } fails { Problem } {
-    let path = still(repo, reviewed)?
-    if reviewed.marked.is_some() { to_trash(repo, path)? }
-    change(repo.root, ["rm", "-q", "--cached", "--", path])?
+    let held = hold(repo)?
+    defer let_go(held)
+    provide { OnCopy(held.copy) } {
+        let path = still(repo, reviewed)?
+        if reviewed.marked.is_some() { to_trash(repo, path)? }
+        change(repo.root, ["rm", "-q", "--cached", "--", path])?
+    }
+    publish(held)?
 }
 
 /// The path, if the conflict is as it was reviewed.
