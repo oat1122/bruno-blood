@@ -3,7 +3,7 @@
 namespace desktop.shell
 
 /// Whether macOS shows a panel in this turn. The window has to be drawn again behind it.
-pub fn shows_panel(s: State) -> bool { s.workspace.choosing.is_some() || s.exchange.phase is .Placing || s.exchange.exporting.is_some() || s.git.clone.picking || s.mocks.picking }
+pub fn shows_panel(s: State) -> bool { s.workspace.choosing.is_some() || s.exchange.batch.picking || s.exchange.batch.placing || s.exchange.zip || s.exchange.phase is .Placing || s.exchange.exporting.is_some() || s.git.clone.picking || s.mocks.picking }
 
 /// Shows the panel for the folder or the file, after the turn of the button.
 priv fn pick_folder(mut s: State) needs { Folders } {
@@ -37,9 +37,38 @@ priv fn recognised(mut s: State, path: str, result: Result<desktop.exchange.Kind
     }
 }
 
-priv fn exchange_event(mut s: State, msg: desktop.exchange.Msg, mut c: ui.Cmds<Msg>) {
-    desktop.exchange.on(mut s.exchange, msg)
-    if msg is .Close | .Go { c.focus(s.behind) }
+priv fn exchange_event(mut s: State, move msg: desktop.exchange.Msg, mut c: ui.Cmds<Msg>) {
+    if s.exchange.batch.saving { return }
+    let body = widget.overlay.panel_id(desktop.exchange.root().child("page")).child("body")
+    if msg is .Share | .Import {
+        if !is_clear(s) || s.loading != 0 || msg is .Share && !can_share(s, mut c) { return }
+        s.behind = s.focus
+        c.focus(if msg is .Share { body.child("zip").child("action").child("zip") } else { body.child("source").child("pick") })
+    }
+    if msg is .Details(id) {
+        for row in s.exchange.batch.rows {
+            if row.id == id {
+                let notes: Vec<desktop.notice.Note> = [desktop.notice.Note { place: row.source.path.clone(), text: row.summary.clone() }]
+                for note in row.notes { notes.push(note.clone()) }
+                show_notes(mut s, move notes, mut c)
+                return
+            }
+        }
+        return
+    }
+    if msg is .Zip | .Give(_) | .Open(_) {
+        desktop.exchange.on(mut s.exchange, .Close)
+        c.focus(s.behind)
+        if msg is .Zip { s.exchange.zip = can_share(s, mut c) }
+        if msg is .Give(outlet) { export(mut s, outlet, mut c) }
+        if msg is .Open(folder) { go_to(mut s, folder, mut c) }
+        return
+    }
+    if msg is .Close && s.exchange.batch.active is .Some(id) { s.cancel.push(id) }
+    let leave = msg is .Close | .Go
+    if msg is .Settings { c.focus(desktop.exchange.first()) }
+    desktop.exchange.on(mut s.exchange, move msg)
+    if leave { c.focus(if s.exchange.phase is .Many { body.child("count").child("settings") } else { s.behind }) }
 }
 
 /// Shows the panel for the place, and imports there.
@@ -53,15 +82,26 @@ priv fn place_import(mut s: State) needs { Folders } {
 
 /// Goes on to the place for the file. What is written is what is on the disk, so nothing may wait to be saved.
 priv fn export(mut s: State, outlet: desktop.exchange.Outlet, mut c: ui.Cmds<Msg>) {
-    if !s.workspace.collection.id.exists() { return }
+    if can_share(s, mut c) { s.exchange.exporting = .Some(outlet) }
+}
+
+priv fn can_share(s: State, mut c: ui.Cmds<Msg>) -> bool {
+    if !s.workspace.collection.id.exists() { return false }
     if dirty(s) || !unread(s).is_empty() || is_writing(s) {
         c.send(.Notice(.Show(.Error("ยังมีงานที่ไม่ได้บันทึก ให้บันทึกทุกแท็บก่อน แล้วส่งออกอีกครั้ง"))))
-        return
+        return false
     }
-    s.exchange.exporting = .Some(outlet)
+    true
 }
 
 priv fn place_export(mut s: State) needs { desktop.response.SavePanel } {
+    if std.mem.take(mut s.exchange.zip) {
+        let folder = s.workspace.folder.clone()
+        if desktop.response.SavePanel.choose("${std.path.file_name(folder) ?? "collection"}.zip") is .Some(to) {
+            s.pending.push(.Zip { folder, to })
+        }
+        return
+    }
     let .Some(outlet) = std.mem.take(mut s.exchange.exporting) else { return }
     let folder = s.workspace.folder.clone()
     let ending = match outlet { .Postman => "postman_collection.json", .Openapi => "openapi.yaml" }
@@ -76,6 +116,74 @@ priv fn exported(mut s: State, to: str, move result: Result<Vec<desktop.notice.N
         .Ok(notes) => {
             c.send(.Notice(.Show(.Success("ส่งออก $name แล้ว"))))
             show_notes(mut s, move notes, mut c)
+        }
+    }
+}
+
+priv fn exchange_jobs(mut s: State) needs { Folders, request.send.Sends } {
+    if !(s.exchange.phase is .Many) { return }
+    if std.mem.take(mut s.exchange.batch.picking) {
+        let paths = Folders.many()
+        if paths.is_empty() { return }
+        let number = s.ids.next().number()
+        s.exchange.batch.number = number
+        s.exchange.batch.error = ""
+        s.pending.push(.Inspect { number, paths })
+    }
+    if std.mem.take(mut s.exchange.batch.placing) {
+        let .Some(into) = Folders.into("เลือกที่เก็บ collection ที่เลือก") else { return }
+        let number = s.ids.next().number()
+        s.exchange.batch.number = number
+        s.exchange.batch.saving = true
+        let dest = desktop.exchange.Destination { into, home: s.sync_home.clone(), options: s.exchange.options }
+        let rows = std.mem.take(mut s.exchange.batch.rows)
+        s.exchange.batch.offset = 0
+        write(mut s, .ImportMany { number, rows, dest })
+    }
+    if s.exchange.batch.active.is_none() && s.exchange.batch.fetch is .Some(plan) {
+        let id = request.send.Sends.send(desktop.exchange.request_file(plan))
+        let run = s.ids.next().number()
+        s.exchange.batch.number = run
+        s.exchange.batch.active = .Some(id)
+        s.pending.push(.Learn { from: .{ tab: model.Id.none(), run }, id })
+    }
+}
+
+priv fn reviewed(mut s: State, number: u64, move rows: Vec<desktop.exchange.Row>) {
+    if number != s.exchange.batch.number || !(s.exchange.phase is .Many) { return }
+    s.exchange.batch.number = 0
+    s.exchange.batch.saving = false
+    s.exchange.batch.offset = s.exchange.batch.rows.len()
+    let trusted = s.settings.values.trusted.len()
+    let saved = false
+    for row in rows {
+        if row.status is .Saved(folder) {
+            saved = true
+            let name = std.path.file_name(folder) ?? folder
+            s.session.visit(.{ folder: folder.clone(), name: name.clone() })
+            s.settings.values.trusted.retain { old => old != folder }
+        }
+    }
+    if trusted != s.settings.values.trusted.len() { s.settings.unsaved = true; remember(mut s) }
+    if saved && !s.workspace.collection.id.exists() { recent_folders(mut s) }
+    s.exchange.batch.rows.append_move(move rows)
+}
+
+priv fn fetched_file(mut s: State, number: u64, move reply: desktop.exchange.Reply) {
+    if s.exchange.batch.number != number { return }
+    let .Some(plan) = std.mem.take(mut s.exchange.batch.fetch) else { return }
+    s.exchange.batch.active = .None
+    s.exchange.batch.number = 0
+    match move reply {
+        .Failed(why) => s.exchange.batch.error = move why
+        .Redirect(location) => {
+            if (try collection.exchange.source.redirect(plan, location)) is .Ok(next) && !next.url.contains("{{") {
+                s.exchange.batch.fetch = .Some(next.clone())
+            } else { s.exchange.batch.error = "หยุด redirect · ตรวจปลายทางแล้วใส่ URL ใหม่" }
+        }
+        .File(bytes) => {
+            s.exchange.batch.number = number
+            s.pending.push(.Download { number, bytes })
         }
     }
 }
