@@ -40,6 +40,10 @@ paths:
 - arm แรกของ `match`/`if` ที่ไม่มีชนิดคาดหวังต้องเขียนชื่อ enum เต็ม
 - array คงที่ (`[T; N]`) ไม่มี method → `X[0..X.len()]` แล้วใช้ `any`, `find_index` (ไม่มี `contains`)
 - `$$` ในสตริงคือ `$` · ไม่มี `Vec.join` (ใช้ `std.text.join`), `rfind_index`, `Range.rev`
+- ใน scope เดียว `fork` ที่สามซึ่ง `needs` มี `request.cookie.Cookies` ทำให้ build release ล้ม (`UseUninit … fork`) ทั้งที่ `check` ผ่าน → แยกงานไปอีก `scope` หรืออีก worker
+- closure ที่รับค่าแบบ move ต้องเขียน `{ move x => … }` · `match` แก้ค่าข้างในไม่ได้ ใช้ `std.mem.replace(mut x, .None)` แล้วใส่คืน
+- `Vec<u8>` จากข้อความใช้ `std.bytes.of_str(s)` หรือ `v.push_bytes(s)` · ย่อเลขใช้ `.to_u32()` · `region` เป็นคำสงวน
+- `x.split("\n").next()` กับค่าชั่วคราวใช้ไม่ได้ → `x[..std.bytes.find(x, 0, x.len(), "\n")]`
 - struct ที่มี field `priv` สร้างจาก namespace อื่นไม่ได้ · เขียน field `priv` จาก namespace อื่นก็ไม่ได้ (รวมในเทสต์)
 
 ## UI
