@@ -2,28 +2,36 @@ namespace desktop.git
 
 /// Takes what the worker found or did.
 pub fn receive(mut s: State, move done: Done) {
-    let own = done.order.folder == place(s) || done.order.folder == s.folder
+    if done.order.number == s.number { s.away = false }
+    if done.order.turn != s.turn { return }
     let look = done.order.task is .Look
-    if !own { return }
+    let wrote = !only_reads(done.order.task)
     if look { s.looking = false }
-    if !only_reads(done.order.task) { s.busy = .None }
-    if move done.seen is .Some(now) { saw(mut s, move now, !look) }
+    if wrote { s.busy = .None }
+    match move done.seen {
+        // The person may look at more or less of the repository by now.
+        .Some(now) => if done.order.folder == place(s) { saw(mut s, move now, wrote) } else { s.stale = true }
+        .None => if look || wrote { s.lost = if look { .Look } else { .Write } }
+    }
     match move done.result {
         .Err(problem) => failed(mut s, done.order.task, move problem)
         .Ok(answer) => took(mut s, done.order.task, move answer)
     }
-    if look && std.mem.replace(mut s.stale, false) { refresh(mut s) }
+    if !s.looking && (s.stale || s.lost is .Write) { s.stale = false; refresh(mut s) }
+    reconsider(mut s)
 }
 
-priv fn saw(mut s: State, move now: Seen, changed: bool) {
-    let was: Option<str> = if chosen(s, .Files) is .Some(at) && at < files(s).len() { .Some(files(s)[at].path.clone()) } else { .None }
-    let head = s.seen.status.oid.clone()
+priv fn saw(mut s: State, move now: Seen, wrote: bool) {
+    let was: Option<collection.git.Change> = if chosen(s, .Files) is .Some(at) && at < files(s).len() { .Some(files(s)[at].clone()) } else { .None }
+    let (stood, head) = (stand(s.seen), s.seen.status.oid.clone())
     s.seen = move now
     s.fresh = false
+    s.lost = .No
     in_order(mut s.seen.status.files)
     if !s.seen.status.merging { s.proof = .None }
     // The row stays with its file, not with its place.
-    s.rolls[spot(.Files)].at = if was is .Some(path) { files(s).find_index({ f => f.path == path }) } else { .None }
+    s.rolls[spot(.Files)].at = if was is .Some(f) { row_of(s, f) } else { .None }
+    if wrote || stand(s.seen) != stood { s.named = false }
     if !s.open { s.commits = []; s.complete = false; return }
     if s.seen.status.oid != head {
         s.commits = []
@@ -31,13 +39,19 @@ priv fn saw(mut s: State, move now: Seen, changed: bool) {
         s.rolls[spot(.Past)] = Roll {}
         if s.tab is .History { read_more(mut s) }
     }
-    if changed || s.branches.is_empty() { read_names(mut s) }
-    if chosen(s, .Files).is_none() {
+    if !s.named { read_names(mut s) }
+    if chosen(s, .Files).is_none() && !is_words(s.paper) {
         s.rolls[spot(.Files)].at = if files(s).is_empty() { .None } else { .Some(0) }
         s.rolls[spot(.Paper)] = Roll {}
         s.paper = Paper {}
     }
     read(mut s)
+}
+
+/// A path has two rows when a commit would delete it while another file is in its place.
+priv fn row_of(s: State, f: collection.git.Change) -> Option<u64> {
+    let same = files(s).find_index({ g => g.path == f.path && (g.unstaged == "?") == (f.unstaged == "?") })
+    if same.is_some() { same } else { files(s).find_index({ g => g.path == f.path }) }
 }
 
 /// By name, with those that need a decision before all others.
@@ -54,50 +68,57 @@ priv fn failed(mut s: State, task: Task, move problem: collection.git.Problem) {
     match task {
         .Read(f) => {
             s.reading = .None
-            if !is_current(s, f.path) { read(mut s); return }
-            s.paper = Paper { path: f.path.clone(), ..paper_of_words(problem) }
+            if is_chosen(s, f) { s.paper = Paper { path: f.path.clone(), ..paper_of_words(problem) } }
+            read_newer(mut s, f)
         }
-        .Past(_) => { s.paging = false; s.complete = true; s.trouble = .Some(move problem) }
-        .Places => { s.naming = false; s.trouble = .Some(move problem) }
+        .Past(_) => { s.paging = false; report(mut s, move problem) }
+        .Places => { s.naming = false; s.wanted = .None; report(mut s, move problem) }
         // The person asked for it.
         _ if problem.reason is .Stopped => {}
-        _ => s.trouble = .Some(move problem)
+        // The bar asks about the programs then.
+        _ if problem.reason is .Changed && !is_trusted(s) => {}
+        _ => report(mut s, move problem)
     }
 }
 
-priv fn is_current(s: State, path: str) -> bool { chosen(s, .Files) is .Some(at) && at < files(s).len() && files(s)[at].path == path }
+/// Whether the row of the file is still the one that is chosen.
+priv fn is_chosen(s: State, f: collection.git.Change) -> bool { chosen(s, .Files) is .Some(at) && row_of(s, f) == .Some(at) }
+
+/// What was read is about the file as an earlier look found it.
+priv fn read_newer(mut s: State, f: collection.git.Change) {
+    if chosen(s, .Files) is .Some(at) && at < files(s).len() && files(s)[at] != f { read(mut s) }
+}
 
 priv fn took(mut s: State, task: Task, move answer: Answer) {
     match move answer {
         .Nothing => finished(mut s, task)
-        .Changed(diff) => {
+        .Changed { print, staged, working } => {
             s.reading = .None
             let .Read(f) = task else { return }
-            if !is_current(s, f.path) { read(mut s); return }
-            lay_out(mut s, paper_of(f, diff))
+            if is_chosen(s, f) { lay_out(mut s, Paper { print, ..paper_of_all(f, staged, working) }) }
+            read_newer(mut s, f)
         }
         .Sides(sides) => {
             s.reading = .None
             let .Read(f) = task else { return }
-            if !is_current(s, f.path) { read(mut s); return }
-            let was = std.mem.replace(mut s.paper, Paper {})
-            let path = was.path.clone()
-            s.paper = paper_of_sides(f.path, move sides, move was)
-            if path != f.path { s.rolls[spot(.Paper)] = Roll {}; s.paper.clash = 0 }
+            if is_chosen(s, f) {
+                let was = std.mem.replace(mut s.paper, Paper {})
+                let path = was.path.clone()
+                s.paper = paper_of_sides(f.path, move sides, move was)
+                if path != f.path { s.rolls[spot(.Paper)] = Roll {}; s.paper.clash = 0 }
+            }
+            read_newer(mut s, f)
         }
         .Commits(history) => {
             s.paging = false
             let .Past(skip) = task else { return }
-            if skip != s.commits.len() { return }
-            s.complete = history.entries.len() < PAGE
+            // There are other commits by now.
+            if skip != s.commits.len() { read_more(mut s); return }
+            s.complete = !history.cut && history.entries.len() < PAGE
+            if history.cut && history.entries.is_empty() { report(mut s, collection.git.Problem { reason: .Cut, message: "The next commit is too large to show." }) }
             s.commits.append_move(move history.entries)
         }
-        .Places { branches, remotes } => {
-            s.naming = false
-            s.branches = [b.clone() for b in branches if b.name != "refs/remotes/origin/HEAD" && !b.name.ends_with("/HEAD")]
-            s.remotes = move remotes
-            for which in [List.Branches, .Remotes] { if chosen(s, which) is .Some(at) && at >= count_of(s, which) { s.rolls[spot(which)] = Roll {} } }
-        }
+        .Places(now) => named(mut s, move now)
         .Stopped(proof) => {
             s.proof = .Some(move proof)
             s.tab = .Changes
@@ -113,12 +134,19 @@ priv fn lay_out(mut s: State, move paper: Paper) {
     s.paper = move paper
 }
 
+/// Clears what was used, but not what the person wrote or chose meanwhile.
 priv fn finished(mut s: State, task: Task) {
     match task {
         // On to the next one that needs a decision.
         .Settle { .. } => if clashes(s) > 0 { s.rolls[spot(.Files)] = Roll { at: .Some(0) }; read(mut s) }
-        .Commit { .. } | .Finish(_) => { s.message = ui.TextField {}; s.picks = Map.new() }
-        .Branch(_) | .AddRemote { .. } | .MoveRemote { .. } | .DropRemote(_) => { s.name = ui.TextField {}; s.url = ui.TextField {}; s.rolls[spot(.Remotes)] = Roll {} }
+        .Commit { message, paths } => { clear(mut s.message, message); unpick(mut s, paths) }
+        .Finish { message, .. } => clear(mut s.message, message)
+        .Discard(all) => unpick(mut s, [f.path.clone() for f in all])
+        .Branch(name) => clear(mut s.name, name)
+        .AddRemote { name, url } | .MoveRemote { name, url } => { clear(mut s.name, name); clear(mut s.url, url); s.rolls[spot(.Remotes)] = Roll {} }
+        .DropRemote(remote) => { clear(mut s.name, remote.name); s.rolls[spot(.Remotes)] = Roll {} }
         _ => {}
     }
 }
+
+priv fn clear(mut field: ui.TextField, used: str) { if field.value.trim() == used { field = ui.TextField {} } }
