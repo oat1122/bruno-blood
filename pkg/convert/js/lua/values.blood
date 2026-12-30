@@ -6,12 +6,14 @@ priv struct Code {
     priority: u64 = 10
     path: Vec<str> = []
     calls: Vec<Call> = []
-    arity: Option<u64> = .None
+    shape: Option<Shape> = .None
     receiver: str = ""
     receiver_kind: Kind = .Unknown
     key: str = ""
     method: str = ""
     direct: bool = false
+    /// `lua` starts with the issue that the whole value would be.
+    held: bool = false
 }
 
 priv fn code(text: str, kind: Kind = .Unknown, priority: u64 = 10) -> Code from {} {
@@ -39,18 +41,23 @@ priv fn prefix(v: Code) -> str from {} {
 }
 
 priv fn truth(x: Code) -> str from {} {
-    if x.kind == .Bool { return x.lua.clone() }
-    "js.truth(${x.lua})"
+    if x.kind is .Bool | .Optional | .Maybe { return unmarked(x.lua) }
+    "js.truth(${unmarked(x.lua)})"
 }
 
 priv fn numeric(x: Code) -> Code from {} {
     if x.kind == .Number { return x.clone() }
-    code("js.num(${x.lua})", .Number)
+    code("js.num(${or_null(x)})", .Number)
 }
 
 priv fn string_of(x: Code) -> str from {} {
     if x.kind == .Text { return group(x, 5) }
-    "js.str(${x.lua})"
+    "js.str(${or_null(x)})"
+}
+
+/// A value on its way to somewhere that does not know its kind. What a host leaves out is `null` to the script.
+priv fn or_null(x: Code) -> str from {} {
+    if x.kind == .Optional && !x.lua.starts_with("\x02") { "${x.lua} or null" } else { x.lua.clone() }
 }
 
 priv fn thunk(text: str) -> str from {} { "function() return $text end" }
@@ -72,41 +79,74 @@ priv fn invoke(name: str, args: Vec<str>) -> str from {} {
     block("$name(", lines, ")")
 }
 
-priv fn apply_rule(p: script.js.Program, w: Writer, value: Code, id: script.js.ExprId, form: Form) -> Decision from {} {
+priv fn apply_rule(p: script.js.Program, w: Writer, value: Code, id: Option<script.js.ExprId>, form: Form) -> Decision from {} {
     if value.path.is_empty() { return .Pass }
     let f = w.rules
-    let q = Query { program: p, source: w.source, id, path: value.path, calls: value.calls, form, base: value.lua }
+    let base = value.lua[mark_end(value.lua)..value.lua.len()]
+    let receiver = value.receiver[mark_end(value.receiver)..value.receiver.len()]
+    let q = Query { program: p, source: w.source, id, path: value.path, calls: value.calls, form, base, receiver, unused: id.is_some() && w.alone == id, guarded: w.guarded }
     let out = f(q)
     out.clone()
 }
 
 priv fn mapped(mut w: Writer, move v: Code, decision: Decision) -> Code from {} {
     match decision {
-        .Lua { text, kind } => Code { lua: text.clone(), kind, direct: true, ..v }
+        .Lua { text, kind } => {
+            if kind == .Promise { w.flush = true }
+            let lua = bare(text)
+            Code { priority: if lua.len() < text.len() { 1 } else { 10 }, lua, kind, direct: true, ..v }
+        }
+        .Root { text, kind, root } => {
+            if kind == .Promise { w.flush = true }
+            let path: Vec<str> = if root.is_empty() { [] } else { [root.clone()] }
+            let lua = bare(text)
+            Code { priority: if lua.len() < text.len() { 1 } else { 10 }, lua, kind, direct: !path.is_empty() || v.receiver.is_empty(), path, calls: [], ..v }
+        }
+        .Held { text, kind, root, reason } => {
+            w.partial = true
+            if kind == .Promise { w.flush = true }
+            Code { lua: "\x02api\x02$reason\x02$text", kind, direct: true, held: true, path: [root.clone()], calls: [], ..v }
+        }
+        .Partial { kind, reason, root } => {
+            w.partial = true
+            let lua = "\x02$kind\x02$reason\x02${unmarked(v.lua)}"
+            if root.is_empty() { return Code { lua, ..v } }
+            Code { lua, path: [root.clone()], calls: [], ..v }
+        }
         .Issue { kind, reason } => code(unsupported(mut w, reason, kind))
-        .Pass => v
+        .Arrange { .. } | .Pass => v
     }
 }
 
 priv fn name_code(p: script.js.Program, mut w: Writer, id: script.js.ExprId, name: str) -> Code from {} {
-    let v = if binding(w, name) is .Some(b) {
+    let known = binding(w, name)
+    let v = if known is .Some(b) {
         if !b.ready && locate(w, name) is .Some(level) {
-            if level >= w.frame { return code("js.dead(${quote(name)})") }
-            if !b.forward && !b.text.contains(".") {
-                w.scopes[level].bindings.insert(name.clone(), Binding { forward: true, ..b.clone() })
-                line(mut w.scopes[level].prelude, "local ${b.text}")
-            }
+            if level >= w.frame && !b.loose { return code("js.dead(${quote(name)})") }
+            declare_ahead(mut w, name)
         }
-        let captured = !b.fixed && (locate(w, name) ?? w.frame) < w.frame
+        let captured = !b.steady && (locate(w, name) ?? w.frame) < w.frame
         let kind: Kind = if captured && b.kind != .Function { .Unknown } else { b.kind }
-        Code { lua: b.text.clone(), kind, path: b.path.clone(), arity: b.arity }
+        Code { lua: b.text.clone(), kind, path: b.path.clone(), shape: if b.steady || b.fixed { b.shape } else { .None } }
     } else {
         let builtin = global(name)
         if name == "setTimeout" || name == "setInterval" || name == "Promise" { w.flush = true }
         Code { path: [name.clone()], ..builtin }
     }
-    let decision = apply_rule(p, w, v, id, .Name)
+    let decision = apply_rule(p, w, v, .Some(id), if known.is_some() { .Alias } else { .Name })
+    if known is .Some(b) && is_hidden(w, b, decision) {
+        return code(unsupported(mut w, "$name: something else has the name of what this stands for. Give that a name of its own.", "api"))
+    }
     mapped(mut w, move v, decision)
+}
+
+/// Whether the text for a name starts with one that the script gives to something else here.
+priv fn is_hidden(w: Writer, b: Binding, decision: Decision) -> bool {
+    let text = match decision { .Lua { text, .. } | .Root { text, .. } | .Held { text, .. } => text, _ => return false }
+    let end = 0u64
+    while end < text.len() && word(text.byte(end)) { end += 1 }
+    let first = text[..end]
+    first != b.text && binding(w, first) is .Some(other) && other.text == first
 }
 
 priv fn global(name: str) -> Code from {} {

@@ -5,20 +5,23 @@ priv fn member(p: script.js.Program, mut w: Writer, id: script.js.ExprId, obj: C
     if !path.is_empty() { path.push(name.clone()) }
     let v = Code { lua: obj.lua.clone(), receiver: obj.lua.clone(), key: quote(name), method: name.clone(), path,
         receiver_kind: obj.kind,
-        calls: obj.calls.clone(), direct: obj.direct && obj.calls.is_empty() }
-    let decision = apply_rule(p, w, v, id, .Member)
+        calls: obj.calls.clone(), direct: obj.direct && obj.calls.is_empty() && !obj.path.is_empty() }
+    let decision = apply_rule(p, w, v, .Some(id), .Member)
     if !(decision is .Pass) { return mapped(mut w, move v, decision) }
+    if lacks(obj, name) { return code(unsupported(mut w, "${obj.path[0]}.$name: this is not here. Write what it does in the script.")) }
+    if obj.kind == .Json && obj.lua.len() <= 512 && is_of_lists(name) && is_called(w.source, p.expr(id).place.end) { w.lists.insert(obj.lua.clone(), true) }
+    if holds_data(obj.kind) { v = Code { path: [], calls: [], direct: false, ..v } }
     let target = prefix(obj)
     if name == "length" {
-        let is_list = obj.kind == .List || obj.kind == .Json && w.lists.contains(obj.lua)
-        if obj.kind == .Json { w.json_length = true }
+        let is_list = obj.kind == .List || obj.kind == .Json && !w.checks && w.lists.contains(obj.lua)
+        if obj.kind == .Json { w.asks_lists = true }
         if is_list || obj.kind is .Text | .Sparse | .Function { v.kind = .Number }
-        v.lua = if obj.arity is .Some(n) { "$n" } else if is_list { "#$target" } else { "js.len(${obj.lua})" }
+        v.lua = if obj.shape is .Some(s) { "${s.length}" } else if is_list { "#$target" } else { "js.len(${obj.lua})" }
         if is_list { v.priority = 7 }
     } else if name == "prototype" && obj.kind == .Function { v.lua = "js.prototype(${obj.lua})" }
     else if name == "name" && obj.kind == .Function { v.lua = "js.name(${obj.lua})" }
     else {
-        v.lua = if obj.kind is .Unknown | .Null | .Undefined && obj.path.is_empty() {
+        v.lua = if obj.kind is .Unknown | .Null | .Undefined && obj.path.is_empty() || obj.kind is .Json | .Text && is_of_texts(name) {
             "js.get(${obj.lua}, ${quote(name)})"
         } else { "$target${field(name)}" }
         if obj.kind == .Json { v.kind = .Json }
@@ -26,26 +29,38 @@ priv fn member(p: script.js.Program, mut w: Writer, id: script.js.ExprId, obj: C
     v
 }
 
-priv fn index_code(obj: Code, key: Code) -> Code from {} {
+/// Whether no rule can say more about the fields of a value.
+priv fn holds_data(kind: Kind) -> bool { kind is .Text | .Number | .BigInt | .Bool | .List | .Sparse | .Json | .Optional | .Maybe }
+
+/// Data at a position can also be a character of a text, or a field with a number for a name. `js.get` knows all three.
+/// `listed` says that the script itself shows here that it is a list.
+priv fn index_code(mut w: Writer, obj: Code, key: Code, listed: bool = false) -> Code from {} {
     let lua = if (obj.kind is .List | .Json) && key.kind == .Number {
         let parsed: Option<u64> = try std.num.parse_u64(key.lua)
-        if obj.kind == .Json && parsed.is_none() {
+        if obj.kind == .Json { w.asks_lists = true }
+        if obj.kind == .Json && (parsed.is_none() || !listed && (w.checks || !w.lists.contains(obj.lua))) {
             return Code { lua: "js.get(${obj.lua}, ${key.lua})", kind: .Json, receiver: obj.lua.clone(), receiver_kind: obj.kind, key: key.lua.clone() }
         }
         let i = if parsed is .Some(n) && n < 4294967295 { "${n+1}" }
             else { "${group(key,5)} + 1" }
         "${prefix(obj)}[$i]"
-    } else if key.kind == .Text && obj.kind == .Object { "${prefix(obj)}[${key.lua}]" }
+    } else if key.kind == .Text && (obj.kind == .Object || obj.kind == .Json && is_name(key.lua)) { "${prefix(obj)}[${key.lua}]" }
     else { "js.get(${obj.lua}, ${key.lua})" }
     Code { lua, receiver: obj.lua.clone(), receiver_kind: obj.kind, key: key.lua.clone(), kind: if obj.kind == .Json { .Json } else { .Unknown } }
 }
 
-priv fn arguments(p: script.js.Program, mut w: Writer, items: [script.js.Item]) -> Vec<Argument> from {} {
+/// Whether a literal cannot be a position in a list.
+priv fn is_name(text: str) -> bool { text.len() > 2 && text.starts_with("\"") && !std.text.is_ascii_digit(text.byte(1)) }
+
+priv fn arguments(p: script.js.Program, mut w: Writer, items: [script.js.Item], hint: Option<Hint>) -> Vec<Argument> from {} {
     let args: Vec<Argument> = []
     for item in items {
         let id = match item { .Value { value } => value, .Spread { value } => value, .Hole => continue }
+        if args.is_empty() && p.expr(id).kind is .Function { .. } { w.hint = hint.clone() }
         let x = expr(p, mut w, id)
-        args.push(Argument { id, lua: x.lua, kind: x.kind, spread: item is .Spread { .. } })
+        let a = argument(id, x)
+        a.spread = item is .Spread { .. }
+        args.push(move a)
     }
     args
 }
@@ -61,12 +76,19 @@ priv fn spread_args(args: [Argument]) -> Vec<str> from {} {
 }
 
 priv fn call_code(p: script.js.Program, mut w: Writer, id: script.js.ExprId, target: Code, items: [script.js.Item], form: Form) -> Code from {} {
-    let args = arguments(p, mut w, items)
-    let parts = spread_args(args)
     let v = Code { lua: target.lua.clone(), path: target.path.clone(), calls: target.calls.clone() }
-    if !v.path.is_empty() {
-        v.calls.push(Call { end: v.path.len(), args })
-        let decision = apply_rule(p, w, v, id, form)
+    let asked = Code { receiver: target.receiver.clone(), ..v.clone() }
+    let before = apply_rule(p, w, asked, .Some(id), .Before)
+    if before is .Issue { .. } { return mapped(mut w, move v, before) }
+    let hint = hint_for(w, target)
+    let args = if before is .Arrange { args: parts } { arranged(p, mut w, id, parts) } else { arguments(p, mut w, items, hint) }
+    let parts = spread_args([Argument { lua: or_null(code(a.lua, a.kind)), ..a.clone() } for a in args])
+    let is_stray = v.path.is_empty() && !target.method.is_empty()
+    if is_stray { asked.path = ["?", target.method.clone()] }
+    if !asked.path.is_empty() {
+        asked.calls.push(Call { end: asked.path.len(), args })
+        if !is_stray { v.calls = asked.calls.clone() }
+        let decision = apply_rule(p, w, asked, .Some(id), form)
         if !(decision is .Pass) { return mapped(mut w, move v, decision) }
     }
     let name = target.lua.clone()
@@ -89,9 +111,9 @@ priv fn call_code(p: script.js.Program, mut w: Writer, id: script.js.ExprId, tar
         return code(invoke("js.new", a), .Object)
     }
     let known = target.receiver_kind is .Text | .Number | .Sparse | .List | .Promise
-    v.kind = result_kind(name, if known { target.method.clone() } else { "" })
+    v.kind = if known { result_kind("", target.method) } else { result_kind(name, "") }
     if !target.receiver.is_empty() && !target.direct && (target.path.is_empty() || !target.calls.is_empty() || is_method(target.method)) {
-        if !known && !parts.is_empty() {
+        if !known && !parts.is_empty() && !are_still(p, items, w.getters) {
             v.lua = invoke("js.bound(${target.receiver}, ${target.key})", parts)
             return v
         }
@@ -102,6 +124,35 @@ priv fn call_code(p: script.js.Program, mut w: Writer, id: script.js.ExprId, tar
         v.lua = invoke(prefix(target), parts)
     }
     v
+}
+
+/// Whether the arguments may as well be read before the method is looked up.
+priv fn are_still(p: script.js.Program, items: [script.js.Item], getters: bool) -> bool {
+    for item in items {
+        let .Value { value } = item else { return false }
+        if !is_still(p, value, getters) { return false }
+    }
+    true
+}
+
+/// Whether it does not matter when the expression is evaluated. With `getters` a field can run code.
+pub fn is_still(p: script.js.Program, id: script.js.ExprId, getters: bool = false) -> bool {
+    match p.expr(id).kind {
+        .Name { .. } | .This | .Text { .. } | .Number { .. } | .Bool { .. } | .Null | .Regex { .. } | .Function { .. } => true
+        .Member { object, .. } => !getters && is_still(p, object, getters)
+        .Template { pieces } => pieces.all({ piece => match piece { .Value { value } => is_still(p, value, getters), _ => true } })
+        .Binary { left, right, .. } => is_still(p, left, getters) && is_still(p, right, getters)
+        .New { target, args } => p.expr(target).kind is .Name { name } && name == "RegExp" && are_still(p, args, getters)
+        .Array { items } => are_still(p, items, getters)
+        .Object { members } => {
+            for m in members {
+                let .Value { key, value } = m.kind else { return false }
+                if key.kind is .Computed { .. } || !is_still(p, value, getters) { return false }
+            }
+            true
+        }
+        _ => false
+    }
 }
 
 priv fn result_kind(name: str, method: str) -> Kind {

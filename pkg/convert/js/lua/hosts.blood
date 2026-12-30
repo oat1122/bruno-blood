@@ -1,0 +1,198 @@
+/// What rules say about arguments, keys and writes.
+namespace convert.js.lua
+
+/// What is known about a function before it is written.
+priv struct Hint {
+    roots: Vec<str> = []
+    first: Kind = .Unknown
+    /// Nobody uses the result.
+    unused: bool = true
+    /// The caller waits until the function is done, so it is written without a promise.
+    waits: bool = false
+    /// The caller takes one value, so nothing is as good as nil.
+    takes_one: bool = false
+    returns: Returns = .Value
+}
+
+/// `forEach` of a list, timers and `new Promise` use no result, and items of JSON are JSON.
+priv fn hint_for(w: Writer, target: Code) -> Option<Hint> {
+    let each = target.method == "forEach" && (!w.own_each || target.receiver_kind is .List | .Sparse | .Json)
+    let unused = each || target.lua is "js.setTimeout" | "js.setInterval" | "js.Promise"
+    let items = target.receiver_kind == .Json && match target.method {
+        "forEach" | "map" | "filter" | "find" | "findIndex" | "some" | "every" | "flatMap" => true
+        _ => false
+    }
+    if !unused && !items { return .None }
+    .Some(Hint { first: if items { .Json } else { .Unknown }, unused })
+}
+
+priv fn hinted(hint: Hint, i: u64, text: str) -> Code from {} {
+    let path: Vec<str> = if i < hint.roots.len() && !hint.roots[i].is_empty() { [hint.roots[i].clone()] } else { [] }
+    Code { lua: text.clone(), path, kind: if i == 0 { hint.first } else { .Unknown } }
+}
+
+priv fn arranged(p: script.js.Program, mut w: Writer, id: script.js.ExprId, parts: [Part]) -> Vec<Argument> from {} {
+    let args: Vec<Argument> = []
+    for part in parts {
+        let own = match part { .Value { id: x } => x, .Function { id: x, .. } => x, _ => id }
+        let x = part_code(p, mut w, part)
+        args.push(argument(own, x))
+    }
+    while !args.is_empty() && args[args.len() - 1].lua == "nil" { args.truncate(args.len() - 1) }
+    args
+}
+
+priv fn part_code(p: script.js.Program, mut w: Writer, part: Part) -> Code from {} {
+    match part {
+        .Lua { text } => code(text)
+        .Value { id } => {
+            w.bare = is_plain(p, id)
+            expr(p, mut w, id)
+        }
+        .Function { id, roots, returns } => {
+            if p.expr(id).kind is .Function { .. } {
+                let unused = returns is .Nothing | .Failure
+                w.hint = .Some(Hint { roots: roots.clone(), unused, waits: unused, takes_one: true, returns })
+            }
+            expr(p, mut w, id)
+        }
+        .Table { names, values } => {
+            let entries: Vec<str> = []
+            for i in 0..values.len() {
+                let x = part_code(p, mut w, values[i])
+                if x.lua == "nil" { continue }
+                entries.push("${if ident(names[i]) { names[i].clone() } else { "[${quote(names[i])}]" }} = ${x.lua}")
+            }
+            code(literal(entries), .Object)
+        }
+    }
+}
+
+priv fn argument(id: script.js.ExprId, x: Code) -> Argument from {} {
+    Argument { id, lua: x.lua.clone(), kind: x.kind, spread: false, path: if x.calls.is_empty() { x.path.clone() } else { [] }, shape: x.shape }
+}
+
+/// `v[key]` as rules see it.
+priv fn under_key(v: Code, id: script.js.ExprId, key: Code) -> Code from {} {
+    let path = v.path.clone()
+    path.push("[]")
+    let calls = v.calls.clone()
+    calls.push(Call { end: path.len(), args: [argument(id, key)] })
+    Code { lua: v.lua.clone(), receiver: v.lua.clone(), key: key.lua.clone(), receiver_kind: v.kind, path, calls }
+}
+
+/// Whether evaluating it twice is harmless and quick.
+priv fn is_path(p: script.js.Program, id: script.js.ExprId) -> bool {
+    let at = id
+    for _ in 0..64 {
+        match p.expr(at).kind {
+            .Name { .. } => return true
+            .Member { object, .. } => at = object
+            _ => return false
+        }
+    }
+    false
+}
+
+/// `target = value` where a rule knows the target.
+priv fn host_write(p: script.js.Program, mut w: Writer, target: script.js.ExprId, value: Code) -> Option<str> {
+    let object = match p.expr(target).kind { .Member { object: x, .. } => x, .Index { object: x, .. } => x, _ => return .None }
+    if !is_path(p, object) { return .None }
+    let o = expr(p, mut w, object)
+    if o.path.is_empty() { return .None }
+    let given = argument(target, value)
+    let x = match p.expr(target).kind {
+        .Index { key, .. } => {
+            let k = expr(p, mut w, key)
+            let x = under_key(o, key, k)
+            let last = x.calls.len() - 1
+            x.calls[last].args.push(given)
+            x
+        }
+        .Member { name, .. } => {
+            let path = o.path.clone()
+            path.push(name.text.clone())
+            let calls = o.calls.clone()
+            calls.push(Call { end: path.len(), args: [given] })
+            Code { lua: o.lua.clone(), path, calls }
+        }
+        _ => return .None
+    }
+    match apply_rule(p, w, x, .Some(target), .Set) {
+        .Lua { text, .. } => .Some(text.clone())
+        .Issue { kind, reason } => .Some(unsupported(mut w, reason, kind))
+        _ => .None
+    }
+}
+
+/// A field that a pattern takes out of `obj`.
+priv fn pattern_member(p: script.js.Program, mut w: Writer, obj: Code, key: Code) -> Code from {} {
+    let path = obj.path.clone()
+    if !path.is_empty() { path.push(key.method.clone()) }
+    let x = Code { lua: obj.lua.clone(), receiver: obj.lua.clone(), key: key.lua.clone(), method: key.method.clone(), path }
+    let decision = apply_rule(p, w, x, .None, .Member)
+    if !(decision is .Pass) { return mapped(mut w, move x, decision) }
+    if holds_data(obj.kind) { x.path = [] }
+    x.lua = if key.method == "length" { "js.len(${obj.lua})" } else { "${obj.lua}${field(key.method)}" }
+    if obj.kind == .Json { x.kind = .Json }
+    x
+}
+
+/// Whether a rule knows better than the local name what `b` stands for, or `value` is this very name.
+priv fn stands_in(p: script.js.Program, mut w: Writer, name: str, b: Binding, value: str) -> bool {
+    if b.path.is_empty() { return false }
+    let better = b.steady && value == b.text || match apply_rule(p, w, Code { lua: b.text.clone(), path: b.path.clone() }, .None, .Alias) {
+        .Pass => false
+        .Lua { text, .. } | .Root { text, .. } | .Held { text, .. } => text != b.text
+        _ => true
+    }
+    if better && locate(w, name) == .Some(0) { w.aliases.insert(name.clone(), Binding { forward: false, written: false, ..b.clone() }) }
+    better && !b.forward
+}
+
+/// Whether a name must stand for what a rule gave it, because the parts of the value have other names here.
+priv fn must_follow(p: script.js.Program, w: Writer, b: Binding, path: Vec<str>) -> bool {
+    if path.is_empty() || !b.path.is_empty() || !w.settled { return false }
+    match apply_rule(p, w, Code { lua: b.text.clone(), path: path.clone() }, .None, .Alias) {
+        .Pass => false
+        .Lua { text, kind } | .Root { text, kind, .. } => text != b.text || kind == .Optional
+        _ => true
+    }
+}
+
+/// Where the text behind the issue starts that a value would become.
+priv fn mark_end(text: str) -> u64 {
+    if !text.starts_with("\x02") { return 0 }
+    let at = 0u64
+    for _ in 0..3 { at = std.bytes.find_byte(text, at, text.len(), 2) + 1 }
+    at
+}
+
+/// An argument as if the whole of it were a value.
+pub fn unmarked(text: str) -> str from {} { text[mark_end(text)..text.len()].clone() }
+
+/// `head`, the value and `tail`, which stays what it was.
+priv fn around(head: str, text: str, tail: str) -> str from {} {
+    let at = mark_end(text)
+    "${text[0..at]}$head${text[at..text.len()]}$tail"
+}
+
+/// A call as the writer would put it. In a long one a function of one line at the end gets lines of its own.
+pub fn call_text(name: str, args: [Argument]) -> str {
+    let parts = spread_args(args)
+    let width = name.len() + std.text.join(parts, ", ").len()
+    if width > 103 && !parts.is_empty() && opened(parts[parts.len() - 1]) is .Some(last) {
+        parts.truncate(parts.len() - 1)
+        parts.push(last)
+    }
+    invoke(name, parts)
+}
+
+/// A function of one line with its body on a line of its own.
+priv fn opened(text: str) -> Option<str> {
+    if !text.starts_with("function(") || !text.ends_with(" end") { return .None }
+    let at = std.bytes.find_byte(text, 0, text.len(), ')') + 2
+    if at + 4 >= text.len() { return .None }
+    let body = text[at..text.len() - 4].clone()
+    .Some(block(text[..at - 1].clone(), body))
+}

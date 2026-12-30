@@ -1,0 +1,183 @@
+/// Requests that a script sends. Every one of them becomes `bru.sendRequest`.
+namespace convert.js.api
+
+/// The fields of a configuration as they will be written.
+priv struct Config { names: Vec<str> = [], values: Vec<convert.js.lua.Part> = [] }
+
+priv fn Config.put(mut c: Config, name: str, move value: convert.js.lua.Part) {
+    let at = c.names.find_index({ n => n == name })
+    if at is .Some(i) { c.values[i] = move value; return }
+    c.names.push(name.clone())
+    c.values.push(move value)
+}
+
+/// `pm.sendRequest(target, callback)`. A status of 400 or more is an answer in Postman, not an error.
+priv fn sending(q: convert.js.lua.Query, ask: Ask) -> Option<convert.js.lua.Decision> {
+    if !(ask.key is "pm.sendRequest()" | "pm.sendRequest") { return .None }
+    if ask.form == .Before {
+        let ids = given(q) ?? { return .Some(.Pass) }
+        if ids.is_empty() { return .Some(.Pass) }
+        if ids.len() > 2 { return .Some(refused("api", "pm.sendRequest: it takes a request and a function here.")) }
+        let args: Vec<convert.js.lua.Part> = [target_part(q, ids[0]) ?? .Value { id: ids[0] }]
+        if ids.len() > 1 { args.push(.Function { id: ids[1], roots: ["@error", "@answer"], returns: .Nothing }) }
+        return .Some(.Arrange { args })
+    }
+    if ask.form != .Call { return .Some(unfinished("pm.sendRequest: call it where you need it. Here it is not a value.")) }
+    if ask.args.is_empty() || ask.args.any({ a => a.spread }) { return .Some(refused("api", "pm.sendRequest: it needs a URL.")) }
+    if ask.args.len() > 1 && !is_function(q, ask.args[1].id) {
+        return .Some(refused("api", "pm.sendRequest: write the function right into the call, so that what it does with the response can be turned."))
+    }
+    let first = ask.args[0]
+    let whole = q.id is .Some(id) && first.id == id
+    let kind = first.kind
+    let target = if whole { first.lua.clone() } else if kind == .Text { "{ url = ${first.lua}, validateStatus = false }" } else { "${first.lua}, { validateStatus = false }" }
+    let args: Vec<convert.js.lua.Argument> = [text_of(q.id?, target)]
+    if ask.args.len() > 1 { args.push(ask.args[1].clone()) }
+    let text = convert.js.lua.call_text("bru.sendRequest", args)
+    if args.len() == 1 { return .Some(answer(text, .Object)) }
+    .Some(.Root { text, kind: .Undefined, root: "" })
+}
+
+/// A literal configuration in the names that `bru.sendRequest` knows. Nothing where a part of it is not literal enough.
+priv fn target_part(q: convert.js.lua.Query, id: script.js.ExprId) -> Option<convert.js.lua.Part> {
+    let c = Config {}
+    let body: Option<script.js.ExprId> = .None
+    for (name, x) in fields_of(q.program, id)? {
+        if body is .Some(b) && !may_swap(q.program, b, x) { return .None }
+        match name {
+            "url" => { if q.program.expr(x).kind is .Object { .. } { return .None }; c.put("url", .Value { id: x }) }
+            "method" => c.put("method", .Value { id: x })
+            "header" | "headers" => c.put("headers", headers_part(q.program, x)?)
+            "body" => body = .Some(x)
+            "timeout" => c.put("timeout", .Value { id: x })
+            _ => return .None
+        }
+    }
+    if body is .Some(x) { let _ = body_part(q.program, x, mut c)? }
+    c.put("validateStatus", .Lua { text: "false" })
+    .Some(.Table { names: move c.names, values: move c.values })
+}
+
+/// Headers as a table of names. Postman also takes a list of rows.
+priv fn headers_part(p: script.js.Program, id: script.js.ExprId) -> Option<convert.js.lua.Part> {
+    if p.expr(id).kind is .Object { .. } {
+        let c = Config {}
+        for (name, x) in fields_of(p, id)? { c.put(name, .Value { id: x }) }
+        return .Some(.Table { names: move c.names, values: move c.values })
+    }
+    if literal(p, id) is .Some(line) {
+        let at = line.find(":") ?? return .None
+        return .Some(.Table { names: [line[..at].trim().clone()], values: [.Lua { text: convert.js.lua.quote(line[at + 1..].trim()) }] })
+    }
+    rows_part(p, id)
+}
+
+/// `[{ key: "a", value: 1 }]` as `{ a = 1 }`.
+priv fn rows_part(p: script.js.Program, id: script.js.ExprId) -> Option<convert.js.lua.Part> {
+    let .Array { items } = p.expr(id).kind else { return .None }
+    let c = Config {}
+    for item in items {
+        let .Value { value } = item else { return .None }
+        let row = row_of(p, value)?
+        let name = literal(p, row.key)?
+        if c.names.contains(name) { return .None }
+        c.put(name, .Value { id: row.value })
+    }
+    .Some(.Table { names: move c.names, values: move c.values })
+}
+
+/// Whether the headers of a configuration say that the body is JSON.
+priv fn is_json(headers: convert.js.lua.Part, p: script.js.Program) -> bool {
+    let .Table { names, values } = headers else { return false }
+    for i in 0..names.len() {
+        if std.text.lower(names[i]) != "content-type" { continue }
+        return match values[i] { .Value { id } => (literal(p, id) ?? "").contains("json"), .Lua { text } => text.contains("json"), _ => false }
+    }
+    false
+}
+
+/// The body as `data`, with its type in `headers` where only the mode tells it.
+priv fn body_part(p: script.js.Program, id: script.js.ExprId, mut c: Config) -> Option<bool> {
+    let at = c.names.find_index({ n => n == "headers" })
+    let json = if at is .Some(i) { is_json(c.values[i], p) } else { false }
+    if !(p.expr(id).kind is .Object { .. }) {
+        if literal(p, id).is_none() && !(p.expr(id).kind is .Call { .. }) { return .None }
+        c.put("data", .Value { id: unwrapped(p, id, json) })
+        return .Some(true)
+    }
+    let mode = ""
+    let kind = ""
+    let content: Option<script.js.ExprId> = .None
+    for (name, x) in fields_of(p, id)? {
+        match name {
+            "mode" => mode = literal(p, x)?
+            "raw" | "urlencoded" | "formdata" => { if content.is_some() { return .None }; content = .Some(x) }
+            "options" => { for (_, raw) in fields_of(p, x)? { for (_, language) in fields_of(p, raw)? { if literal(p, language)? == "json" { kind = "application/json" } } } }
+            _ => return .None
+        }
+    }
+    match mode {
+        "raw" => c.put("data", .Value { id: unwrapped(p, content?, json || !kind.is_empty()) })
+        "urlencoded" | "formdata" => {
+            c.put("data", rows_part(p, content?) ?? .Value { id: content? })
+            kind = if mode == "urlencoded" { "application/x-www-form-urlencoded" } else { "multipart/form-data" }
+        }
+        _ => return .None
+    }
+    if kind.is_empty() { return .Some(true) }
+    let own = convert.js.lua.Part.Lua { text: convert.js.lua.quote(kind) }
+    if at is .Some(i) {
+        let .Table { names, values } = c.values[i] else { return .None }
+        if names.any({ n => std.text.lower(n) == "content-type" }) { return .Some(true) }
+        let all = names.clone()
+        let parts = values.clone()
+        all.push("Content-Type")
+        parts.push(move own)
+        c.values[i] = .Table { names: move all, values: move parts }
+    } else { c.put("headers", .Table { names: ["Content-Type"], values: [move own] }) }
+    .Some(true)
+}
+
+/// `bru.sendRequest` writes a table as JSON itself, but not a text.
+priv fn unwrapped(p: script.js.Program, id: script.js.ExprId, json: bool) -> script.js.ExprId {
+    if !json { return id }
+    let .Call { target, args, .. } = p.expr(id).kind else { return id }
+    let .Member { object, name, .. } = p.expr(target).kind else { return id }
+    if name.text != "stringify" || !(p.expr(object).kind is .Name { name: owner } && owner == "JSON") || args.len() != 1 { return id }
+    if args[0] is .Value { value } && p.expr(value).kind is .Object { .. } | .Array { .. } { value } else { id }
+}
+
+/// `axios.post(url, data, config)` and its like.
+priv fn posting(q: convert.js.lua.Query, ask: Ask) -> Option<convert.js.lua.Decision> {
+    if ask.key == "@axios" { return .Some(unfinished("axios: use one of its functions. Here it is not a value.")) }
+    let name = if ask.key is "@axios()" | "@axios.request()" { "" } else if ask.key.ends_with("()") { ask.key[7..ask.key.len() - 2].clone() } else { ask.key[7..].clone() }
+    if !(name is "" | "get" | "delete" | "head" | "options" | "post" | "put" | "patch") {
+        return .Some(refused("library", "${ask.said}: this function is not here. Use bru.sendRequest."))
+    }
+    if ask.form is .Name | .Alias | .Member { return .Some(unfinished("${ask.said}: call it where you need it. Here it is not a value.")) }
+    if ask.form == .Before {
+        let ids = given(q) ?? { return .Some(.Pass) }
+        if ids.is_empty() { return .Some(.Pass) }
+        if name.is_empty() { return .Some(prepared(q, ask) ?? .Pass) }
+        let c = Config {}
+        c.put("method", .Lua { text: convert.js.lua.quote(std.text.upper(name)) })
+        c.put("url", .Value { id: ids[0] })
+        let has_data = name is "post" | "put" | "patch"
+        if has_data && ids.len() > 1 { c.put("data", .Value { id: ids[1] }) }
+        let rest: Vec<convert.js.lua.Part> = []
+        let last = if has_data { 2u64 } else { 1u64 }
+        if ids.len() > last + 1 { return .Some(refused("library", "${ask.said}: it takes ${if has_data { "an address, data" } else { "an address" }} and a configuration here.")) }
+        if ids.len() > last {
+            if fields_of(q.program, ids[last]) is .Some(fields) {
+                for (field, x) in fields {
+                    if c.names.contains(field) { return .Some(refused("library", "${ask.said}: the configuration says `$field` once more. Say it once.")) }
+                    c.put(field, .Value { id: x })
+                }
+            } else { rest.push(.Value { id: ids[last] }) }
+        }
+        let args: Vec<convert.js.lua.Part> = [.Table { names: move c.names, values: move c.values }]
+        args.append_move(move rest)
+        return .Some(.Arrange { args })
+    }
+    .Some(.Root { text: convert.js.lua.call_text("bru.sendRequest", ask.args), kind: .Object, root: "@reply" })
+}
