@@ -41,7 +41,7 @@ Client.awake(c: Client) fails { Fault }
 Client.rest(mut c: Client, until: u64)                                 needs { net.r#loop.Transport } fails { Fault }
 approve(r: Request) fails { Fault }
 
-may_repeat(loss: Loss, tries: u64, heard: bool, twice: bool) -> bool
+may_repeat(loss: Loss, tries: u64, heard: bool) -> bool
 Client.again(mut c: Client, r: Request, loss: Loss) -> bool
 Client.set_out(mut c: Client, reused: bool)
 Client.record(mut c: Client, change: (mut Outcome) -> ())
@@ -51,7 +51,7 @@ Client.conclude(mut c: Client, why: Option<Fault>) -> Outcome
 
 `begin` starts the clock and the count of attempts, and closes a connection that was switched to another protocol. `send` is `begin` and `go_on`. After `dial` the connection is either used here with `talk`, or given away with `part_with` to another worker. `awake` and `rest` fail when the send was cancelled or its time is over. `approve` is the check that `send` makes before it connects.
 
-[`may_repeat`](again.blood) is the one rule for sending a request once more, over HTTP/1.1, over HTTP/2 and in a load run over HTTP/2. `again` asks it for the send of this client. Whoever carries the request elsewhere tells the client what happens: `set_out` for every attempt, `hear` when something of an answer comes, `record` for the rest of the outcome, and `conclude` at the end.
+[`may_repeat`](again.blood) is the one rule for sending a request once more, over HTTP/1.1, over HTTP/2 and in a load run over HTTP/2. `again` asks it for the send of this client. When a kept connection closed without a word, that is allowed only once in a send, only for a method that does no harm twice, and only with a body in memory. Whoever carries the request elsewhere tells the client what happens: `set_out` for every attempt, `hear` when something of an answer comes, `record` for the rest of the outcome, and `conclude` at the end.
 
 ## Transport and DNS
 
