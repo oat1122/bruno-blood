@@ -1,0 +1,122 @@
+namespace runner.pipeline
+
+priv fn changes_of(s: Sent) -> str {
+    let out: Vec<str> = []
+    for c in s.review.outcome.changes {
+        out.push("${c.name}=${if c.value is .Some(value) { if value is .Plain(text) { text.clone() } else { "secret" } } else { "gone" }}")
+    }
+    std.text.join(out, " ")
+}
+
+priv fn checks_of(s: Sent) -> str { std.text.join(["${std.text.show(a.status)} ${a.actual}" for a in s.review.assertions], "\n") }
+
+@timeout(ms: 20000)
+test "captured values reach post_response, what that sets reaches the assertions, and those reach tests" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        town(2) { t =>
+            let j = job(t, "
+function post_response() bru.setVar('double', bru.getVar('n') * 2) end
+function tests()
+  local seen = bru.getAssertionResults()
+  test('assertions', function() expect(#seen.results).to.equal(2) expect(seen.summary.passed).to.equal(1) end)
+  test('variable', function() expect(bru.getVar('double')).to.equal(10) end)
+end")
+            j.request.url = "http://127.0.0.1:${t.port}/login"
+            j.request.post_vars = [.{ name: "n", value: "res.body.n" }, .{ name: "inside", value: "res.status", local: true }]
+            j.request.assertions = [
+                .{ expression: "bru.getVar('double')", value: "10" }
+                .{ expression: "res.body.n", operator: .Gt, value: "{{double}}" }
+                .{ expression: "res.status", value: "500", enabled: false }
+            ]
+            let s = send(t, move j)
+            std.test.assert_eq_str("changes", changes_of(s), "n=5 double=10")
+            std.test.assert_eq_str("checks", checks_of(s), "CheckStatus.Passed 10\nCheckStatus.Failed 5")
+            std.test.assert_eq_str("tests", tests_of(s), "CheckStatus.Passed assertions\nCheckStatus.Passed variable")
+        }?
+    }
+}
+
+@timeout(ms: 20000)
+test "a body that a script puts in comes back with the answer and is what the assertions read" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        town(2) { t =>
+            for (set, body, actual) in [
+                ("{ id = 9 }", "{\"id\":9}", "9"), ("'{\"id\":8}'", "{\"id\":8}", "undefined"), ("'plain'", "plain", "undefined"), ("null", "", "")
+            ] {
+                let j = job(t, "function post_response() res.setBody($set) end
+function tests() test('seen', function() expect(res.getStatus()).to.equal(200) end) end")
+                j.request.assertions = [.{ expression: "res.body.id", value: "9" }]
+                let s = send(t, move j)
+                std.test.assert_eq_str("body of $set", body_of_text(s), body)
+                std.test.assert_eq_str("check of $set", checks_of(s), "${if actual == "9" { "CheckStatus.Passed" } else { "CheckStatus.Failed" }} $actual")
+                std.test.assert_eq_str("tests of $set", tests_of(s), "CheckStatus.Passed seen")
+            }
+        }?
+    }
+}
+
+priv fn body_of_text(s: Sent) -> str { body(s) }
+
+@timeout(ms: 20000)
+test "a script that breaks says where, ends its phase, and only before the send keeps the request back" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        town(2) { t =>
+            for (at, function, name) in [
+                (0u64, "pre_request", "Pre-Request Script Error"), (1, "post_response", "Post-Response Script Error"), (2, "tests", "Test Script Error")
+            ] {
+                let j = job(t, "function $function()\n  bru.setVar('late', 1)\nend")
+                j.context.collection.config.flow = .Sequential
+                j.context.folders[0].defaults.script.lua = "-- the outer one
+function $function()
+  bru.setVar('early', 1)
+  print('here')
+  test('before', function() end)
+  local nothing
+  nothing.field = 1
+end"
+                let s = send(t, move j)
+                std.test.assert_eq_str("changes", changes_of(s), "early=1")
+                std.test.assert_eq_str("printed", printed(s), "here")
+                let rows = s.review.outcome.tests
+                assert rows.len() == 2 && rows[0].name == "before" && rows[0].status is .Passed
+                std.test.assert_eq_str("name", rows[1].name, name)
+                assert rows[1].script_error && rows[1].line == 7 && rows[1].status is .Failed
+                std.test.assert_eq_str("message", rows[1].message, "outer/folder.lua:7: attempt to index a nil value
+  6 |   local nothing
+> 7 |   nothing.field = 1
+  8 | end")
+                assert s.review.outcome.error is .Some(e) && e.file == "outer/folder.lua" && e.line == 7 && e.message == rows[1].message
+                assert heard(t).len() == if at == 0 { 0 } else { 1 }
+                if at == 0 { assert s.result.outcome is .Failed(f) && f.kind is .InvalidRequest && f.detail == rows[1].message }
+                else { assert s.result.outcome is .Answered(_) }
+            }
+        }?
+    }
+}
+
+@timeout(ms: 20000)
+test "an error after the answer does not keep the assertions and the tests from running" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        town(2) { t =>
+            let j = job(t, "function post_response() error('no luck') end\nfunction tests() test('still', function() end) end")
+            j.request.assertions = [.{ expression: "res.status", value: "200" }]
+            let s = send(t, move j)
+            std.test.assert_eq_str("checks", checks_of(s), "CheckStatus.Passed 200")
+            assert s.review.outcome.tests.len() == 2 && s.review.outcome.tests[0].message.contains("no luck")
+            assert s.review.outcome.tests[1].name == "still" && s.review.outcome.tests[1].status is .Passed
+        }?
+    }
+}
+
+@timeout(ms: 20000)
+test "text that is not Lua is an error of every phase it names" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        town(2) { t =>
+            let s = send(t, job(t, "function tests()\n  test('x', function() end\nend\n"))
+            assert s.review.outcome.tests.len() == 1 && s.review.outcome.tests[0].script_error
+            std.test.assert_eq_str("message", s.review.outcome.tests[0].message, "outer/inner/get.lua:3: expected ')'
+  2 |   test('x', function() end
+> 3 | end")
+        }?
+    }
+}

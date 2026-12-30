@@ -35,7 +35,7 @@ for delay in 20 0; do
     kill -0 "$one"
     kill -0 "$two"
     for trial in 1 2 3; do
-        for kind in plain bearer mixed steady jar outlier; do
+        for kind in ${KINDS:-plain bearer mixed steady jar outlier}; do
             if [ "$kind" = outlier ] && [ "$delay" != 20 ]; then continue; fi
             for client in "$@"; do sample "$kind"; done
         done
