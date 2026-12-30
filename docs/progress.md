@@ -86,7 +86,8 @@ C1 กับ C2 ใช้ผู้เขียนคนเดียวแล้�
 | U18 proxy ในหน้าตั้งค่า | รอตรวจ | ผู้ประสานงาน (C) | X | feat/variables | 24a5713 | 0 | ตาม macOS, ไม่ใช้, กำหนดเอง, PAC · รหัสอยู่ใน Keychain |
 | D16 รันสคริปต์ตอนกดส่ง และแท็บ Tests ของ response | รอตรวจ | ผู้ประสานงาน (C) | X | feat/app | 50796d8 | 0 | ผล 5,000 รายการไม่ทำให้เฟรมใดเกิน 7.5 ms · สคริปต์อ่านค่าลับไม่ได้จนกว่าจะเชื่อถือ collection |
 | W4 นำเข้า Insomnia | รอตรวจ | C opus high | X | feat/insomnia | ff3fa4a | 0 | v4 และ v5 · gRPC กับ WebSocket ยังนำเข้าไม่ได้ |
-| B21 WebSocket | แก้สองรอบแล้ว รอตรวจซ้ำครั้งสุดท้ายเฉพาะตอนปิดสาย | X astra high | C opus high | feat/websocket | d1750fd | 2 | เทสต์ 87/87 · ยังไม่มีหน้าจอ (V11) |
+| B21 WebSocket | แก้สองรอบแล้ว รอตรวจซ้ำครั้งสุดท้ายเฉพาะตอนปิดสาย | X astra high | C opus high | feat/websocket | d1750fd | 2 | เทสต์ 87/87 |
+| V11 หน้า WebSocket | รอตรวจ | ผู้ประสานงาน (C) | X | feat/socket-page | f098cf4 | 0 | เทสต์กับ server จริงบนเครื่อง: ต่อ ส่ง รับ ตัด และปิดแอป · ยังไม่มีหน้า gRPC · ภาพ `docs/design/screens/websocket.png` และ `response-socket*.png` |
 | B17 HTTP/2 | กำลังเขียน | C opus max | X | feat/h2 | – | 0 | – |
 | X7 หน้า Git | รอตรวจ | ผู้ประสานงาน (C) | X | feat/git-page | – | 0 | เทสต์กับ Git จริงในโฟลเดอร์ชั่วคราว: commit, branch, ส่ง, ดึง, ไฟล์ชนกัน · ยังไม่มี clone |
 

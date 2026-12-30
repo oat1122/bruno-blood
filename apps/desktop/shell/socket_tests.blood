@@ -1,0 +1,245 @@
+// What the window does with a request that keeps its connection open. The sockets only write down what they are told.
+namespace desktop.shell
+
+/// What the sockets were told, and whether a connection says goodbye when it is asked to.
+priv shareable service OperatorControl {
+    fn told() -> str
+    fn turn_rude()
+}
+
+priv layer Operator: request.websocket.Sockets, OperatorControl {
+    let log: Shared<Mutex<Vec<str>>> = Shared.new_mutex(Vec.new<str>())
+    let polite: Shared<Mutex<bool>> = Shared.new_mutex(true)
+
+    fn open(move job: request.send.Job) -> model.contract.SendId {
+        log.with_mutex { mut l => l.push("open ${job.request.url} ${job.request.messages.len()}") }
+        model.contract.SendId.from_number(1)
+    }
+    fn say(_id: model.contract.SendId, move _message: request.websocket.Said) -> bool { false }
+    fn enqueue(id: model.contract.SendId, move message: request.websocket.Said) -> Result<(), request.websocket.Refusal> {
+        let .Text(text) = message else { return .Err(.Closed) }
+        log.with_mutex { mut l => l.push("say ${id.number()} $text") }
+        if text.contains("too much") { .Err(.Full) } else { .Ok(()) }
+    }
+    fn next(_id: model.contract.SendId) -> Option<request.websocket.Event> { .None }
+    fn close(id: model.contract.SendId, code: u16, _reason: str) -> bool {
+        log.with_mutex { mut l => l.push("close ${id.number()} $code") }
+        polite.with_mutex { mut p => p }
+    }
+    fn cancel(id: model.contract.SendId) { log.with_mutex { mut l => l.push("cancel ${id.number()}") } }
+    fn told() -> str { log.with_mutex { mut l => let text = std.text.join(l, " | "); l.clear(); text } }
+    fn turn_rude() { polite.with_mutex { mut p => p = false } }
+}
+
+priv fn socket_file(name: str, url: str, words: str) -> str {
+    "websocket 1\nname: $name\nseq: 2\nurl: $url\n\n[message]\nname: first\n```\n$words\n```\n"
+}
+
+/// The shop whose open request is a WebSocket.
+priv fn socket_shop(url: str, words: str, mut c: ui.Cmds<Msg>) -> State
+    needs { model.contract.FilesControl, Folders, desktop.response.SavePanel, desktop.response.body.Pictures, model.contract.Files, desktop.catalog.Catalog, request.send.Sends, std.r#test.Asserts } {
+    model.contract.FilesControl.put("/shop/collection.api", "collection 1\nname: Shop\n")
+    model.contract.FilesControl.put(PATH, socket_file("two", url, words))
+    model.contract.FilesControl.put("/shop/three.api", socket_file("three", url, words))
+    let s = initial(desktop.session.Snapshot { folder: "/shop", tabs: ["two.api"], active: "two.api" })
+    settle(mut s, mut c)
+    s
+}
+
+/// Lets every worker finish and hands the sockets their orders. Returns the connections that were made.
+priv fn dialled(mut s: State, mut c: ui.Cmds<Msg>) -> Vec<Line>
+    needs { request.websocket.Sockets, Folders, desktop.response.SavePanel, desktop.response.body.Pictures, model.contract.Files, desktop.catalog.Catalog, request.send.Sends, std.r#test.Asserts } {
+    let out: Vec<Line> = []
+    for _ in 0..3 {
+        settle(mut s, mut c)
+        let (made, _) = lines(mut s)
+        for line in made { out.push(line) }
+    }
+    out
+}
+
+/// The connection says this to the window.
+priv fn hears(mut s: State, line: Line, move events: Vec<request.websocket.Event>, mut c: ui.Cmds<Msg>) {
+    finish(mut s, .Spoken { from: line.from, events: move events, when: .{ wall: 1_000_000_000, ahead: 0 } }, mut c)
+}
+
+priv fn connected(mut s: State, line: Line, mut c: ui.Cmds<Msg>) {
+    hears(mut s, line, [.Started { at: 1 }, .Connected { remote: "127.0.0.1:8080", reused: false }
+        .Opened { status: 101, headers: [.{ name: "Upgrade", value: "websocket" }], protocol: "", timing: .{ total: 3_000_000 } }], mut c)
+}
+
+priv fn messages_of(s: State) -> u64 { if s.replies.live(s.tabs.active) is .Some(live) { live.messages } else { 0 } }
+
+priv fn phase_of(s: State) -> str {
+    let .Some(live) = s.replies.live(s.tabs.active) else { return "none" }
+    match live.phase { .Opening => "Opening", .Open => "Open", .Closing => "Closing", .Ended => "Ended" }
+}
+
+test "the button opens and closes the line, and Cmd Enter sends message after message over it" {
+    provide { model.contract.Files.Fake, model.contract.Secrets.Fake, std.tasks.PoolTasks, desktop.catalog.Catalog.Disk("/cache"), Folders.Fake(.None), Scripted, model.contract.Transport.Fake, desktop.response.SavePanel.Fake(.None), desktop.response.body.Pictures.Fake, Operator } {
+        let c = ui.Cmds.new<Msg>()
+        let s = socket_shop("ws://localhost/orders", "{\"table\": 12}", mut c)
+        let id = s.tabs.active
+        assert s.tabs.opened[0].kind is .WebSocket && s.replies.live(id).is_none()
+        on(mut s, .Http { id, msg: .Send }, mut c)
+        let _ = follow_cmds(mut s, mut c)
+        let made = dialled(mut s, mut c)
+        // The handshake brings no message along.
+        assert made.len() == 1 && OperatorControl.told() == "open ws://localhost/orders 0"
+        assert phase_of(s) == "Opening" && s.tabs.opened[0].run != 0
+        connected(mut s, made[0], mut c)
+        assert phase_of(s) == "Open"
+        choose(mut s, .Send, mut c)
+        assert dialled(mut s, mut c).is_empty() && OperatorControl.told() == "say 1 {\"table\": 12}"
+        choose(mut s, .Send, mut c)
+        let _ = dialled(mut s, mut c)
+        assert OperatorControl.told() == "say 1 {\"table\": 12}"
+        on(mut s, .Http { id, msg: .Cancel }, mut c)
+        let _ = follow_cmds(mut s, mut c)
+        let _ = dialled(mut s, mut c)
+        assert OperatorControl.told() == "close 1 1000" && phase_of(s) == "Closing" && s.tabs.opened[0].run != 0
+        hears(mut s, made[0], [.Closed { code: 1000, reason: "", by_us: true }], mut c)
+        assert phase_of(s) == "Ended" && s.tabs.opened[0].run == 0 && s.tabs.opened[0].socket.is_none()
+        // Another line starts below the ones before it.
+        on(mut s, .Http { id, msg: .Send }, mut c)
+        let _ = follow_cmds(mut s, mut c)
+        assert dialled(mut s, mut c).len() == 1 && phase_of(s) == "Opening"
+    }
+}
+
+test "Cmd Enter without a line opens one, and the message goes out over it" {
+    provide { model.contract.Files.Fake, model.contract.Secrets.Fake, std.tasks.PoolTasks, desktop.catalog.Catalog.Disk("/cache"), Folders.Fake(.None), Scripted, model.contract.Transport.Fake, desktop.response.SavePanel.Fake(.None), desktop.response.body.Pictures.Fake, Operator } {
+        let c = ui.Cmds.new<Msg>()
+        let s = socket_shop("ws://localhost/orders", "hello", mut c)
+        choose(mut s, .Send, mut c)
+        choose(mut s, .Send, mut c)
+        assert dialled(mut s, mut c).len() == 1
+        assert OperatorControl.told() == "open ws://localhost/orders 0 | say 1 hello | say 1 hello"
+    }
+}
+
+test "a second press cuts the line at once, and nothing that comes later is shown" {
+    provide { model.contract.Files.Fake, model.contract.Secrets.Fake, std.tasks.PoolTasks, desktop.catalog.Catalog.Disk("/cache"), Folders.Fake(.None), Scripted, model.contract.Transport.Fake, desktop.response.SavePanel.Fake(.None), desktop.response.body.Pictures.Fake, Operator } {
+        let c = ui.Cmds.new<Msg>()
+        let s = socket_shop("ws://localhost/orders", "hello", mut c)
+        let id = s.tabs.active
+        on(mut s, .Send(id), mut c)
+        let made = dialled(mut s, mut c)
+        connected(mut s, made[0], mut c)
+        on(mut s, .Send(id), mut c)
+        let _ = dialled(mut s, mut c)
+        OperatorControl.turn_rude()
+        on(mut s, .Send(id), mut c)
+        let _ = dialled(mut s, mut c)
+        assert OperatorControl.told() == "open ws://localhost/orders 0 | close 1 1000 | close 1 1000 | cancel 1"
+        assert phase_of(s) == "Ended" && s.tabs.opened[0].run == 0
+        let before = messages_of(s)
+        hears(mut s, made[0], [.Batch([.Heard { at: 5, message: .Text("late") }]), .Closed { code: 1000, reason: "", by_us: true }], mut c)
+        assert messages_of(s) == before
+    }
+}
+
+test "closing the tab ends the line, and so does giving it up" {
+    for way in 0..2 {
+        provide { model.contract.Files.Fake, model.contract.Secrets.Fake, std.tasks.PoolTasks, desktop.catalog.Catalog.Disk("/cache"), Folders.Fake(.None), Scripted, model.contract.Transport.Fake, desktop.response.SavePanel.Fake(.None), desktop.response.body.Pictures.Fake, Operator } {
+            let c = ui.Cmds.new<Msg>()
+            let s = socket_shop("ws://localhost/orders", "hello", mut c)
+            let id = s.tabs.active
+            on(mut s, .Send(id), mut c)
+            let made = dialled(mut s, mut c)
+            connected(mut s, made[0], mut c)
+            let _ = OperatorControl.told()
+            match way {
+                0 => { on(mut s, .Tabs(.Close(id)), mut c); let _ = follow_cmds(mut s, mut c) }
+                _ => stop(mut s, id)
+            }
+            let _ = lines(mut s)
+            assert OperatorControl.told().starts_with("close 1 1000")
+            hears(mut s, made[0], [.Closed { code: 1000, reason: "", by_us: true }], mut c)
+            assert way != 0 || (s.tabs.find(id).is_none() && s.replies.live(id).is_none())
+        }
+    }
+}
+
+test "a message that asks for a value leaves the line alone when the person gives up" {
+    provide { model.contract.Files.Fake, model.contract.Secrets.Fake, std.tasks.PoolTasks, desktop.catalog.Catalog.Disk("/cache"), Folders.Fake(.None), Scripted, model.contract.Transport.Fake, desktop.response.SavePanel.Fake(.None), desktop.response.body.Pictures.Fake, Operator } {
+        let c = ui.Cmds.new<Msg>()
+        let s = socket_shop("ws://localhost/{{?shop}}", "{\"table\": \"{{?table}}\"}", mut c)
+        let id = s.tabs.active
+        on(mut s, .Send(id), mut c)
+        settle(mut s, mut c)
+        // The line needs only what its own address asks for.
+        assert s.asking is .Some(first) && first.page.names == ["?shop"]
+        answer_with(mut s, 0, "east", mut c)
+        on(mut s, .Ask(.Send), mut c)
+        let made = dialled(mut s, mut c)
+        connected(mut s, made[0], mut c)
+        let _ = OperatorControl.told()
+        choose(mut s, .Send, mut c)
+        settle(mut s, mut c)
+        assert s.asking is .Some(second) && second.page.names == ["?table"]
+        on(mut s, .Ask(.Cancel), mut c)
+        let _ = dialled(mut s, mut c)
+        assert OperatorControl.told() == "" && phase_of(s) == "Open" && s.tabs.opened[0].run != 0
+        choose(mut s, .Send, mut c)
+        settle(mut s, mut c)
+        answer_with(mut s, 0, "1\"2", mut c)
+        on(mut s, .Ask(.Send), mut c)
+        let _ = dialled(mut s, mut c)
+        // A quote inside a value does not break the JSON.
+        assert OperatorControl.told() == "say 1 {\"table\": \"1\\\"2\"}"
+    }
+}
+
+test "a full queue is told in the list, and the line goes on" {
+    provide { model.contract.Files.Fake, model.contract.Secrets.Fake, std.tasks.PoolTasks, desktop.catalog.Catalog.Disk("/cache"), Folders.Fake(.None), Scripted, model.contract.Transport.Fake, desktop.response.SavePanel.Fake(.None), desktop.response.body.Pictures.Fake, Operator } {
+        let c = ui.Cmds.new<Msg>()
+        let s = socket_shop("ws://localhost/orders", "too much", mut c)
+        on(mut s, .Send(s.tabs.active), mut c)
+        let made = dialled(mut s, mut c)
+        connected(mut s, made[0], mut c)
+        choose(mut s, .Send, mut c)
+        settle(mut s, mut c)
+        let (_, tells) = lines(mut s)
+        assert tells && phase_of(s) == "Open"
+    }
+}
+
+test "only so many lines are open at once" {
+    provide { model.contract.Files.Fake, model.contract.Secrets.Fake, std.tasks.PoolTasks, desktop.catalog.Catalog.Disk("/cache"), Folders.Fake(.None), Scripted, model.contract.Transport.Fake, desktop.response.SavePanel.Fake(.None), desktop.response.body.Pictures.Fake, Operator } {
+        let c = ui.Cmds.new<Msg>()
+        let s = socket_shop("ws://localhost/orders", "hello", mut c)
+        let active = s.tabs.active
+        // Other tabs with a line, as far as the count goes.
+        for _ in 0..SOCKETS {
+            let id = s.ids.next()
+            s.tabs.opened.push(desktop.tabs.Tab { id, kind: .WebSocket, name: "x", method: .Get, path: "x.api", run: 5 })
+            attach(mut s, model.Request { id, kind: .WebSocket }, "", "")
+        }
+        on(mut s, .Send(active), mut c)
+        assert s.tabs.opened[0].run == 0 && follow_cmds(mut s, mut c).1.contains("$SOCKETS สาย")
+    }
+}
+
+test "a WebSocket has no load test and no code, and says so" {
+    provide { model.contract.Files.Fake, model.contract.Secrets.Fake, std.tasks.PoolTasks, desktop.catalog.Catalog.Disk("/cache"), Folders.Fake(.None), Scripted, model.contract.Transport.Fake, desktop.response.SavePanel.Fake(.None), desktop.response.body.Pictures.Fake } {
+        let c = ui.Cmds.new<Msg>()
+        let s = socket_shop("ws://localhost/orders", "hello", mut c)
+        on(mut s, .LoadTest, mut c)
+        assert follow_cmds(mut s, mut c).1.contains("WebSocket") && is_clear(s)
+        on(mut s, .ShowCode, mut c)
+        assert follow_cmds(mut s, mut c).1.contains("WebSocket") && is_clear(s)
+    }
+}
+
+test "the menu of a folder makes a WebSocket request" {
+    provide { model.contract.Files.Fake, model.contract.Secrets.Fake, std.tasks.PoolTasks, desktop.catalog.Catalog.Disk("/cache"), Folders.Fake(.None), Scripted, model.contract.Transport.Fake, desktop.response.SavePanel.Fake(.None), desktop.response.body.Pictures.Fake } {
+        let c = ui.Cmds.new<Msg>()
+        let s = opened_shop(mut c)
+        change(mut s, .AddRequest { id: s.workspace.collection.id, kind: .Some(.WebSocket) })
+        settle(mut s, mut c)
+        let made = s.tree.items.find_index({ i => i.name == "New request" }) ?? 0
+        assert s.tree.items[made].kind is .Request(.WebSocket) && s.tabs.opened.any({ tab => tab.id == s.tree.items[made].id && tab.kind is .WebSocket })
+        assert file_of("/shop/New request.api").starts_with("websocket 1\n")
+    }
+}

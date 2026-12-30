@@ -66,6 +66,22 @@ if desktop.response.settle(mut s.replies, s.tabs.active, mut slot.sh, mut slot.s
 - `feed(.Finished)` lays out JSON at once only while the body and its layout stay under `body.SMALL`; else the reply is `.Preparing` until its job is done.
 - Events may come in any number per turn. Take all that wait before drawing: one event per turn makes a 50 MB body slow.
 
+## Connections that stay open
+
+A tab shows its answer or its connection, whichever was asked for last. `live.blood` holds the connections, `stream/` one of them.
+
+```blood
+begin_stream(mut s, tab, url, now)              // on the press of "ต่อ"
+hear_line(mut s, tab, move event, when, now)    // every event of `request.websocket.Sockets.next`
+refused(mut s, tab, why, now)                   // `enqueue` did not take a message
+hang_up(mut s, tab) -> bool                     // true: open, now closing, the end arrives as an event
+cut(mut s, tab, now)                            // the person does not wait for that end
+```
+
+- `when` is taken by the thread that listens, at the event: the time on the wall, and how far it is ahead of the clock of the engine.
+- A new connection of the same tab goes on below the old one. The list keeps the newest `MOST` rows and `ROOM` bytes and says how many are gone.
+- The list draws the rows in sight and nothing while the connection is idle.
+
 ## Secrets
 
 `desktop.response.pane.safe_url(url)` masks `user:password@` and the values of parameters with a secret name in the query, the path and the fragment. `safe_text` does it for the addresses in any text, `value_of` for a header. `is_secret(name)` is the one list of names, for headers and parameters.
