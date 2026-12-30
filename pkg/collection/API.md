@@ -157,7 +157,8 @@ pub fn file_name(name: str) -> str
   that change; what was taken away is in the Trash. A plan that can neither be written nor deleted is told of at every
   opening. On a volume without exclusive renames, such as FAT and exFAT, no move, no new file and no save over a file that is
   there can go on: all files stay, and every opening says so. If the disk gets full or the app dies right when the note of a
-  step that goes back is written, that note may be lost, and then the change stays as it is.
+  step that goes back is written, that note may be lost, and then the change stays as it is. If it was a save that was being
+  taken back, new text of a script that only the plan had is lost with it.
 - When the app dies in `open` between putting the old file in the Trash and naming the new one, the path is empty. The new
   text is then only in a hidden file beside it, `.blood-tmp-` in its name. The next opening tells of the path as `Kept`, but
   not of that hidden file, and the plan goes. A death shortly before that leaves such a file too, as a copy.
