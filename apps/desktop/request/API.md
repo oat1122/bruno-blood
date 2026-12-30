@@ -230,3 +230,12 @@ widget.prose.cursor(s: State) -> Option<ui.PointerCursor>
 ```
 
 A changed text has only its changed blocks laid out again. A long page gets its lines over several turns, the screen first.
+
+## Examples
+
+The Examples section edits the saved answers of an HTTP or GraphQL request (`model.Request.examples`), one at a time.
+
+- `keep(mut s, answer, scope, mut c)` adds an answer together with the request as it is now, shows it and selects its name.
+- The request of an example is edited by the same page as any other: `State.inner` holds a second `State` for it, and its messages come wrapped in `.Sample(.Asked(...))`. After each of them its fields go back into the example. It has no auth, scripts, checks or settings.
+- `State.tried()` is the request that a try sends: the one of the tab with method, address, parameters, headers and body of the example, without the scripts and checks of the request. Those of the collection and its folders run as usual. `State.trying` says that the keyboard is in that part, so Send means the example.
+- A status is written as `201 Created`. A line that is not a number from 100 to 999 and a reason stays on screen marked, and the example keeps the last good one.
