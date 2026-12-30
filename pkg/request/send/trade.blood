@@ -1,0 +1,90 @@
+/// Asking a server for a token, and what of its answer may be seen.
+namespace request.send
+
+/// What a server answered to the wish for a token.
+priv enum Traded { Got(request.auth.oauth2.Token), Refused(request.auth.oauth2.Refusal) }
+
+/// Asks for a token. The exchange is in the timeline, without what is secret in it.
+priv fn trade(mut c: net.h1.Client, mut trip: Trip, leg: Leg, plan: request.auth.oauth2.Plan, proof: request.auth.oauth2.Proof)
+    -> Traded needs {
+    net.r#loop.Transport, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, model.contract.Secrets
+} fails { model.contract.Failure } {
+    match proof {
+        .Code { code, verifier } => {
+            hide(mut trip.mask, code)
+            hide(mut trip.mask, verifier)
+        }
+        .Refresh(token) => hide(mut trip.mask, token)
+        _ => {}
+    }
+    let options = trip.options.clone()
+    let to = if proof is .Refresh(_) { plan.refresh_url.clone() } else { plan.token_url.clone() }
+    let choice = Choice { url: to, root: leg.job.context.root, certificates: leg.job.context.collection.config.certificates }
+    leave(leg.post.hub, leg.post.desk)
+    let offered = try offer(mut options, choice, mut trip.scope)
+    return_to(leg.post.hub, leg.post.desk)
+    if stopped(leg.post) { fail explain(.Cancelled, .Prepare) }
+    learn(mut trip.mask, trip.scope)
+    offered?
+    let asking = match try request.auth.oauth2.ask(plan, proof, move options) {
+        .Ok(w) => move w
+        .Err(no) => { fail refusal(no) }
+    }
+    hide_keys(mut trip.mask, asking)
+    let started = wall_ms()
+    let own = std.mem.replace(mut trip.request, move asking)
+    let headers = trip.request.headers.clone()
+    let done = exchange(mut c, leg.post, Step { request: trip.request, headers, id: leg.id, quiet: true })
+    let head = done.head.clone() ?? model.contract.ResponseHead { status: 0 }
+    let body = std.mem.take(mut done.body)
+    seal(mut trip.mask, mut done, body)
+    note(mut trip, leg.post, done, .{ cause: .Oauth2, started })
+    trip.request = move own
+    if done.failure is .Some(f) { fail if f.kind is .Cancelled { f.clone() } else { unasked(to, f) } }
+    if done.size > body.len() { fail unsigned("The answer of ${host_of(to)} is larger than 1 MB, so it was not read as a token.") }
+    match try request.auth.oauth2.answered(plan, head, body, started) {
+        .Ok(token) => .Got(token)
+        .Err(no) => .Refused(no)
+    }
+}
+
+/// Prepares the answer of a token server for the timeline. One that did not arrive whole, or does not read like an answer of
+/// OAuth 2.0, may be a token as it stands, so only its size is told.
+priv fn seal(mut mask: Mask, mut done: Passage, body: [u8]) {
+    let whole = done.failure is .None && done.size == body.len
+    let found: Option<Vec<model.Secret>> = if whole && done.head is .Some(head) { request.auth.oauth2.secrets_in(head, body) } else { .None }
+    if move found is .Some(secrets) {
+        for s in secrets { hide(mut mask, s.open().to_owned()) }
+        done.body = body.to_vec()
+    } else if done.size > 0 {
+        done.body = std.bytes.of_str("${done.size} bytes came. They are hidden, because they may hold a token.")
+    }
+    done.head = done.head.clone().map { move h => model.contract.ResponseHead { headers: [sealed(x) for x in h.headers], ..h } }
+}
+
+/// A header of such an answer without what may be a token in it.
+priv fn sealed(h: model.contract.Header) -> model.contract.Header {
+    let name = std.text.ascii_lower_str(h.name)
+    let value = if ["location", "content-location", "refresh", "link"].any({ n => n == name }) { request.auth.oauth2.bare_address(h.value) }
+        else if request.auth.oauth2.is_secret(name, h.value) { HIDDEN.clone() } else { h.value.clone() }
+    .{ name: h.name.clone(), value }
+}
+
+/// Why there is no answer, with the host of the token server, because that is not the one of the request.
+priv fn unasked(address: str, f: model.contract.Failure) -> model.contract.Failure {
+    let reason = if f.kind is .TooLarge { "Its answer is too large." } else { f.detail.clone() }
+    model.contract.Failure { kind: .SignIn, phase: f.phase, detail: "The token was not asked for at ${host_of(address)}: $reason" }
+}
+
+priv fn host_of(address: str) -> str {
+    let url = std.url.parse(address) ?? { return "" }
+    if url.port is .Some(port) { "${url.host}:$port" } else { url.host.clone() }
+}
+
+priv fn refusal(no: request.auth.oauth2.Refusal) -> model.contract.Failure {
+    if no.cause is .Cancelled { explain(.Cancelled, .Prepare) } else { unsigned(no.detail) }
+}
+
+priv fn unsigned(detail: str) -> model.contract.Failure { model.contract.Failure { kind: .SignIn, detail: detail.clone() } }
+
+priv fn wall_ms() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000 }

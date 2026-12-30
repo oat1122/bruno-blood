@@ -1,0 +1,118 @@
+namespace request.send
+
+@timeout(ms: 12000)
+test "many sends share one refresh on its own URL with its own extras" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let updated = reply("200 OK", "Content-Type: application/x-www-form-urlencoded\r\n", "access_token=made-up-next&expires_in=120")
+        updated.insert(0, .Pause(100))?
+        let ok = reply("200 OK", "", "ok")
+        let script = Script { connections: [[ok.clone() for _ in 0..12] for _ in 0..4] }
+        script.connections[0].insert(0, move updated)?
+        let heard = stage(4, script, { s =>
+            let r = signing(s, "/orders")
+            r.auth.oauth2.auto_refresh = true
+            r.auth.oauth2.refresh_url = "http://127.0.0.1:${s.port}/renew"
+            r.auth.oauth2.refresh_extras = [
+                .{ name: "X-Team", value: "red", place: .Header }, .{ name: "lang", value: "th", place: .Query }
+                .{ name: "region", value: "here", place: .Body }
+            ]
+            r.auth.oauth2.token_extras = [.{ name: "unused", value: "token" }]
+            let key = plant_token(r, GOOD, 4_000_000)
+            let ids = [begin_on(s.hub, "", .Whole(Job { request: r.clone() })) for _ in 0..12]
+            for id in ids {
+                let events = follow(s.hub, id)
+                assert endings(events) == 1 && last(events) is .Finished { .. } && body_of(events) == "ok"
+            }
+            assert held(key).get("refresh_token") == "made-up-renew-1" && held(key).get("access_token") == "made-up-next"
+        })?
+        assert heard.len() == 13 && heard[0].starts_with("POST /renew?lang=th ")
+        assert heard[0].contains("X-Team: red") && heard[0].contains("region=here") && !heard[0].contains("unused=")
+        assert heard.count({ h => h.contains("Bearer made-up-next") }) == 12
+    }
+}
+
+@timeout(ms: 10000)
+test "cancel a waiter then the first browser, and the remaining waiter can sign in" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let heard = stage(3, Script { connections: [[issued(GOOD), reply("200 OK", "", "ok")]] }, { s =>
+            let r = browsing(s)
+            r.auth.oauth2.callback_url = "https://localhost/back"
+            r.auth.oauth2.state = "here"
+            let job = Job { request: r, attended: true }
+            let first = begin_on(s.hub, "", .Whole(job.clone()))
+            assert !waiting_at_browser(s, first).is_empty()
+            let waiting = begin_on(s.hub, "", .Whole(job.clone()))
+            let last_one = begin_on(s.hub, "", .Whole(job.clone()))
+            let until = std.perf.now_ns() + 2_000_000_000
+            while s.hub.board.with({ b => b.turns.count({ t => t.waits }) }) < 2 && std.perf.now_ns() < until { nap(1) }
+            assert s.hub.board.with({ b => b.turns.count({ t => t.waits }) }) == 2
+            for id in [waiting, first] {
+                let then = std.perf.now_ns()
+                cancel_on(s.hub, id)
+                let events = follow(s.hub, id)
+                assert last(events) is .Cancelled { .. } && endings(events) == 1 && std.perf.now_ns() - then < 50_000_000
+            }
+            let back = waiting_at_browser(s, last_one)
+            assert !back.is_empty()
+            answer_on(s.hub, first, "$back?code=made-up-late&state=here")
+            answer_on(s.hub, last_one, "$back?code=made-up-survivor&state=here")
+            assert last(follow(s.hub, last_one)) is .Finished { .. }
+        })?
+        assert heard.len() == 2 && heard[0].contains("made-up-survivor") && !heard[0].contains("made-up-late")
+    }
+}
+
+@timeout(ms: 10000)
+test "different browser sign-ins do not share answers and stopping the hub releases both" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let heard = stage(2, Script { connections: [] }, { s =>
+            let a = browsing(s)
+            a.auth.oauth2.callback_url = "https://localhost/back"
+            let b = a.clone()
+            b.auth.oauth2.client_id = "other"
+            let one = begin_on(s.hub, "", .Whole(Job { request: a, attended: true }))
+            assert !waiting_at_browser(s, one).is_empty()
+            let two = begin_on(s.hub, "", .Whole(Job { request: b, attended: true }))
+            assert next_on(s.hub, two) is .Some(.Started { .. })
+            let until = std.perf.now_ns() + 2_000_000_000
+            while s.hub.board.with({ b => b.turns.len() }) < 4 && std.perf.now_ns() < until { nap(1) }
+            assert s.hub.board.with({ b => b.turns.count({ t => t.waits && t.key.name == "browser" }) }) == 1
+            s.hub.stop()
+            for id in [one, two] { assert last(follow(s.hub, id)) is .Cancelled { .. } }
+        })?
+        assert heard.is_empty()
+    }
+}
+
+test "a refused refresh and a failed retry preserve the old token without sending the resource" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let no = reply("400 Bad Request", "Content-Type: application/json\r\n", "{\"error\":\"invalid_grant\"}")
+        let heard = stage(1, Script { connections: [[no.clone(), no]] }, { s =>
+            let r = signing(s, "/orders")
+            r.auth.oauth2.auto_refresh = true
+            let key = plant_token(r, GOOD, 4_000_000)
+            let done = whole_send(s, Job { request: r })
+            let why = failure_of(done)
+            assert why.kind is .SignIn && why.detail == "invalid_grant"
+            assert held(key).get("refresh_token") == "made-up-renew-1"
+            assert !raw_text(done).contains("made-up")
+        })?
+        assert heard.len() == 2 && heard[0].contains("grant_type=refresh_token") && heard[1].contains("grant_type=client_credentials")
+    }
+}
+
+test "unattended sends do not launch either browser grant" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let heard = stage(1, Script { connections: [] }, { s =>
+            for grant in [model.Oauth2Grant.Implicit, .AuthorizationCode] {
+                let r = browsing(s)
+                r.auth.oauth2.grant = grant
+                r.auth.oauth2.callback_url = "https://localhost/back"
+                let (events, past) = whole_events(s, Job { request: r, attended: false })
+                assert !events.any({ e => e is .SignIn { .. } }) && past.exchanges.is_empty()
+                assert last(events) is .Failed { failure, .. } && failure.kind is .SignIn
+            }
+        })?
+        assert heard.is_empty()
+    }
+}

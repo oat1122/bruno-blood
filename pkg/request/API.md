@@ -13,6 +13,7 @@ pub shareable service request.send.Sends {
     fn send(move job: Job) -> model.contract.SendId
     fn next(id: model.contract.SendId) -> Option<model.contract.SendEvent>
     fn cancel(id: model.contract.SendId)
+    fn answer(id: model.contract.SendId, address: str)      // where the browser ended, after `SignIn`
     fn timeline(id: model.contract.SendId) -> model.contract.Timeline
 }
 pub struct request.send.Job {
@@ -26,11 +27,16 @@ pub struct request.send.Job {
     run_keys: Option<request.send.RunKeys> = .None
     send_cookies: bool                      // true
     store_cookies: bool                     // true
+    attended: bool                          // false; somebody is there who can sign in with a browser
+    aim: request.send.Aim                   // Send
 }
+pub enum request.send.Aim { Send, SignIn, SignOut }
 pub struct request.send.Inputs { host: str, uses: Vec<request.vars.Use>, lacking: Vec<model.contract.SecretKey>, invalid: bool }
 pub fn request.send.Job.inputs(job: Job) -> Inputs
 pub fn request.send.references(secret: model.Secret) -> Vec<str>
 pub fn request.send.Veil.response(v: Veil, mut result: model.contract.SendResult, stop: std.sync.Atomic<bool>)
+pub fn request.send.levels(job: Job) -> Vec<model.contract.VarLayer>   // every level, the weakest first
+pub const request.send.UNSAVED: str                                    // see "OAuth 2.0"
 pub fn request.send.collect(request: model.Id, id: model.contract.SendId) -> model.contract.SendResult needs { Sends }
 ```
 
@@ -92,7 +98,7 @@ The timeline and the detail of a failure show `<hidden>` in these places. Ordina
 - What a sign-in wrote, marked secret or not, by its place: the header of an API key whatever its name, the parameter of an API key in the query, `X-WSSE`, and `Authorization` after its first word. The same text elsewhere is hidden from 8 characters on, because a shorter one is also part of ordinary words and numbers.
 - A sign-in written into the address. It is sent as `Authorization` only when the request has none of its own.
 
-A secret is found as it is, percent-encoded up to three times (also with `+` for a space), in every escape of JSON (`\/`, `\n`, `\u0041`, pairs of `\u` beyond the first 65536 characters), and in both on top of each other. Each of its characters may be written in another way. One that was typed percent-encoded is also found decoded, from 8 characters on. Not found is a secret that a server turned into HTML entities, base64 or hex. Only the base64 of a sign-in that this app wrote itself is known.
+A secret is found as it is, percent-encoded up to three times (also with `+` for a space), in every escape of JSON (`\/`, `\n`, `\u0041`, pairs of `\u` beyond the first 65536 characters), and in both on top of each other. Each of its characters may be written in another way. One that was typed encoded is also found decoded, with a `+` in it as it is and as a space, from 8 characters on. Not found is a secret that a server turned into HTML entities, base64 or hex. Only the base64 of a sign-in that this app wrote itself is known, with and without the `=` at its end.
 
 Where a text is cut, because the timeline shows only the start of it or because the connection broke, everything goes that could be the beginning of a secret.
 
@@ -110,17 +116,30 @@ For ordinary sends, cookies that servers set stay visible. For a runner job with
 
 ## OAuth 2.0
 
-A send whose sign-in is OAuth 2.0 looks for its token first: in memory, then in the Keychain under a name made of the token URL, the client, the scope, the person and the credentials ID. It renews one that ran out (`auto_refresh`), or asks for a new one (`auto_fetch`). Sends that need the same token wait for the first of them. The token request is in the timeline as an exchange with the cause `SignIn`, with every secret hidden, and its events are not passed on. When it fails, the request is not sent and `Failure.kind` is `SignIn`.
+A send whose sign-in is OAuth 2.0 looks for its token first: in memory, then in the Keychain. The name there (`request.auth.oauth2.slot`) is a hash of what is really asked for: the grant, the addresses, the client, the person, the credentials ID, and every `scope`, `audience` and `resource` that goes out, also from the extra parameters. No client secret, password or token is part of it. `request.auth.oauth2.named` makes a plan that is enough for the name, and takes no other secret than one in the name itself.
+
+A token that ran out is renewed (`auto_refresh`), or a new one is asked for (`auto_fetch`). When the server refuses to renew and `auto_fetch` is off, the send ends and the old token stays. Sends that need the same token wait for the first of them. When there is no token of the kind that was chosen (`token_source`), the request is not sent.
+
+The token request is in the timeline as an exchange with the cause `Oauth2`. None of its events is passed on. When it fails, the request is not sent and `Failure.kind` is `SignIn`, also when the token server refused the connection, closed it or did not answer in time: `detail` names its host and the reason then.
+
+What the token server answered is in the timeline, with its secrets hidden, only when all of it arrived and it reads as an answer of OAuth 2.0 in JSON or as a form. Of every other one the timeline says how many bytes came. `Location` and other headers with an address are shown without sign-in, query and fragment.
 
 The grants with a browser need a person, so they work only when `job.attended` is set:
 
 1. The send reports `SignIn { address, callback, listens }`. Open `address` in a browser; it is `http` or `https`, but it comes from the collection.
-2. When `listens` is set, the send hears of the way back by itself. Otherwise, or when the browser cannot get back, pass the address where it ended to `Sends.answer(id, address)`. One that belongs to another sign-in ends the send.
-3. After five minutes, or after `Sends.cancel(id)`, it ends.
+2. When `address` is empty, this app could not get the port of `callback`. Another program may have it and would get the answer, so open nothing on your own. `Sends.answer(id, "")` goes on without the port: `SignIn` comes again, with the address and without `listens`.
+3. When `listens` is set, the send hears of the way back by itself. Otherwise, or when the browser cannot get back, pass the address where it ended to `Sends.answer(id, address)`. It has to be the callback URL: the same scheme, host, port and path, every parameter that `callback` has, and the `state` of this sign-in exactly once. Another one ends the send. One without an answer (`request.auth.oauth2.has_answer`) changes nothing.
+4. A visit of the port that does not fit, an error without the right `state` included, gets a page that says so, and the wait goes on.
+5. After five minutes, or after `Sends.cancel(id)`, it ends.
 
-`job.aim` changes what the job is for. `SignIn` asks for a new token, reports `Token { lasts }` with the milliseconds it is good for, and ends with `Finished` without sending the request. `SignOut` forgets the token, in memory and in the Keychain.
+`job.aim` changes what the job is for. The address of the request does not matter for these two:
 
-Load tests take only a token that is there already.
+- `SignIn` asks for a new token, also when the old one is still good, reports `Token { lasts }` with the milliseconds it is good for, and ends with `Finished` without sending the request.
+- `SignOut` clears the token, in memory and in the Keychain. Every sign-in for it that was asked for before that ends with `SignIn` as its failure and leaves no token behind, also one that waits for the browser. When the Keychain refuses, the job fails with `SignIn`: the token is still stored there. No send uses it until the app closes, but a load test and the next start of the app still find it.
+
+When the Keychain does not take a new token, the old one is removed if possible and the new one is used until the app closes. The next exchange in the timeline has the line `request.send.UNSAVED` then. A job with `SignIn` reports `Token` and ends with a failure that says the same.
+
+Load tests take only a token that is in the Keychain already. They look for it with `request.send.levels(job)`, like every send.
 
 ## What TLS can say
 

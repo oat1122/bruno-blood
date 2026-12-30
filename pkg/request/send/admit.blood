@@ -1,8 +1,8 @@
 /// The part of a send that gets a token with OAuth 2.0 before the request goes out.
 namespace request.send
 
-/// How long somebody may take to sign in with the browser.
-priv const PATIENCE: u64 = 300_000_000_000
+/// What the log says of a token that the Keychain did not take. It is used all the same.
+pub const UNSAVED: str = "The new token could not be saved in the Keychain. It is used until the app closes."
 
 /// Writes the token into the request when its sign-in is OAuth 2.0. One that is still good is used again.
 priv fn admit(mut c: net.h1.Client, mut trip: Trip, leg: Leg) needs {
@@ -16,7 +16,6 @@ priv fn admit(mut c: net.h1.Client, mut trip: Trip, leg: Leg) needs {
     let plan = planned(mut trip.scope, auth.oauth2)?
     learn(mut trip.mask, trip.scope)
     let key = request.auth.oauth2.slot(plan, leg.job.context.root)
-    if leg.job.aim is .SignOut { return forget_token(leg.post, key)? }
     let got: Option<request.auth.oauth2.Token> = match request.auth.oauth2.choose(plan, token_at_hand(leg.post.hub, key), wall_ms()) {
         .Use(token) if leg.job.aim is .Send => .Some(token)
         _ => in_turn(mut c, mut trip, leg, plan, key)?
@@ -26,11 +25,15 @@ priv fn admit(mut c: net.h1.Client, mut trip: Trip, leg: Leg) needs {
     if leg.job.aim is .SignIn {
         let now = wall_ms()
         report(leg.post.hub, leg.id, .Token { lasts: token.ends_at().map { move end => std.num.max(0, end - now).to_u64() } })
+        if trip.remark is .Some(text) { fail unsigned(text) }
         return
     }
     for secret in token.secrets() { hide(mut trip.mask, secret.open().to_owned()) }
-    let placed = try request.auth.oauth2.place(mut trip.request, auth.oauth2, token, mut trip.scope)
-    if placed is .Err(_) { fail unsigned("The token has characters that cannot be sent.") }
+    match try request.auth.oauth2.place(mut trip.request, auth.oauth2, token, mut trip.scope) {
+        .Ok(true) => {}
+        .Ok(false) => { fail unsigned("The sign-in did not bring the token that this request takes.") }
+        .Err(_) => { fail unsigned("The token has characters that cannot be sent.") }
+    }
     if auth.oauth2.token_place is .Query && trip.trail is .Some(trail) {
         let name = request.auth.oauth2.query_name(auth.oauth2, mut trip.scope)
         hide_param(mut trip.mask, name)
@@ -45,6 +48,7 @@ priv fn planned(mut scope: request.vars.Scope, config: model.Oauth2) -> request.
     fails { model.contract.Failure } {
     loop {
         let made = try request.auth.oauth2.plan(config, mut scope)
+        request.auth.oauth2.foresee(config, mut scope)
         let keys = std.mem.take(mut scope.lacking)
         if keys.is_empty() {
             match move made {
@@ -62,143 +66,38 @@ priv fn in_turn(mut c: net.h1.Client, mut trip: Trip, leg: Leg, plan: request.au
     net.r#loop.Transport, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, model.contract.Secrets
 } fails { model.contract.Failure } {
     defer pass_turn(leg.post, key)
-    match try await_turn(leg.post, key) {
-        .Ok(true) => {}
-        .Ok(false) => { fail explain(.Cancelled, .Prepare) }
-        .Err(e) => { fail unsigned("This Mac cannot wait for another sign-in: ${e.kind.message()}") }
-    }
+    await_turn(leg.post, key)?
     let kept = kept_token(leg.post, key)
-    if stopped(leg.post) { fail explain(.Cancelled, .Prepare) }
-    let next = if leg.job.aim is .SignIn { request.auth.oauth2.Choice.Fetch } else { request.auth.oauth2.choose(plan, kept, wall_ms()) }
+    still_wanted(leg.post)?
+    if outdated(leg.post.hub, key, leg.id) { fail refusal(request.auth.oauth2.cleared()) }
+    let next = if leg.job.aim is .SignIn { request.auth.oauth2.Choice.Fetch }
+        else { request.auth.oauth2.choose(plan, if kept is .Some(h) { .Some(h.token.clone()) } else { .None }, wall_ms()) }
     if next is .Refresh(old) {
-        match move (try renew(mut c, mut trip, leg, plan, old)) {
-            .Ok(token) => {
-                keep_token(leg.post, key, token)
-                return .Some(token.clone())
+        match move (trade(mut c, mut trip, leg, plan, .Refresh(old.get("refresh_token")))?) {
+            .Got(token) => {
+                let from = if kept is .Some(h) { h.from } else { 0u64 }
+                return .Some(taken_in(mut trip, leg, key, Held { token: request.auth.oauth2.renewed(move token, old), from })?)
             }
-            // Only the server can say that a refresh token is of no use any more.
-            .Err(f) if !(f.kind is .SignIn) => { fail f }
-            .Err(_) => { next = request.auth.oauth2.after_refresh(plan, old) }
+            .Refused(no) => {
+                if !plan.auto_fetch { fail refusal(no) }
+                next = .Fetch
+            }
         }
     }
     match next {
         .Use(token) => .Some(token)
-        .Fetch => {
-            let token = sign_in(mut c, mut trip, leg, plan)?
-            keep_token(leg.post, key, token)
-            .Some(token)
-        }
+        .Fetch => .Some(taken_in(mut trip, leg, key, Held { token: sign_in(mut c, mut trip, leg, plan)?, from: leg.id })?)
         _ => .None
     }
 }
 
-priv fn renew(mut c: net.h1.Client, mut trip: Trip, leg: Leg, plan: request.auth.oauth2.Plan, old: request.auth.oauth2.Token)
-    -> request.auth.oauth2.Token needs {
-    net.r#loop.Transport, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, model.contract.Secrets
-} fails { model.contract.Failure } {
-    let proof = request.auth.oauth2.Proof.Refresh(old.get("refresh_token"))
-    request.auth.oauth2.renewed(trade(mut c, mut trip, leg, plan, proof)?, old)
+/// Keeps a new token for the sends after this one.
+priv fn taken_in(mut trip: Trip, leg: Leg, key: model.contract.SecretKey, move held: Held) -> request.auth.oauth2.Token
+    needs { std.sys.Poll, model.contract.Secrets } fails { model.contract.Failure } {
+    match keep_token(leg.post, key, held) {
+        .Saved => {}
+        .Unsaved => { trip.remark = .Some(UNSAVED.clone()) }
+        .Cleared => { fail refusal(request.auth.oauth2.cleared()) }
+    }
+    held.token
 }
-
-priv fn sign_in(mut c: net.h1.Client, mut trip: Trip, leg: Leg, plan: request.auth.oauth2.Plan) -> request.auth.oauth2.Token needs {
-    net.r#loop.Transport, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, model.contract.Secrets
-} fails { model.contract.Failure } {
-    match plan.grant {
-        .ClientCredentials => return trade(mut c, mut trip, leg, plan, .Client)?
-        .Password => return trade(mut c, mut trip, leg, plan, .Password)?
-        _ => {}
-    }
-    if !leg.job.attended { fail unsigned("This sign-in takes a browser. Send one request by itself first; its token is used after that.") }
-    let errand = match try request.auth.oauth2.errand(plan) {
-        .Ok(e) => move e
-        .Err(no) => { fail refusal(no) }
-    }
-    match browse(leg, errand)? {
-        .Token(token) => token
-        .Code(code) => trade(mut c, mut trip, leg, plan, .Code { code, verifier: errand.verifier.clone() })?
-        .Elsewhere => { fail unsigned("The browser came back without an answer.") }
-    }
-}
-
-/// Waits for the browser. One at a time, because all sign-ins may come back to the same address.
-priv fn browse(leg: Leg, errand: request.auth.oauth2.Errand) -> request.auth.oauth2.Landing
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { model.contract.Failure } {
-    let post = leg.post
-    let browser = model.contract.SecretKey { folder: "", name: "browser" }
-    defer pass_turn(post, browser)
-    if (try await_turn(post, browser)) is .Ok(false) { fail explain(.Cancelled, .Prepare) }
-    let pasted: view std.sync.Channel<str> = post.hub.brought[post.desk]
-    while pasted.try_recv() is .Ok(_) {}
-    // When something else has the address, the person can still bring back where the browser ended.
-    let door = match try request.auth.oauth2.Door.open(errand.redirect) {
-        .Ok(d) => move d
-        .Err(_) => match try request.auth.oauth2.Door.open("") {
-            .Ok(d) => move d
-            .Err(no) => { fail refusal(no) }
-        }
-    }
-    defer door.close()
-    match try door.waker() {
-        .Ok(waker) => arm(post.hub, post.desk, move waker)
-        .Err(e) => { fail unsigned("This Mac cannot wait for the browser: ${e.kind.message()}") }
-    }
-    defer disarm(post.hub, post.desk)
-    // Not `tell`: that knows the send only once it has a connection.
-    report(post.hub, leg.id, .SignIn { address: errand.address.clone(), callback: errand.redirect.clone(), listens: door.listens() })
-    let watch = request.auth.oauth2.Watch { errand, pasted, stop: post.hub.stops[post.desk], until: std.perf.now_ns() + PATIENCE }
-    match try door.answer(watch) {
-        .Ok(landing) => landing
-        .Err(no) => { fail refusal(no) }
-    }
-}
-
-/// Asks the server for a token. The exchange is in the timeline, without what is secret in it.
-priv fn trade(mut c: net.h1.Client, mut trip: Trip, leg: Leg, plan: request.auth.oauth2.Plan, proof: request.auth.oauth2.Proof)
-    -> request.auth.oauth2.Token needs {
-    net.r#loop.Transport, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, model.contract.Secrets
-} fails { model.contract.Failure } {
-    match proof {
-        .Code { code, verifier } => {
-            hide(mut trip.mask, code)
-            hide(mut trip.mask, verifier)
-        }
-        .Refresh(token) => hide(mut trip.mask, token)
-        _ => {}
-    }
-    let options = trip.options.clone()
-    let to = if proof is .Refresh(_) { plan.refresh_url.clone() } else { plan.token_url.clone() }
-    let choice = Choice { url: to, root: leg.job.context.root, certificates: leg.job.context.collection.config.certificates }
-    leave(leg.post.hub, leg.post.desk)
-    let offered = try offer(mut options, choice, mut trip.scope)
-    return_to(leg.post.hub, leg.post.desk)
-    if stopped(leg.post) { fail explain(.Cancelled, .Prepare) }
-    learn(mut trip.mask, trip.scope)
-    offered?
-    let asking = match try request.auth.oauth2.ask(plan, proof, move options) {
-        .Ok(w) => move w
-        .Err(no) => { fail refusal(no) }
-    }
-    let started = wall_ms()
-    let own = std.mem.replace(mut trip.request, move asking)
-    let headers = trip.request.headers.clone()
-    let done = exchange(mut c, leg.post, Step { request: trip.request, headers, id: leg.id, quiet: true })
-    let head = done.head.clone() ?? model.contract.ResponseHead { status: 0 }
-    for secret in request.auth.oauth2.secrets_in(head, done.body) { hide(mut trip.mask, secret.open().to_owned()) }
-    note(mut trip, leg.post, done, .{ cause: .Oauth2, started })
-    trip.request = move own
-    if done.failure is .Some(f) {
-        fail if f.kind is .Cancelled { f.clone() } else { model.contract.Failure { detail: "The token was not asked for: ${f.detail}", ..f.clone() } }
-    }
-    match try request.auth.oauth2.answered(plan, head, done.body, started) {
-        .Ok(token) => token
-        .Err(no) => { fail refusal(no) }
-    }
-}
-
-priv fn refusal(no: request.auth.oauth2.Refusal) -> model.contract.Failure {
-    if no.cause is .Cancelled { explain(.Cancelled, .Prepare) } else { unsigned(no.detail) }
-}
-
-priv fn unsigned(detail: str) -> model.contract.Failure { model.contract.Failure { kind: .SignIn, detail: detail.clone() } }
-
-priv fn wall_ms() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000 }
