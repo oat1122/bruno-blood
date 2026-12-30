@@ -1,0 +1,92 @@
+/// The scripted server is the proxy here: a plain request reaches it with the whole address of a host that does not exist.
+namespace request.send
+
+priv fn behind(s: Stage) -> request.prepare.Context {
+    let context = request.prepare.Context {}
+    context.collection.config.proxy = model.Proxy { mode: .Custom, host: "127.0.0.1", port: "${s.port}" }
+    context
+}
+
+priv fn far(path: str) -> model.Request { model.Request { url: "http://shop.invalid$path" } }
+
+test "the proxy of a collection takes variables, and its sign-in shows nowhere" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        model.contract.Secrets.put(.{ folder: "/shop", name: "proxy" }, model.Secret.new("made-up-word"))?
+        let shown = ""
+        let heard = stage(1, once("HTTP/1.1 200 OK\r\nX-Echo: made-up-word\r\nContent-Length: 2\r\n\r\nok"), { s =>
+            let context = behind(s)
+            context.root = "/shop"
+            context.collection.config.proxy = model.Proxy {
+                mode: .Custom, host: "{{place}}", port: "{{gate}}", auth_enabled: true, username: "{{who}}", password: .Stored("proxy")
+            }
+            let values: Vec<model.Variable> = [variable("place", "127.0.0.1"), variable("gate", "${s.port}"), variable("who", "ann-of-the-shop")]
+            context.environment = model.Environment { name: "x", variables: values }
+            let done = whole_send(s, Job { request: far("/a?b=1"), context })
+            // The answer itself reaches the caller as it came. What is kept and shown is the timeline.
+            shown = "${done.timeline}"
+            assert answer_of(done).head.status == 200
+            assert done.timeline.exchanges[0].log.any({ l => l.text.contains("the proxy http://127.0.0.1:${s.port}") })
+        })?
+        let login = std.enc.base64_str("ann-of-the-shop:made-up-word", .Standard)
+        assert heard.len() == 1 && heard[0].starts_with("GET http://shop.invalid/a?b=1 HTTP/1.1\r\n")
+        assert heard[0].contains("\r\nHost: shop.invalid\r\n") && heard[0].contains("\r\nProxy-Authorization: Basic $login\r\n")
+        assert !shown.contains("made-up-word") && !shown.contains(login) && !shown.contains("ann-of-the-shop")
+    }
+}
+
+test "every hop chooses anew, and the target never gets the sign-in of the proxy" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        // The first answer comes from the proxy and leads to a host of the bypass list, which is the same server.
+        let script = Script { connections: [
+            [[.Say("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:PORT/near\r\nContent-Length: 0\r\n\r\n")]], [reply("200 OK", "", "done")]
+        ] }
+        let heard = stage(1, script, { s =>
+            let context = behind(s)
+            context.collection.config.proxy.bypass = "127.0.0.1"
+            context.collection.config.proxy.auth_enabled = true
+            context.collection.config.proxy.username = "ann"
+            assert answer_of(whole_send(s, Job { request: far("/one"), context })).body == std.bytes.of_str("done")
+        })?
+        assert heard.len() == 2 && heard[0].starts_with("GET http://shop.invalid/one ") && heard[0].contains("Proxy-Authorization")
+        assert heard[1].starts_with("GET /near ") && !heard[1].contains("Proxy-Authorization")
+    }
+}
+
+test "the proxy of the app counts only when the collection has no say" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let script = Script { connections: [[reply("200 OK", "", "app")], [reply("200 OK", "", "none")]] }
+        let heard = stage(1, script, { s =>
+            let context = request.prepare.Context { options: .{ proxy: .Through("http://127.0.0.1:${s.port}") } }
+            assert answer_of(whole_send(s, Job { request: far("/"), context: context.clone() })).body == std.bytes.of_str("app")
+            context.collection.config.proxy.mode = .Off
+            assert answer_of(whole_send(s, Job { request: asking(s, "/own"), context })).body == std.bytes.of_str("none")
+        })?
+        assert heard[0].starts_with("GET http://shop.invalid/ ") && heard[1].starts_with("GET /own ")
+    }
+}
+
+test "a proxy that wants a sign-in is the one to blame" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let _ = stage(1, Script { connections: [[reply("407 Proxy Authentication Required", "", "who are you")]] }, { s =>
+            let f = failure_of(whole_send(s, Job { request: far("/"), context: behind(s) }))
+            assert f.kind is .Proxy && f.detail.contains("wants a user name and password")
+        })?
+    }
+}
+
+test "a script whose entries macOS drops is refused, and so is one that cannot be read" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let script = Script { connections: [
+            [reply("200 OK", "", "function FindProxyForURL(u, h) { return 'SOCKS5 a:1; DIRECT' }")], [reply("404 Not Found", "", "")]
+        ] }
+        let heard = stage(1, script, { s =>
+            for (path, words) in [("/odd.pac", "SOCKS5"), ("/gone.pac", "404")] {
+                let context = request.prepare.Context { options: .{ proxy: .Script("http://127.0.0.1:${s.port}$path") } }
+                let f = failure_of(whole_send(s, Job { request: far("/"), context }))
+                assert f.kind is .Proxy && f.detail.contains(words)
+            }
+        })?
+        // Nothing went to the target behind the back of the person.
+        assert heard.len() == 2 && heard.all({ h => h.contains(".pac HTTP/1.1") })
+    }
+}

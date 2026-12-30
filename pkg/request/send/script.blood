@@ -1,0 +1,88 @@
+/// PAC scripts: reading one, making sure that macOS answers all of it, and asking it.
+namespace request.send
+
+/// A script that was read, with its answers for each scheme, host and port.
+priv struct KnownScript {
+    at: str
+    until: u64
+    text: str
+    answers: Vec<(str, net.proxy.Answer)> = []
+}
+
+@derive(Copy)
+priv struct Reading { leg: Leg, at: view str, options: view model.contract.WireOptions }
+
+priv const FRESH_NS: u64 = 300_000_000_000
+priv const SCRIPT_MS: u64 = 5000
+priv const MOST_ANSWERS: u64 = 1000
+
+/// The proxy that a script names for an address, `None` for a direct connection.
+priv fn ask_script(mut c: net.h1.Client, r: Reading, target: net.proxy.Target) -> Option<net.proxy.Server> needs {
+    net.r#loop.Transport, std.sys.Poll, std.sys.Net, std.sys.Fs, std.tasks.Tasks
+} fails { model.contract.Failure } {
+    // Only the origin, as in browsers: the rest of an address is nobody's business, and one answer serves the whole host.
+    let origin = "${if target.secure { "https" } else { "http" }}://${net.proxy.joined(target.host, target.port)}/"
+    let name = "The proxy script ${bare(r.at.to_owned())}"
+    let known = r.leg.post.hub.scripts.with { mut all =>
+        all.retain { s => s.until > std.perf.now_ns() }
+        let .Some(i) = all.find_index({ s => s.at == r.at }) else { return (Option<str>.None, Option<net.proxy.Answer>.None) }
+        let answer: Option<net.proxy.Answer> = .None
+        for pair in all[i].answers { if pair.0 == origin { answer = .Some(pair.1.clone()) } }
+        (.Some(all[i].text.clone()), answer)
+    }
+    let answer = net.proxy.Answer.Stopped
+    if known.1 is .Some(found) { answer = found.clone() } else {
+        let text = if known.0 is .Some(kept) { kept.clone() } else { read_script(mut c, r, name)? }
+        if net.proxy.unanswered(text) is .Some(kind) {
+            fail barred("$name names a proxy of the kind $kind. macOS leaves those out without a word, so the request was not sent. Set the proxy by hand instead.")
+        }
+        if known.0 is .None { keep_script(r, text) }
+        answer = net.r#loop.Transport.consult(text, origin, r.leg.post.hub.stops[r.leg.post.desk])
+        if answer is .Direct | .Through(_) { keep_answer(r, origin, answer) }
+    }
+    match answer {
+        .Direct => .None
+        .Through(text) => .Some(server_of(text, model.Secret.new(""))?)
+        .Failed(why) => { fail barred("$name could not be asked: $why") }
+        .Stopped => { fail explain(.Cancelled, .Prepare) }
+    }
+}
+
+priv fn keep_script(r: Reading, text: str) {
+    r.leg.post.hub.scripts.with { mut all =>
+        all.retain { s => s.at != r.at }
+        all.push(KnownScript { at: r.at.to_owned(), until: std.perf.now_ns() + FRESH_NS, text: text.clone() })
+    }
+}
+
+priv fn keep_answer(r: Reading, origin: str, answer: net.proxy.Answer) {
+    r.leg.post.hub.scripts.with { mut all =>
+        let .Some(i) = all.find_index({ s => s.at == r.at }) else { return }
+        if all[i].answers.len() >= MOST_ANSWERS { all[i].answers.clear() }
+        all[i].answers.push((origin.clone(), answer.clone()))
+    }
+}
+
+/// The script itself, from a file or a server. It is read without a proxy, because it is what names one.
+priv fn read_script(mut c: net.h1.Client, r: Reading, name: str) -> str needs {
+    net.r#loop.Transport, std.sys.Poll, std.sys.Net, std.sys.Fs, std.tasks.Tasks
+} fails { model.contract.Failure } {
+    if r.at.starts_with("file://") {
+        let path = plain(r.at[std.bytes.find_byte(r.at, 7, r.at.len(), 47)..].clone())
+        let text: Option<str> = try std.sys.Fs.read_text(path)
+        return text ?? fail barred("$name could not be read.")
+    }
+    let options = model.contract.WireOptions {
+        proxy: .Direct, timeout_ms: SCRIPT_MS, verify_tls: r.options.verify_tls, ca_path: r.options.ca_path.clone(), system_cas: r.options.system_cas
+    }
+    let wanted = model.contract.WireRequest { url: r.at.to_owned(), options }
+    let done = exchange(mut c, r.leg.post, Step { request: wanted, headers: wanted.headers, id: r.leg.id, quiet: true })
+    if done.failure is .Some(f) {
+        if f.kind is .Cancelled { fail f.clone() }
+        fail barred("$name could not be read: ${f.detail}")
+    }
+    let status = if done.head is .Some(head) { head.status.to_u64() } else { 0u64 }
+    if status != 200 { fail barred("$name could not be read: the server answered $status.") }
+    if done.size > done.body.len() { fail barred("$name is larger than 1 MB.") }
+    std.text.from_utf8_lossy(done.body)
+}
