@@ -311,8 +311,9 @@ pub const script.api.net.UNTRUSTED: str                                // part o
 The [JavaScript importer](../convert/js/lua/API.md) writes `local js = require("js")` only
 when needed. Use the ordinary template for scripts with `Port.uses_js == false`.
 Keep a second template for converted scripts that use the library. Include
-`script.value.module()` and the application's `bru` module before `script.ported.module()`.
-The order matters because setup captures `null`, `json`, the builtins and `bru.sleep`.
+`script.value.module()` and all other modules before `script.ported.module()`.
+The order matters because setup captures `null`, `json`, the builtins and `bru.sleep`, and gives
+scripts a `require` of their own. The Lua of a module that comes later would count as a script.
 A direct delay can use `bru.sleep` even in the ordinary template.
 
 ```blood
@@ -350,7 +351,8 @@ writing one does nothing, as in a JavaScript without `"use strict"`. `("abc")[1]
 A field of nil or `null` still fails. A JSON number that a double cannot hold is rounded, as
 JavaScript does. A VM that never loads `js` reads as Lua does, and `getmetatable(0)` tells them
 apart. Handwritten lines in the same file, or in a file that it loads, read the new way too.
-A script of another level has a VM of its own.
+A script of another level has a VM of its own. The Lua of a module takes `jsHost`, which has the
+same functions and changes nothing. It gets an error for `require("js")`.
 
 Mistakes fail as in JavaScript instead of giving nothing: `js.iter` and `js.spread` of what is
 no list, `js.get` and `js.len` of null, an unknown method. A `catch` gets `js.caught(e)`: an error
