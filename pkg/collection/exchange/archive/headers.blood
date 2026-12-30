@@ -1,0 +1,101 @@
+namespace collection.exchange.archive
+
+priv struct Fields {
+    size: u64
+    packed: u64
+    local: u64 = 0
+    disk: u64 = 0
+    unicode: Option<str> = .None
+}
+
+priv fn extras(data: [u8], raw: [u8], mut f: Fields) fails { Error } {
+    let i: u64 = 0
+    let wide = false
+    while i < data.len() {
+        if i + 4 > data.len() { fail .Invalid }
+        let tag = short(data, i)
+        let end = i + 4 + short(data, i + 2)
+        if end > data.len() { fail .Invalid }
+        let field = data[i + 4..end]
+        if tag == 1 {
+            if wide { fail .Invalid }
+            wide = true
+            let p: u64 = 0
+            if f.size == LONG { f.size = wide_value(field, mut p)? }
+            if f.packed == LONG { f.packed = wide_value(field, mut p)? }
+            if f.local == LONG { f.local = wide_value(field, mut p)? }
+            if f.disk == SHORT {
+                if p + 4 > field.len() { fail .Invalid }
+                f.disk = word(field, p)
+            }
+        } else if tag == 0x7075 {
+            if f.unicode.is_some() || field.len() < 6 || field[0] != 1 || std.bytes.load_u32_le(field, 1) != std.hash.crc32(raw) { fail .Invalid }
+            f.unicode = .Some(std.text.from_utf8_slice(field[5..]) ?? { fail .Path })
+        } else if tag == 0x9901 { fail .Encrypted }
+        else if tag == 0x756e || tag == 0x000d && field.len() > 12 { fail .Link }
+        i = end
+    }
+    if f.disk != 0 || !wide && (f.size == LONG || f.packed == LONG || f.local == LONG) { fail .Invalid }
+}
+
+priv fn wide_value(b: [u8], mut at: u64) -> u64 fails { Error } {
+    if at + 8 > b.len() { fail .Invalid }
+    at += 8
+    std.bytes.load_u64_le(b, at - 8)
+}
+
+priv fn central(b: [u8], at: u64, extra: [u8]) -> Record fails { Error } {
+    let flags = short(b, at + 8)
+    let method = short(b, at + 10)
+    if flags & 0x2041 != 0 { fail .Encrypted }
+    if flags & 0xf7f1 != 0 || method != 0 && method != 8 { fail .Method }
+    let name_at = at + 46
+    let length = short(b, at + 28)
+    let raw = b[name_at..name_at + length]
+    let f = Fields { packed: word(b, at + 20), size: word(b, at + 24), local: word(b, at + 42), disk: short(b, at + 34) }
+    extras(extra, raw, mut f)?
+    if f.size > 67108864 || f.packed > b.len() || f.size > f.packed * 200 { fail .Limit }
+    if method == 0 && f.size != f.packed { fail .Size }
+    let path = decoded(raw, flags, f.unicode)?
+    let attrs = word(b, at + 38)
+    let mode = attrs >> 28
+    if mode != 0 && mode != 4 && mode != 8 || attrs & 0x400 != 0 { fail .Link }
+    let folder = path.ends_with("/") || mode == 4 || attrs & 16 != 0
+    if folder && (mode == 8 || f.size != 0) { fail .Invalid }
+    let entry = Entry { path, folder, size: f.size, packed: f.packed }
+    Record { entry, flags, method, name_at, length, local: f.local, crc: std.bytes.load_u32_le(b, at + 16) }
+}
+
+priv fn local_start(b: [u8], r: Record, end: u64) -> u64 fails { Error } {
+    let at = r.local
+    if at >= end || at + 30 > end || word(b, at) != 0x04034b50 { fail .Invalid }
+    if short(b, at + 6) != r.flags || short(b, at + 8) != r.method || short(b, at + 26) != r.length { fail .Invalid }
+    let extra = at + 30 + r.length
+    let start = extra + short(b, at + 28)
+    let stop = start + r.entry.packed
+    if stop > end { fail .Size }
+    let raw = b[at + 30..extra]
+    if !std.bytes.eq(raw, b[r.name_at..r.name_at + r.length]) { fail .Path }
+    let f = Fields { size: word(b, at + 22), packed: word(b, at + 18) }
+    extras(b[extra..start], raw, mut f)?
+    if f.unicode is .Some(u) && u != r.entry.path { fail .Path }
+    let follows = r.flags & 8 != 0
+    let crc = std.bytes.load_u32_le(b, at + 14)
+    if crc != r.crc && (!follows || crc != 0) { fail .Checksum }
+    if f.size != r.entry.size && (!follows || f.size != 0) { fail .Size }
+    if f.packed != r.entry.packed && (!follows || f.packed != 0) { fail .Size }
+    if follows { descriptor(b[stop..end], r)? }
+    else if stop != end { fail .Invalid }
+    start
+}
+
+priv fn descriptor(b: [u8], r: Record) fails { Error } {
+    let p = if b.len() == 16 || b.len() == 24 { 4u64 } else { 0u64 }
+    if p == 4 && word(b, 0) != 0x08074b50 { fail .Invalid }
+    if b.len() - p == 12 {
+        if word(b, p + 4) != r.entry.packed || word(b, p + 8) != r.entry.size { fail .Size }
+    } else if b.len() - p == 20 {
+        if std.bytes.load_u64_le(b, p + 4) != r.entry.packed || std.bytes.load_u64_le(b, p + 12) != r.entry.size { fail .Size }
+    } else { fail .Invalid }
+    if std.bytes.load_u32_le(b, p) != r.crc { fail .Checksum }
+}
