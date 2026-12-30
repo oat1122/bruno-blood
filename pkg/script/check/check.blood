@@ -11,12 +11,35 @@ pub struct Filled {
 
 /// Checks every row that is switched on. `fill` puts variables into the right side.
 pub fn run(rows: Vec<model.Assertion>, k: Known, fill: |move str| -> Filled) -> Vec<model.contract.AssertionResult> {
+    let stop = std.sync.Atomic.new(false)
+    review(.{ rows, known: k, stop }, fill, { text => text.clone() })
+}
+
+/// Enabled checks and their shared cancellation signal.
+@derive(Copy)
+pub struct Inspection {
+    rows: view Vec<model.Assertion>
+    known: view Known
+    stop: view std.sync.Atomic<bool>
+}
+
+/// Check the original values and hide each display string before limiting its length.
+pub fn review(input: Inspection, fill: |move str| -> Filled, hide: |str| -> str) -> Vec<model.contract.AssertionResult> {
     let out: Vec<model.contract.AssertionResult> = []
-    for row in rows {
+    let whole = measure_body(input) ?? .None
+    let preview = if whole.is_some() && !stopped(input.stop) { cut(hide(input.known.answer.source).trim()) } else { "" }
+    for row in input.rows {
+        if stopped(input.stop) { break }
         if !row.enabled || row.expression.trim().is_empty() { continue }
         let result = model.contract.AssertionResult { id: row.id, expression: row.expression.clone(), operator: row.operator, status: .Passed }
         let secret = false
-        match try judge(row, k, mut result, mut secret, fill) {
+        let subject = Subject { input, row, whole: if whole.is_some() && whole_body(row) { whole } else { .None } }
+        if subject.whole.is_some() { result.actual = preview.clone() }
+        match try judge(subject, mut result, { move piece =>
+            let filled = fill(move piece)
+            secret = secret || filled.secret
+            move filled.text
+        }) {
             .Ok(true) => {}
             .Ok(false) => result.status = .Failed
             .Err(.Broken(why)) => { result.status = .Failed; result.message = why.clone() }
@@ -24,8 +47,11 @@ pub fn run(rows: Vec<model.Assertion>, k: Known, fill: |move str| -> Filled) -> 
         }
         // What went wrong may quote the value.
         if secret && !result.message.is_empty() { result.message = "เทียบไม่ได้ ไม่แสดงรายละเอียดเพราะค่าที่คาดไว้เป็นความลับ" }
+        if subject.whole.is_none() { result.actual = cut(hide(result.actual)) }
+        if !result.message.is_empty() { result.message = cut(hide(result.message)) }
         if row.operator.is_unary() && result.status is .Failed && result.message.is_empty() { result.message = "ได้ ${result.actual}" }
         if secret { result.expected = row.value.clone() }
+        result.expected = cut(hide(result.expected))
         out.push(move result)
     }
     out
@@ -37,40 +63,45 @@ priv fn inside(text: str, open: str, close: str) -> view str from { text } {
 }
 
 /// Fills in both sides of `result` and tells whether the row holds.
-priv fn judge(row: model.Assertion, k: Known, mut result: model.contract.AssertionResult, mut secret: bool, fill: |move str| -> Filled) -> bool fails { Problem } {
+priv fn judge(s: Subject, mut result: model.contract.AssertionResult, fill: |move str| -> str) -> bool fails { Problem } {
+    let row = s.row
+    let k = s.input.known
     result.expected = row.value.clone()
-    let left = evaluate(k, row.expression)?
-    result.actual = show(left)
+    let left: Option<std.json.Value> = if s.whole.is_some() { .None } else { evaluate(k, row.expression)? }
+    if s.whole.is_none() { result.actual = show(left) }
     let written = std.text.trim_view(row.value)
     match row.operator {
         .In | .NotIn | .Between => {
             let list = if row.operator is .Between { written } else { inside(written, "[", "]") }
             let rights: Vec<Operand> = []
             for part in list.to_owned().split(",") {
-                let filled = fill(std.text.trim_view(part).to_owned())
-                secret = secret || filled.secret
-                rights.push(operand(k, filled.text)?)
+                rights.push(operand(k, fill(std.text.trim_view(part).to_owned()))?)
             }
-            result.expected = cut(std.text.join([wanted(r) for r in rights], ", "))
+            result.expected = std.text.join([wanted(r) for r in rights], ", ")
+            if s.whole.is_some() && !(row.operator is .Between) { return row.operator is .NotIn }
             if !(row.operator is .Between) { return rights.any({ r => equals(left, r) }) == (row.operator is .In) }
             if rights.len() < 2 { fail .Broken("ต้องใส่สองค่า คั่นด้วย ,") }
+            if s.whole.is_some() { return check_whole(s, rights[0], result.actual)? }
             let low = order(left, rights[0], "ค่าต่ำสุด")?
             low >= 0 && order(left, rights[1], "ค่าสูงสุด")? <= 0
         }
         .Matches | .NotMatches => {
-            let filled = fill(inside(written, "/", "/").to_owned())
-            secret = filled.secret
-            result.expected = filled.text.clone()
-            // Nothing matches no pattern, yet the pattern has to be right.
-            let found = finds(filled.text, if left.is_some() { text_of(left) } else { "" })?
-            (found && left.is_some()) == (row.operator is .Matches)
+            result.expected = fill(inside(written, "/", "/").to_owned())
+            let text = if s.whole.is_some() { match_text(s.input) ?? "" } else if left.is_some() { text_of(left) } else { "" }
+            if stopped(s.input.stop) { return false }
+            let found = finds(result.expected, text)?
+            (found && (left.is_some() || s.whole.is_some())) == (row.operator is .Matches)
         }
         _ => {
-            if row.operator.is_unary() { result.expected = ""; return holds(row.operator, left, Operand { value: .None, text: "" })? }
-            let filled = fill(written.to_owned())
-            secret = filled.secret
-            let right = operand(k, filled.text)?
-            result.expected = if row.operator is .Contains | .NotContains | .StartsWith | .EndsWith { cut(right.text) } else { wanted(right) }
+            if row.operator.is_unary() {
+                result.expected = ""
+                let right = Operand { value: .None, text: "" }
+                if s.whole.is_some() { return check_whole(s, right, result.actual)? }
+                return holds(row.operator, left, right)?
+            }
+            let right = operand(k, fill(written.to_owned()))?
+            result.expected = if row.operator is .Contains | .NotContains | .StartsWith | .EndsWith { right.text.clone() } else { wanted(right) }
+            if s.whole.is_some() { return check_whole(s, right, result.actual)? }
             holds(row.operator, left, right)?
         }
     }

@@ -1,0 +1,150 @@
+/// Runs whose requests sign in with OAuth 2.0: what they send, how they end, and what their report may not show.
+namespace runner.batch
+
+/// `/token` gives numbered tokens that last a second, `/refused` none. All else repeats what it heard.
+priv fn speak(text: str, visit: u64) -> str {
+    let path = text.split(" ")[1].split("?")[0].clone()
+    let json = "Content-Type: application/json\r\n"
+    if path == "/token" {
+        return reply(200, "{\"access_token\":\"made-up-access-$visit\",\"refresh_token\":\"made-up-renew-$visit\",\"token_type\":\"bearer\",\"expires_in\":1}", json)
+    }
+    if path == "/lasting" {
+        return reply(200, "{\"access_token\":\"made-up-access-$visit\",\"token_type\":\"bearer\",\"sid\":\"made-up-visit-1\"}", "${json}Set-Cookie: AUTH=made-up-visit-1; Path=/\r\n")
+    }
+    if path == "/refused" {
+        return reply(401, "{\"error\":\"invalid_client\",\"error_description\":\"nobody has made-up-client-key\",\"heard\":${std.json.encode(text)}}", json)
+    }
+    reply(200, "{\"heard\":${std.json.encode(text)}}", "X-Auth: ${line_of(text, "authorization:")}\r\n$json")
+}
+
+priv const HIDDEN_WORDS: [str; 5] = ["made-up-access", "made-up-renew", "made-up-client-key", "made-up-client-id", "bWFkZS11cC1jbGllbnQ"]
+
+priv fn signing_in(port: u16, names: Vec<str>, server: str) -> runner.plan.Suite {
+    let suite = locked_away(port, names)
+    suite.context.collection.defaults.auth = .{ mode: .Oauth2, oauth2: .{
+        grant: .ClientCredentials, token_url: "http://127.0.0.1:$port/$server", client_id: "{{one}}", client_secret: .Stored("client"), auto_refresh: true
+    } }
+    suite
+}
+
+priv fn asked_for_token(p: Plot, server: str) -> Vec<str> {
+    p.farm.field.with { f => [std.text.join(["${x.contains("grant_type=client_credentials")}", "${x.contains("grant_type=refresh_token")}"], " ") for x in f.heard if x.starts_with("POST /$server ")] }
+}
+
+priv fn open_words(text: str) -> str {
+    let found: Vec<str> = []
+    for word in HIDDEN_WORDS[0..HIDDEN_WORDS.len()] { if text.contains(word) { found.push(word.clone()) } }
+    std.text.join(found, " ")
+}
+
+/// The rows with the bodies that their timelines keep, both ways.
+priv fn told_exchanges(out: Case) -> str {
+    let all = told_rows(out)
+    for row in out.log.rows {
+        for e in row.timeline.exchanges { all.push("${std.text.from_utf8_lossy(e.sent.body)}\n${std.text.from_utf8_lossy(e.body)}\n") }
+    }
+    all
+}
+
+priv fn keys_for_oauth() needs { model.contract.Secrets } {
+    stock("one", "made-up-client-id")
+    assert (try model.contract.Secrets.put(.{ folder: "/fixture", name: "client" }, model.Secret.new("made-up-client-key"))) is .Ok(_)
+}
+
+@timeout(ms: 60000)
+test "a token that runs out in the middle of a run is renewed, and no token shows in the report" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, Steps.Checks } {
+        keys_for_oauth()
+        for place in [model.KeyPlace.Header, .Query] {
+            for credentials in [model.CredentialPlace.Body, .BasicHeader] {
+                grow_habits(4) { p =>
+                    let suite = signing_in(p.port, ["echo/1", "wait", "echo/2", "plain", "echo/3"], "token")
+                    suite.context.collection.defaults.auth.oauth2.token_place = place
+                    suite.context.collection.defaults.auth.oauth2.credentials = credentials
+                    suite.entries[0].request.post_vars = [.{ name: "got", value: "res.headers['x-auth']" }, .{ name: "all", value: "res.body.heard" }]
+                    suite.entries[0].request.assertions = [.{ expression: "res.body.heard", operator: .Contains, value: "nothing" }, .{ expression: "res.url", value: "x" }]
+                    suite.entries[3].request.auth = .{ mode: .None }
+                    suite.entries[3].request.headers = [.{ name: "X-Got", value: "{{got}}" }]
+                    let out = walk(p, suite, Options {})
+                    let name = "$place, client $credentials"
+                    std.test.assert_eq_str(name, codes(out), "200 200 200 200 200")
+                    let asked = asked_for_token(p, "token")
+                    std.test.assert_eq_str("$name: the first asks for a token", asked[0], "true false")
+                    std.test.assert_eq_str("$name: renewed after the wait", "${asked.contains("false true")}", "true")
+                    std.test.assert_eq_str("$name: the report shows", open_words(told_exchanges(out)), "")
+                }?
+            }
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "a run whose sign-in is refused fails every request, and the words of the server hide the client secret" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, Steps.Checks } {
+        keys_for_oauth()
+        for credentials in [model.CredentialPlace.Body, .BasicHeader] {
+            grow_habits(4) { p =>
+                let suite = signing_in(p.port, ["echo/1", "echo/2", "plain"], "refused")
+                suite.context.collection.defaults.auth.oauth2.credentials = credentials
+                suite.entries[0].request.assertions = [.{ expression: "res.status", value: "200" }]
+                suite.entries[0].request.post_vars = [.{ name: "got", value: "res.body.heard" }]
+                suite.entries[2].request.auth = .{ mode: .None }
+                let out = walk(p, suite, Options {})
+                std.test.assert_eq_str("client $credentials", codes(out), "failed failed 200")
+                assert asked_for_token(p, "refused").len() == 2
+                let text = told_exchanges(out)
+                std.test.assert_eq_str("client $credentials: the report shows", open_words(text), "")
+                std.test.assert_eq_str("client $credentials: the reason", "${text.contains("invalid_client: nobody has <hidden>")}", "true")
+            }?
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "nobody is asked in a run whose sign-in takes a browser, and the requests without it still go" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, Steps.Checks } {
+        keys_for_oauth()
+        for grant in [model.Oauth2Grant.AuthorizationCode, .Implicit] {
+            grow_habits(4) { p =>
+                let suite = signing_in(p.port, ["echo/1", "plain", "echo/2"], "token")
+                suite.context.collection.defaults.auth.oauth2.grant = grant
+                suite.context.collection.defaults.auth.oauth2.authorization_url = "http://127.0.0.1:${p.port}/login"
+                suite.entries[1].request.auth = .{ mode: .None }
+                let out = walk(p, suite, Options {})
+                std.test.assert_eq_str("$grant", codes(out), "failed 200 failed")
+                assert told_rows(out).contains("This sign-in takes a browser") && p.farm.field.with({ f => f.heard.len() }) == 1
+            }?
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "a stop while the token server says nothing ends the run within 200 ms, and the next run is whole" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, Steps.Checks } {
+        keys_for_oauth()
+        grow_habits(4) { p =>
+            let suite = signing_in(p.port, ["echo/1", "echo/2", "plain"], "silent")
+            suite.entries[2].request.auth = .{ mode: .None }
+            let (out, took) = cut(p, suite, .After(300))
+            std.test.assert_eq_str("the end comes within 200 ms", "${took < 200_000}", "true")
+            std.test.assert_eq_str("the rows", codes(out), "cancelled skipped skipped")
+            std.test.assert_eq_str("the report shows", open_words(told(out)), "")
+            suite.context.collection.defaults.auth.oauth2.token_url = "http://127.0.0.1:${p.port}/lasting"
+            std.test.assert_eq_str("the next run", codes(walk(p, suite, Options {})), "200 200 200")
+        }?
+    }
+}
+
+@timeout(ms: 60000)
+test "a cookie of the token server shows nowhere in the report of a run" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, Steps.Checks } {
+        keys_for_oauth()
+        grow_habits(4) { p =>
+            let out = walk(p, signing_in(p.port, ["echo/1", "echo/2"], "lasting"), Options {})
+            std.test.assert_eq_str("the run", codes(out), "200 200")
+            let text = told_exchanges(out)
+            std.test.assert_eq_str("the report shows", open_words(text), "")
+            std.test.assert_eq_str("the cookie shows", "${text.contains("made-up-visit-1")}", "false")
+        }?
+    }
+}
