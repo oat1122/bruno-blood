@@ -43,6 +43,22 @@ Event.is_last(e: Event) -> bool
 - Zero `keep_alive_ms` leaves the connection idle without a timer. Otherwise one Ping at a time waits up to ten seconds for a matching Pong while reads are enabled.
 - `close` returns false for an invalid code, a reason longer than 123 UTF-8 bytes, or a line already closing or gone. A refusal leaves queued messages alone. Codes 1000–1003, 1007–1014 and 3000–4999 are valid. A successful `close` before `Opened` interrupts the opening immediately. Messages already accepted by `say` go unsent even though `Closed` carries the caller’s code and reason. After `Opened`, accepted messages precede Close and the five-second reply timer pauses while the inbox is full. `Closed { code, reason, by_us }` uses 1005 for a Close without status and 1006 for transport loss or timeout. The peer’s Close reason passes through the same veil as the upgrade response. Protocol violations end with `Failed`. Cancel discards the unread backlog and wakes both sides with `Cancelled`.
 
+## For the parts that only know HTTP
+
+`plain.blood` lets the variables page, the questions and the search for secrets work with a WebSocket request.
+
+```blood
+request.websocket.plain(job: request.send.Job) -> request.send.Job
+request.websocket.alone(move job: request.send.Job, message: model.Message) -> request.send.Job
+request.websocket.is_alone(job: request.send.Job) -> bool
+request.websocket.worded(job: request.send.Job) -> (str, Vec<str>)
+request.websocket.token_key(job: request.send.Job) -> Option<model.contract.SecretKey>
+```
+
+- `plain` gives a GET with the messages as its body. Ask it for `inputs()`, `prompts` and the names of secrets, never send it.
+- `alone` makes the job of one message over an open connection. It holds no question and no secret of the handshake. `worded` fills its message in and names the secrets that nobody has. Do not send a message that lacks one.
+- `token_key` tells where the token of OAuth 2.0 is kept, so that the sign-in can run over HTTP before `open`.
+
 ## Wire
 
 ```blood
