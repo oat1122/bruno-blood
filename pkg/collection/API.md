@@ -150,16 +150,20 @@ pub fn file_name(name: str) -> str
 - `open` deletes nothing and writes over nothing: what must leave its place goes to the Trash as it is, and without a Trash
   that step waits. It puts a change right only when the disk is as the plan has it at every step, also at the paths where
   something is still to go, and when the plan can be written. Otherwise all of the change stays as it is. If the disk is not
-  so, that is told once and the plan goes. If another program comes in between two steps, `open` stops there.
+  so, that is told once, for each path where something else is, or from which something is gone, and the plan goes. If another program comes in between two steps, `open` stops there.
 - `left` has what this very opening did or left, and nothing that was done before it. When the folder cannot be read after
   that, `open` answers a tree without items that has a `problem` and `left`, and it only fails when `left` is empty.
 - What this cannot do: when the app dies after `open` has changed something and before anybody saw `left`, nobody hears of
   that change; what was taken away is in the Trash. A plan that can neither be written nor deleted is told of at every
-  opening. On a volume without exclusive renames, such as FAT, a move or a new file cannot be put right: both files stay, and
-  every opening says so. If the disk gets full right when a plan is written, its last note may be lost, and then the change
-  stays as it is.
+  opening. On a volume without exclusive renames, such as FAT and exFAT, no move, no new file and no save over a file that is
+  there can go on: all files stay, and every opening says so. If the disk gets full or the app dies right when the note of a
+  step that goes back is written, that note may be lost, and then the change stays as it is.
+- When the app dies in `open` between putting the old file in the Trash and naming the new one, the path is empty. The new
+  text is then only in a hidden file beside it, `.blood-tmp-` in its name. The next opening tells of the path as `Kept`, but
+  not of that hidden file, and the plan goes. A death shortly before that leaves such a file too, as a copy.
 - `clear_drafts(folder)` puts new collections in the Trash that never got their name, and answers which. `create` and
-  `create_at` leave them, as they have nobody to tell: an import calls this first, and `open` does it for its own folder.
+  `create_at` leave them, as they have nobody to tell. An import calls this when it is whole, because one that fails has no
+  report. `open` does it for its own folder.
 - `Changed` means another program made, changed or deleted the file since it was read. Nothing was written; ask the user.
 - A password that belongs to a file is replaced in the `last` of `replace_then`: when the Keychain refuses it, the files go
   back and the answer is `(0, .None)`. `obstacle` says beforehand what would stop them.
