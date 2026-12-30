@@ -1,0 +1,145 @@
+namespace convert.openapi.sync
+
+priv const MOST_JSON: u64 = 200
+priv const LONGEST_PLACE: u64 = 300
+
+/// The same place in the person's JSON, in what a sync would make of it, and in the sample of the last time.
+@derive(Copy)
+priv struct Spot { mine: Value, wanted: Value, before: Value, known: bool }
+
+priv struct Finds { list: Vec<Difference> = [], place: Vec<str> = [] }
+
+/// Compares two JSON bodies by their fields and types, never by their values.
+priv fn compare_json(mut d: Desk, mut out: Vec<Difference>, b: Bodies) {
+    if b.mine.json.is_empty() || b.theirs.json.is_empty() {
+        if b.theirs.json.is_empty() || b.mine.json == b.theirs.json { return }
+        let here = b.before is .Some(x) && !x.json.is_empty()
+        out.push(.{ area: .JsonField, change: if here { .Removed } else { .Added }, side: if here { .Here } else { .There } })
+        return
+    }
+    let masks = Masks {}
+    let (.Some(mine), .Some(theirs)) = (read_body(mut masks, b.mine.json), read_body(mut masks, b.theirs.json)) else {
+        // It is no JSON, or too large to look into, and stays as it is. The person has to hear that there is something new.
+        if b.before is .Some(x) && x.json != b.theirs.json { out.push(.{ area: .JsonField, change: .Turned, side: .There }) }
+        return
+    }
+    let last = if b.before is .Some(x) { read_body(mut masks, x.json) ?? Tree {} } else { Tree {} }
+    let own = Value { tree: mine, id: mine.root }
+    let new = Value { tree: theirs, id: theirs.root }
+    let was = Value { tree: last, id: last.root }
+    if new.kind() is .Null { return }
+    if own.kind() is .Null {
+        let here = was.id != 0 && !(was.kind() is .Null)
+        out.push(.{ area: .JsonField, change: .Turned, side: if here { .Here } else { .There }, mine: "null", theirs: kind_name(new.kind()) })
+        return
+    }
+    let how = d.how
+    d.how = .Keep
+    let root = merged_root(mut d, Both { mine: own, theirs: new, shape: b.shape })
+    d.how = how
+    let finds = Finds {}
+    walk_fields(mut finds, Spot { mine: own, wanted: Value { tree: d.out, id: root }, before: was, known: b.before.is_some() })
+    walk_types(mut d.schema, mut finds, (Both { mine: own, theirs: new, shape: b.shape }, was))
+    out.append_move(finds.list)
+}
+
+priv fn note(mut f: Finds, name: str, move one: Difference) {
+    if f.list.len() >= MOST_JSON { return }
+    let place = std.text.join(f.place, "")
+    place.push(if name.is_empty() || place.is_empty() { name } else { ".$name" })
+    if place.len() > LONGEST_PLACE { place = "${place[..place.floor_char_boundary(LONGEST_PLACE)]}..." }
+    if f.list.any({ x => x.name == place && x.change == one.change }) { return }
+    one.name = place
+    f.list.push(move one)
+}
+
+priv fn enter(mut f: Finds, name: str) { f.place.push(if name == "[]" || f.place.is_empty() { name.clone() } else { ".$name" }) }
+priv fn leave(mut f: Finds) { f.place.truncate(f.place.len() - 1) }
+
+priv fn walk_fields(mut f: Finds, s: Spot) {
+    if f.list.len() >= MOST_JSON { return }
+    match (s.wanted.kind(), s.mine.kind()) {
+        (.Object, .Object) => {
+            for i in 0..s.wanted.len() {
+                let name = key(s.wanted.tree, s.wanted.id, i).to_owned()
+                let mine = s.mine.get(name)
+                let before = s.before.get(name)
+                if mine.id != 0 {
+                    enter(mut f, name)
+                    walk_fields(mut f, Spot { mine, wanted: s.wanted.at(i), before, known: s.known })
+                    leave(mut f)
+                } else {
+                    let here = s.known && before.id != 0
+                    note(mut f, name, .{ area: .JsonField, change: if here { .Removed } else { .Added }, side: if here { .Here } else { .There } })
+                }
+            }
+            for i in 0..s.mine.len() {
+                let name = key(s.mine.tree, s.mine.id, i).to_owned()
+                if s.wanted.get(name).id != 0 { continue }
+                let here = s.known && s.before.get(name).id == 0
+                note(mut f, name, .{ area: .JsonField, change: if here { .Added } else { .Removed }, side: if here { .Here } else { .There } })
+            }
+        }
+        (.Array, .Array) => {
+            if s.wanted.len() == 0 || s.mine.len() == 0 {
+                if s.wanted.len() > 0 {
+                    let here = s.known && s.before.kind() is .Array && s.before.len() > 0
+                    note(mut f, "", .{ area: .JsonField, change: if here { .Removed } else { .Added }, side: if here { .Here } else { .There } })
+                }
+                return
+            }
+            enter(mut f, "[]")
+            let before = if s.before.kind() is .Array && s.before.len() > 0 { s.before.at(0) } else { Value { tree: s.before.tree, id: 0 } }
+            walk_fields(mut f, Spot { mine: s.mine.at(0), wanted: s.wanted.at(0), before, known: s.known })
+            leave(mut f)
+        }
+        _ => {}
+    }
+}
+
+/// Finds the values of a type that the description does not have there.
+priv fn walk_types(mut s: Schema, mut f: Finds, at: (Both, Value)) {
+    let (b, before) = at
+    if f.list.len() >= MOST_JSON || !allow(mut s, 1) { return }
+    let changed = if b.open { !is_variable(b.mine) && no_branch_allows(mut s, b.own_place()) } else { type_changed(mut s, b) }
+    if changed {
+        let side: Side = if before.kind() is .Missing || before.kind() == b.mine.kind() { .There } else if before.kind() == b.theirs.kind() { .Here } else { .Both }
+        note(mut f, "", .{ area: .JsonField, change: .Turned, side, mine: kind_name(b.mine.kind()), theirs: kind_name(b.theirs.kind()) })
+        return
+    }
+    if b.open { return }
+    match (b.theirs.kind(), b.mine.kind()) {
+        (.Object, .Object) => {
+            for i in 0..b.theirs.len() {
+                let name = key(b.theirs.tree, b.theirs.id, i).to_owned()
+                let mine = b.mine.get(name)
+                if mine.id == 0 { continue }
+                enter(mut f, name)
+                let inner = Both { mine, theirs: b.theirs.at(i), shape: within(mut s, b.shape, name), open: is_open(mut s, b.shape, name) }
+                walk_types(mut s, mut f, (inner, before.get(name)))
+                leave(mut f)
+            }
+        }
+        (.Array, .Array) => {
+            if b.theirs.len() == 0 { return }
+            enter(mut f, "[]")
+            let first = if before.kind() is .Array && before.len() > 0 { before.at(0) } else { Value { tree: before.tree, id: 0 } }
+            let shape = item_shape(mut s, b.shape)
+            let open = items_open(mut s, b.shape)
+            for i in 0..b.mine.len() { walk_types(mut s, mut f, (Both { mine: b.mine.at(i), theirs: b.theirs.at(0), shape, open }, first)) }
+            leave(mut f)
+        }
+        _ => {}
+    }
+}
+
+priv fn kind_name(k: Kind) -> str {
+    match k {
+        .Missing | .Null => "null"
+        .String => "string"
+        .Number => "number"
+        .Bool => "boolean"
+        .Object => "object"
+        .Array => "array"
+    }
+}
