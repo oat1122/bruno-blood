@@ -38,6 +38,7 @@ pub fn request.send.Job.inputs(job: Job) -> Inputs
 pub fn request.send.references(secret: model.Secret) -> Vec<str>
 pub fn request.send.Veil.response(v: Veil, mut result: model.contract.SendResult, stop: std.sync.Atomic<bool>)
 pub fn request.send.Veil.with_base64(v: Veil) -> Veil
+pub fn request.send.Veil.with_mark(v: Veil, mark: str) -> Veil
 pub fn request.send.Veil.join(mut v: Veil, other: Veil, cookies: bool)  // also hides what `other` does, with its cookies or without
 pub fn request.send.Veil.hide_cookie(mut v: Veil, value: str)          // unless the value can be an ordinary word or number
 pub const request.send.SHOWN: u64                                      // how much of a body the timeline keeps
