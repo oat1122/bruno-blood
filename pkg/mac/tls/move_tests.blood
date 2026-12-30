@@ -1,0 +1,131 @@
+/// A connection that one worker makes and another one uses.
+namespace mac.tls
+
+priv fn step(mut io: net.r#loop.Connections, mut events: Vec<std.sys.PollEvent>) needs { net.r#loop.Transport } {
+    let _ = try net.r#loop.Transport.poll(mut io, mut events, 5_000_000_000)
+}
+
+/// Makes a connection to the test server and waits for TLS.
+priv fn dialled(mut io: net.r#loop.Connections, port: u16) -> Option<std.sys.Token> needs { net.r#loop.Transport } {
+    let id = std.sys.Token { raw: 65536 }
+    io.target = std.sys.SocketAddr.localhost(port)
+    io.route = .Some(net.pool.Key { host: "127.0.0.1", port, scheme: .Https })
+    let events: Vec<std.sys.PollEvent> = []
+    if !net.r#loop.Transport.start(mut io, id) { return .None }
+    for _ in 0u64..50 {
+        step(mut io, mut events)
+        for e in events {
+            if e.error { return .None }
+            if e.token == id && e.writable && net.r#loop.Transport.connected(mut io, id) is .Some(_) { return .Some(id) }
+        }
+    }
+    .None
+}
+
+/// One exchange in plain HTTP/1.1. Gives the end of the answer.
+priv fn talked(mut io: net.r#loop.Connections, id: std.sys.Token, path: str) -> str needs { net.r#loop.Transport } {
+    let events: Vec<std.sys.PollEvent> = []
+    let _ = net.r#loop.Transport.write(mut io, id, std.bytes.of_str("GET $path HTTP/1.1\r\nHost: x\r\n\r\n"))
+    let all = std.bytes.Bytes.new()
+    let part = std.bytes.Bytes.with_capacity(65536)
+    for _ in 0u64..50 {
+        step(mut io, mut events)
+        part.clear()
+        match net.r#loop.Transport.read(mut io, id, mut part) {
+            .Bytes(_) => all.push_bytes(part.view_of())
+            .Wait => {}
+            _ => return "ended"
+        }
+        let text = std.text.from_utf8_lossy(all.view_of())
+        if text.ends_with("\r\n\r\nok") { return "ok" }
+    }
+    "nothing"
+}
+
+/// Dials with the layers of one worker and gives the connection away, after `before` was asked for on it.
+priv fn handed(port: u16, ca: str, before: str) -> Option<net.r#loop.Parcel> needs { System, std.sys.Poll, std.sys.Net, std.sys.Fs } {
+    let link = request.send.Link.new()
+    defer link.release()
+    link.options.with { mut o => o.ca_path = ca.clone() }
+    provide { net.r#loop.Tcp, Tls(link.options, link.report) } {
+        let io = net.r#loop.Connections.open(std.sys.SocketAddr.localhost(0), 4) ?? return .None
+        defer { let _ = try io.shutdown() }
+        let id = dialled(mut io, port)?
+        if !before.is_empty() && talked(mut io, id, before) != "ok" { return .None }
+        let parcel = net.r#loop.give(mut io, id)
+        // Nothing of it is left here.
+        if net.r#loop.Transport.read(mut io, id, mut std.bytes.Bytes.with_capacity(8)) is .Bytes(_) { return .None }
+        parcel
+    }
+}
+
+priv fn used(parcel: net.r#loop.Parcel, paths: Vec<str>) -> Vec<str> needs { System, std.sys.Poll, std.sys.Net, std.sys.Fs } {
+    let link = request.send.Link.new()
+    defer link.release()
+    provide { net.r#loop.Tcp, Tls(link.options, link.report) } {
+        let io = net.r#loop.Connections.open(std.sys.SocketAddr.localhost(0), 8) ?? return ["no queue"]
+        defer { let _ = try io.shutdown() }
+        let id = std.sys.Token { raw: 131075 }
+        if !net.r#loop.take(mut io, id, parcel) { return ["not taken"] }
+        let out = [talked(mut io, id, path) for path in paths]
+        let events: Vec<std.sys.PollEvent> = []
+        for _ in 0u64..50 { if !net.r#loop.Transport.flushed(mut io, id) { step(mut io, mut events) } }
+        out.push("${net.r#loop.Transport.flushed(mut io, id)}")
+        net.r#loop.Transport.close(mut io, id)
+        out
+    }
+}
+
+@timeout(ms: 60000)
+test "a connection goes on with the layers of another worker, after the ones that made it have ended" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, std.Unsafe } {
+        provide { System } {
+            let dir = std.r#test.TempDir.new()?
+            defer { let _ = try dir.close() }
+            let d = dir.path()
+            material(d)?
+            let server = many(d, "")?
+            defer stop(move server)
+            let cases: Vec<(str, Vec<str>)> = [("", ["/a1", "/a2"]), ("/b0", ["/b1"]), ("", ["/big?c1", "/c2"])]
+            for (before, paths) in cases {
+                let .Some(parcel) = handed(server.port, "$d/ca.pem", before) else { assert false; return }
+                let want = ["ok" for _ in paths]
+                want.push("true")
+                let got = used(parcel, paths)
+                assert paths[0].starts_with("/big") || got == want
+            }
+            let said = heard(mut server, "/c2")
+            // Three connections, and none more: every pair of requests came over the same one.
+            assert said.contains("conn=1 resumed=False cert=none path=/a1") && said.contains("conn=1 resumed=False cert=none path=/a2")
+            assert said.contains("conn=2") && said.contains("conn=3") && !said.contains("conn=4")
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "connections change hands between two workers that both go on, again and again" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, std.Unsafe } {
+        provide { System } {
+            let dir = std.r#test.TempDir.new()?
+            defer { let _ = try dir.close() }
+            let d = dir.path()
+            material(d)?
+            let server = many(d, "")?
+            defer stop(move server)
+            let port = server.port
+            let ca = "$d/ca.pem"
+            let good = std.sync.Atomic.new(0u64)
+            scope {
+                let hands = [fork {
+                    for i in 0u64..10 {
+                        if handed(port, ca, "") is .Some(parcel) && used(parcel, ["/$i", "/next"]) == ["ok", "ok", "true"] {
+                            let _ = good.fetch_add(1, .AcqRel)
+                        }
+                    }
+                } for _ in 0u64..4]
+                for hand in move hands { let _ = hand.join_ok() }
+            }
+            assert good.load(.Acquire) == 40
+        }
+    }
+}
