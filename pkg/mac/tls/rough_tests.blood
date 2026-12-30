@@ -1,0 +1,180 @@
+/// Proxies that stall, break off or answer oddly, and many sends at once.
+namespace mac.tls
+
+/// Runs `act` beside a server that sends `replies[i]` after it heard something for the i-th time, and then holds the
+/// connection, or closes it when `leaves`.
+@inline
+priv fn scripted(replies: Vec<Vec<u8>>, leaves: bool, act: |u16| -> ()) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let port = std.sys.Net.local_port(listener)?
+    let over = std.sync.Atomic.new(false)
+    scope {
+        let server = fork {
+            while !over.load(.Acquire) {
+                let .Ok(fd) = try std.sys.Net.accept_nonblocking(listener) else {
+                    nap(1)
+                    continue
+                }
+                defer std.sys.Net.close_quiet(move fd)
+                recite(fd, replies, leaves, over)
+            }
+        }
+        act(port)
+        over.store(true, .Release)
+        server.join_ok()
+    }
+}
+
+priv fn recite(fd: std.os.Fd, replies: Vec<Vec<u8>>, leaves: bool, over: std.sync.Atomic<bool>) needs { std.sys.Net, std.sys.Clock } {
+    let rx = std.bytes.Bytes.new()
+    let turn: u64 = 0
+    while !over.load(.Acquire) {
+        match try std.sys.Net.recv_upto(fd, mut rx, 65536) {
+            .Ok(0) => return
+            .Ok(_) => {
+                if turn < replies.len() { let _ = try std.sys.Net.send(fd, replies[turn]) }
+                turn += 1
+                if leaves && turn >= replies.len() { return }
+            }
+            .Err(e) => if e.kind is .WouldBlock { nap(1) } else { return }
+        }
+    }
+}
+
+priv fn raw(text: str) -> Vec<u8> { std.bytes.of_str(text) }
+
+@timeout(ms: 60000)
+test "a proxy that closes or holds at any step is a failure of the proxy, in time" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, std.Unsafe } {
+        provide { System } {
+            let cases: Vec<(str, Vec<Vec<u8>>)> = [
+                ("http", [raw("")]), ("http", [raw("HTTP/1.1 200 OK\r\nX: ")]), ("http", [raw("HTTP/1.1 403 No\r\nContent-Length: 50\r\n\r\nhalf")])
+                ("socks5", [[5u8]]), ("socks5", [[5u8, 2]]), ("socks5", [[5u8, 2], [1u8, 0]]), ("socks5", [[5u8, 2], [1u8, 0], [5u8, 0, 0, 1, 0]])
+                ("socks4", [[0u8, 90, 0]])
+            ]
+            let wrong = ""
+            for (scheme, replies) in cases {
+                for leaves in [true, false] {
+                    scripted(replies, leaves, { port => stage({ hub =>
+                        let options = by("$scheme://127.0.0.1:$port", "ann:made-up", "")
+                        options.timeout_ms = 300
+                        let since = std.perf.now_ns()
+                        let f = reason(send(hub, get("https://shop.invalid/", options)))
+                        let took = (std.perf.now_ns() - since) / 1_000_000
+                        let fine = f is .Some(x) && x.kind is .Proxy && took < 1000
+                        if !fine { wrong.push("$scheme ${replies.len()} leaves=$leaves took $took ms: $f\n") }
+                    }) })?
+                }
+            }
+            std.r#test.assert_eq("what went wrong", wrong, "")
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "a stop ends a handshake at any step within 200 ms" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, std.Unsafe } {
+        provide { System } {
+            let slowest: u64 = 0
+            let ends: u64 = 0
+            let cases: Vec<(str, Vec<Vec<u8>>)> = [
+                ("http", [raw("")]), ("http", [raw("HTTP/1.1 200 OK\r\nX: ")]), ("https", [raw("")])
+                ("socks5", [[5u8]]), ("socks5", [[5u8, 2], [1u8, 0]]), ("socks4", [[0u8, 90]]), ("http", [raw("HTTP/1.1 200 OK\r\n\r\n")])
+            ]
+            for (scheme, replies) in cases {
+                scripted(replies, false, { port => stage({ hub =>
+                    let id = begin(hub, get("https://shop.invalid/", by("$scheme://127.0.0.1:$port", "ann:made-up", "")))
+                    nap(60)
+                    let since = std.perf.now_ns()
+                    cancel(hub, id)
+                    if last(follow(hub, id)) is .Cancelled { .. } { ends += 1 }
+                    slowest = std.num.max(slowest, (std.perf.now_ns() - since) / 1_000_000)
+                }) })?
+            }
+            assert ends == cases.len() && slowest < 200
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "bytes of the target that come with the answer of the proxy are not lost, and an endless head is refused" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, std.Unsafe } {
+        provide { System } {
+            let answers: Vec<str> = []
+            // The target answers at once, before it was asked, so both arrive in one piece.
+            let together = [5u8, 0, 0, 1, 0, 0, 0, 0, 0, 0].to_vec()
+            scripted([[5u8, 0], together, raw(OK)], false, { port => stage({ hub =>
+                answers.push(body_of(send(hub, get("http://shop.invalid/", by("socks5://127.0.0.1:$port", "", "")))))
+            }) })?
+            let endless = raw("HTTP/1.1 200 OK\r\n")
+            for _ in 0u64..9000 { endless.push_bytes("X: aaaaa\r\n") }
+            scripted([endless], false, { port => stage({ hub =>
+                let f = reason(send(hub, get("https://shop.invalid/", by("http://127.0.0.1:$port", "", ""))))
+                answers.push(if f is .Some(x) && x.kind is .Proxy { "refused" } else { "$f" })
+            }) })?
+            assert answers == ["ok", "refused"]
+        }
+    }
+}
+
+@timeout(ms: 90000)
+test "a hundred sends side by side pass one proxy, and a thousand cancelled handshakes leave nothing open" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, std.Unsafe } {
+        provide { System } {
+            let dir = std.r#test.TempDir.new()?
+            defer { let _ = try dir.close() }
+            let d = dir.path()
+            authority(d, "ca")?
+            issue(d, Leaf { name: "server", names: "DNS:shop.invalid" })?
+            let server = try { many(d, "-")? } catch { e => { let _ = dbg("${e.kind} ${e.path}"); fail e } }
+            defer stop(move server)
+            let good: u64 = 0
+            let asked = gated(.{}, { port => crowded({ hub =>
+                let options = by("http://127.0.0.1:$port", "", "$d/ca.pem")
+                options.timeout_ms = 20_000
+                let ids = [begin(hub, get("https://shop.invalid:${server.port}/$i", options)) for i in 0u64..100]
+                for id in ids { if body_of(follow(hub, id)) == "ok" { good += 1 } }
+            }) })?
+            assert good == 100 && !asked.is_empty() && asked.len() <= 100
+            let files: Vec<u64> = []
+            let size: Vec<u64> = []
+            let ends: u64 = 0
+            // The first half only warms up.
+            for _ in 0u64..2 {
+                let _ = gated(.{ drip: true }, { port => crowded({ hub =>
+                    for round in 0u64..10 {
+                        let kinds = ["http", "socks4", "socks5"]
+                        let ids = [begin(hub, get("https://shop.invalid:${server.port}/$i", by("${kinds[i % 3]}://127.0.0.1:$port", "", "$d/ca.pem"))) for i in 0u64..50]
+                        nap((round % 5).to_i64() * 3)
+                        for id in ids {
+                            cancel(hub, id)
+                            if last(follow(hub, id)).is_last() { ends += 1 }
+                        }
+                    }
+                }) })?
+                files.push(open_files())
+                size.push(std.perf.rss_bytes() ?? 0)
+            }
+            assert ends == 1000 && files[1] <= files[0]
+            assert size[1] < size[0] + 16_000_000
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "the page of a proxy that opens no tunnel is shown without the sign-in it repeats" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, std.Unsafe } {
+        provide { System } {
+            let detail = ""
+            scripted([raw("HTTP/1.1 403 Forbidden\r\nContent-Length: 27\r\n\r\nnot for you, made-up-word !!")], false, { port => stage({ hub =>
+                let context = request.prepare.Context { options: .{ proxy: .Through("http://127.0.0.1:$port"), proxy_auth: model.Secret.new("ann:made-up-word") } }
+                let done = whole_send(hub, .{ request: .{ url: "https://shop.invalid/" }, context })
+                if done.outcome is .Failed(f) { detail = "${f.kind} ${f.detail} ${done.timeline}" }
+            }) })?
+            assert detail.contains("Proxy") && detail.contains("does not allow") && detail.contains("not for you, <hidden>")
+            assert !detail.contains("made-up-word")
+        }
+    }
+}

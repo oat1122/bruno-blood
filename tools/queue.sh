@@ -8,6 +8,7 @@ wait=${QUEUE_WAIT:-3600}
 
 mode=alone
 case "$1" in compile | alone) mode=$1; shift ;; esac
+[ $# -gt 0 ] || { echo "ใช้: tools/queue.sh compile|alone <คำสั่ง>" >&2; exit 64; }
 if [ -n "$BRUNO_QUEUE_HELD" ]; then exec "$@"; fi
 
 busy() { echo "คิวไม่ว่าง: รอเกิน $wait วินาที ยังไม่ได้รันอะไร" >&2; exit 75; }
