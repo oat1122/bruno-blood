@@ -89,7 +89,7 @@ cut(mut s, tab, now)                            // the person does not wait for 
 
 ## Answers that come as events
 
-A large message is laid out by a worker. Until then the pane says so, the message before it is gone, and Copy and Save take the bytes as they came. Everything that is saved is what was on screen at the press. What a server says in a failure, a close reason or a subprotocol goes through `pane.safe_text`; a new connection hides the values of its headers again. `name_line(mut s, tab, address)` puts the address in place that the connection is really made to.
+A large message is laid out by a worker. Until then the pane says so, the message before it is gone, and Copy and Save take the bytes as they came. Everything that is saved is what was on screen at the press. What a server says in a failure, a close reason or a subprotocol goes through `pane.safe_text`; a new connection hides the values of its headers again. `.Aimed` puts the address in place that the connection is really made to.
 
 A 2xx answer whose `Content-Type` is `text/event-stream` is listed event by event while the server still sends, with the list of `stream/`; `flow.blood` holds it. The bytes stay beside it and can be shown instead ("ดูแบบดิบ") once it is over.
 
