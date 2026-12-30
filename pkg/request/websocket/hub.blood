@@ -1,0 +1,81 @@
+namespace request.websocket
+
+priv linear struct Board {
+    last: u64 = 0
+    stopped: bool = false
+    lines: Vec<Inbox> = Vec.new_linear<Inbox>()
+}
+
+/// Shared job queue, resolver and cancellation flags for a fixed set of workers.
+pub struct Hub {
+    priv board: std.sync.Mutex<Board>
+    priv jobs: std.sync.Channel<u64>
+    priv flags: Vec<std.sync.Atomic<bool>>
+    priv taken: std.sync.Atomic<u64>
+    priv names: net.r#loop.Resolver
+}
+
+/// Allocate once, then start count workers and a resolver.
+pub fn Hub.new(count: u64) -> Hub {
+    let flags: Vec<std.sync.Atomic<bool>> = []
+    for _ in 0u64..count { flags.push(std.sync.Atomic.new(false)) }
+    Hub {
+        board: std.sync.Mutex.new(Board {}), jobs: std.sync.Channel.new<u64>(0), flags: move flags
+        taken: std.sync.Atomic.new(0u64), names: net.r#loop.Resolver.new()
+    }
+}
+
+/// End all lines and unblock workers and resolution before joining.
+pub fn Hub.stop(hub: Hub) {
+    let ids = hub.board.with { mut b =>
+        b.stopped = true
+        [x.id for x in b.lines]
+    }
+    for id in ids { cancel_one(hub, id) }
+    hub.jobs.close()
+    hub.names.stop()
+}
+
+/// Free the queues after all workers and readers have returned.
+pub fn Hub.release(move hub: Hub) {
+    let Hub { board, jobs, names, .. } = move hub
+    jobs.release()
+    names.release()
+    let Board { lines, .. } = std.sync.Mutex.into_inner(move board)
+    lines.drain_with { move line => dispose(move line) }
+}
+
+/// Resolve names off the socket workers.
+pub fn resolve(hub: Hub) needs { std.sys.Dns } { provide { LocalNames } { hub.names.serve() } }
+
+priv layer LocalNames: std.sys.Dns needs { std.sys.Dns } {
+    fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } {
+        if local_name(host) { return ["::1", "127.0.0.1"] }
+        std.sys.Dns.resolve(host)?
+    }
+}
+
+priv fn find(b: Board, id: u64) -> Option<u64> { b.lines.find_index { x => x.id == id } }
+
+priv fn alarm(x: Inbox) -> Option<std.sys.Waker> {
+    if x.wake is .Some(w) { return .Some(w.share()) }
+    .None
+}
+
+priv fn ring(move wake: Option<std.sys.Waker>) {
+    if move wake is .Some(w) { w.wake(); w.release() }
+}
+
+priv fn cancel_one(hub: Hub, id: u64) {
+    let wake = hub.board.with { mut b =>
+        let .Some(i) = find(b, id) else { return Option<std.sys.Waker>.None }
+        if b.lines[i].ended { return .None }
+        if b.lines[i].desk is .Some(d) { hub.flags[d].store(true, .Release) }
+        b.lines[i].head.clear()
+        b.lines[i].items.clear()
+        b.lines[i].room.close()
+        deliver(mut b.lines[i], .Cancelled)
+        alarm(b.lines[i])
+    }
+    ring(move wake)
+}

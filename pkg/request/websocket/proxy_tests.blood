@@ -1,0 +1,99 @@
+namespace request.websocket
+
+priv fn demand(fd: std.os.Fd, expected: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    let rx = std.bytes.Bytes.new()
+    while rx.len() < expected.len {
+        if std.sys.Net.recv_upto(fd, mut rx, expected.len-rx.len())? == 0 { fail bad() }
+    }
+    if !std.bytes.eq(rx.view_of(), expected) { fail bad() }
+}
+
+priv fn gate(listener: std.os.Fd, scheme: str, target: u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    if scheme == "http" {
+        let head = head_of(fd)?
+        if !head.starts_with("CONNECT 127.0.0.1:$target HTTP/1.1") || !head.contains("Proxy-Authorization: Basic ${std.enc.base64_str("u:fake", .Standard)}") { fail bad() }
+        std.sys.Net.send(fd, "HTTP/1.1 200 Connection established\r\n\r\n")?
+    } else {
+        demand(fd, [5u8,2,0,2])?
+        std.sys.Net.send(fd, [5u8,2])?
+        demand(fd, [1u8,1,117,4,102,97,107,101])?
+        std.sys.Net.send(fd, [1u8,0])?
+        demand(fd, [5u8,1,0,1,127,0,0,1,(target >> 8).to_u8(),target.to_u8()])?
+        std.sys.Net.send(fd, [5u8,0,0,1,127,0,0,1,(target >> 8).to_u8(),target.to_u8()])?
+    }
+    let server = std.sys.Net.connect(std.sys.SocketAddr.localhost(target), .None)?
+    defer std.sys.Net.close_quiet(move server)
+    std.sys.Net.send(server, head_of(fd)?)?
+    let bytes = std.bytes.Bytes.new()
+    while std.bytes.find(bytes.view_of(), 0, bytes.len(), "\r\n\r\n") == bytes.len() {
+        if std.sys.Net.recv_upto(server, mut bytes, 16384)? == 0 { fail bad() }
+    }
+    let n = std.bytes.find(bytes.view_of(), 0, bytes.len(), "\r\n\r\n") + 8
+    while bytes.len() < n {
+        if std.sys.Net.recv_upto(server, mut bytes, n - bytes.len())? == 0 { fail bad() }
+    }
+    std.sys.Net.send(fd, bytes.view_of())?
+    bytes.clear()
+    while bytes.len() < 8 {
+        if std.sys.Net.recv_upto(fd, mut bytes, 8 - bytes.len())? == 0 { fail bad() }
+    }
+    std.sys.Net.send(server, bytes.view_of())?
+}
+
+priv fn origin(listener: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    let head = head_of(fd)?
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(switching(head, "")?)
+    http.ws_encode_frame_into(mut bytes, true, 8, [3u8,232u8], .None)
+    std.sys.Net.send(fd, bytes.view_of())?
+    let f = Frames {}
+    if frame(mut f, fd)?.opcode != 8 { fail bad() }
+    head
+}
+
+priv fn through(hub: Hub, scheme: str) -> (str, Log) needs {
+    mac.tls.System, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks
+    model.contract.Secrets, request.cookie.Cookies
+} fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let site = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+    defer std.sys.Net.close_quiet(move site)
+    let target = std.sys.Net.local_port(site)?
+    let job = job_for(target)
+    job.context.options.proxy = .Through("$scheme://127.0.0.1:$port")
+    job.context.options.proxy_auth = model.Secret.new("u:fake")
+    job.context.options.timeout_ms = 3000
+    scope {
+        let peer = fork { origin(site)? }
+        let relay = fork { gate(listener, scheme, target)? }
+        let worker = fork { secure_worker(hub)? }
+        let log = provide { Sockets.Live(hub) } { collect(Sockets.open(move job), .Gone) }
+        hub.stop()
+        let pair = (peer.join(), worker.join(), relay.join())
+        pair.2?
+        pair.1?
+        (pair.0?, move log)
+    }
+}
+
+@timeout(ms: 15000)
+test "HTTP CONNECT and SOCKS5 authenticate only to the gate for plain ws" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, std.Unsafe } {
+        provide { mac.tls.System } {
+            for scheme in ["http","socks5"] {
+                let hub = Hub.new(1)
+                defer hub.release()
+                let (head, log) = through(hub, scheme)?
+                assert head.starts_with("GET /echo HTTP/1.1")
+                assert !head.contains("Proxy-Authorization") && !head.contains("u:fake") && !head.contains(std.enc.base64_str("u:fake", .Standard))
+                assert last(log) is .Closed { code: 1000, .. }
+            }
+        }
+    }
+}

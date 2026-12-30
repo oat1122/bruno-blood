@@ -1,0 +1,122 @@
+namespace request.websocket
+
+priv fn bad() -> std.sys.IoError { .{ kind: .Invalid, path: "test peer" } }
+
+priv fn head_of(fd: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let data = std.bytes.Bytes.new()
+    while data.len() < 65536 {
+        if std.sys.Net.recv_upto(fd, mut data, 16384)? == 0 { break }
+        if std.bytes.find(data.view_of(), 0, data.len(), "\r\n\r\n") < data.len() { return std.text.from_utf8_lossy(data.view_of()) }
+    }
+    fail bad()
+}
+
+priv fn switching(head: str, protocol: str) -> str fails { std.sys.IoError } {
+    let mark = "Sec-WebSocket-Key: "
+    let at = (head.find(mark) ?? fail bad()) + mark.len()
+    if at + 24 > head.len() { fail bad() }
+    let key = http.websocket_accept_key(head[at..at+24])
+    let choice = if protocol.is_empty() { "" } else { "Sec-WebSocket-Protocol: $protocol\r\n" }
+    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $key\r\n$choice\r\n"
+}
+
+priv struct Frames { rx: std.bytes.Bytes = std.bytes.Bytes.new(), at: u64 = 0 }
+
+priv fn frame(mut f: Frames, fd: std.os.Fd) -> http.WsFrame needs { std.sys.Net } fails { std.sys.IoError } {
+    loop {
+        match http.ws_decode_frame(f.rx.view_of()[f.at..], net.websocket.LIMIT) {
+            .Frame { frame, consumed } => {
+                if !frame.masked || !frame.fin { fail bad() }
+                f.at += consumed
+                if f.at == f.rx.len() { f.rx.clear(); f.at = 0 }
+                return move frame
+            }
+            .Incomplete => if std.sys.Net.recv_upto(fd, mut f.rx, 65536)? == 0 { fail bad() }
+            _ => { fail bad() }
+        }
+    }
+}
+
+priv enum Script {
+    Echo, Reply(str), Bad(Vec<u8>), Gone, Wait, Cancel, Never, Both, Ping, Redirect, Large, Fragmented, Ours, CancelClose, NoPong, Half
+}
+
+priv struct Seen { head: str, close: Vec<u8> = [], messages: Vec<Vec<u8>> = [] }
+
+priv fn serve(listener: std.os.Fd, script: Script) -> Seen needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    let seen = Seen { head: head_of(fd)? }
+    if script is .Reply(reply) { std.sys.Net.send(fd, reply)?; return seen }
+    if script is .Wait { std.sys.Clock.sleep(.{ ns: 150000000 }); return seen }
+    if script is .Redirect {
+        std.sys.Net.send(fd, "HTTP/1.1 302 Moved\r\nLocation: /new\r\nSet-Cookie: foo=123\r\nContent-Length: 0\r\n\r\n")?
+        return serve(listener, .Gone)?
+    }
+    let response = std.bytes.Bytes.new()
+    response.push_str(switching(seen.head, if script is .Echo { "soap" } else { "" })?)
+    if script is .Bad(damage) { response.push_bytes(damage) }
+    if script is .Both { http.ws_encode_frame_into(mut response, true, 8, [3u8, 232u8], .None) }
+    if script is .Echo {
+        let text: [u8] = "ส🌻"
+        http.ws_encode_frame_into(mut response, false, 1, text[..1], .None)
+        http.ws_encode_frame_into(mut response, true, 9, "Q", .None)
+        http.ws_encode_frame_into(mut response, false, 0, text[1..5], .None)
+        http.ws_encode_frame_into(mut response, true, 0, text[5..], .None)
+    }
+    std.sys.Net.send(fd, response.view_of())?
+    if script is .Gone { return seen }
+    if script is .Half { std.sys.Net.shutdown_write(fd)? }
+    if script is .Cancel | .Half {
+        let bytes = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv_upto(fd, mut bytes, 32)?
+        return seen
+    }
+    let f = Frames {}
+    loop {
+        let got = frame(mut f, fd)?
+        if got.opcode == 8 {
+            seen.close = got.payload.clone()
+            if script is .Ours {
+                let reply = http.ws_encode_frame(true, 8, got.payload, .None)
+                std.sys.Net.send(fd, reply.view_of())?
+            }
+            if script is .Never | .CancelClose {
+                let bytes = std.bytes.Bytes.new()
+                let _ = std.sys.Net.recv_upto(fd, mut bytes, 32)?
+            }
+            return seen
+        }
+        if got.opcode == 10 {
+            if got.payload != b"Q" { fail bad() }
+            continue
+        }
+        if script is .Ping | .NoPong && got.opcode != 9 { fail bad() }
+        if script is .NoPong {
+            let bytes = std.bytes.Bytes.new()
+            if std.sys.Net.recv_upto(fd, mut bytes, 32)? != 0 { fail bad() }
+            return seen
+        }
+        let opcode = if got.opcode == 9 { 10u8 } else { got.opcode }
+        if script is .Fragmented {
+            let block = std.bytes.Bytes.with_capacity(49152)
+            for i in 0u64..got.payload.len() {
+                block.push_byte(if i == 0 { 2 } else if i+1 == got.payload.len() { 128 } else { 0 })
+                block.push_byte(1)
+                block.push_byte(got.payload[i])
+                if block.len() == 49152 || i+1 == got.payload.len() {
+                    std.sys.Net.send(fd, block.view_of())?
+                    block.clear()
+                }
+            }
+        } else {
+            let reply = http.ws_encode_frame(true, opcode, got.payload, .None)
+            std.sys.Net.send(fd, reply.view_of())?
+        }
+        seen.messages.push(move got.payload)
+        if seen.messages.len() == (if script is .Echo { 4u64 } else { 1u64 }) {
+            let end = http.ws_encode_frame(true, 8, [3u8, 232u8, 98u8, 121u8, 101u8], .None)
+            std.sys.Net.send(fd, end.view_of())?
+        }
+    }
+}

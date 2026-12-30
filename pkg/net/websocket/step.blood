@@ -1,0 +1,167 @@
+// Adapted from Blood v0.0.26 pkg/http (MIT, see LICENSE).
+namespace net.websocket
+
+priv fn step_frame_slice(
+    mut c: WsClient,
+    is_open: bool,
+    avail: [u8],
+    mut events: Vec<WsEvent>,
+) -> (WsStep, u64) fails { WsError } {
+    let alen: u64 = avail.len()
+    if alen < 2u64 {
+        return (WsStep.NeedMore, 0u64)
+    }
+    let max_frame: u64 = LIMIT
+    let b0: u8 = avail[0]
+    let b1: u8 = avail[1]
+
+    if b0 == 0x81u8 && (b1 & 0x80u8) == 0u8 && (c.flags & WS_FLAG_HAS_ASSEMBLY) == 0u8 {
+        let len7: u8 = b1 & 0x7fu8
+        let hdr: u64 = 2u64
+        let plen: u64 = if len7 < 126u8 {
+            len7.to_u64()
+        } else if len7 == 126u8 {
+            if alen < 4u64 { return (WsStep.NeedMore, 0u64) }
+            hdr = 4u64
+            let p: u64 = (avail[2].to_u64() << 8u64) | avail[3].to_u64()
+            if p < 126u64 {
+                fail_protocol(mut c, is_open, WS_CLOSE_PROTOCOL_ERROR)
+                fail WsError.MalformedFrame
+            }
+            p
+        } else {
+            if alen < 10u64 { return (WsStep.NeedMore, 0u64) }
+            hdr = 10u64
+            let p: u64 = ws_read_u64_be(avail, 2u64)
+            if (p >> 63u64) != 0u64 || p <= 0xffffu64 {
+                fail_protocol(mut c, is_open, WS_CLOSE_PROTOCOL_ERROR)
+                fail WsError.MalformedFrame
+            }
+            p
+        }
+        if plen > max_frame {
+            fail_protocol(mut c, is_open, WS_CLOSE_MESSAGE_TOO_BIG)
+            fail WsError.TooLarge { len: plen, max: max_frame }
+        }
+        if plen > alen - hdr {
+            return (WsStep.NeedMore, 0u64)
+        }
+        let payload: [u8] = avail[hdr..hdr + plen]
+        let max_msg: u64 = LIMIT
+        if plen > max_msg {
+            if !std.bytes.is_valid_utf8(payload) {
+                fail_protocol(mut c, is_open, WS_CLOSE_INVALID_PAYLOAD)
+                fail WsError.InvalidUtf8
+            }
+            fail_protocol(mut c, is_open, WS_CLOSE_MESSAGE_TOO_BIG)
+            fail WsError.TooLarge { len: plen, max: max_msg }
+        }
+        let text: str = try { std.bytes.to_str(payload)? } catch {
+            std.Malformed { .. } => {
+                fail_protocol(mut c, is_open, WS_CLOSE_INVALID_PAYLOAD)
+                fail WsError.InvalidUtf8
+            },
+        }
+        events.push(WsEvent.Message(Message.Text(move text)))
+        return (WsStep.Continue, hdr + plen)
+    }
+
+    let ready: bool = try { ws_preflight_server_frame(avail, max_frame)? } catch {
+        err => {
+            let code: u16 = ws_violation_close_code(err)
+            fail_protocol(mut c, is_open, code)
+            fail err
+        },
+    }
+    if !ready {
+        return (WsStep.NeedMore, 0u64)
+    }
+
+    let decode_cap: u64 = std.num.max<u64>(max_frame, WS_MAX_CONTROL_BYTES)
+    let decoded: WsDecoded = ws_decode_frame(avail, decode_cap)
+    let (frame, consumed): (WsFrame, u64) = match move decoded {
+        WsDecoded.Incomplete => return (WsStep.NeedMore, 0u64),
+        WsDecoded.TooLarge { len, max: _ } => {
+            fail_protocol(mut c, is_open, WS_CLOSE_MESSAGE_TOO_BIG)
+            fail WsError.TooLarge { len, max: max_frame }
+        },
+        WsDecoded.Malformed => {
+            let err: WsError = ws_classify_malformed(avail)
+            let code: u16 = ws_violation_close_code(err)
+            fail_protocol(mut c, is_open, code)
+            fail err
+        },
+        WsDecoded.Frame { frame, consumed } => (frame, consumed),
+    }
+    if frame.masked {
+        fail_protocol(mut c, is_open, WS_CLOSE_PROTOCOL_ERROR)
+        fail WsError.MaskedServerFrame
+    }
+    let WsFrame { fin, opcode, payload, masked: _ } = move frame
+    if opcode == WS_OPCODE_PING {
+
+        if (c.flags & WS_FLAG_AUTO_PONG) != 0u8 {
+            ensure_cold(mut c)
+            c.cold[0].pending_pong = Option.Some(payload.clone())
+            c.flags = c.flags | WS_FLAG_HAS_PONG
+        }
+        events.push(WsEvent.Ping(move payload))
+        return (WsStep.Continue, consumed)
+    }
+    if opcode == WS_OPCODE_PONG {
+        events.push(WsEvent.Pong(move payload))
+        return (WsStep.Continue, consumed)
+    }
+    if opcode == WS_OPCODE_CLOSE {
+        let close_info: WsClose = try { ws_decode_close_payload(payload.view_of())? } catch {
+            err => {
+                let code: u16 = ws_violation_close_code(err)
+                fail_protocol(mut c, is_open, code)
+                fail err
+            },
+        }
+        if is_open {
+            match close_info {
+                WsClose.NoStatus => {
+                    c.flags = (c.flags & (0xffu8 ^ WS_FLAG_CLOSE_MASK)) | WS_FLAG_CLOSE_NO_STATUS
+                    c.pending_close_code = 0u16
+                },
+                WsClose.Status { code, reason: _ } => {
+                    c.flags = (c.flags & (0xffu8 ^ WS_FLAG_CLOSE_MASK)) | WS_FLAG_CLOSE_CODE
+                    c.pending_close_code = code
+                },
+            }
+        }
+        abort_closed(mut c)
+        events.push(WsEvent.Closed(WsClosed.Clean(move close_info)))
+        return (WsStep.Done, consumed)
+    }
+    if payload.len() > max_frame {
+        fail_protocol(mut c, is_open, WS_CLOSE_MESSAGE_TOO_BIG)
+        fail WsError.TooLarge { len: payload.len(), max: max_frame }
+    }
+    let assembly: WsAssembly = if (c.flags & WS_FLAG_HAS_ASSEMBLY) != 0u8 {
+        c.flags = c.flags & (0xffu8 ^ WS_FLAG_HAS_ASSEMBLY)
+        std.mem.replace(mut c.cold[0].assembly, WsAssembly.Idle)
+    } else {
+        WsAssembly.Idle
+    }
+    let next_assembly: WsAssembly = try {
+        ws_apply_data_frame(move assembly, fin, opcode, move payload, LIMIT, mut events)?
+    } catch {
+        err => {
+            let code: u16 = ws_violation_close_code(err)
+            fail_protocol(mut c, is_open, code)
+            fail err
+        },
+    }
+    if next_assembly is WsAssembly.Idle {
+        maybe_drop_cold(mut c)
+    } else {
+        ensure_cold(mut c)
+        c.cold[0].assembly = move next_assembly
+        c.flags = c.flags | WS_FLAG_HAS_ASSEMBLY
+    }
+    (WsStep.Continue, consumed)
+}
+

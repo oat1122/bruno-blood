@@ -1,0 +1,105 @@
+namespace request.websocket
+
+/// Serve one line at a time until the hub stops. Give each worker its own transport and TLS link.
+pub fn work(hub: Hub, link: request.send.Link) needs {
+    net.r#loop.Transport, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Clock
+    model.contract.Secrets, model.contract.Keys, request.cookie.Cookies
+} fails { std.sys.IoError } {
+    let desk = hub.taken.fetch_add(1, .AcqRel)
+    if desk >= hub.flags.len() { return }
+    let client = net.h1.Client.open(hub.names, hub.flags[desk])?
+    defer client.close()?
+    let wake = client.waker()?
+    defer wake.release()
+    while (try hub.jobs.recv()) is .Ok(id) {
+        let worker = Worker { hub, desk, id, link }
+        let job: Option<request.send.Job> = hub.board.with { mut b =>
+            let .Some(i) = find(b, id) else { return .None }
+            if b.lines[i].ended { return .None }
+            hub.flags[desk].store(false, .Release)
+            b.lines[i].desk = .Some(desk)
+            let old = std.mem.replace(mut b.lines[i].wake, .Some(wake.share()))
+            if move old is .Some(w) { w.release() }
+            b.lines[i].job.take()
+        }
+        let .Some(order) = move job else { continue }
+        post(worker, .Started { at: std.perf.now_ns() })
+        let result = try connect(mut client, worker, move order)
+        match move result {
+            .Ok(e) => post(worker, .Closed { code: e.code, reason: move e.reason, by_us: e.by_us })
+            .Err(e) => post(worker, .Failed(move e))
+        }
+    }
+}
+
+priv fn connect(mut client: net.h1.Client, worker: Worker, move job: request.send.Job) -> net.websocket.End needs {
+    net.r#loop.Transport, std.sys.Random, std.sys.Fs, std.sys.Clock, model.contract.Secrets, model.contract.Keys, request.cookie.Cookies
+} fails { model.contract.Failure } {
+    let plan = prepare(mut job)?
+    let began = std.perf.now_ns()
+    let budget = plan.wire.options.timeout_ms
+    loop {
+        if halted(worker) { fail model.contract.Failure { kind: .Cancelled } }
+        let w = plan.wire.clone()
+        offer(mut w, job, mut plan)?
+        let via = via_for(w, worker.hub.flags[worker.desk])?
+        if budget > 0 {
+            let elapsed = (std.perf.now_ns() - began) / 1000000
+            if elapsed >= budget { fail model.contract.Failure { kind: .Timeout, phase: .Connect } }
+            w.options.timeout_ms = budget - elapsed
+        }
+        let veil = cover(plan, w, via)
+        worker.link.options.with { mut o => o = w.options.clone() }
+        while worker.link.report.try_recv() is .Ok(_) {}
+        let a = provide { Progress(worker) } { net.websocket.handshake(mut client, w, via)? }
+        if halted(worker) { fail model.contract.Failure { kind: .Cancelled } }
+        while worker.link.report.try_recv() is .Ok(event) {
+            if event is .Failed { failure, .. } && !a.complete { a.failure = .Some(failure.clone()) }
+        }
+        if a.complete { keep(job, w.url, a.head) }
+        if a.failure.is_none() && a.head.status == 101 {
+            post(worker, .Opened { status: 101, headers: veil.headers(a.head.headers), protocol: veil.text(a.protocol), timing: a.timing })
+            return provide { Mail(worker) } { net.websocket.run(mut client, a.body, job.request.settings.keep_alive_ms)? }
+        }
+        if a.complete && redirect(mut plan, job, a.head) { continue }
+        tunnel_answer(mut a, via)
+        if a.complete || a.head.status != 0 {
+            let body = if a.body.len() >= 65536 { veil.start(a.body) } else { veil.bytes(a.body) }
+            body.truncate(65536)
+            post(worker, .Refused { status: a.head.status, headers: veil.headers(a.head.headers), body })
+        }
+        let failure = a.failure ?? model.contract.Failure { kind: .Protocol, phase: .Receive, detail: "The server refused the WebSocket upgrade." }
+        failure.detail = veil.text(failure.detail)
+        fail failure
+    }
+}
+
+priv fn redirect(mut plan: Plan, job: request.send.Job, head: model.contract.ResponseHead) -> bool needs { std.sys.Random } {
+    let settings = job.request.settings
+    if head.status == 401 && (settings.forward_auth || request.redirect.same_site(plan.origin, plan.wire.url)) {
+        let auth = request.prepare.effective(job.request, job.context)
+        if !(auth.mode is .Digest) { return false }
+        let digest = request.auth.basic.Digest { login: auth.digest.clone(), scope: plan.scope.clone() }
+        return request.auth.basic.digest(mut plan.wire, head, mut digest) ?? false
+    }
+    if !settings.follow_redirects { return false }
+    let next = head.clone()
+    for h in mut next.headers { if std.text.eq_ignore_ascii_case(h.name, "Location") { h.value = as_http(h.value) } }
+    let .Go(to) = plan.trail.turn(plan.wire, next) else { return false }
+    plan.trail.follow(mut plan.wire, next, to)
+    true
+}
+
+priv layer Progress(worker: Worker): net.r#loop.Transport needs { net.r#loop.Transport } {
+    fn connected(mut io: net.r#loop.Connections, id: std.sys.Token) -> Option<u64> {
+        let spent = net.r#loop.Transport.connected(mut io, id)?
+        post(worker, .Connected { remote: io.target.text(), reused: false })
+        while worker.link.report.try_recv() is .Ok(event) {
+            if event is .TlsDone { version, protocol } {
+                post(worker, .TlsDone { version: version.clone(), protocol: protocol.clone() })
+            }
+        }
+        .Some(spent)
+    }
+    ..
+}
