@@ -4,8 +4,6 @@ namespace net.h2.load
 
 /// Requests at once on one line when nobody says how many.
 priv const SHARED: u64 = 100
-/// How often a request goes out that no server has handled.
-priv const TRIES: u8 = 3
 
 /// What a run sends. `plan` is read as for HTTP/1.1, but its `connections` are the requests at once, and it needs a
 /// schedule.
@@ -16,6 +14,8 @@ pub struct Load {
     pub secure: bool = false
     /// Requests at once on one line. 0: as many as the server takes, at most 100.
     pub streams: u64 = 0
+    /// Goes up while the run makes more lines than it ever had open.
+    pub lines: Option<view std.sync.Atomic<u64>> = .None
 }
 
 /// One of the requests at once.
@@ -26,8 +26,12 @@ priv struct Shot {
     /// The token of its line, 0 while it waits for one.
     line: u64 = 0
     stream: u32 = 0
+    /// Of the last answer, be it only one before the final one.
     status: u16 = 0
-    tries: u8 = 0
+    /// How often it went out.
+    tries: u64 = 0
+    /// Until then its body waits for the server to ask for it.
+    asks: u64 = 0
     /// Its bytes, when it has some of its own, and what is left of its body.
     own: Vec<u8> = []
     at: u64 = 0
@@ -37,9 +41,12 @@ priv struct Shot {
 priv struct Crowd {
     shots: Vec<Shot>
     free: Vec<u64>
-    /// Who waits for a line. An entry counts only as long as its shot does wait.
+    /// Who waits for a line.
     held: std.VecDeque<u64>
     lanes: Vec<Lane> = []
+    /// Bytes that went over all lines and are in no sample yet.
+    sent: u64 = 0
+    received: u64 = 0
     samples: Vec<net.pool.Sample> = []
     report: net.pool.Report
     /// The request of all, when they have none of their own.
@@ -66,7 +73,7 @@ priv fn crowd(load: Load) -> Crowd fails { std.sys.IoError } {
         c.generation = id.raw - net.r#loop.index(id)
         c.lanes.push(Lane { line: net.h2.Line.open(id), open: true, up: true })
         c.report.dials = 1
-        c.report.lines = 1
+        count_lines(mut c, load)
     }
     c
 }
@@ -93,7 +100,7 @@ pub fn drive(mut io: net.r#loop.Connections, load: Load, stop: std.sync.Atomic<b
         place(mut c, mut io, load, now)
         if c.fatal is .Some(e) { fail e.clone() }
         if (c.exhausted || now >= load.plan.until) && c.free.len() == c.shots.len() { break }
-        for k in 0u64..c.lanes.len() { write_out(mut c, mut io, load, k) }
+        for k in 0u64..c.lanes.len() { write_out(mut c, mut io, load, k, mut buf) }
         observe(c.samples)
         c.samples.clear()
         let wait = std.num.min(scan - now, load.plan.deadline - now)
@@ -106,6 +113,7 @@ pub fn drive(mut io: net.r#loop.Connections, load: Load, stop: std.sync.Atomic<b
     let end = std.num.min(load.plan.deadline, std.perf.now_ns())
     for s in c.shots { if s.busy { c.report.waits.push(end.saturating_sub(s.due)) } }
     c.report.cancelled = c.report.waits.len()
+    c.report.ended = end
     std.mem.replace(mut c.report, net.pool.Report.new())
 }
 
@@ -126,24 +134,31 @@ priv fn fetch(mut c: Crowd, load: Load, now: u64) {
 
 /// Ends the requests that took too long. The others on their lines go on.
 priv fn expire(mut c: Crowd, mut io: net.r#loop.Connections, load: Load, now: u64) needs { net.r#loop.Transport } {
+    let waited = false
     for i in 0u64..c.shots.len() {
         if !c.shots[i].busy || now - c.shots[i].started < load.plan.timeout_ns { continue }
-        let k = c.lanes.find_index({ l => l.open && l.line.id.raw == c.shots[i].line })
-        if k is .Some(lane) {
+        waited = waited || c.shots[i].line == 0
+        if c.lanes.find_index({ l => l.open && l.line.id.raw == c.shots[i].line }) is .Some(lane) {
             c.lanes[lane].line.session.cancel(c.shots[i].stream, .Cancel)
             // The connection may have died without a word. The next requests get a new one, as over HTTP/1.1.
             if now - c.lanes[lane].last >= load.plan.timeout_ns / 2 { c.lanes[lane].line.session.leaving = true }
         }
-        done(mut c, i, .Some(.Timeout), k)
+        done(mut c, i, .Some(.Timeout))
+    }
+    if waited {
+        for _ in 0u64..c.held.len() {
+            let i = c.held.pop_front() ?? break
+            if c.shots[i].busy { c.held.push_back(i) }
+        }
     }
     for k in 0u64..c.lanes.len() {
         if c.lanes[k].open && !c.lanes[k].up && now - c.lanes[k].began >= load.plan.timeout_ns { lose(mut c, mut io, load, k, .Timeout) }
     }
 }
 
-/// Counts a request that is over. What its line moved since the last one counts as its bytes.
-priv fn done(mut c: Crowd, i: u64, failure: Option<model.contract.FailureKind>, lane: Option<u64>) {
-    let (sent, received) = if lane is .Some(k) { traffic(mut c.lanes[k]) } else { (0u64, 0u64) }
+/// Counts a request that is over. What went over the lines since the last one counts as its bytes.
+priv fn done(mut c: Crowd, i: u64, failure: Option<model.contract.FailureKind>) {
+    let (sent, received) = (std.mem.replace(mut c.sent, 0), std.mem.replace(mut c.received, 0))
     c.samples.push(.{ status: c.shots[i].status, failure, elapsed: std.perf.now_ns() - c.shots[i].due, sent, received })
     if failure is .None { c.report.success += 1 } else { c.report.errors += 1 }
     c.shots[i] = Shot {}
