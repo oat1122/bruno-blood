@@ -1,0 +1,209 @@
+/// Reads a regular expression of JavaScript. It has two grammars, and `strict` is the one that the flag `u` asks for.
+namespace script.ported.pattern
+
+@derive(Eq)
+pub enum Unread {
+    /// JavaScript refuses it as well.
+    Wrong(str)
+    /// JavaScript knows it, and what is here does not.
+    Strange(str)
+}
+
+/// A part names the parts inside it by their place in `Tree.parts`.
+priv enum Part {
+    Letters(Set)
+    Start
+    End
+    Edge { inside: bool }
+    Series { parts: Vec<u64> }
+    Choice { parts: Vec<u64> }
+    Repeat { body: u64, least: u64, most: Option<u64>, lazy: bool }
+    Group { body: u64, index: u64 }
+    Look { body: u64, behind: bool, negated: bool }
+    Same { index: u64 }
+}
+
+pub struct Tree {
+    priv parts: Vec<Part>
+    priv root: u64
+    /// The name of every group in the order in which they open, empty for one without.
+    priv names: Vec<str>
+}
+
+priv struct Reader {
+    units: Vec<u32>
+    at: u64 = 0
+    strict: bool
+    dot_all: bool
+    words: Vec<(u32, u32)>
+    parts: Vec<Part> = []
+    names: Vec<str>
+    groups: u64 = 0
+    depth: u64 = 0
+}
+
+pub fn read(source: [u8], flags: str) -> Tree fails { Unread } {
+    let strict = flags.contains("u")
+    let units = units_of(source, strict) ?? { fail .Strange("it holds bytes that are no text") }
+    let words = WORDS[0..4].to_vec()
+    // Where case does not matter the flag `u` counts two letters more, which are an `s` and a `k` then.
+    if strict && flags.contains("i") { words.push((0x17F, 0x17F)); words.push((0x212A, 0x212A)) }
+    let r = Reader { names: names_of(units), units, strict, dot_all: flags.contains("s"), words }
+    let root = choice(mut r)?
+    if r.at < r.units.len() { fail .Wrong("Unmatched ')'") }
+    Tree { parts: r.parts, root, names: r.names }
+}
+
+priv fn names_of(units: [u32]) -> Vec<str> {
+    let names: Vec<str> = []
+    let inside = false
+    let i = 0u64
+    while i < units.len {
+        let c = units[i]
+        i += 1
+        if c == '\\' { i += 1; continue }
+        if c == '[' { inside = true } else if c == ']' { inside = false }
+        if c != '(' || inside { continue }
+        if i >= units.len || units[i] != '?' { names.push(""); continue }
+        if i + 2 >= units.len || units[i+1] != '<' || units[i+2] == '=' || units[i+2] == '!' { continue }
+        let name = ""
+        i += 2
+        while i < units.len && units[i] != '>' { name.push(shown(units[i])); i += 1 }
+        names.push(name)
+    }
+    names
+}
+
+priv fn sees(r: Reader, text: str) -> bool {
+    if r.at + text.len() > r.units.len() { return false }
+    for i in 0..text.len() { if r.units[r.at + i] != text.byte(i).to_u32() { return false } }
+    true
+}
+
+priv fn takes(mut r: Reader, text: str) -> bool {
+    let yes = sees(r, text)
+    if yes { r.at += text.len() }
+    yes
+}
+
+priv fn add(mut r: Reader, move part: Part) -> u64 {
+    r.parts.push(move part)
+    r.parts.len() - 1
+}
+
+priv fn lone(mut r: Reader, unit: u32) -> u64 { add(mut r, .Letters(Set { ranges: [(unit, unit)] })) }
+
+priv fn choice(mut r: Reader) -> u64 fails { Unread } {
+    if r.depth > 100 { fail .Strange("more than 100 groups stand inside each other") }
+    r.depth += 1
+    let parts: Vec<u64> = [series(mut r)?]
+    while takes(mut r, "|") { parts.push(series(mut r)?) }
+    r.depth -= 1
+    if parts.len() == 1 { parts[0] } else { add(mut r, .Choice { parts }) }
+}
+
+priv fn series(mut r: Reader) -> u64 fails { Unread } {
+    let parts: Vec<u64> = []
+    while r.at < r.units.len() && !sees(r, "|") && !sees(r, ")") {
+        let (body, solid) = atom(mut r)?
+        if bounds(mut r)? is .Some((least, most)) {
+            if !solid { fail .Wrong("Nothing to repeat") }
+            body = add(mut r, .Repeat { body, least, most, lazy: takes(mut r, "?") })
+        }
+        parts.push(body)
+    }
+    add(mut r, .Series { parts })
+}
+
+/// One part, and whether it may come more than once.
+priv fn atom(mut r: Reader) -> (u64, bool) fails { Unread } {
+    if takes(mut r, "^") { return (add(mut r, .Start), false) }
+    if takes(mut r, "$") { return (add(mut r, .End), false) }
+    if takes(mut r, ".") { return (add(mut r, .Letters(Set { ranges: if r.dot_all { [] } else { LINE_ENDS[0..3].to_vec() }, negated: true })), true) }
+    if takes(mut r, "(") { return group(mut r)? }
+    if takes(mut r, "[") { return (class(mut r)?, true) }
+    if takes(mut r, "\\") { return escape(mut r)? }
+    if bounds(mut r)? is .Some(_) { fail .Wrong("Nothing to repeat") }
+    if r.strict && (sees(r, "{") || sees(r, "}") || sees(r, "]")) { fail .Wrong("Lone quantifier brackets") }
+    r.at += 1
+    (lone(mut r, r.units[r.at - 1]), true)
+}
+
+/// How often what stands before may come: the least and the most.
+priv fn bounds(mut r: Reader) -> Option<(u64, Option<u64>)> fails { Unread } {
+    if takes(mut r, "*") { return .Some((0, .None)) }
+    if takes(mut r, "+") { return .Some((1, .None)) }
+    if takes(mut r, "?") { return .Some((0, .Some(1))) }
+    let from = r.at
+    if !takes(mut r, "{") { return .None }
+    if number(mut r) is .Some(least) {
+        let most: Option<u64> = .Some(least)
+        if takes(mut r, ",") { most = number(mut r) }
+        if takes(mut r, "}") {
+            let last = most ?? least
+            if last < least { fail .Wrong("numbers out of order in {} quantifier") }
+            if last > 10000 { fail .Strange("a part comes more than 10,000 times") }
+            return .Some((least, most))
+        }
+    }
+    if r.strict { fail .Wrong("Incomplete quantifier") }
+    r.at = from
+    .None
+}
+
+priv fn number(mut r: Reader) -> Option<u64> {
+    let from = r.at
+    let n = 0u64
+    while r.at < r.units.len() && is_digit(r.units[r.at]) {
+        n = std.num.min(n * 10 + (r.units[r.at] - 48).to_u64(), 1000000)
+        r.at += 1
+    }
+    if r.at == from { .None } else { .Some(n) }
+}
+
+priv fn group(mut r: Reader) -> (u64, bool) fails { Unread } {
+    if takes(mut r, "?:") { return (closed(mut r)?, true) }
+    if takes(mut r, "?=") { return (look(mut r, false, false)?, !r.strict) }
+    if takes(mut r, "?!") { return (look(mut r, false, true)?, !r.strict) }
+    if takes(mut r, "?<=") { return (look(mut r, true, false)?, false) }
+    if takes(mut r, "?<!") { return (look(mut r, true, true)?, false) }
+    if takes(mut r, "?<") {
+        let text = name(mut r)?
+        if r.names[0..r.groups].any({ n => n == text }) { fail .Strange("two groups are called `$text`") }
+    }
+    else if takes(mut r, "?") {
+        while takes(mut r, "i") || takes(mut r, "m") || takes(mut r, "s") || takes(mut r, "-") {}
+        if sees(r, ":") { fail .Strange("flags inside a pattern, as in `(?i:`, are too new for the most of them") }
+        fail .Wrong("Invalid group")
+    }
+    r.groups += 1
+    let index = r.groups
+    let body = closed(mut r)?
+    (add(mut r, .Group { body, index }), true)
+}
+
+priv fn look(mut r: Reader, behind: bool, negated: bool) -> u64 fails { Unread } {
+    let body = closed(mut r)?
+    add(mut r, .Look { body, behind, negated })
+}
+
+priv fn closed(mut r: Reader) -> u64 fails { Unread } {
+    let body = choice(mut r)?
+    if !takes(mut r, ")") { fail .Wrong("Unterminated group") }
+    body
+}
+
+/// The name of a group up to its `>`.
+priv fn name(mut r: Reader) -> str fails { Unread } {
+    let from = r.at
+    let text = ""
+    while r.at < r.units.len() && r.units[r.at] != '>' {
+        let c = r.units[r.at]
+        if c == '\\' { fail .Strange("the name of a group holds a `\\`") }
+        if c < 128 && !is_word(c) && c != '$' || r.at == from && is_digit(c) { fail .Wrong("Invalid capture group name") }
+        text.push(shown(c))
+        r.at += 1
+    }
+    if text.is_empty() || !takes(mut r, ">") { fail .Wrong("Invalid capture group name") }
+    text
+}

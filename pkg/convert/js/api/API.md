@@ -67,7 +67,9 @@ Names with `@` stand for what a script holds: `@reply` is an answer of `bru.send
 |---|---|
 | a command of Bruno | `hosts.blood`, `lists.blood` for `headerList`, cookies and messages, `cookies.blood` for the jar |
 | a command of Postman | `postman.blood`, then `response.blood`, `send.blood`, `answers.blood`, `later.blood` for `.then()` |
-| an assertion | `words.blood`, then `expect.blood`, `assert.blood`, `response.blood` for `pm.response.to` |
+| an assertion | `words.blood`, then `expect.blood`, `assert.blood`, `response.blood` for `pm.response.to`, `operands.blood` for its arguments, `sure.blood` for what fails without a value |
+| `tests["name"]`, another value for a name of the host | `results.blood` |
+| a variable that gets `undefined` | `unset.blood` |
 | a library | `modules.blood`, then `digests.blood`, `bytes.blood`, `schemas.blood`, `lodash.blood`, `fakes.blood` |
 | a global of the language's host | `globals.blood`, `plain.blood` |
 | `test`, `pm.test` and functions that a host calls | `cases.blood`, `callbacks.blood` |
@@ -77,4 +79,5 @@ No check may pass that fails in Bruno or Postman. Where a rule cannot be exact, 
 runs usual checks against twelve kinds of answers and says which of them pass.
 
 A new row needs a row in the test table of the same subject: JavaScript, the exact Lua, and what it does where the module exists.
+Where only the result counts, `check_ends` in `rows_tests.blood` takes scripts, and says which pass, which fail and which stay an issue.
 `corpus_tests.blood` turns every script of the samples and counts. `golden_tests.blood` holds usual scripts whole.
