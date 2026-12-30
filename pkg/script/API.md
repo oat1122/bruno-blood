@@ -284,6 +284,7 @@ pub layer script.api.net.Net(state: view std.sync.Mutex<script.api.http.State>, 
     needs { script.engine.Host, Errands }
 pub service script.api.net.Errands { send, run, cookies, set_cookie, delete_cookies, clear_cookies }
 pub enum script.api.net.Reply { Answered(model.contract.Response), Failed(model.contract.Failure), Skipped(str) }
+pub struct script.api.net.Home { domain, path }                        // tells cookies with one name apart
 pub struct script.api.net.Cookie { name, value, domain, path, secure, http_only, expires, max_age, same_site }
 pub const script.api.net.UNTRUSTED: str                                // part of the error without trust
 ```
