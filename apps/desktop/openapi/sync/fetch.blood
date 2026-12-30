@@ -1,0 +1,119 @@
+namespace desktop.openapi.sync
+
+/// Largest accepted UTF-8 description after decompression.
+pub const LIMIT: u64 = 67_108_864
+
+/// Coordinates the single sync worker with cancellation on the window thread.
+pub struct Transfer { priv current: std.sync.Mutex<Active> }
+
+@derive(Copy)
+priv struct Active { ended: u64 = 0, send: Option<model.contract.SendId> = .None, number: u64 = 0 }
+
+/// A transfer slot shared by successive checks.
+pub fn Transfer.new() -> Transfer { Transfer { current: std.sync.Mutex.new(Active {}) } }
+
+/// Releases the slot after joining the worker.
+pub fn Transfer.release(move t: Transfer) {
+    let Transfer { current } = move t
+    let _ = current.into_inner()
+}
+
+/// Stops a queued check or closes its active send.
+pub fn Transfer.stop(t: Transfer, number: u64) needs { request.send.Sends } {
+    let send: Option<model.contract.SendId> = t.current.with { mut a =>
+        a.ended = std.num.max(a.ended, number)
+        if a.number <= number { a.send } else { .None }
+    }
+    if send is .Some(id) { request.send.Sends.cancel(id) }
+}
+
+/// True also when cancelled before the worker could start.
+pub fn Transfer.stopped(t: Transfer, number: u64) -> bool { t.current.with { mut a => number <= a.ended } }
+
+priv const STOPPED: str = "หยุดแล้ว · กดตรวจอีกครั้งเมื่อต้องการ"
+priv const EXPIRED: str = "เกิน 30 วินาที · ตรวจการเชื่อมต่อแล้วลองอีกครั้ง"
+priv const INVALID: str = "ใช้ได้เฉพาะ HTTP หรือ HTTPS ที่ไม่มีชื่อผู้ใช้หรือรหัสผ่าน"
+
+/// Refuses redirects across hosts and rechecks approval before every send.
+pub fn download(at: collection.exchange.sync.Place, task: Task, t: Transfer) -> Result<str, str>
+    needs { model.contract.Files, request.send.Sends, std.sys.Clock } {
+    let end = std.perf.now_ns() + 30_000_000_000
+    let address = task.location.clone()
+    let base = std.url.parse(address) ?? { return .Err(INVALID) }
+    for hop in 0..6 {
+        if t.stopped(task.number) { return .Err(STOPPED) }
+        let .Ok(w) = try collection.exchange.sync.watch(at) else { return .Err(UNAPPROVED) }
+        if !allowed(w, task) { return .Err(UNAPPROVED) }
+        let url = std.url.parse(address) ?? { return .Err(INVALID) }
+        if !url.userinfo.is_empty() || !(url.scheme == "http" || url.scheme == "https") || url.host != base.host { return .Err(INVALID) }
+        let ms = end.saturating_sub(std.perf.now_ns()) / 1_000_000
+        if ms == 0 { return .Err(EXPIRED) }
+        let job = question(url, task.options, ms)
+        let send: Option<model.contract.SendId> = t.current.with { mut active =>
+            if task.number <= active.ended { return .None }
+            active.number = task.number
+            active.send = .Some(request.send.Sends.send(move job))
+            active.send
+        }
+        let .Some(id) = send else { return .Err(STOPPED) }
+        let result = collect(id, end)
+        t.current.with { mut a => a.send = .None }
+        if t.stopped(task.number) { return .Err(STOPPED) }
+        let next = match move result {
+            .Text(text) => return .Ok(move text)
+            .Problem(why) => return .Err(move why)
+            .Redirect(place) => std.url.resolve(address, place) ?? { return .Err(INVALID) }
+        }
+        let .Ok(source) = try convert.openapi.sync.source(next.text) else { return .Err(INVALID) }
+        if !(source.kind is .Url) || !next.userinfo.is_empty() { return .Err(INVALID) }
+        if source.host != base.host { return .Err("ปลายทางเปลี่ยนเป็น ${source.host} · ตรวจชื่อเครื่องแล้วเชื่อมต่อใหม่") }
+        if url.scheme == "https" && next.scheme != "https" { return .Err("ปลายทางเปลี่ยนจาก HTTPS เป็น HTTP · ใช้ลิงก์ HTTPS โดยตรง") }
+        if hop == 5 { break }
+        address = next.text.clone()
+    }
+    .Err("เปลี่ยนปลายทางเกิน 5 ครั้ง · ใช้ลิงก์ปลายทางโดยตรง")
+}
+
+priv fn question(url: std.url.Url, options: model.contract.WireOptions, ms: u64) -> request.send.Job needs { std.sys.Clock } {
+    let query = if url.query is .Some(q) && !q.is_empty() { "$q&" } else { "" }
+    let address = "${url.origin()}${url.path}?${query}_=${std.time.wall_ns() / 1_000_000}"
+    let r = model.Request {
+        url: address, method: .Get, auth: .{ mode: .None }
+        settings: .{ follow_redirects: false, encode_url: false, timeout: .Millis(ms) }
+        headers: [.{ name: "Cache-Control", value: "no-cache, no-store, must-revalidate" }, .{ name: "Pragma", value: "no-cache" }]
+    }
+    request.send.Job { request: r, context: .{ options: options.clone() }, send_cookies: false, store_cookies: false, own_question: true, sealed: true }
+}
+
+priv enum Reply { Text(str), Problem(str), Redirect(str) }
+
+priv fn collect(id: model.contract.SendId, end: u64) -> Reply needs { request.send.Sends } {
+    let bytes: Vec<u8> = []
+    let head = model.contract.ResponseHead { status: 0 }
+    let refused = ""
+    let finished = false
+    while request.send.Sends.next(id) is .Some(event) {
+        if !refused.is_empty() { continue }
+        if std.perf.now_ns() >= end { refused = EXPIRED; request.send.Sends.cancel(id); continue }
+        match move event {
+            .Headers(h) => head = move h
+            .Body(chunk) => {
+                if bytes.len() + chunk.len() > LIMIT { refused = TOO_BIG; request.send.Sends.cancel(id) }
+                else { bytes.append_move(move chunk) }
+            }
+            .Finished { .. } => finished = true
+            .Cancelled { .. } => refused = STOPPED
+            .Failed { failure, .. } => refused = if failure.kind is .Timeout { EXPIRED } else { "โหลดไม่ได้ (${failure.kind}) · ตรวจที่อยู่และการเชื่อมต่อ" }
+            _ => {}
+        }
+    }
+    let _ = request.send.Sends.timeline(id)
+    let _ = request.send.Sends.veil(id)
+    if !refused.is_empty() { return .Problem(move refused) }
+    if !finished { return .Problem("การเชื่อมต่อขาด · ลองอีกครั้ง") }
+    if (head.status == 301 || head.status == 302 || head.status == 303 || head.status == 307 || head.status == 308) && head.header("location") is .Some(place) {
+        return .Redirect(place.to_owned())
+    }
+    if head.status < 200 || head.status >= 300 { return .Problem("HTTP ${head.status} · ตรวจที่อยู่แล้วลองอีกครั้ง") }
+    match move decoded(bytes) { .Ok(text) => .Text(move text), .Err(why) => .Problem(move why) }
+}

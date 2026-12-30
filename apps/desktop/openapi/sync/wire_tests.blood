@@ -1,0 +1,119 @@
+namespace desktop.openapi.sync
+
+priv fn courier(hub: request.send.Hub) needs {
+    std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, model.contract.Secrets, request.cookie.Cookies
+} {
+    let link = request.send.Link.new()
+    defer link.release()
+    provide { net.r#loop.Tcp, model.contract.Keys.None } { let _ = try request.send.work(hub, link) }
+}
+
+priv fn server(listener: std.os.Fd, t: Transfer) -> str needs { std.sys.Net, request.send.Sends } fails { std.sys.IoError } {
+    let heard = ""
+    for i in 0..5 {
+        let fd = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move fd)
+        let data = std.bytes.Bytes.new()
+        while !std.text.from_utf8_lossy(data.view_of()).contains("\r\n\r\n") {
+            if std.sys.Net.recv_upto(fd, mut data, 4096)? == 0 { break }
+        }
+        heard.push(std.text.from_utf8_lossy(data.view_of()))
+        if i == 3 {
+            t.stop(3)
+            let _ = try std.sys.Net.recv_upto(fd, mut data, 1)
+            continue
+        }
+        if i == 4 {
+            std.sys.Net.send(fd, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: ${LIMIT + 1}\r\n\r\n")?
+            let block = "x".repeat(1_048_576)
+            for _ in 0..64 { std.sys.Net.send(fd, block)? }
+            std.sys.Net.send(fd, "x")?
+            break
+        }
+        let status = match i {
+            0 => "302 Found\r\nLocation: /second"
+            1 => "200 OK"
+            _ => "307 Temporary Redirect\r\nLocation: http://localhost:1/wrong"
+        }
+        let body = if i == 1 { FIRST.clone() } else { "" }
+        std.sys.Net.send(fd, "HTTP/1.1 $status\r\nSet-Cookie: test=made-up\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n\r\n$body")?
+    }
+    heard
+}
+
+@timeout(ms: 18000)
+test "localhost receives cache bypass without credentials, follows one redirect, rejects a new host and cancels a waiting send" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, model.contract.Files.Fake, request.cookie.Cookies.Memory } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let address = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/spec?version=3"
+        collection_file(address)
+        collection.exchange.sync.approve(place(), address, .{})?
+        let hub = request.send.Hub.new(1)
+        defer hub.release()
+        let (observed, wire) = exercise(hub, listener, address)?
+        assert observed[0] == .Ok(FIRST.clone())
+        assert observed[1] is .Err(why) && why.contains("localhost")
+        assert observed[2] == .Err(STOPPED)
+        assert observed[3] == .Err(TOO_BIG)
+        assert wire.starts_with("GET /spec?version=3&_=") && wire.contains("GET /second?_=")
+        assert wire.contains("Cache-Control: no-cache, no-store, must-revalidate") && wire.contains("Pragma: no-cache")
+        assert !wire.lower().contains("cookie:") && !wire.lower().contains("authorization:")
+    }
+}
+
+test "trusted automatic checks obey the per-computer interval and cannot be revived by a late answer" {
+    provide { model.contract.Files.Fake, model.contract.Transport.Fake, Local, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        collection_file("/source.yaml")
+        model.contract.FilesControl.put("/source.yaml", FIRST)
+        let alarm = Alarm {}
+        let task = Task { number: 5, folder: "/shop", work: .Observe, trusted: true }
+        schedule(mut alarm, place().memory, task)
+        assert alarm.due == 0
+        let t = Transfer.new()
+        defer t.release()
+        for minutes in [5u32, 15, 30, 60] {
+            collection.exchange.sync.approve(place(), "/source.yaml", .{ every: minutes })?
+            let now = std.perf.now_ns()
+            schedule(mut alarm, place().memory, task)
+            assert alarm.due >= now + minutes.to_u64() * 60_000_000_000
+            let check = alarm.task.clone().get()?
+            assert automatic(place().memory, check, t) == .Some(2)
+        }
+        task.trusted = false
+        schedule(mut alarm, place().memory, task)
+        assert alarm.due == 0 && alarm.task.is_none()
+        let s = initial()
+        begin(mut s, "/shop")
+        let _ = take(mut s, 5)
+        on(mut s, .Stop)
+        receive(mut s, Done { number: 5, folder: "/shop", wrote: false, outcome: .Saved })
+        assert !waiting(s) && s.number == 0
+    }
+}
+
+priv fn exercise(hub: request.send.Hub, listener: std.os.Fd, address: str) -> (Vec<Result<str, str>>, str) needs {
+    std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, std.sys.Dns
+    model.contract.Secrets, request.cookie.Cookies, model.contract.Files
+} fails { std.sys.IoError } {
+    let t = Transfer.new()
+    defer t.release()
+    let observed: Vec<Result<str, str>> = []
+    let wire = ""
+    provide { request.send.Sends.Live(hub) } {
+        scope {
+            let test_server = fork { server(listener, t)? }
+            let worker = fork { courier(hub) }
+            let dns = fork { request.send.resolve(hub) }
+            for number in 1u64..5 {
+                let task = Task { number, folder: "/shop", work: .Fetch, location: address.clone(), shown: address.clone(), options: .{ proxy: .Direct } }
+                observed.push(download(place(), task, t))
+            }
+            hub.stop()
+            worker.join_ok()
+            dns.join_ok()
+            wire = test_server.join()?
+        }
+    }
+    (observed, wire)
+}

@@ -197,6 +197,8 @@ priv struct Queue {
     scripts: view desktop.shell.Halts
     replies: view std.sync.Channel<desktop.shell.Completion>
     cookies: view std.sync.Channel<desktop.cookie.Work>
+    syncs: view std.sync.Channel<desktop.openapi.sync.Task>
+    fetching: view desktop.openapi.sync.Transfer
     gits: view std.sync.Channel<desktop.git.Order>
     mocks: view Vec<std.sync.Channel<desktop.mock.Call>>
     lines: view std.sync.Channel<desktop.shell.Line>
@@ -269,6 +271,12 @@ priv fn window(mut s: desktop.shell.State, queue: Queue, mut measure: desktop.sh
         let (lines, tells) = desktop.shell.lines(mut s)
         if tells { r.invalidate_all(); r.wake_now() }
         for line in lines { if queue.lines.send(line) is .Err(_) { return } }
+        let picking_sync = s.sync.picking
+        let pending_sync = desktop.openapi.sync.waiting(s.sync)
+        if desktop.shell.sync_task(mut s, queue.fetching) is .Some(task) {
+            if queue.syncs.send(move task) is .Err(_) { return }
+        }
+        if picking_sync || pending_sync && !desktop.openapi.sync.waiting(s.sync) { r.invalidate_all(); r.wake_now() }
         for order in move desktop.shell.git_orders(mut s) { if queue.gits.send(move order) is .Err(_) { return } }
         for (desk, call) in move desktop.shell.mock_calls(mut s) { if queue.mocks[desk].send(move call) is .Err(_) { return } }
         if desktop.git.stops(mut s.git) { queue.transfer.end(s.git.halted) }
@@ -284,10 +292,11 @@ priv fn window(mut s: desktop.shell.State, queue: Queue, mut measure: desktop.sh
     }
 }
 
-priv fn run(mut measure: desktop.shell.Measurement, move given: Vec<(str, str)>, hub: request.send.Hub, cookies: std.sync.Channel<desktop.cookie.Work>, gits: std.sync.Channel<desktop.git.Order>, mocks: Vec<std.sync.Channel<desktop.mock.Call>>, lines: std.sync.Channel<desktop.shell.Line>, transfer: collection.git.Transfer, replies: std.sync.Channel<desktop.shell.Completion>, reader: std.os.Fd, writer: std.os.Fd) needs { mac.tls.System, desktop.shell.Darwin, std.sys.Stdio, ui.WindowHost, widget.editor.core.rows.Shape, desktop.shell.AppKit, mac.menu.Bar, mac.keyboard.Layout, mac.frames.Layers, mac.zone.Zones, store.history.History, desktop.session.Store, desktop.settings.Store, desktop.shell.Folders,
+priv fn run(mut measure: desktop.shell.Measurement, sync_home: str, move given: Vec<(str, str)>, hub: request.send.Hub, cookies: std.sync.Channel<desktop.cookie.Work>, gits: std.sync.Channel<desktop.git.Order>, mocks: Vec<std.sync.Channel<desktop.mock.Call>>, lines: std.sync.Channel<desktop.shell.Line>, transfer: collection.git.Transfer, replies: std.sync.Channel<desktop.shell.Completion>, reader: std.os.Fd, writer: std.os.Fd) needs { mac.tls.System, desktop.shell.Darwin, std.sys.Stdio, ui.WindowHost, widget.editor.core.rows.Shape, desktop.shell.AppKit, mac.menu.Bar, mac.keyboard.Layout, mac.frames.Layers, mac.zone.Zones, store.history.History, desktop.session.Store, desktop.settings.Store, desktop.shell.Folders,
     desktop.response.SavePanel, desktop.response.body.Pictures, model.contract.Files, desktop.catalog.Catalog, request.send.Sends, request.websocket.Sockets, std.tasks.Tasks, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Random, std.os.Libc
     std.sys.Clock, std.sys.Dns, model.contract.Secrets, request.cookie.Cookies } fails { std.sys.IoError } {
     let s = desktop.shell.initial(desktop.session.Store.read())
+    s.sync_home = sync_home.clone()
     s.settings = desktop.settings.initial(desktop.settings.Store.read())
     s.dark = desktop.shell.is_dark()
     s.motion = desktop.shell.preference()
@@ -307,8 +316,13 @@ priv fn run(mut measure: desktop.shell.Measurement, move given: Vec<(str, str)>,
     defer halts.release()
     let scripts = desktop.shell.Halts.new(READERS)
     defer scripts.release()
-    let queue = Queue { files, sends, folders, loads, stop, runs, halts, scripts, replies, cookies, gits, mocks, lines, transfer, reader, writer }
+    let syncs = std.sync.Channel.new<desktop.openapi.sync.Task>(0)
+    defer syncs.release()
+    let fetching = desktop.openapi.sync.Transfer.new()
+    defer fetching.release()
+    let queue = Queue { syncs, fetching, files, sends, folders, loads, stop, runs, halts, scripts, replies, cookies, gits, mocks, lines, transfer, reader, writer }
     scope {
+        let checks = fork { synchronise(queue, sync_home) }
         let desk = fork { worker(files, replies, writer) }
         // One more, which carries the connections of HTTP/2.
         let couriers = [fork { courier(hub)? } for _ in 0..SENDS + 1]
@@ -316,6 +330,8 @@ priv fn run(mut measure: desktop.shell.Measurement, move given: Vec<(str, str)>,
         let others = fork { watcher(folders, replies, writer) }
         let crews = fork { crews(queue, stop, hub.home) }
         let outcome = try window(mut s, queue, mut measure)
+        fetching.stop(std.u64.MAX)
+        syncs.close()
         desktop.shell.shutdown(mut s)
         stop.store(true, .Release)
         loads.close()
@@ -329,6 +345,7 @@ priv fn run(mut measure: desktop.shell.Measurement, move given: Vec<(str, str)>,
         files.close()
         sends.close()
         hub.stop()
+        checks.join_ok()
         desk.join_ok()
         others.join_ok()
         crews.join_ok()
@@ -347,6 +364,15 @@ priv fn mocker(calls: std.sync.Channel<desktop.mock.Call>, replies: std.sync.Cha
     let ahead = std.time.wall_ns() - std.perf.now_ns().to_i64()
     desktop.mock.attend(calls) { move news =>
         if replies.send(.Served { news, ahead }) is .Ok(_) { let _ = try std.sys.Net.send(writer, [1u8]) }
+    }
+}
+
+priv fn synchronise(q: Queue, home: str)
+    needs { model.contract.Files, std.sys.Clock, std.sys.Net, request.send.Sends, std.tasks.Tasks } {
+    desktop.openapi.sync.work(.{ folder: home.clone() }, q.syncs, q.fetching) { move done =>
+        if q.replies.send(.Synced(move done)) is .Err(_) { return }
+        // A full pipe has already woken the window.
+        if (try std.sys.Net.send(q.writer, [1u8])) is .Err(_) { return }
     }
 }
 
@@ -390,7 +416,7 @@ priv fn lasting(mut measure: desktop.shell.Measurement, move given: Vec<(str, st
         let git = fork { versions(around, gits, transfer, replies, writer) }
         let board = fork { switchboard(sockets, lines, replies, writer) }
         let desks = [fork { mocker(mocks[i], replies, writer) } for i in 0..desktop.mock.DESKS]
-        let outcome = try run(mut measure, move given, hub, cookies, gits, mocks, lines, transfer, replies, reader, writer)
+        let outcome = try run(mut measure, "${directory()}/openapi", move given, hub, cookies, gits, mocks, lines, transfer, replies, reader, writer)
         cookies.close()
         for calls in mocks { calls.close() }
         brake(transfer.stop, true)
