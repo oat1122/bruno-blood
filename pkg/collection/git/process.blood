@@ -1,0 +1,135 @@
+namespace collection.git
+
+/// A fresh flag and the latest percentage Git reported for one transfer.
+pub struct Transfer {
+    stop: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    percent: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+}
+
+priv struct Output {
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    err: std.bytes.Bytes = std.bytes.Bytes.new()
+    code: u8 = 0
+    cut: bool = false
+}
+
+priv struct Invocation {
+    folder: str
+    args: Vec<str>
+    reading: bool = true
+    batch: bool = false
+}
+
+/// Only the engine can construct a Git invocation.
+pub service Git {
+    priv fn run(call: Invocation, transfer: Transfer) -> Output from {} fails { Problem };
+}
+
+/// Run the installation selected by discover().
+pub layer Mac(installation: Installation): Git needs { std.sys.Process } {
+    fn run(call: Invocation, transfer: Transfer) -> Output fails { Problem } {
+        let cmd = std.sys.command(installation.program)
+        cmd.args = call.args.clone()
+        cmd.cwd = call.folder.clone()
+        let env = installation.env.clone()
+        if call.batch && !installation.custom_ssh { env.push("GIT_SSH_COMMAND=ssh -o BatchMode=yes") }
+        cmd.env = .Some(env)
+        execute(cmd, transfer, call.reading)?
+    }
+}
+
+priv fn execute(cmd: std.sys.Command, transfer: Transfer, reading: bool) -> Output needs { std.sys.Process } fails { Problem } {
+    stopped(transfer)?
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch { _ => fail io_problem() }
+    child.close_stdin()
+    let result = drain(mut child, transfer, reading) catch { e => {
+        if e.reason is .Stopped {
+            // Let Git release its own lockfiles before reaping the whole group.
+            let sent = try std.sys.Process.kill(child.pid().to_u64(), 15)
+            if sent.is_ok() {
+                let _ = child.wait_within(20_000_000) catch { std.sys.IoError { .. } => .None }
+            }
+        }
+        child.abort()
+        fail e
+    } }
+    if result.cut && reading {
+        child.abort()
+        return result
+    }
+    let exit = child.wait() catch { _ => fail io_problem() }
+    let .Code(code) = exit else { fail issue(.Signal, "Git was interrupted. Check status before retrying.") }
+    result.code = code
+    result
+}
+
+priv fn stopped(t: Transfer) fails { Problem } {
+    if t.stop.load(.Acquire) { fail issue(.Stopped, "Stopped. Refresh status before retrying.") }
+}
+
+priv fn drain(mut child: std.sys.IoChild, t: Transfer, reading: bool) -> Output fails { Problem } {
+    let r = Output {}
+    let stdout = true
+    let stderr = true
+    let start = std.perf.now_ns()
+    let scratch = std.bytes.Bytes.new()
+    let total = 0u64
+    loop {
+        stopped(t)?
+        if std.perf.now_ns() - start > 600_000_000_000 { fail issue(.Timeout, "Git timed out. Check the connection.") }
+        if stdout {
+            scratch.clear()
+            stdout = read_pipe(mut child, mut scratch, .Out)?
+            total += scratch.len()
+            if keep(mut r.out, scratch, 8_388_608) { r.cut = true }
+        }
+        if stderr {
+            scratch.clear()
+            stderr = read_pipe(mut child, mut scratch, if stdout { Pipe.Poll } else { Pipe.Err })?
+            total += scratch.len()
+            report_percent(t, scratch.view_of())
+            if keep(mut r.err, scratch, 131_072) { r.cut = true }
+        }
+        if r.cut && reading { return r }
+        if total > 32_000_000 { fail cut_problem() }
+        if !stdout && !stderr {
+            let done = child.wait_within(5_000_000) catch { _ => fail io_problem() }
+            if done.is_some() { return r }
+        }
+    }
+}
+
+@derive(Copy)
+priv enum Pipe { Out, Poll, Err }
+
+priv fn read_pipe(mut child: std.sys.IoChild, mut bytes: std.bytes.Bytes, pipe: Pipe) -> bool fails { Problem } {
+    let n = try {
+        match pipe {
+            .Out => child.read_stdout_within(mut bytes, 2_000_000)?,
+            .Poll => child.read_stderr_within(mut bytes, 0)?,
+            .Err => child.read_stderr_within(mut bytes, 2_000_000)?
+        }
+    } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => return true,
+        _ => fail io_problem()
+    }
+    n != 0
+}
+
+priv fn keep(mut dest: std.bytes.Bytes, src: std.bytes.Bytes, limit: u64) -> bool {
+    let count = std.num.min(limit - dest.len(), src.len())
+    dest.push_bytes(src.view_of()[..count])
+    count != src.len()
+}
+
+priv fn report_percent(t: Transfer, bytes: [u8]) {
+    let n = 0u64
+    for b in bytes {
+        if b >= 48 && b <= 57 {
+            n = std.num.min(101u64, n * 10 + (b - 48).to_u64())
+        } else {
+            if b == 37 && n <= 100 { t.percent.store(n, .Release) }
+            n = 0
+        }
+    }
+}
