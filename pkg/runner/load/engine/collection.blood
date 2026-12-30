@@ -18,33 +18,32 @@ priv fn document(path: str, mut ids: model.Ids) -> collection.format.Document
     move reading.document
 }
 
-priv fn environment(root: str, name: str, mut ids: model.Ids) -> model.Environment
+/// The environment with this name, or without one the first that there is, on top of the layers of what it extends.
+priv fn environment(folder: str, name: str, level: model.contract.VarLevel, mut layers: Vec<model.contract.VarLayer>, mut ids: model.Ids) -> model.Environment
     needs { model.contract.Files } fails { Error } {
-    let dir = std.path.join(root, "environments")
-    let entries = try { model.contract.Files.list(dir)? } catch {
-        model.contract.FileError { kind: .NotFound, .. } => []
-        _ => fail .Environment
-    }
-    let first = model.Environment {}
-    for entry in entries {
-        let file = entry.name
-        if !(entry.kind is .File) || file.starts_with(".") || !file.ends_with(".api") { continue }
-        let doc = document(std.path.join(dir, file), mut ids) ?? fail .Environment
-        let .Environment(e) = doc else { continue }
-        let label = if e.name.is_empty() { file[..file.len() - 4].clone() } else { e.name.clone() }
-        if !name.is_empty() && label != name { continue }
-        if first.name.is_empty() || label < first.name { first = model.Environment { name: label, ..e.clone() } }
-    }
-    if !name.is_empty() && first.name.is_empty() { fail .Environment }
-    first
+    let all = collection.open.environments(folder, mut ids)
+    if all.shut.is_some() || !all.broken.is_empty() { fail .Environment }
+    let at = if name.is_empty() && !all.list.is_empty() { 0 } else { all.list.find_index({ e => e.name == name }) ?? {
+        if name.is_empty() { return model.Environment {} }
+        fail .Environment
+    } }
+    let above = request.vars.inherited(all.list, all.list[at], level)
+    if !above.missing.is_empty() || !above.loops.is_empty() { fail .Environment }
+    layers.append_move(std.mem.take(mut above.layers))
+    all.list[at].clone()
+}
+
+priv fn local(folder: str) -> model.contract.VarLayer needs { model.contract.Files } {
+    .{ level: .Process, name: ".env", variables: collection.open.dotenv(std.text.from_utf8_lossy(model.contract.Files.read("$folder/.env") ?? [])) }
 }
 
 priv fn marked(variables: Vec<model.Variable>, name: str) -> bool {
     variables.any { v => v.enabled && v.name == name && v.secret.is_some() }
 }
 
-/// Read an absolute .api path, its parents and named environment. Runtime variables take priority.
-pub fn job(path: str, env: str, move variables: Vec<model.Variable>) -> request.send.Job
+/// Read an absolute .api path, its parents and named environment, and the environment that the workspace shares under this name.
+/// Runtime variables take priority. `computer` is what a `.env` file wins over.
+pub fn job(path: str, env: str, move variables: Vec<model.Variable>, shared: str = "", computer: Vec<model.Variable> = []) -> request.send.Job
     needs { model.contract.Files } fails { Error } {
     if !path.starts_with("/") || !path.ends_with(".api") { fail .Collection }
     let root = root_of(path)?
@@ -52,7 +51,16 @@ pub fn job(path: str, env: str, move variables: Vec<model.Variable>) -> request.
     let ids = model.Ids.new()
     let .Collection(info) = document(std.path.join(root, "collection.api"), mut ids)? else { fail .Collection }
     let .Request(r) = document(path, mut ids)? else { fail .Collection }
-    let ctx = request.prepare.Context { collection: info, environment: environment(root, env, mut ids)?, root: root.clone() }
+    let layers: Vec<model.contract.VarLayer> = [.{ level: .Process, variables: computer.clone() }]
+    let workspace = collection.workspace.around(root) ?? ""
+    if !workspace.is_empty() { layers.push(local(workspace)) }
+    layers.push(local(root))
+    if !shared.is_empty() {
+        if workspace.is_empty() { fail .Environment }
+        let one = environment(workspace, shared, .Global, mut layers, mut ids)?
+        layers.push(.{ level: .Global, name: one.name.clone(), variables: one.variables.clone() })
+    }
+    let ctx = request.prepare.Context { collection: info, environment: environment(root, env, .Environment, mut layers, mut ids)?, root: root.clone() }
     for i in root.len() + 1..path.len() {
         if path.byte(i) != '/' { continue }
         let .Folder(folder) = document("${path[..i]}/folder.api", mut ids)? else { fail .Collection }
@@ -60,9 +68,10 @@ pub fn job(path: str, env: str, move variables: Vec<model.Variable>) -> request.
     }
     for v in mut variables {
         if marked(ctx.environment.variables, v.name) || marked(ctx.collection.defaults.pre_vars, v.name) ||
-            marked(r.pre_vars, v.name) || ctx.folders.any({ f => marked(f.defaults.pre_vars, v.name) }) {
+            marked(r.pre_vars, v.name) || layers.any({ layer => layer.level != .Process && marked(layer.variables, v.name) }) || ctx.folders.any({ f => marked(f.defaults.pre_vars, v.name) }) {
             v.secret = .Some(.Unsaved(model.Secret.new(v.value.clone())))
         }
     }
-    request.send.Job { request: r, context: ctx, layers: [.{ level: .Runtime, variables }] }
+    layers.push(.{ level: .Runtime, variables })
+    request.send.Job { request: r, context: ctx, layers, workspace }
 }

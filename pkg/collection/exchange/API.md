@@ -64,4 +64,17 @@ The Keychain may still have secrets of a collection that was in the same place. 
 - When the Keychain does not say what it has, the collection comes without passwords and secret variables, and so does one
   environment whose old secrets cannot be deleted. The report says so once.
 
-API READY
+# Bring a workspace of Bruno
+
+```blood
+namespace collection.exchange.workspace
+pub fn is_one(folder: str) -> bool needs { model.contract.Files }
+pub fn bring(path: str, parent: str, mut ids: model.Ids) -> collection.exchange.Saved
+    needs { model.contract.Files, model.contract.Secrets } fails { collection.edit.Error }
+```
+
+`bring` reads `workspace.yml` in `path` and writes `parent/<name>/` with `workspace.api`, the environments of `environments/*.yml` and one
+folder for each collection of the list, wherever that was. It fails only when the workspace itself cannot be read or written. A
+collection that cannot be brought is in the report and the others are there. One that is not on this Mac stays in the list when it has
+a Git address, so it can be cloned, and is left out when it has none. Bruno keeps secrets outside of these files, so their names come
+without values. `Saved.folder` is the workspace, not a collection.
