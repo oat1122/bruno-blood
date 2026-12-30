@@ -1,0 +1,132 @@
+namespace convert.openapi.write
+
+priv fn entry(move q: model.Request) -> convert.postman.Entry { .{ document: .Request(move q) } }
+
+priv fn whole(move q: model.Request) -> convert.postman.Whole {
+    .{ collection: .{ name: "Local" }, entries: [entry(move q)] }
+}
+
+priv fn spec(w: Written) -> std.json.Value fails { std.json.Bad } { std.json.Value.parse(w.text)? }
+
+priv fn again(w: Written) -> convert.openapi.Read fails { model.Problem } {
+    convert.openapi.read(w.text, .{}, mut model.Ids.new())?
+}
+
+test "empty collection and folders keep info, paths and servers" {
+    let c = convert.postman.Whole { collection: .{ name: "EmptyColl" } }
+    let result = write(c, [], .{})
+    let doc = spec(result)?
+    assert doc.get("openapi")?.as_str() == .Some("3.0.3")
+    assert doc.get("info")? == std.json.Value.parse(r#"{"title":"EmptyColl","version":"1.0.0"}"#)?
+    assert doc.get("paths")?.len() == 0 && result.notes.is_empty()
+    c.collection.defaults.pre_vars.push(.{ name: "baseUrl", value: "http://localhost" })
+    let envs: Vec<model.Environment> = [model.Environment { name: "Local", variables: [model.Variable { name: "baseUrl", value: "http://localhost:99" }] }]
+    let empty = spec(write(c, envs, .{}))?
+    assert empty.get("servers")?.len() == 2 && empty.get("paths")?.len() == 0
+    c.entries.push(.{ document: .Folder(.{ name: "A" }) })
+    assert spec(write(c, [], .{}))?.get("paths")?.len() == 0
+}
+
+test "HTTP and GraphQL routes survive with explicit notes for unsupported features" {
+    let c = whole(.{ url: "/http", assertions: [model.Assertion {}], script: .{ javascript: [model.JavaScript { phase: .Tests, code: "never" }] } })
+    c.entries.push(entry(.{ kind: .Graphql, method: .Post, url: "/graphql", body: .{ mode: .Graphql } }))
+    c.entries.push(entry(.{ kind: .Grpc }))
+    c.entries.push(entry(.{ kind: .WebSocket }))
+    c.entries.push(.{ document: .Script(.{ name: "shared.lua" }) })
+    let result = write(c, [], .{})
+    let paths = spec(result)?.get("paths")?
+    assert paths.len() == 2 && paths.get("/http")?.get("get")?.is_object() && paths.get("/graphql")?.get("post")?.is_object()
+    let notes = std.text.join(result.notes, " ")
+    for word in ["GraphQL", "gRPC", "WebSocket", "Assertions", "Scripts", "tests", "Shared script"] { assert notes.contains(word) }
+    assert !result.text.contains("never")
+}
+
+test "collection order, sanitized operation ids, variant id and distinct methods" {
+    let c = whole(.{ name: "List pets", url: "/pets" })
+    c.entries.push(entry(.{ name: "Create pet", url: "/pets", method: .Post }))
+    c.entries.push(entry(.{ name: "Search pets", url: "/pets/search" }))
+    c.entries.push(entry(.{ name: "Archived pets", url: "/pets/archive" }))
+    c.entries.push(entry(.{ name: "Create order", url: "/orders", method: .Post }))
+    c.entries.push(entry(.{ name: "Update user", url: "/users", method: .Post }))
+    c.entries.push(entry(.{ name: "Update user email", url: "/users", method: .Post }))
+    let result = write(c, [], .{})
+    let pos: u64 = 0
+    for key in ["list_pets", "create_pet", "search_pets", "archived_pets", "create_order", "update_user", "update_user_email"] {
+        let next = result.text.find("collection_${key}_bru")?
+        assert next > pos
+        pos = next
+    }
+    assert result.notes.len() == 1
+}
+
+test "duplicate routes preserve distinct bodies, sign-ins and local component names" {
+    let c = whole(.{ name: "Update user", url: "/users", method: .Post, auth: .{ mode: .Basic }, body: .{ mode: .Json, json: r#"{"status":"active"}"# } })
+    c.entries.push(entry(.{ name: "Update user", url: "/users", method: .Post, auth: .{ mode: .Bearer }, body: .{ mode: .Json, json: r#"{"status":"inactive"}"# } }))
+    let result = write(c, [], .{})
+    let doc = spec(result)?
+    let post = doc.get("paths")?.get("/users")?.get("post")?
+    let second = post.get("x-bruno-variants")?.at(0)?
+    let parts = doc.get("components")?
+    let operations = [post, second]
+    for i in 0..2 {
+        let id = if i == 0 { "update_user" } else { "update_user_1" }
+        let op = operations[i]
+        assert op.get("requestBody")?.get("$$ref")?.as_str() == .Some("#/components/requestBodies/$id")
+        assert op.get("security")?.at(0)?.get(id)?.len() == 0
+        assert parts.get("securitySchemes")?.get(id)?.get("scheme")?.as_str() == .Some(if i == 0 { "basic" } else { "bearer" })
+        assert parts.get("schemas")?.get(id)?.get("example")?.get("status")?.as_str() == .Some(if i == 0 { "active" } else { "inactive" })
+    }
+    let read = again(result)?
+    assert read.entries.len() == 2
+    assert read.entries[1].document is .Request(q) && q.auth.mode == .Bearer && q.body.json.contains("inactive")
+}
+
+test "requests without components reserve no names and conflicting names are suffixed" {
+    let c = whole(.{ name: "Sync user", url: "/users" })
+    for url in ["/users", "/users/{userId}"] {
+        c.entries.push(entry(.{ name: "Sync user", url: url.clone(), method: .Put, body: .{ mode: .Json, json: "{}" } }))
+    }
+    let d = spec(write(c, [], .{}))?
+    assert d.get("components")?.get("schemas")?.len() == 2
+    let paths = d.get("paths")?
+    assert paths.get("/users")?.get("put")?.get("requestBody")?.get("$$ref")?.as_str() == .Some("#/components/requestBodies/sync_user")
+    assert paths.get("/users/{userId}")?.get("put")?.get("requestBody")?.get("$$ref")?.as_str() == .Some("#/components/requestBodies/sync_user_1")
+}
+
+test "variants keep tags, query values and overrides through a second export" {
+    let c = convert.postman.Whole { collection: .{ name: "Local" } }
+    let ids = model.Ids.new()
+    for state in ["active", "inactive", "pending"] {
+        let id = ids.next()
+        c.entries.push(.{ document: .Folder(.{ id, name: "$state users" }) })
+        let q = model.Request { name: "Get $state", url: "{{baseUrl}}/users", query_params: [model.Pair { name: "status", value: state.clone() }] }
+        if state != "active" { q.pre_vars.push(.{ name: "baseUrl", value: "http://localhost/$state" }) }
+        c.entries.push(.{ document: .Request(move q), parent: id })
+    }
+    let result = write(c, [], .{})
+    let read = again(result)?
+    let second = write(.{ collection: read.collection, entries: read.entries }, read.environments, .{})
+    let files = [result.text, second.text]
+    for pass in 0..2 {
+        let file = files[pass]
+        let op = std.json.Value.parse(file)?.get("paths")?.get("/users")?.get("get")?
+        let variants = op.get("x-bruno-variants")?
+        assert variants.len() == 2
+        let items = [op, variants.at(0)?, variants.at(1)?]
+        let i: u64 = 0
+        for state in ["active", "inactive", "pending"] {
+            let item = items[i]
+            assert item.get("summary")?.as_str() == .Some("Get $state")
+            let tags = item.get("tags")?
+            assert tags.len() == 1
+            if pass == 0 { assert tags.at(0)?.as_str() == .Some("$state users") }
+            else { assert tags.at(0)?.as_str() == .Some("${state}_users") }
+            assert item.get("parameters")?.at(0)?.get("example")?.as_str() == .Some(state.clone())
+            if i > 0 {
+                assert item.get_view("x-bruno-variants").is_none()
+                assert item.get("servers")?.at(0)?.get("url")?.as_str() == .Some("http://localhost/$state")
+            }
+            i += 1
+        }
+    }
+}

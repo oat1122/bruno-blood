@@ -58,3 +58,36 @@ Run `tools/queue.sh alone tools/blood.sh test pkg/convert/openapi --release --ta
 for the hostile inputs and the 5,000-operation measurements.
 
 API READY
+
+## Write OpenAPI 3
+
+```blood
+namespace convert.openapi.write
+pub enum Version { V303, V310 }
+pub enum Format { Json, Yaml }
+pub struct Options { version: Version = .V303, format: Format = .Json }
+pub struct Written { text: str, notes: Vec<str> }
+pub fn write(collection: convert.postman.Whole, environments: Vec<model.Environment>, options: Options) -> Written
+```
+
+Pass the collection and entries from `read` in [Whole](../postman/API.md), plus the environments in display order.
+The default is compact OpenAPI 3.0.3 JSON. Select `.V310` for 3.1.0 or `.Yaml` for block YAML.
+Nothing is executed or read from disk. Show the notes alongside the result. Entry numbers start at 1 and count folders too.
+
+- The first occurrence sets path and method order. Repeated operations stay in a flat `x-bruno-variants` list.
+  Operation IDs use the folder and request names, with a numeric suffix for collisions. Folder names precede
+  request tags. The reader groups by the first tag and normalizes spaces in folder names to underscores.
+- Enabled `baseUrl` variables supply servers, collection first. Each server uses its own defaults.
+  An override on a request or an unrelated literal host produces an operation server.
+- Each operation uses the nearest explicit sign-in. HTTP Basic, Bearer, Digest, API key and the four OAuth 2
+  flows have standard schemes. AWS uses an API Gateway extension. Signing material is never serialized.
+- Examples infer JSON object properties and array items from the first element. XML, text and SPARQL use
+  string examples. File paths and binary data stay out of the document. Saved responses are grouped by
+  status and media type, with the first schema per media type and the first headers per status.
+  The reader recreates example requests from the operation and adds a response for the default 200.
+- Secret variables stay as placeholders. User info, literal credentials in recognized fields and suspicious
+  text are suppressed. Review free text before sharing. Arbitrary unlabelled strings cannot be classified reliably.
+
+Run `tools/blood.sh test pkg/convert/openapi` for both directions and
+`tools/queue.sh alone tools/blood.sh test pkg/convert/openapi/write --release --tag slow --show-output`
+for ten exports per format with 5,000 requests.
