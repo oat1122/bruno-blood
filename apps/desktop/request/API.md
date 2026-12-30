@@ -212,3 +212,21 @@ if s.editors.find_index({ x => x.document.id == id }) is .Some(e) {
 For the file worker, the adapter calling `collection.edit.save` needs `Dep { name: "collection" }` and the Files provider. Wrap the same request in `collection.format.Document.Request` and call `collection.edit.save(path, mut document)?`. The current `.Saved` result only carries collection metadata. Return the settled requests as well. Update the catalog and the matching editor when the revision still matches. Preserve newer edits if the save completes late. A newly typed secret stays `Sensitive.Unsaved` until the secret layer stores it.
 
 API READY
+
+## Docs page
+
+The Docs section shows the text, the page made of it, or both. `editor_scope(state, scope)` is the scope of the editor on
+screen; use it instead of a path of ids. `on` answers `Action.Visit(address)` for a link, which the frame opens. Only http,
+https and mailto become links.
+
+`widget.prose` draws a page of Markdown anywhere. The parent keeps the text.
+
+```blood
+widget.prose.State.new() -> State
+widget.prose.settle<M>(mut s: State, text: str, mut sh: ui.Window, mut scene: ui.Scene<M>, scope: ui.Id) -> bool
+widget.prose.draw(s: State, mut v: ui.View<Msg>, t: widget.theme.Theme)
+widget.prose.on(mut s: State, msg: Msg) -> Option<str>
+widget.prose.cursor(s: State) -> Option<ui.PointerCursor>
+```
+
+A changed text has only its changed blocks laid out again. A long page gets its lines over several turns, the screen first.
