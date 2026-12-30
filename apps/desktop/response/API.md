@@ -67,6 +67,10 @@ if desktop.response.settle(mut s.replies, s.tabs.active, mut slot.sh, mut slot.s
 - `feed(.Finished)` lays out JSON at once only while the body and its layout stay under `body.SMALL`; else the reply is `.Preparing` until its job is done.
 - Events may come in any number per turn. Take all that wait before drawing: one event per turn makes a 50 MB body slow.
 
+## Keeping an answer
+
+`Action.Keep(entry)`: the person wants the answer on screen as an example. The shell reads it again from the history on a worker, because the history has it without its secrets and cookies. The button is there for a finished answer of HTTP or GraphQL, also for an earlier one of the timeline. `Action.Tell(text)` says why an answer cannot be kept, as when the history does not have it.
+
 ## Connections that stay open
 
 A tab shows its answer or its connection, whichever was asked for last. `live.blood` holds the connections, `stream/` one of them.
