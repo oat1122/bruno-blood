@@ -1,0 +1,153 @@
+namespace desktop.shell
+
+priv bundle PendingShop = {
+    model.contract.Files.Fake, model.contract.Secrets.Fake, std.tasks.PoolTasks,
+    std.sys.Random.Fixed, std.sys.Clock.Fixed, model.contract.Transport.Fake, Written,
+    desktop.response.body.Pictures.Fake
+}
+
+priv fn write_host(mut s: State, value: str, mut c: ui.Cmds<Msg>) {
+    let id = s.environments.sheets[0].now.variables[0].id.number()
+    on(mut s, .Environment(.Grid(.Edit { id, col: .Value, change: write_value(value) })), mut c)
+    on(mut s, .Environment(.Save), mut c)
+}
+
+test "saving the same host as an in-flight payment still beats an older script" {
+    provide { PendingShop, desktop.catalog.Catalog.Disk("/cache"), Folders.Fake(.None), desktop.response.SavePanel.Fake(.None) } {
+        let c = ui.Cmds.new<Msg>()
+        let s = secret_shop(mut c)?
+        let late = after_answer(mut s, CHANGE_HOST, mut c)
+        open_tab(mut s, at_path(s, "one.api"))
+        settle(mut s, mut c)
+        let first = after_answer(mut s, "function tests() bru.setEnvVar('host','http://localhost/mine') end", mut c)
+        on(mut s, .Environments, mut c)
+        for done in move first { finish(mut s, move done, mut c) }
+        let payment = jobs(mut s)
+        assert s.paying
+        write_host(mut s, "http://localhost/mine", mut c)
+        assert s.environments.is_dirty() && s.environments.is_busy()
+        work(mut s, move payment, mut c)
+        settle(mut s, mut c)
+        assert !s.environments.is_dirty() && local().contains("host: http://localhost/mine")
+        for done in move late { finish(mut s, move done, mut c) }
+        settle(mut s, mut c)
+        assert local().contains("extra: ok")
+        std.r#test.assert_eq_str("saved host", outgoing(s, 0).context.environment.variables[0].value, "http://localhost/mine")
+    }
+}
+
+priv layer EditBeforeReadback: model.contract.Files needs { model.contract.Files, model.contract.FilesControl } {
+    fn list(path: str) -> Vec<model.contract.FileInfo> fails { model.contract.FileError } {
+        if path == "/shop/environments" && local().contains("host: http://localhost/first") {
+            model.contract.FilesControl.put(LOCAL, local().replace("/first", "/disk"))
+        }
+        model.contract.Files.list(path)?
+    }
+    ..
+}
+
+test "a later external host seen in a successful payment readback beats an older script" {
+    provide { PendingShop, EditBeforeReadback, desktop.catalog.Catalog.Disk("/cache"), Folders.Fake(.None), desktop.response.SavePanel.Fake(.None) } {
+        let c = ui.Cmds.new<Msg>()
+        let s = secret_shop(mut c)?
+        let late = after_answer(mut s, CHANGE_HOST, mut c)
+        open_tab(mut s, at_path(s, "one.api"))
+        settle(mut s, mut c)
+        let first = after_answer(mut s, "function tests() bru.setEnvVar('host','http://localhost/first') end", mut c)
+        for done in move first { finish(mut s, move done, mut c) }
+        let payment = jobs(mut s)
+        assert s.paying && payment.len() == 1
+        for job in move payment {
+            for result in move results(move job) {
+                let .Environments { folder, done } = move result else { assert false; return }
+                assert done.problem.is_empty() && done.finished == [0] && local().contains("host: http://localhost/disk")
+                finish(mut s, .Environments { folder, done }, mut c)
+            }
+        }
+        assert outgoing(s, 0).context.environment.variables[0].value == "http://localhost/disk"
+        touched(mut s, mut c)
+        std.r#test.assert_eq_str("next", next_address(mut s, move late, "{{host}}/{{extra}}", mut c), "http://localhost/disk/ok")
+    }
+}
+
+test "changing a host back outside still supersedes an older script delete" {
+    provide { PendingShop, desktop.catalog.Catalog.Disk("/cache"), Folders.Fake(.None), desktop.response.SavePanel.Fake(.None) } {
+        let c = ui.Cmds.new<Msg>()
+        let s = secret_shop(mut c)?
+        let late = after_answer(mut s, "function tests() bru.deleteEnvVar('host') bru.setEnvVar('extra','ok') end", mut c)
+        for value in ["http://localhost/temporary", "http://localhost"] {
+            model.contract.FilesControl.put(LOCAL, KEY_FILE.replace("http://localhost", value))
+            touched(mut s, mut c)
+        }
+        std.r#test.assert_eq_str("next", next_address(mut s, move late, "{{host}}/{{extra}}", mut c), "http://localhost/ok")
+    }
+}
+
+test "a rename followed by reuse of the old name keeps the original identity" {
+    provide { PendingShop, desktop.catalog.Catalog.Disk("/cache"), Folders.Fake(.None), desktop.response.SavePanel.Fake(.None) } {
+        let c = ui.Cmds.new<Msg>()
+        let s = secret_shop(mut c)?
+        let late = after_answer(mut s, CHANGE_HOST, mut c)
+        let id = s.workspace.environment
+        on(mut s, .Environments, mut c)
+        type_text(mut s, "Moved", mut c)
+        on(mut s, .Environment(.Save), mut c)
+        settle(mut s, mut c)
+        on(mut s, .Environment(.Add), mut c)
+        type_text(mut s, "Local", mut c)
+        on(mut s, .Environment(.Save), mut c)
+        settle(mut s, mut c)
+        assert s.workspace.environment == id && s.workspace.environments.len() == 2
+        for done in move late { finish(mut s, move done, mut c) }
+        settle(mut s, mut c)
+        assert file_of("/shop/environments/Moved.api").contains("extra: ok")
+        assert !file_of("/shop/environments/Local.api").contains("extra: ok")
+    }
+}
+
+test "deleting and recreating in one save discards both memory and delayed results" {
+    provide { PendingShop, desktop.catalog.Catalog.Disk("/cache"), Folders.Fake(.None), desktop.response.SavePanel.Fake(.None) } {
+        let c = ui.Cmds.new<Msg>()
+        let s = secret_shop(mut c)?
+        let id = s.workspace.environment
+        model.contract.FilesControl.fail_next(LOCAL, .Denied)
+        write_script(mut s, "function tests() bru.setEnvVar('memory', 42) end")
+        sent(mut s, mut c)
+        assert s.ahead.len() == 1 && s.ahead[0].fate is .Memory
+        let late = after_answer(mut s, CHANGE_HOST, mut c)
+        model.contract.FilesControl.trash_to("/bin")
+        on(mut s, .Environments, mut c)
+        on(mut s, .Environment(.Remove), mut c)
+        on(mut s, .Environment(.Add), mut c)
+        type_text(mut s, "Local", mut c)
+        on(mut s, .Environment(.Save), mut c)
+        settle(mut s, mut c)
+        assert s.workspace.environment.exists() && s.workspace.environment != id
+        for done in move late { finish(mut s, move done, mut c) }
+        settle(mut s, mut c)
+        assert s.ahead.is_empty() && outgoing(s, 0).context.environment.variables.is_empty()
+    }
+}
+
+test "a queued send sees the first save but its script cannot overwrite the second" {
+    provide { PendingShop, desktop.catalog.Catalog.Disk("/cache"), Folders.Fake(.None), desktop.response.SavePanel.Fake(.None) } {
+        let c = ui.Cmds.new<Msg>()
+        let s = secret_shop(mut c)?
+        edit(mut s, "{{host}}/orders", mut c)
+        write_script(mut s, CHANGE_HOST)
+        on(mut s, .Environments, mut c)
+        write_host(mut s, "http://localhost/before", mut c)
+        let saving = jobs(mut s)
+        on(mut s, .Send(s.tabs.active), mut c)
+        assert s.wishes.any({ wish => wish is .Send { .. } })
+        work(mut s, move saving, mut c)
+        let late = pending_checks(mut s, mut c)
+        assert late.len() == 1 && addresses() == ["http://localhost/before/orders"]
+        assert s.playing[0].since > s.playing[0].run
+        write_host(mut s, "http://localhost/after", mut c)
+        settle(mut s, mut c)
+        assert local().contains("host: http://localhost/after")
+        std.r#test.assert_eq_str("next", next_address(mut s, move late, "{{host}}/{{extra}}", mut c), "http://localhost/after/ok")
+        assert s.playing.is_empty()
+    }
+}
