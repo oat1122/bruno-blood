@@ -1,0 +1,103 @@
+namespace convert.openapi.write
+
+priv fn env(name: str, base: str) -> model.Environment {
+    .{ name: name.clone(), variables: [model.Variable { name: "baseUrl", value: base.clone() }] }
+}
+
+test "template servers preserve defaults, plain servers do not have variables, collection before environments" {
+    let c = local()
+    c.collection.defaults.pre_vars[0].value = "{{protocol}}://{{host}}:{{port}}/v1/"
+    c.collection.defaults.pre_vars.push(.{ name: "protocol", value: "https" })
+    c.collection.defaults.pre_vars.push(.{ name: "host", value: "localhost" })
+    c.entries.push(entry(.{ url: "{{baseUrl}}/users" }))
+    c.entries.push(entry(.{ url: "http://localhost:3000/data" }))
+    let root = spec(write(c, [], .{}))?
+    let servers = root.get("servers")?
+    assert servers.len() == 1
+    let first = servers.at(0)?
+    assert first.get("url")?.as_str() == .Some("{protocol}://{host}:{port}/v1")
+    assert first.get("description")?.as_str() == .Some("Base Server")
+    assert first.get("variables")? == std.json.Value.parse(r#"{"protocol":{"default":"https"},"host":{"default":"localhost"},"port":{"default":"8443"}}"#)?
+    let paths = root.get("paths")?
+    assert paths.get("/users")?.get("get")?.get_view("servers").is_none()
+    assert paths.get("/data")?.get("get")?.get("servers")?.at(0)?.get("url")?.as_str() == .Some("http://localhost:3000")
+    let envs: Vec<model.Environment> = [env("Production", "http://localhost:81/v1"), env("Staging", "http://localhost:82/v1"), model.Environment { name: "Empty" }]
+    let both = spec(write(c, envs, .{}))?.get("servers")?
+    assert both.len() == 3 && both.at(0)? == first
+    assert both.at(1)?.get("description")?.as_str() == .Some("Production") && both.at(1)?.get_view("variables").is_none()
+    assert both.at(2)?.get("description")?.as_str() == .Some("Staging") && both.at(2)?.get("url")?.as_str() == .Some("http://localhost:82/v1")
+    c.collection.defaults.pre_vars[0].value = "http://localhost:81/v1"
+    envs[1].variables[0].value = "http://localhost:81/v1"
+    let same = spec(write(c, envs, .{}))?.get("servers")?
+    assert same.len() == 3 && same.at(0)?.get("url")? == same.at(2)?.get("url")?
+    for i in 0..2 {
+        envs[i].variables[0].value = "http://localhost:{{port}}/{{var}}"
+        envs[i].variables.push(.{ name: "port", value: "8$i" })
+    }
+    let back = again(write(c, envs, .{}))?
+    for i in 0..2 {
+        let v = back.environments[i+1].variables
+        assert v[0].value == "http://localhost:{{port}}/{{var}}" && v[1].value == "8$i" && v[2].value.is_empty() && v[2].secret.is_none()
+    }
+}
+
+test "request override variables interpolate only non-secret values" {
+    let c = local()
+    c.entries.push(entry(.{ url: "{{baseUrl}}/files/{{folder}}/{{secret}}", pre_vars: [
+        model.Variable { name: "baseUrl", value: "{{protocol}}://{{host}}/v2" }
+        model.Variable { name: "protocol", value: "https" }
+        model.Variable { name: "host", value: "localhost" }
+        model.Variable { name: "folder", value: "request-value" }
+        model.Variable { name: "secret", value: "never" }
+    ] }))
+    let result = write(c, [], .{})
+    assert !result.text.contains("never")
+    let op = spec(result)?.get("paths")?.get("/files/request-value/{secret}")?.get("get")?
+    let server = op.get("servers")?.at(0)?
+    assert server.get("url")?.as_str() == .Some("{protocol}://{host}/v2")
+    assert server.get("variables")? == std.json.Value.parse(r#"{"protocol":{"default":"https"},"host":{"default":"localhost"}}"#)?
+    assert op.get("parameters")?.at(0)?.get("example")?.as_str() == .Some("{{secret}}")
+}
+
+test "literal base URL boundaries and trailing slash" {
+    for (base, url, path) in [("/", "/users", "/users"), ("/api/", "/api/users", "/users"), ("/", "/", "/"), ("/api", "/apiusers", "/apiusers")] {
+        let c = whole(.{ url: "http://localhost$url" })
+        let doc = spec(write(c, [env("Local", "http://localhost$base")], .{}))?
+        let op = doc.get("paths")?.get(path)?.get("get")?
+        if path == "/apiusers" { assert op.get("servers")?.at(0)?.get("url")?.as_str() == .Some("http://localhost") }
+        else { assert op.get_view("servers").is_none() }
+    }
+}
+
+test "secret server defaults, collisions, reserved names and host references survive re-import" {
+    let a = protected_env()
+    a.variables.push(.{ name: "baseUrl", value: "https://localhost/{{apiKey}}" })
+    a.variables.push(.{ name: "apiKey", value: "never" })
+    let b = env("Secret", "never")
+    b.variables[0].secret = .Some(.Stored("baseUrl"))
+    let c = env("Reserved", "https://{{process.env.HOST}}/{{$$secrets.vault.path}}")
+    let q = local()
+    q.collection.defaults.pre_vars[0].value = "http://{{apiKey}}.localhost"
+    q.collection.defaults.pre_vars.push(.{ name: "apiKey", value: "never" })
+    for key in ["secvar", "process.env.TOKEN", "process", "$$secrets.vault.token", "$$secrets", "$$oauth2.cred.access_token"] {
+        q.collection.defaults.pre_vars.push(.{ name: key.clone(), value: "never" })
+    }
+    q.entries.push(entry(.{ name: "Tenant", url: "https://{{tenantToken}}.localhost/data" }))
+    q.entries.push(entry(.{ name: "Secret", url: "https://localhost/{{secvar}}/{{process.env.TOKEN}}/{{$$secrets.vault.token}}/{{$$oauth2.cred.access_token}}/{{var}}" }))
+    let result = write(q, [a, b, c, env("Other", "http://localhost:8888")], .{})
+    assert !result.text.contains("never") && !result.text.contains("secret-value")
+    let servers = spec(result)?.get("servers")?
+    assert servers.len() == 5
+    for i in 0..2 { assert servers.at(i)?.get("variables")?.get("apiKey")?.get("default")?.as_str() == .Some("{{apiKey}}") }
+    assert servers.at(2)?.get("url")?.as_str() == .Some("{baseUrl}")
+    assert servers.at(2)?.get("variables")?.get("baseUrl")?.get("default")?.as_str() == .Some("{{baseUrl}}")
+    let read = again(result)?
+    for e in read.environments { assert e.variables.any({ v => v.name == "tenantToken" && v.secret.is_some() && v.value.is_empty() }) }
+    let reserved = read.environments[3].variables
+    assert reserved.len() == 2 && reserved[0].value == "https://{{process.env.HOST}}/{{$$secrets.vault.path}}"
+    assert read.environments[1].variables[1].name == "apiKey" && read.environments[1].variables[1].secret.is_some()
+    assert read.entries[0].document is .Request(t) && t.pre_vars[0].value == "https://{{tenantToken}}.localhost"
+    let .Request(secret) = read.entries[1].document else { assert false; return }
+    assert secret.url == "{{baseUrl}}/:secvar/:process.env.TOKEN/:$$secrets.vault.token/:$$oauth2.cred.access_token/env-var-value"
+    assert secret.path_params.len() == 4 && secret.path_params[0].value == "{{secvar}}"
+}
