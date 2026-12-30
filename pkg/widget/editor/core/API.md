@@ -85,6 +85,7 @@ pub fn State.revision(s: State) -> u64
 pub fn State.set_text(mut s: State, text: str)
 pub fn State.replace(mut s: State, from: u64, to: u64, with: str)
 pub fn State.selection(s: State) -> widget.editor.core.edit.Pick
+pub fn State.fit(s: State, from: u64, to: u64) -> widget.editor.core.edit.Pick
 pub fn State.select(mut s: State, from: u64, to: u64)
 pub fn State.reveal(mut s: State)
 pub fn State.set_marks(mut s: State, move marks: Vec<widget.editor.core.pane.Mark>)

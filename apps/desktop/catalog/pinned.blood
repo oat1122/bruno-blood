@@ -1,8 +1,48 @@
 // A send takes its secrets along when its folders are read, so a save right behind it cannot give it half of another login.
 namespace desktop.catalog
 
-/// The secrets that the send will ask for, and no others. One that cannot be read is left out: the send itself says why.
-priv fn pinned(job: request.send.Job) -> Vec<(model.contract.SecretKey, model.Secret)> needs { model.contract.Secrets } {
+/// Why the Keychain kept back the secret with this name.
+priv struct Refusal { name: str, error: model.contract.SecretError }
+
+/// Gives the send its secrets once and for all. Answers why it must not go out when the Keychain keeps one of them back.
+priv fn equipped(mut job: request.send.Job) -> str needs { model.contract.Secrets } {
+    let refusal = std.sync.Mutex.new<Option<Refusal>>(.None)
+    let scope = pinned_until(job, refusal)
+    if std.sync.Mutex.into_inner(move refusal) is .Some(first) {
+        return "ยังไม่ได้ส่ง · อ่านค่าลับ ${first.name} ไม่ได้ เพราะ${refused(first.error)}"
+    }
+    if scope.uses.any({ u => !u.resolved && u.name.starts_with("?") }) {
+        let later = std.sync.Mutex.new<Option<Refusal>>(.None)
+        pin_all(mut scope, job.context.collection.config.certificates, later)
+        let _ = later.into_inner()
+    }
+    let request.vars.Scope { secrets, .. } = move scope
+    job.secrets = move secrets
+    job.sealed = true
+    ""
+}
+
+priv fn pinned_until(job: request.send.Job, refusal: std.sync.Mutex<Option<Refusal>>) -> request.vars.Scope needs { model.contract.Secrets } {
+    provide { UntilRefused(refusal) } { pinned(job) }
+}
+
+/// After the first refusal nothing more is asked, because each question can put a window of macOS before the person.
+priv layer UntilRefused(refusal: std.sync.Mutex<Option<Refusal>>): model.contract.Secrets needs { model.contract.Secrets } {
+    fn get(key: model.contract.SecretKey) -> Option<model.Secret> fails { model.contract.SecretError } {
+        if refusal.with({ r => r.clone() }) is .Some(first) { fail first.error.clone() }
+        match try model.contract.Secrets.get(key) {
+            .Ok(found) => found.clone()
+            .Err(e) => {
+                refusal.with { mut r => r = .Some(Refusal { name: key.name.clone(), error: e.clone() }) }
+                fail e.clone()
+            }
+        }
+    }
+    ..
+}
+
+/// The scope of the send with the secrets that it will ask for, and no others. One that cannot be read is left out.
+priv fn pinned(job: request.send.Job) -> request.vars.Scope needs { model.contract.Secrets } {
     let config = job.context.collection.config
     let scope = request.vars.Scope {
         layers: job.layers.clone(), folder: job.context.root.clone(), workspace: job.workspace.clone()
@@ -13,32 +53,48 @@ priv fn pinned(job: request.send.Job) -> Vec<(model.contract.SecretKey, model.Se
     if config.proxy.mode is .Custom { named.push(config.proxy.password.clone()) }
     for value in named { if value is .Stored(name) { let _ = pin(mut scope, .{ folder: scope.folder.clone(), name: name.clone() }) } }
     let all = request.prepare.visible(job.request, job.context, job.layers)
-    if auth.mode is .Oauth2 {
-        // Its addresses and names can hold variables too, which the request itself knows nothing of.
-        loop {
-            let _ = try request.auth.oauth2.plan(auth.oauth2, mut scope)
-            let more = false
-            for key in std.mem.take(mut scope.lacking) { if pin(mut scope, key) { more = true } }
-            if !more { break }
-        }
-    }
     if config.certificates.is_empty() && !all.any({ layer => layer.variables.any({ v => v.enabled && v.secret is .Some(.Stored(_)) }) }) {
-        return scope.secrets
+        return scope
     }
-    let url = ""
+    let hosts: Vec<str> = []
     provide { std.sys.Random.Fixed, std.sys.Clock.Fixed } {
         // A value can name further ones, so it goes on until nothing new turns up.
         let more = true
         while more {
             more = false
-            if (try request.prepare.wire(job.request, job.context, mut scope)) is .Ok(ready) { url = ready.url.clone() }
+            if (try request.prepare.wire(job.request, job.context, mut scope)) is .Ok(ready) { hosts = [ready.url.clone()] }
             for key in std.mem.take(mut scope.lacking) { if pin(mut scope, key) { more = true } }
         }
     }
     scope.layers = move all
+    // A person can sign in before the rest of the request is filled in, and the server of the token can want a certificate.
+    while auth.mode is .Oauth2 {
+        for text in [auth.oauth2.token_prefix.clone(), auth.oauth2.token_query.clone()] { let _ = scope.render(text.clone(), .Text) }
+        let made = try request.auth.oauth2.plan(auth.oauth2, mut scope)
+        let more = false
+        for key in std.mem.take(mut scope.lacking) { if pin(mut scope, key) { more = true } }
+        if more { continue }
+        if made is .Ok(plan) { for url in [plan.token_url.clone(), plan.refresh_url.clone()] { hosts.push(url.clone()) } }
+        break
+    }
     let options = model.contract.WireOptions {}
-    let _ = try request.send.offer(mut options, .{ url, root: job.context.root, certificates: config.certificates }, mut scope)
-    scope.secrets
+    for url in hosts { let _ = try request.send.offer(mut options, .{ url, root: job.context.root, certificates: config.certificates }, mut scope) }
+    scope
+}
+
+/// An answer to a question of the request can name any variable and lead to any host. Nobody needs these secrets yet, so
+/// a refusal ends only the questions.
+priv fn pin_all(mut scope: request.vars.Scope, certificates: Vec<model.Certificate>, refusal: std.sync.Mutex<Option<Refusal>>)
+    needs { model.contract.Secrets } {
+    let names: Vec<str> = []
+    for layer in scope.layers { for v in layer.variables { if v.enabled && v.secret is .Some(.Stored(_)) { names.push(v.name.clone()) } } }
+    for name in names { let _ = scope.render("{{$name}}", .Text) }
+    provide { UntilRefused(refusal) } {
+        for key in std.mem.take(mut scope.lacking) { let _ = pin(mut scope, key) }
+        for c in certificates {
+            if c.enabled && c.passphrase is .Stored(name) { let _ = pin(mut scope, .{ folder: scope.folder.clone(), name: name.clone() }) }
+        }
+    }
 }
 
 priv fn pin(mut scope: request.vars.Scope, key: model.contract.SecretKey) -> bool needs { model.contract.Secrets } {
