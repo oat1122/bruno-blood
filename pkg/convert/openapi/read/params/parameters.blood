@@ -1,0 +1,137 @@
+namespace convert.openapi
+
+priv struct Payload { body: u32 = 0, form: Vec<u32> = [] }
+priv struct Params { headers: Vec<model.Pair> = [], path: Vec<model.Pair> = [], query: Vec<model.Pair> = [], payload: Payload = Payload {} }
+
+priv struct Param {
+    id: u32
+    shape: u32
+    name: str
+    place: str
+    docs: str
+    required: bool
+    example: u32 = 0
+    property: bool = false
+}
+
+priv fn identity(d: Spec, id: u32) -> (str, str) { (field(d, id, "name"), field(d, id, "in")) }
+
+priv fn parameters(mut d: Spec, op: Operation) -> Params fails { model.Problem } {
+    let out = Params {}
+    let own = get(d, op.id, "parameters")
+    let replace = std.BTreeSet.new<(str, str)>()
+    for f in fields(d, own) { replace.insert(identity(d, f.id)) }
+    let list = [f.id for f in fields(d, op.params) if !replace.contains(identity(d, f.id))]
+    for f in fields(d, own) { list.push(f.id) }
+    let bytes: u64 = 0
+    for id in list {
+        let (name, place) = identity(d, id)
+        if d.swagger && place == "formData" { out.payload.form.push(id); continue }
+        if d.swagger && place == "body" { out.payload.body = id; continue }
+        let raw = get(d, id, "schema")
+        let shape = if d.swagger { id } else { schema(mut d, raw) }
+        let p = Param { id, shape, name, place, docs: field(d, id, "description"), required: has(d, id, "required") }
+        let rows = parameter_rows(mut d, p, raw)
+        bytes += row_bytes(rows)
+        if bytes > MAX_REQUEST || d.limited { fail too_large() }
+        for row in move rows {
+            row.id = d.ids.next()
+            match p.place {
+                "path" => out.path.push(move row)
+                "query" | "querystring" => out.query.push(move row)
+                "header" => out.headers.push(move row)
+                _ => {}
+            }
+        }
+        if out.path.len() + out.query.len() + out.headers.len() > 50_000 { fail too_large() }
+    }
+    out
+}
+
+priv fn parameter_rows(mut d: Spec, p: Param, raw: u32) -> Vec<model.Pair> {
+    let query = p.place == "query" || p.place == "querystring"
+    let owner = if d.swagger && get(d, p.id, "properties") == 0 { raw } else { p.shape }
+    let props = get(d, owner, "properties")
+    let expands = props != 0 && (d.swagger || !query || get(d, raw, "properties") != 0 || !offers_choice(d, raw))
+    if !expands { return entries(mut d, p) }
+    let out: Vec<model.Pair> = []
+    let value = Value {}
+    let keys = std.BTreeSet.new<str>()
+    for key in move required(d, owner) { keys.insert(move key) }
+    let example = either(get(d, owner, "example"), if d.swagger { get(d, p.id, "example") } else { 0 })
+    let bytes: u64 = 0
+    for f in fields(d, props).to_vec() {
+        let shape = schema(mut d, f.id)
+        let child = Param {
+            id: p.id, shape, name: f.key.clone(), place: p.place.clone(), required: keys.contains(f.key)
+            docs: field(d, shape, "description"), property: true, example: either(get(d, shape, "example"), get(d, example, f.key))
+        }
+        let rows = entries(mut d, child)
+        bytes += row_bytes(rows)
+        if bytes > MAX_REQUEST || d.limited { d.limited = true; return [] }
+        if query || d.swagger {
+            out.append_move(move rows)
+        } else if !rows.is_empty() {
+            let i = rows.find_index({ row => row.enabled }) ?? 0
+            if !rows[i].value.is_empty() || child.example != 0 || get(d, shape, "default") != 0 || !allowed(d, shape).is_empty() {
+                value.fields.push(.{ key: f.key.clone(), id: string(mut d, rows[i].value) })
+            }
+        }
+    }
+    if query || d.swagger { return out }
+    let rows = entries(mut d, p)
+    if value.fields.is_empty() || rows.any({ row => !row.value.is_empty() }) { return rows }
+    let id = add(mut d, move value)
+    serialize(mut d, p, id)
+}
+
+priv fn row(p: Param, move value: str, enabled: bool) -> model.Pair {
+    .{ name: p.name.clone(), value, description: p.docs.clone(), enabled }
+}
+
+priv fn enum_rows(mut d: Spec, p: Param, owner: u32) -> Vec<model.Pair> {
+    let def = get(d, owner, "default")
+    let out: Vec<model.Pair> = []
+    let initial = text(d, def)
+    let bytes: u64 = 0
+    for f in fields(d, get(d, owner, "enum")).to_vec() {
+        let value = sample_text(mut d, f.id)
+        bytes += p.name.len() + p.docs.len() + value.len() + std.mem.size_of<model.Pair>()
+        if bytes > MAX_REQUEST || d.limited { d.limited = true; return [] }
+        let enabled = if def != 0 { value == initial } else { p.required && out.is_empty() }
+        out.push(row(p, move value, enabled))
+    }
+    out
+}
+
+priv fn entries(mut d: Spec, p: Param) -> Vec<model.Pair> {
+    let n = p.shape
+    if fields(d, get(d, n, "enum")).len() > 0 { return enum_rows(mut d, p, n) }
+    let item = if word(d, n, "type") == "array" { schema(mut d, get(d, n, "items")) } else { 0u32 }
+    if d.swagger { return swagger_rows(mut d, p, item) }
+    let declared: Vec<u32> = []
+    if !p.property {
+        declared.push(get(d, p.id, "example"))
+        for f in fields(d, get(d, p.id, "examples")) { declared.push(either(get(d, f.id, "dataValue"), get(d, f.id, "value"))) }
+    }
+    declared.push(get(d, n, "default"))
+    declared.push(either(p.example, get(d, n, "example")))
+    declared.push(first(d, get(d, n, "examples")))
+    for v in declared {
+        if v == 0 { continue }
+        let rows = serialize(mut d, p, v)
+        if !rows.is_empty() { return rows }
+    }
+    if fields(d, get(d, item, "enum")).len() > 0 { return enum_rows(mut d, p, item) }
+    let enabled = p.required || (declared.any({ v => v != 0 }) && !has(d, n, "nullable") && !has(d, p.id, "allowEmptyValue"))
+    let value = if item != 0 {
+        let id = either(get(d, item, "example"), get(d, item, "default"))
+        if kind(d, id) is .Object && item != get(d, n, "items") { "" } else { sample_text(mut d, id) }
+    } else if get(d, n, "minimum") != 0 || p.required {
+        let base = get(d, n, "minimum")
+        let initial = if base != 0 { base } else { string(mut d, "") }
+        let v = substitute(mut d, n, initial)
+        sample_text(mut d, v)
+    } else { "" }
+    [row(p, move value, enabled)]
+}

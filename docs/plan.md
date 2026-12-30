@@ -310,7 +310,7 @@ codex exec -C <worktree> -m gpt-6.3-astra --effort high -s workspace-write -c sa
 | D16 | แท็บ Vars, Assert, Script, Tests | `apps/desktop/request/script/` | U3, U6, D11 | 2 | C | `05:U10` |
 | D17 | แท็บ timeline | `apps/desktop/response/timeline/` | U13, D19 | 2 | X | `05:U13` |
 | D18 | แปลสคริปต์ใน collection ทดสอบเป็น Lua ด้วยมือ | `compat/script/` | D4, D6, D7 | 2 | X | `03:P17` ใช้ตรวจ J2 ด้วย |
-| D19 | ประวัติการส่งใน SQLite | `pkg/store/history/` | A7 | 2 | C | `06:P11` เขียนเป็นชุด ไม่ถ่วงการส่ง ปิดบังค่าลับก่อนเขียนลงดิสก์ |
+| D19 | ประวัติการส่งในไฟล์ไม่มีชื่อ หายเมื่อปิดแอป | `pkg/store/history/` | A7 | 2 | C | `06:P11` เขียนหลังคำตอบขึ้นจอแล้ว ปิดบังค่าลับก่อนเขียนลงดิสก์ ไม่ใช้ SQLite เพราะไม่มีอะไรต้องค้นหรือเก็บข้ามรอบ |
 | D20 | หาว่า request ไหนต้องรอตัวไหน | `pkg/runner/plan/` | D8, B1, B7 | 3 | C | Q1, Q2 เทสต์กับ server ที่จำสถานะ: ล็อกอินด้วย cookie, token หมุนเวียน, ตัวนับ, `--bail` สุ่มลำดับการตอบ 1,000 แบบ แล้วเทียบ request ที่ server ได้รับ ผลเทสต์ ตัวแปร และ cookie กับการรันทีละตัว |
 | L1 ⚡ | เครื่องยนต์ยิงโหลด: จำนวนครั้ง, เวลา, จำนวนการเชื่อมต่อ, อัตราคงที่ | `pkg/runner/load/engine/` | S8, B10, L2 | 4 | X | V8, V9 โหมดอัตราคงที่นับเวลาจากกำหนดส่ง ไม่ใช่เวลาที่ส่งจริง ตรวจ Q4 หลังแทนค่าตัวแปรและทุกครั้งที่ redirect วัดความเร็วโดยเปิดสถิติจริง |
 | L2 ⚡ | สถิติ: req/s, p50, p95, p99, max, error แยกชนิด | `pkg/runner/load/stats/` | – | 2 | C | ใช้ RAM คงที่ไม่ว่ายิงกี่ครั้ง ค่าต่างจากการคำนวณเต็มไม่เกิน 1% |
@@ -367,7 +367,7 @@ codex exec -C <worktree> -m gpt-6.3-astra --effort high -s workspace-write -c sa
 | X7 | หน้า Git ที่ออกแบบเอง | `apps/desktop/git/` | X6, U6 | 3 | C | ดูไฟล์ที่เปลี่ยน, diff, เลือกไฟล์, commit, push, pull และแสดง conflict โดยไม่ทำงานหาย |
 | X8 | terminal | `apps/desktop/terminal/` | S3 | 2 | X | `06:P12` |
 | X9 | Devtools รวมกราฟ RAM และ CPU ของแอปเอง | `apps/desktop/devtools/` | X8, D19 | 2 | C | `04:U16` |
-| X10 ⚡ | ค้นหาทั้งแอป และหา collection ในเครื่อง | `pkg/store/search/`, `pkg/collection/discover/` | U16 | 2 | X | `06:P9`, `06:P10` |
+| X10 ⚡ | ค้นหาทั้งแอป และหา collection ในเครื่อง | `apps/desktop/search/`, `pkg/store/search/`, `pkg/collection/discover/` | U16 | 2 | X | `06:P9`, `06:P10` หน้าค้นหา ⌘K จากชื่อ โฟลเดอร์ URL เสร็จแล้ว (C) เหลือค้นในเนื้อไฟล์และหา collection ในเครื่อง |
 | X11 | AI: เชื่อมต่อผู้ให้บริการและรับคำตอบแบบไหล | `pkg/ai/provider/` | A8, B10 | 3 | C | `06:P14`, Q18 |
 | X16 | AI: ปิดบังค่าลับและเครื่องมือที่ AI เรียกได้ | `pkg/ai/redact/`, `pkg/ai/tools/` | X11, B10 | 3 | X | `06:P14` ค่าลับทดสอบต้องไม่อยู่ในข้อมูลที่ส่งออก |
 | X17 | AI: Copilot | `pkg/ai/copilot/` | X11 | 2 | C | `06:P14`, Q18 |

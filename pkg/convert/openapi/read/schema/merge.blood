@@ -1,0 +1,146 @@
+namespace convert.openapi
+
+priv fn intersection(x: Vec<str>, y: Vec<str>) -> Vec<str> {
+    let right = std.BTreeSet.new<str>()
+    for t in y { right.insert(t.clone()) }
+    let out: Vec<str> = []
+    for t in x {
+        if right.contains(t) { out.push(t.clone()) }
+        else if (t == "integer" && right.contains("number")) || (t == "number" && right.contains("integer")) { out.push("integer") }
+    }
+    out
+}
+
+priv fn shared_values(d: Spec, left: Vec<u32>, right: Vec<u32>) -> Vec<u32> {
+    let index = std.BTreeSet.new<str>()
+    for id in right { index.insert(json(d, id)) }
+    [id for id in left if index.contains(json(d, id))]
+}
+
+priv fn conflicts(d: Spec, a: u32, b: u32) -> bool {
+    let seen = Set.new<(u32, u32)>()
+    let pairs: Vec<(u32, u32)> = [(a, b)]
+    while !pairs.is_empty() && seen.len() < 5000 {
+        let (x, y) = pairs.pop() ?? { break }
+        if x == y || x == 0 || y == 0 || branches(d, x) || branches(d, y) || !seen.insert((x, y)) { continue }
+        let tx = types(d, x)
+        let ty = types(d, y)
+        if !tx.is_empty() && !ty.is_empty() && intersection(tx, ty).is_empty() { return true }
+        let left = allowed(d, x)
+        let right = allowed(d, y)
+        if !left.is_empty() && !right.is_empty() && shared_values(d, left, right).is_empty() { return true }
+        for key in ["items", "additionalProperties"] { pairs.push((get(d, x, key), get(d, y, key))) }
+        let props = get(d, y, "properties")
+        if props == 0 { continue }
+        let index = std.BTreeMap.new<str, u32>()
+        for f in fields(d, props) { index.insert(f.key.clone(), f.id) }
+        for f in fields(d, get(d, x, "properties")) {
+            if index.get_cloned(f.key) is .Some(other) { pairs.push((f.id, other)) }
+        }
+    }
+    false
+}
+
+priv fn lazy_merge(mut d: Spec, a: u32, b: u32) -> u32 {
+    let x = follow(d, a)
+    let y = follow(d, b)
+    if x == y || y == 0 || (kind(d, x) is .Bool && !truth(d, x)) { return x }
+    if kind(d, x) != .Object || kind(d, y) != .Object { return y }
+    if d.lazy.lookup((x, y)) is .Some(hit) { return hit }
+    let list = d.combinations.lookup(x) ?? [x]
+    let right = d.combinations.lookup(y) ?? [y]
+    for member in right { if !list.contains(member) { list.push(member) } }
+    if d.combinations.get_view(y) is .Some(v) && list == v { return y }
+    if d.combinations.get_view(x) is .Some(v) && list == v { return x }
+    let items = array(mut d, list)
+    let result = add(mut d, Value { fields: [Field { key: "allOf", id: items }] })
+    d.combinations.insert(result, move list)
+    d.lazy.insert((x, y), result)
+    result
+}
+
+priv fn merge_properties(mut d: Spec, a: u32, b: u32) -> u32 {
+    let x = get(d, a, "properties")
+    let y = get(d, b, "properties")
+    let props = copy_of(d, x)
+    let at = std.BTreeMap.new<str, u64>()
+    for i in 0..props.fields.len() { at.insert(props.fields[i].key.clone(), i) }
+    for f in fields(d, y).to_vec() {
+        if at.get_cloned(f.key) is .Some(i) { props.fields[i].id = lazy_merge(mut d, props.fields[i].id, f.id) }
+        else { at.insert(f.key.clone(), props.fields.len()); props.fields.push(f.clone()) }
+    }
+    if contributes(d, a) && contributes(d, b) {
+        for n in [b, a] {
+            let example = get(d, n, "example")
+            if kind(d, example) != .Object { continue }
+            for f in fields(d, example).to_vec() {
+                let i = at.get_cloned(f.key) ?? props.fields.len()
+                let old = if i < props.fields.len() { props.fields[i].id } else { 0u32 }
+                if old != 0 && (get(d, old, "example") != 0 || kind(d, old) != .Object) { continue }
+                let id = changed(mut d, old, .{ key: "example", id: f.id })
+                d.copies.insert(id)
+                if i == props.fields.len() { at.insert(f.key.clone(), i); props.fields.push(.{ key: f.key.clone(), id }) }
+                else { props.fields[i].id = id }
+            }
+        }
+    }
+    ordered(mut props.fields)
+    add(mut d, move props)
+}
+
+priv fn contributes(d: Spec, n: u32) -> bool {
+    fields(d, get(d, n, "properties")).len() > 0 || kind(d, get(d, n, "example")) is .Object
+}
+
+priv fn merge(mut d: Spec, a: u32, b: u32) -> u32 {
+    if a == b || fields(d, b).len() == 0 { return a }
+    if fields(d, a).len() == 0 { return b }
+    if d.merged.lookup((a, b)) is .Some(hit) { return hit }
+    let v = copy_of(d, a)
+    for f in fields(d, b) { put(mut v, f.key, f.id) }
+    put(mut v, "$$ref", 0)
+    if get(d, a, "type") != 0 && get(d, b, "type") != 0 {
+        let both = intersection(types(d, a), types(d, b))
+        if !both.is_empty() { put(mut v, "type", type_node(mut d, both)) }
+    }
+    if get(d, a, "enum") != 0 && get(d, b, "enum") != 0 {
+        let shared = shared_values(d, allowed(d, a), allowed(d, b))
+        if !shared.is_empty() { put(mut v, "enum", array(mut d, shared)) }
+    }
+    let left = get(d, a, "minimum")
+    let right = get(d, b, "minimum")
+    if left != 0 && right != 0 && numeric(d, left) > numeric(d, right) { put(mut v, "minimum", left) }
+    if get(d, a, "required") != 0 && get(d, b, "required") != 0 {
+        let all: Vec<u32> = []
+        let seen = std.BTreeSet.new<str>()
+        for n in [a, b] {
+            for f in fields(d, get(d, n, "required")) { if seen.insert(json(d, f.id)) { all.push(f.id) } }
+        }
+        put(mut v, "required", array(mut d, all))
+    }
+    let spread = contributes(d, a) && contributes(d, b) && (kind(d, get(d, a, "example")) is .Object || kind(d, get(d, b, "example")) is .Object)
+    if spread || (get(d, a, "properties") != 0 && get(d, b, "properties") != 0) { put(mut v, "properties", merge_properties(mut d, a, b)) }
+    if spread { put(mut v, "example", 0) }
+    for key in ["items", "additionalProperties", "not"] {
+        let x = get(d, a, key)
+        let y = get(d, b, key)
+        if x == 0 || y == 0 { continue }
+        if key == "not" {
+            let list = array(mut d, [x, y])
+            put(mut v, key, changed(mut d, 0, .{ key: "anyOf", id: list }))
+        } else if key == "additionalProperties" && scalar(d, y) == "true" { put(mut v, key, x) }
+        else { put(mut v, key, lazy_merge(mut d, x, y)) }
+    }
+    let result = add(mut d, move v)
+    d.merged.insert((a, b), result)
+    result
+}
+
+priv fn numeric(d: Spec, value: u32) -> f64 { std.num.parse_f64(scalar(d, value)) ?? 0.0 }
+
+priv fn type_node(mut d: Spec, list: Vec<str>) -> u32 {
+    if list.len() == 1 { return string(mut d, list[0]) }
+    let ids: Vec<u32> = []
+    for t in list { ids.push(string(mut d, t)) }
+    array(mut d, ids)
+}

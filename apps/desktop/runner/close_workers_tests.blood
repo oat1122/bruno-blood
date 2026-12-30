@@ -1,0 +1,68 @@
+namespace desktop.runner
+
+priv fn close_run(move suite: runner.plan.Suite, stand: std.sync.Mutex<Stand>) -> State needs {
+    mac.tls.System, model.contract.Files, model.contract.Secrets, request.cookie.Cookies
+    std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Dns, std.sys.Random, std.sys.Clock, std.tasks.Tasks
+} {
+    let halts = std.sync.Channel.new<u64>(0)
+    defer halts.release()
+    let s = begun(8)
+    s.rows = [Row {} for _ in 0..40]
+    let closing = false
+    work(.Fire { run: 2, suite: move suite, options: .{ serial: true, rounds: 5 } }, halts) { move done =>
+        if !closing && done is .Progress { .. } && stand.with({ room => !room.heard.is_empty() }) {
+            closing = true
+            halts.close()
+        }
+        let _ = finish(mut s, move done)
+    }
+    s
+}
+
+@timeout(ms: 12000)
+test "closing the halt channel ends an active multi round run and settles the page" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, model.contract.Files.Fake, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        provide { std.Unsafe } { provide { mac.tls.System } {
+            with_stand { port, closed, stand =>
+                let suite = asked_of(port, closed, ["slow/$i" for i in 0..8])
+                let s = close_run(move suite, stand)
+                assert !s.is_running() && s.total is .Some(t) && t.stopped
+                assert s.tally().done() == 40 && s.tally().skipped > 0
+                assert stand.with({ room => !room.heard.is_empty() && room.heard.len() < 40 })
+            }?
+        } }
+    }
+}
+
+@timeout(ms: 12000)
+test "the shutdown flag stops the load worker while requests are in flight" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, model.contract.Secrets.Fake } {
+        provide { std.Unsafe } { provide { mac.tls.System } {
+            with_stand { port, _closed, stand =>
+                let .Ok(target) = try runner.load.engine.fixed(.{ url: "http://127.0.0.1:$port/slow" }) else { assert false; return }
+                let stop = std.sync.Atomic.new(false)
+                let task = desktop.load.Job.Fire { run: 7, target, confirmed: "", options: .{ connections: 2, duration_ns: 5_000_000_000 } }
+                let ended = false
+                desktop.load.work(move task, stop) { move done =>
+                    if done is .Progress { .. } { stop.store(true, .Release) }
+                    if done is .Ended { run: 7, result } { ended = result.stopped && result.requests > 0 }
+                }
+                assert ended && stand.with({ room => !room.heard.is_empty() })
+            }?
+        } }
+    }
+}
+
+test "the page counts only time on the wire for an ordered result and ignores late replies" {
+    let s = begun(2)
+    let _ = finish(mut s, .Progress { run: 2, now: 600, steps: [
+        .{ row: 0, now: 40, what: .Running }
+        .{ row: 0, now: 160, what: .Waiting(.Ordered) }
+        .{ row: 1, now: 500, what: over(.Failed, 0) }
+        .{ row: 0, now: 600, what: over(.Passed, 200) }
+    ] })
+    let _ = finish(mut s, .Ended { run: 2, now: 700, total: .{}, changes: [] })
+    let _ = finish(mut s, .Progress { run: 2, now: 800, steps: [.{ row: 0, now: 800, what: .Running }] })
+    assert s.rows[0].took == 120 && s.rows[0].mark == .Passed
+    assert s.rows[1].took == 0 && s.rows[1].mark == .Failed
+}

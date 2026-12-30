@@ -40,7 +40,7 @@ paths:
 - arm แรกของ `match`/`if` ที่ไม่มีชนิดคาดหวังต้องเขียนชื่อ enum เต็ม
 - array คงที่ (`[T; N]`) ไม่มี method → `X[0..X.len()]` แล้วใช้ `any`, `find_index` (ไม่มี `contains`)
 - `$$` ในสตริงคือ `$` · ไม่มี `Vec.join` (ใช้ `std.text.join`), `rfind_index`, `Range.rev`
-- ใน scope เดียว `fork` ที่สามซึ่ง `needs` มี `request.cookie.Cookies` ทำให้ build release ล้ม (`UseUninit … fork`) ทั้งที่ `check` ผ่าน → แยกงานไปอีก `scope` หรืออีก worker
+- ใน scope เดียวที่มี `fork` หลายตัว เพิ่ม `needs` ให้ตัวหนึ่ง (เจอกับ `request.cookie.Cookies` และ `store.history.History`) อาจทำให้ build release ล้ม (`UseUninit … fork`) ทั้งที่ `check` ผ่าน → แยกงานไปอีกฟังก์ชันที่มี `scope` ของตัวเอง และ build release ทุกครั้งที่แก้ `main.blood`
 - closure ที่รับค่าแบบ move ต้องเขียน `{ move x => … }` · `match` แก้ค่าข้างในไม่ได้ ใช้ `std.mem.replace(mut x, .None)` แล้วใส่คืน
 - `Vec<u8>` จากข้อความใช้ `std.bytes.of_str(s)` หรือ `v.push_bytes(s)` · ย่อเลขใช้ `.to_u32()` · `region` เป็นคำสงวน
 - `x.split("\n").next()` กับค่าชั่วคราวใช้ไม่ได้ → `x[..std.bytes.find(x, 0, x.len(), "\n")]`
@@ -51,6 +51,18 @@ paths:
 - ฟังก์ชันที่รับ closure แล้วคืน struct ถูกมองว่ายืมจาก closure (`view_escapes`) → ใช้ `service`
 - เทสต์ที่แก้ตัวแปรของเครื่องหรือใช้ `FilesControl` ในฟังก์ชันช่วยต้องประกาศ `needs` ของมัน
 - struct ที่มี field `priv` สร้างจาก namespace อื่นไม่ได้ · เขียน field `priv` จาก namespace อื่นก็ไม่ได้ (รวมในเทสต์)
+- `let .Some(x) = … else { assert false; return }` ในลูปซ้อนอาจได้ `UseUninit` → แยกเป็นฟังก์ชัน
+- `str` ใช้ `.clone()` (ไม่มี `.to_owned()` ซึ่งมีเฉพาะ view) · ไม่มี `.as_bytes()` → `std.bytes.of_str(s)` · `text.chars()` ให้เลข แปลงกลับด้วย `std.text.from_scalar(c)`
+- รายการของข้อความจาก field ของ struct ที่ยืมมา (`[f.a, f.b]`) ได้ `view_escapes` → ต่อด้วย `"${f.a}\n${f.b}"` หรือ `.clone()` ทีละตัว
+- `Vec` ไม่มี `.first()` `.last()` · `Vec.get` กับ `Vec.remove` ล้มเหลวได้ · `Option` ไม่มี `.unwrap()` → `.get()?`
+- `catch { std.NotFound {} => .None }` คืน Option ไม่ได้ → `=> return` หรือ `=> continue`
+- pattern ซ้อนใน `match move msg` ทำให้ arm อื่นที่ move ค่าข้างในได้ `view_escapes` → ตรวจด้วย `if msg is …` ก่อน `match`
+- `std.sync.Mutex.new` ในตัวแปร local เป็น linear ต้องปิดหลัง `scope` ด้วย `std.sync.Mutex.into_inner(move x)`
+- อ่าน u64 จาก byte ใช้ `std.bytes.load_u64_le(slice, at)` · เปิดไฟล์พร้อมสิทธิ์ใช้ `std.sys.Fs.open_mode_os(std.path.OsPath.from_str(p), .ReadWriteCreateNew, 0o600)`
+- `[T]` และ `[str; N]` ไม่มี `.contains` → `.any({ x => x == y })` · `str` ไม่มี `.any` · ไม่มี `.flatten()` · enum ที่เทียบ `==` ต้อง `@derive(Eq)`
+- pattern ใน `is .Some(x)` แก้ค่าข้างในไม่ได้ → `x = x.clone().map { move v => … }` แล้วใส่กลับ
+- `try` กับฟังก์ชันที่ล้มได้หลายแบบต้องระบุ `let n: Option<u64> = try f()` · `for (a, b) in move list` ถ้าจะเก็บ `b` ต่อ
+- fork หลายตัวใน scope เดียวพร้อม `needs` เยอะทำให้ build release ล้ม (`UseUninit`) แม้ `check` ผ่าน → แยก scope และ build release ทุกครั้งที่แก้ `main.blood`
 
 ## UI
 - หน้าจอ = `draw(state, mut v)` วาดอย่างเดียว + `on(mut state, msg, cmds)` แก้ state อย่างเดียว
