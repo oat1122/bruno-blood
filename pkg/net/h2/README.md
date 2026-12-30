@@ -20,12 +20,12 @@ Follow.place(s: Self) -> str
 
 - Fork `carry` once, under transport layers of its own. Each worker opens a client, takes `Seat { lines, number }` with a number of its own below `seats`, and calls `sit` with the waker of its client. Order at the end: every worker calls `rise` and closes its client, then `Lines.stop`, join the carrier, `Lines.release`. Requests still on their way when it stops end as if their connection had broken.
 - `r` is the [request](../h1/request.blood) of HTTP/1.1. `only`: nothing but HTTP/2 will do. That also means prior knowledge for a clear text address (`h2c`). Without it the TLS layer has to offer `h2` and `http/1.1` itself (`WireOptions.offer_h2` for `mac.tls`).
-- [Ended](send.blood). `Done(outcome)`: over, with an answer or with a fault. The server may have chosen HTTP/1.1; the same connection went on with it, nothing was dialled twice. `Old`: send it with `Client.send` and offer only `http/1.1`. No answer came yet, and this is remembered for 10 minutes for that server. `Again`: no server has handled it, but its body came from `upload` and has to be read from the start.
+- [Ended](send.blood). `Done(outcome)`: over, with an answer or with a fault. The server may have chosen HTTP/1.1; the same connection went on with it, nothing was dialled twice. `Old`: send it with `Client.send` and offer only `http/1.1`. No answer came yet. The server wants it so, which is remembered for 10 minutes, the client still holds a connection of HTTP/1.1 to it, or HTTP/2 cannot carry the request. `Again`: no server has handled it, but its body came from `upload` and has to be read from the start.
 - [Note](follow.blood) is what HTTP/1.1 has no word for: on which connection the request goes and how many went before it, when all of it was written, GOAWAY with its text, that it goes out again, and how it ended when that was not with an answer. `name_of(code)` is the name of an error code, `words_of(status)` the usual words of a status, which HTTP/2 does not send.
 - One connection carries what the server allows with `MAX_CONCURRENT_STREAMS`, at most 1000. One more is made only when all are full. Workers that start together for the same server, proxy and certificate wait for the dial of the first. If that fails, each finds out alone why.
-- A request goes out again up to 3 times when no server has handled it (GOAWAY with a smaller number, REFUSED_STREAM), whatever its method. When a connection breaks, the rule of HTTP/1.1 holds: once, only on a connection that was there before, and only for a method that can be repeated with a body in memory.
-- The body goes out in pieces of 16 KiB, one request after the other, with at most 256 KiB waiting for the connection. An answer may have 4 MiB lying here per request (16 MiB per connection) until its worker takes them. A slow reader stops only its own server.
-- A cancel is a RST_STREAM. The others on the connection go on. A connection without requests costs no turn of the poller. It gets a GOAWAY after 30 seconds and closes once that is written.
+- A request that no server has handled (GOAWAY with a smaller number, REFUSED_STREAM) goes out again, whatever its method, and at most 3 times in all. When a connection breaks, the rule of HTTP/1.1 holds: once, only on a connection that was there before, and only for a method that can be repeated with a body in memory.
+- The body goes out in pieces of 16 KiB, one request after the other, with at most 256 KiB waiting for the connection. Of an answer up to 4 MiB may lie here until its worker takes them, so a slow reader stops only its own answer, never the others on the connection.
+- A cancel is a RST_STREAM. The others on the connection go on. If the server has said nothing for a second when somebody gives up, it gets a PING, and nobody else gets on that connection before it answers: a connection that died without a word, as when this Mac slept, looks just like that. A connection without requests costs no turn of the poller. It gets a GOAWAY after 30 seconds and closes once that is written.
 
 ## What a server may do
 
@@ -34,6 +34,8 @@ Follow.place(s: Self) -> str
 | answers `204` with `content-length: 0` | taken as it is meant |
 | sends a bad header, more or less than it announced, or more than the window | that request ends with `Broken`, the others go on |
 | ends a stream with NO_ERROR after an answer has begun | the answer counts as complete |
+| refuses a stream after an answer has begun | that request ends, and is not sent again |
+| ends a stream with ENHANCE_YOUR_CALM | that request ends, and no other goes on this connection |
 | wants HTTP/1.1 (code 13, on a stream or in GOAWAY) | `Old` before an answer has begun, else a fault |
 | sends more than 64 KiB or 2000 fields of headers | that request ends |
 | sends more than 64 CONTINUATION frames, or 100,000 frames in a row that bring nothing forward | the connection ends |
@@ -57,6 +59,7 @@ Session.look(mut s, mut rx: [u8])
 Session.next(mut s, rx: [u8], mut at: u64) -> Option<Event>
 Session.release(mut s, id: u32, bytes: u64)
 Session.cancel(mut s, id: u32, code: http.H2Code)
+Session.knock(mut s)
 Session.leave(mut s)
 Session.abandon(mut s) -> Vec<u64>
 Session.settled(s) -> bool    Session.most(s) -> u64    Session.room(s) -> u64    Session.active(s) -> u64
@@ -72,6 +75,7 @@ Line.waiting(l) -> u64
 - `owner` is any number; events come back with it. After each read: `look` once, which `Line.fill` has already done, then `next` until it is `None`. `Body` points into the buffer that was handed in.
 - Every request ends exactly once: with `end`, `Trailers` or `Over`, or among the owners that `abandon` gives after `Failed` or when the connection is gone.
 - Call `release` for body bytes that were dealt with, or the server stops after 4 MiB.
+- `knock` sends a PING. The server's answer is no event, but `fill` gives `Bytes` for it.
 - `fill` gives `Deaf` when the server sends on and on but does not read what we answer. End the line then.
 - Before closing: `leave`, then `flush` until nothing is waiting and `Transport.flushed` says yes.
 
@@ -85,9 +89,9 @@ drive(mut io: net.r#loop.Connections, load: Load, stop: std.sync.Atomic<bool>, o
     needs { net.r#loop.Transport } fails { std.sys.IoError }
 ```
 
-- `streams` is the number of requests at once on one connection. 0 means as many as the server takes, at most 100. The driver starts with one connection and makes `connections / streams` of them once the server has sent its SETTINGS. Each request goes to the connection with the fewest.
+- `streams` is the number of requests at once on one connection, so there are `connections / streams` connections. 0 means as many as the server takes, at most 100: the driver starts with one connection and makes the others once the server has sent its SETTINGS. Each request goes to the connection with the fewest.
 - `secure`: the server has to choose HTTP/2 while the connection is made, else the requests fail with `Protocol`.
-- A request that no server has handled goes out again up to 3 times and counts once. A time limit ends the request, not the connection. `Report.lines` is the largest number of connections open at once.
+- A request that no server has handled goes out at most 3 times and counts once. A time limit ends the request, not the connection. Only when the server has said nothing for half of that time do the next requests get a new one. `Report.lines` is the largest number of connections open at once.
 
 ## Numbers
 
@@ -95,14 +99,14 @@ Release builds on an M4 with nothing else running, 30 December 2026, against `ne
 
 | | HTTP/1.1, 16 connections | HTTP/2, 1 connection, 16 at once | HTTP/2, 1 connection, 100 at once |
 |---|---:|---:|---:|
-| 1,000 GETs to a server that takes 20 ms, 5 rounds | 1,708–1,735 ms | 1,407–1,417 ms | 252–259 ms |
+| 1,000 GETs to a server that takes 20 ms, 5 rounds | 1,679–1,710 ms | 1,399–1,424 ms | 247–255 ms |
 
 | Load run, one thread, answers of 11 bytes, 3 rounds of 3 s | Requests per second |
 |---|---:|
-| 50 at once, 1 connection | 605,517–612,450 |
-| 50 at once, 5 connections | 1,002,717–1,006,570 |
-| 500 at once, 5 connections | 1,099,267–1,104,467 |
+| 50 at once, 1 connection | 588,050–593,200 |
+| 50 at once, 5 connections | 902,728–967,174 |
+| 500 at once, 5 connections | 1,122,400–1,145,200 |
 
-A connection without requests holds 6.0 kB of ours, whatever TLS adds. The commands are at the top of [speed_tests](speed_tests.blood) and [load/speed_tests](load/speed_tests.blood).
+HTTP/1.1 is answered by a server of its own here, with a thread for each connection, so a small difference says nothing. A connection without requests holds 6.1 kB of ours, whatever TLS adds. The commands are at the top of [speed_tests](speed_tests.blood) and [load/speed_tests](load/speed_tests.blood).
 
 `net.h2.peer` is a server for tests and measurements on this Mac. Nothing in the app uses it.
