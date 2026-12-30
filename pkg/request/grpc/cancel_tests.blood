@@ -1,0 +1,181 @@
+namespace request.grpc
+
+/// Cancels a call in the middle. Gives the nanoseconds until it said so.
+priv fn halted_after(id: model.contract.SendId, name: str, pause_ms: u64) -> u64 needs { Calls, std.sys.Clock } {
+    while Calls.next(id) is .Some(event) { if name_of(event).starts_with(name) || (name == "connected" && name_of(event) == "reused") || event.is_last() { break } }
+    std.sys.Clock.sleep(.{ ns: (pause_ms * 1_000_000).to_i64() })
+    let start = std.perf.now_ns()
+    Calls.cancel(id)
+    let last = ""
+    while Calls.next(id) is .Some(event) { last = name_of(event) }
+    if last == "cancelled" { std.perf.now_ns() - start } else { std.u64.MAX }
+}
+
+priv fn halt_all(hub: Hub, jobs: Vec<request.send.Job>, schema: Shared<net.grpc.schema.Book>) -> Vec<u64> needs { std.sys.Clock } {
+    let times: Vec<u64> = []
+    let names = ["connected", "answered", "connected", "answered"]
+    provide { Calls.Live(hub) } {
+        for i in 0u64..jobs.len() { times.push(halted_after(Calls.open(jobs[i].clone(), schema.share()), names[i], 50)) }
+    }
+    times
+}
+
+@timeout(ms: 20000)
+test "a cancel ends a call within 50 ms in every phase, and the server is told" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake } {
+        let stand = net.grpc.call.peer.Stand.open(.{}, .{})?
+        defer stand.release()
+        let hub = Hub.new(1)
+        defer hub.release()
+        let schema = Shared.new(notes()?)
+        defer schema.release()
+        let flood = with_metadata(call_job("Many"), [("x-count", "5000000")])
+        let jobs: Vec<request.send.Job> = [with_metadata(call_job("One"), [("x-wait", "5000")]), with_metadata(call_job("One"), [("x-hang", "1")]), call_job("Echo"), move flood]
+        for job in mut jobs { job.request.url = job.request.url.replace("PORT", "${stand.port}") }
+        let (served, worked, times, after) = scope {
+            let peer = fork { stand.serve()? }
+            let worker = fork { sender(hub)? }
+            let times = halt_all(hub, jobs, schema)
+            let good = call_job("One")
+            good.request.url = good.request.url.replace("PORT", "${stand.port}")
+            let after = talk_all(hub, [Act { job: move good }], schema)
+            hub.stop()
+            let worked = worker.join()
+            stand.stop()
+            (peer.join(), move worked, move times, move after)
+        }
+        served?
+        worked?
+        for t in times { assert t < 50_000_000 }
+        assert stand.count(" reset 8") == 4
+        assert after[0].names == ["started", "aimed", "reused", "answered 200", "ended 0 "]
+    }
+}
+
+/// Takes connections and never says anything.
+priv fn dumb(listener: std.os.Fd) needs { std.sys.Net } {
+    let .Ok(fd) = try std.sys.Net.accept(listener) else { return }
+    let bytes = std.bytes.Bytes.new()
+    while (try std.sys.Net.recv_upto(fd, mut bytes, 4096)) is .Ok(n) && n > 0 { bytes.clear() }
+    std.sys.Net.close_quiet(move fd)
+}
+
+@timeout(ms: 20000)
+test "a server that never speaks costs its caller the time of the call and no more" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let hub = Hub.new(1)
+        defer hub.release()
+        let schema = Shared.new(notes()?)
+        defer schema.release()
+        let job = call_job("One")
+        job.request.url = "127.0.0.1:$port"
+        job.request.settings.timeout = .Millis(300)
+        let (worked, logs) = scope {
+            let peer = fork { dumb(listener) }
+            let worker = fork { sender(hub)? }
+            let logs = talk_all(hub, [Act { job: move job }], schema)
+            hub.stop()
+            let worked = worker.join()
+            peer.join_ok()
+            (move worked, move logs)
+        }
+        worked?
+        let log = logs[0].clone()
+        let x = ending_of(log)
+        assert x.name == "DEADLINE_EXCEEDED" && !x.said && log.elapsed > 290_000_000 && log.elapsed < 2_000_000_000
+    }
+}
+
+priv fn say_nothing(hub: Hub) {
+    let nobody = model.contract.SendId.from_number(99)
+    provide { Calls.Live(hub) } {
+        assert Calls.next(nobody) is .None && Calls.is_over(nobody) && !Calls.finish(nobody)
+        assert Calls.say(nobody, "{}") is .Err(.Closed)
+        Calls.cancel(nobody)
+    }
+}
+
+priv fn open_late(hub: Hub, schema: Shared<net.grpc.schema.Book>) {
+    provide { Calls.Live(hub) } {
+        let late = Calls.open(call_job("One"), schema.share())
+        assert Calls.next(late) is .Some(.Cancelled) && Calls.next(late) is .None
+    }
+}
+
+test "commands for a call that is over or was never there do nothing" {
+    let hub = Hub.new(1)
+    defer hub.release()
+    say_nothing(hub)
+    hub.stop()
+    let schema = Shared.new(notes()?)
+    defer schema.release()
+    open_late(hub, schema)
+}
+
+/// Cancels the second of two calls while the only worker is busy with the first.
+priv fn halt_waiting(hub: Hub, job: request.send.Job, schema: Shared<net.grpc.schema.Book>) -> u64 {
+    provide { Calls.Live(hub) } {
+        let first = Calls.open(job.clone(), schema.share())
+        while Calls.next(first) is .Some(e) { if name_of(e) == "connected" || e.is_last() { break } }
+        let second = Calls.open(job.clone(), schema.share())
+        let start = std.perf.now_ns()
+        Calls.cancel(second)
+        assert Calls.next(second) is .Some(.Cancelled) && Calls.next(second) is .None && Calls.is_over(second)
+        let took = std.perf.now_ns() - start
+        Calls.cancel(first)
+        while Calls.next(first) is .Some(_) {}
+        took
+    }
+}
+
+/// Cancels while TLS waits for the first word of the server.
+priv fn halt_hello(hub: Hub, listener: std.os.Fd, move job: request.send.Job, schema: Shared<net.grpc.schema.Book>) -> u64
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    provide { Calls.Live(hub) } {
+        let id = Calls.open(move job, schema.share())
+        let fd = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move fd)
+        let hello = std.bytes.Bytes.new()
+        assert std.sys.Net.recv_upto(fd, mut hello, 4096)? > 0
+        let start = std.perf.now_ns()
+        Calls.cancel(id)
+        assert Calls.next(id) is .Some(.Cancelled) && Calls.next(id) is .None
+        std.perf.now_ns() - start
+    }
+}
+
+@timeout(ms: 20000)
+test "a cancel ends a call that waits for a worker, and one that waits for TLS" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, std.Unsafe } { provide { mac.tls.System } {
+        let stand = net.grpc.call.peer.Stand.open(.{}, .{})?
+        defer stand.release()
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let hub = Hub.new(1)
+        defer hub.release()
+        let schema = Shared.new(notes()?)
+        defer schema.release()
+        let slow = with_metadata(call_job("One"), [("x-wait", "5000")])
+        slow.request.url = "127.0.0.1:${stand.port}"
+        let hello = call_job("One")
+        hello.request.url = "grpcs://127.0.0.1:$port"
+        let (worked, waited, shook) = scope {
+            let peer = fork { let _ = try stand.serve() }
+            let worker = fork { secure_worker(hub)? }
+            let waited = halt_waiting(hub, slow, schema)
+            let shook = try halt_hello(hub, listener, move hello, schema)
+            hub.stop()
+            let worked = worker.join()
+            stand.stop()
+            peer.join_ok()
+            (move worked, waited, move shook)
+        }
+        worked?
+        assert waited < 50_000_000 && shook? < 50_000_000
+        assert calls_in(stand.seen()).len() == 1
+    } }
+}

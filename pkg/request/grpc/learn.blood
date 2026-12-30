@@ -1,0 +1,204 @@
+/// Asks a server for its schema: the names of its services first, then the files that describe them.
+namespace request.grpc
+
+/// Bytes of answers in all, and milliseconds for all questions when the settings give no limit.
+priv const TOLD: u64 = 8_388_608
+priv const LESSON_MS: u64 = 30_000
+/// How often the server is asked for files that others import.
+priv const ROUNDS: u64 = 8
+
+priv const VERSIONS: [str; 2] = ["grpc.reflection.v1.ServerReflection", "grpc.reflection.v1alpha.ServerReflection"]
+
+/// One server under questions.
+priv struct Pupil {
+    job: request.send.Job
+    plan: Plan
+    version: str
+    until: u64
+    bytes: u64 = 0
+}
+
+priv fn learn_schema(mut h: Hands, worker: Worker, move job: request.send.Job) -> net.grpc.schema.Book needs {
+    net.r#loop.Transport, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Clock
+    model.contract.Secrets, model.contract.Keys
+} fails { model.contract.Failure } {
+    job.request.messages = []
+    let asked = job.clone()
+    let plan = prepare(mut asked, "", false)?
+    read_keys(mut plan, worker.hub.home, job.context.root)?
+    let ms = if plan.limit_ms == 0 { LESSON_MS } else { plan.limit_ms }
+    let p = Pupil { job: move job, plan: move plan, version: "", until: std.perf.now_ns() + ms.saturating_mul(1_000_000) }
+    let names = names_of(mut h, worker, mut p)?
+    let files = files_of(mut h, worker, mut p, names)?
+    match try net.grpc.schema.from_descriptors(files.view_of()) {
+        .Ok(book) => book.clone()
+        .Err(why) => {
+            let gaps = net.grpc.schema.missing(files.view_of()) ?? []
+            let lost = if gaps.is_empty() { "" } else { " It did not hand out ${std.text.join(gaps, ", ")}." }
+            fail failure(.Protocol, .Receive, "The schema of the server cannot be read: ${why.detail}.$lost")
+        }
+    }
+}
+
+/// The services to describe, from the first version of reflection that the server knows.
+priv fn names_of(mut h: Hands, worker: Worker, mut p: Pupil) -> Vec<str> needs {
+    net.r#loop.Transport, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Clock
+    model.contract.Secrets, model.contract.Keys
+} fails { model.contract.Failure } {
+    for version in VERSIONS {
+        p.version = version.clone()
+        let all: Option<Vec<str>> = services_of(mut h, worker, mut p)?
+        if all is .Some(names) {
+            let wanted: Vec<str> = [n.clone() for n in names if !VERSIONS.any({ v => v == n })]
+            if wanted.is_empty() { fail failure(.Protocol, .Receive, "The server tells of no service but reflection itself.") }
+            return wanted
+        }
+    }
+    fail failure(.Protocol, .Receive, "This server does not tell its schema (it has no gRPC reflection). Choose a .proto file for this request instead.")
+}
+
+/// `None`: the server does not know this version of reflection.
+priv fn services_of(mut h: Hands, worker: Worker, mut p: Pupil) -> Option<Vec<str>> needs {
+    net.r#loop.Transport, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Clock
+    model.contract.Secrets, model.contract.Keys
+} fails { model.contract.Failure } {
+    let questions: Vec<net.grpc.schema.Question> = [.ListServices]
+    let (answers, status) = ask(mut h, worker, mut p, questions)?
+    if status.code == net.grpc.call.UNIMPLEMENTED { return .None }
+    for a in answers {
+        match a {
+            .Services(names) => return .Some(names.clone())
+            .Error { code: 12, .. } => return .None
+            .Error { message, .. } => { fail failure(.Protocol, .Receive, "The server does not list its services: ${shown_in(p, message)}") }
+            _ => {}
+        }
+    }
+    fail refused(p, status)
+}
+
+/// The files of all these services and what they import, as one set.
+priv fn files_of(mut h: Hands, worker: Worker, mut p: Pupil, names: Vec<str>) -> std.bytes.Bytes needs {
+    net.r#loop.Transport, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Clock
+    model.contract.Secrets, model.contract.Keys
+} fails { model.contract.Failure } {
+    let out = std.bytes.Bytes.new()
+    let asked: Vec<str> = []
+    let questions: Vec<net.grpc.schema.Question> = [.FileContainingSymbol(n.clone()) for n in names]
+    for _ in 0u64..ROUNDS {
+        let (answers, status) = ask(mut h, worker, mut p, questions)?
+        let trouble = ""
+        for a in answers {
+            match a {
+                .Descriptors(bytes) => out.push_bytes(bytes.view_of())
+                .Error { message, .. } => { trouble = message.clone() }
+                _ => {}
+            }
+        }
+        if out.is_empty() {
+            if !trouble.is_empty() { fail failure(.Protocol, .Receive, "The server does not describe its services: ${shown_in(p, trouble)}") }
+            fail refused(p, status)
+        }
+        let gaps = net.grpc.schema.missing(out.view_of()) ?? []
+        questions = []
+        for g in gaps {
+            if asked.contains(g) { continue }
+            asked.push(g.clone())
+            questions.push(.FileByName(g.clone()))
+        }
+        if questions.is_empty() { break }
+    }
+    out
+}
+
+priv fn shown_in(p: Pupil, text: str) -> str { cover(p.plan, p.plan.wire, .None).text(text) }
+
+priv fn refused(p: Pupil, s: net.grpc.call.Status) -> model.contract.Failure {
+    if s.code == net.grpc.call.OK { return failure(.Protocol, .Receive, "The server ended the call for its schema without an answer.") }
+    let name = net.grpc.call.code_name(s.code)
+    let kind: model.contract.FailureKind = if s.code == net.grpc.call.DEADLINE_EXCEEDED { .Timeout } else { .Protocol }
+    failure(kind, .Receive, "The server did not tell its schema (${if name.is_empty() { "code ${s.code}" } else { name }}): ${shown_in(p, s.message)}")
+}
+
+/// One call with all questions in it, which a signature can cover.
+priv fn ask(mut h: Hands, worker: Worker, mut p: Pupil, questions: Vec<net.grpc.schema.Question>)
+    -> (Vec<net.grpc.schema.Answer>, net.grpc.call.Status) needs {
+    net.r#loop.Transport, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Clock
+    model.contract.Secrets, model.contract.Keys
+} fails { model.contract.Failure } {
+    let now = std.perf.now_ns()
+    if now >= p.until { fail failure(.Timeout, .Receive, "The server did not tell its schema in time.") }
+    let messages = [net.grpc.schema.question(q) for q in questions]
+    let framed = std.bytes.Bytes.new()
+    for m in messages { net.grpc.call.wrap(mut framed, m.view_of()) }
+    let bare = p.plan.wire.url.clone()
+    p.plan.wire.url = with_method(bare, "/${p.version}/ServerReflectionInfo")
+    let dressed_up = try dressed(p.job, mut p.plan, framed.view_of(), true)
+    p.plan.wire.url = move bare
+    let w = dressed_up?
+    let via = via_for(mut h.client, worker, w)?
+    let request = ask_of(p.plan, w)?
+    request.timeout_ns = p.until - now
+    let c = net.grpc.call.Call.new(worker.id, request)
+    for m in messages { c.put(m.view_of()) }
+    c.finish()
+    let (raw, status) = match try gather(mut h, worker, .{ wire: w, via }, move c, mut p) {
+        .Ok(both) => move both
+        .Err(why) => { fail covered(cover(p.plan, w, via), why) }
+    }
+    let answers: Vec<net.grpc.schema.Answer> = []
+    for m in raw {
+        match try net.grpc.schema.answer(m) {
+            .Ok(a) => answers.push(a.clone())
+            .Err(why) => { fail failure(.Protocol, .Receive, "The answer about the schema cannot be read: ${why.detail}") }
+        }
+    }
+    (move answers, move status)
+}
+
+/// All messages of one call and its status.
+priv fn gather(mut h: Hands, worker: Worker, way: Way, move c: net.grpc.call.Call, mut p: Pupil) -> (Vec<Vec<u8>>, net.grpc.call.Status)
+    needs { net.r#loop.Transport, std.sys.Net, std.sys.Poll, std.sys.Fs } fails { model.contract.Failure } {
+    let id = worker.id
+    let out: Vec<Vec<u8>> = []
+    let tries: u64 = 1
+    let route = reach(mut h, worker, way.wire, way.via)?
+    h.line.road.start(move c)
+    loop {
+        if halted(worker) {
+            h.line.road.cancel(id)
+            leave_line(mut h, worker, move route)
+            fail failure(.Cancelled, .Receive, "")
+        }
+        if (try h.line.turn(p.until)) is .Err(_) || std.perf.now_ns() > p.until + 1_000_000_000 { h.line.hang_up() }
+        while h.line.road.next(id) is .Some(news) {
+            match move news {
+                .Message(m) => {
+                    p.bytes += m.bytes.len()
+                    if p.bytes > TOLD {
+                        h.line.road.cancel(id)
+                        leave_line(mut h, worker, move route)
+                        fail failure(.Protocol, .Receive, "The schema of the server is larger than 8 MiB.")
+                    }
+                    out.push(m.bytes.clone())
+                }
+                .Over(status) => {
+                    leave_line(mut h, worker, move route)
+                    if !status.said && status.http == 0 && complaint(worker) is .Some(why) { fail why }
+                    return (move out, move status)
+                }
+                .Refused(end) => {
+                    let back = h.line.road.lift(id)
+                    if tries >= TRIES || back.is_none() {
+                        h.line.hang_up()
+                        return (move out, net.grpc.call.status_of(end))
+                    }
+                    tries += 1
+                    leave_line(mut h, worker, move route)
+                    route = reach(mut h, worker, way.wire, way.via)?
+                    if move back is .Some(again) { h.line.road.start(move again) }
+                }
+                _ => {}
+            }
+        }
+    }
+}

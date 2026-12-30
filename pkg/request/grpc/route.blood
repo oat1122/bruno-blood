@@ -1,0 +1,39 @@
+/// The proxy on the way to the server, chosen as for HTTP. A call needs a tunnel, whatever the proxy could do.
+namespace request.grpc
+
+priv fn proxy_error(detail: str) -> model.contract.Failure { .{ kind: .Proxy, phase: .Connect, detail: detail.clone() } }
+
+priv fn via_for(mut client: net.h1.Client, worker: Worker, w: model.contract.WireRequest) -> Option<net.proxy.Via>
+    needs { net.r#loop.Transport, std.sys.Fs } fails { model.contract.Failure } {
+    if w.options.proxy is .Direct { return .None }
+    let url = std.url.parse(w.url) ?? fail invalid("The address cannot be read.")
+    let secure = url.scheme == "https"
+    let port = url.port ?? (if secure { 443u16 } else { 80u16 })
+    let target = net.proxy.Target { secure, host: url.host, port }
+    let way: net.proxy.Way = match w.options.proxy {
+        .Direct => .Direct
+        .ThisMac => net.r#loop.Transport.proxies().way(target) ?? fail proxy_error("Cannot use system proxy settings.")
+        _ if net.proxy.bypassed(w.options.proxy_bypass, url.host, port) => .Direct
+        .Through(text) => {
+            let server = net.proxy.Server.parse(text) ?? fail proxy_error("Invalid proxy.")
+            if !w.options.proxy_auth.is_empty() { server.login = w.options.proxy_auth.clone() }
+            .Through(move server)
+        }
+        .Script(at) => .Script(at.clone())
+    }
+    let server = match move way {
+        .Direct => return .None
+        .Through(s) => move s
+        .Script(at) => {
+            let script = script_text(mut client, worker.link, .{ at, options: w.options })?
+            if net.proxy.unanswered(script) is .Some(_) { fail proxy_error("Unsupported PAC protocol.") }
+            match net.r#loop.Transport.consult(script, "${url.scheme}://${net.proxy.joined(url.host, port)}/", worker.hub.flags[worker.desk]) {
+                .Direct => return .None
+                .Through(text) => net.proxy.Server.parse(text) ?? fail proxy_error("Invalid PAC result.")
+                .Failed(why) => { fail proxy_error("Cannot evaluate the proxy script: $why") }
+                .Stopped => { fail model.contract.Failure { kind: .Cancelled } }
+            }
+        }
+    }
+    .Some(.{ server: move server, tunnel: true })
+}

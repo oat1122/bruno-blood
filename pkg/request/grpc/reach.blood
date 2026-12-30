@@ -1,0 +1,100 @@
+/// The connection under a call: one that rests here, or a new one.
+namespace request.grpc
+
+priv fn failure(kind: model.contract.FailureKind, phase: model.contract.Phase, detail: str) -> model.contract.Failure {
+    model.contract.Failure { kind, phase, detail: detail.clone() }
+}
+
+/// Fills in what depends on the address: certificate and proxy.
+priv fn dress(mut w: model.contract.WireRequest, job: request.send.Job, mut p: Plan) needs { model.contract.Secrets } fails { model.contract.Failure } {
+    let config = job.context.collection.config
+    request.send.offer(mut w.options, .{ url: w.url, root: job.context.root, certificates: config.certificates }, mut p.scope)?
+    request.send.settle_proxy(mut w.options, config.proxy, mut p.scope)?
+    w.options.version = .Http2
+    w.options.offer_h2 = true
+}
+
+/// Puts a connection to the server of `w` under the line. Gives how it was made.
+priv fn reach(mut h: Hands, worker: Worker, w: model.contract.WireRequest, via: Option<net.proxy.Via>) -> Route
+    needs { net.r#loop.Transport, std.sys.Net, std.sys.Poll, std.sys.Fs } fails { model.contract.Failure } {
+    let direct = w.options.clone()
+    direct.proxy = .Direct
+    let key = request.send.address(w.url, direct)?.key.clone()
+    if via is .Some(v) { key.proxy = v.server.identity() }
+    while unpark(worker.hub, key) is .Some(p) {
+        let Parked { remote, rested, .. } = move p
+        if h.line.adopt(move rested, worker.hub.flags[worker.desk]) {
+            tell(worker, .Connected { remote: remote.clone(), reused: true })
+            return Route { key, remote }
+        }
+        if halted(worker) { fail failure(.Cancelled, .Connect, "") }
+    }
+    worker.link.options.with { mut o => o = w.options.clone() }
+    while worker.link.report.try_recv() is .Ok(_) {}
+    let limit = if w.options.timeout_ms == 0 { DIAL } else { std.num.min(DIAL, w.options.timeout_ms.saturating_mul(1_000_000)) }
+    let r = net.h1.Request { key: key.clone(), via: via.clone(), method: "POST", target: "/", connect_ns: limit, timeout_ns: limit }
+    let remote = std.sync.Mutex.new<str>("")
+    let made = connect(mut h, worker, r, remote)
+    let at = std.sync.Mutex.into_inner(move remote)
+    match move made {
+        .Ok(_) => {}
+        .Err(why) => { fail told_why(worker, why, via) }
+    }
+    let t = h.client.conclude(.None).times
+    Route { key, remote: at, timing: .{ resolve: t.resolve, connect: t.connect, tls: t.tls } }
+}
+
+priv fn connect(mut h: Hands, worker: Worker, r: net.h1.Request, remote: std.sync.Mutex<str>) -> Result<(), net.grpc.call.Refused>
+    needs { net.r#loop.Transport, std.sys.Net, std.sys.Poll } {
+    provide { Progress(worker, remote) } { try h.line.dial(mut h.client, r) }
+}
+
+/// Nanoseconds to make a connection.
+priv const DIAL: u64 = 30_000_000_000
+
+priv struct Route { key: net.pool.Key, remote: str, timing: model.contract.Timing = model.contract.Timing {} }
+
+/// Lets the next call have the connection when it is still good.
+priv fn leave_line(mut h: Hands, worker: Worker, move route: Route) needs { net.r#loop.Transport, std.sys.Net, std.sys.Poll } {
+    let .Some(rested) = h.line.rest() else { return }
+    let Route { key, remote, .. } = move route
+    if park(worker.hub, Parked { key, remote, rested: move rested }) is .Some(gone) { close_parked(mut h, move gone) }
+}
+
+/// What the layers below say about a connection that failed.
+priv fn complaint(worker: Worker) -> Option<model.contract.Failure> {
+    while worker.link.report.try_recv() is .Ok(event) { if event is .Failed { failure: known, .. } { return .Some(known.clone()) } }
+    .None
+}
+
+priv fn told_why(worker: Worker, why: net.grpc.call.Refused, via: Option<net.proxy.Via>) -> model.contract.Failure {
+    let old = "The server does not offer HTTP/2 (h2) for this TLS connection, and gRPC needs it."
+    let .Fault(fault) = why else { return failure(.Protocol, .Tls, old) }
+    // TLS advises another version of HTTP here, which no call can use.
+    if complaint(worker) is .Some(known) { return if known.kind is .Protocol { failure(.Protocol, .Tls, old) } else { known } }
+    let made = match fault {
+        .Resolve => failure(.Resolve, .Resolve, "No address was found for the host.")
+        .Connect => failure(.Refused, .Connect, "No connection could be made. Nothing seems to listen at this address.")
+        .ConnectTimeout | .Timeout => failure(.Timeout, .Connect, "No connection was made in time.")
+        .Cancelled => failure(.Cancelled, .Connect, "")
+        .Request => failure(.InvalidRequest, .Prepare, "The address has a character that cannot be sent.")
+        _ => failure(.Closed, .Connect, "The connection was closed while it was made.")
+    }
+    let .Some(v) = via else { return made }
+    if made.kind is .Cancelled | .InvalidRequest { return made }
+    failure(.Proxy, .Connect, "The proxy ${net.proxy.joined(v.server.host, v.server.port)} did not make the connection. ${made.detail}")
+}
+
+priv layer Progress(worker: Worker, remote: std.sync.Mutex<str>): net.r#loop.Transport needs { net.r#loop.Transport } {
+    fn connected(mut io: net.r#loop.Connections, id: std.sys.Token) -> Option<u64> {
+        let spent = net.r#loop.Transport.connected(mut io, id)?
+        let at = io.target.text()
+        remote.with { mut r => r = at.clone() }
+        tell(worker, .Connected { remote: at, reused: false })
+        while worker.link.report.try_recv() is .Ok(event) {
+            if event is .TlsDone { version, protocol } { tell(worker, .TlsDone { version: version.clone(), protocol: protocol.clone() }) }
+        }
+        .Some(spent)
+    }
+    ..
+}

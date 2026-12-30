@@ -1,0 +1,144 @@
+/// The same call as a command for a terminal.
+namespace request.grpc
+
+priv const NEXT: str = " \\\n  "
+
+/// The command of `grpcurl` for this call, quoted for zsh. Variables are filled in, but secrets stay as `{{name}}`. What the
+/// command cannot do is said in comments above it.
+pub fn grpcurl(job: request.send.Job, method: str, messages: [str]) -> str {
+    let r = open_job(job)
+    let scope = request.vars.Scope { layers: request.send.levels(r), folder: r.context.root.clone(), workspace: r.workspace.clone(), unlock: reveal }
+    let notes: Vec<str> = []
+    let parts: Vec<str> = ["grpcurl"]
+    let raw = scope.render(r.request.url.clone(), .Text)
+    let address = normalize(raw) ?? "http://$raw"
+    let url = try std.url.parse(address)
+    let secure = address.starts_with("https")
+    if secure { trust_parts(r, address, mut scope, mut parts, mut notes) } else { parts.push("-plaintext") }
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed } { metadata_parts(r, mut scope, mut parts, mut notes) }
+    sign_in_part(r, mut scope, mut parts, mut notes)
+    let proto = r.request.grpc.proto_path.clone()
+    if !proto.is_empty() {
+        let root = r.context.root.clone()
+        let full = placed(root, proto)
+        parts.push("-import-path ${quote(std.path.parent(full) ?? root)}")
+        for p in r.context.collection.config.import_paths { if p.enabled { parts.push("-import-path ${quote(placed(root, p.path))}") } }
+        parts.push("-proto ${quote(std.path.file_name(full) ?? proto)}")
+    }
+    if !messages.is_empty() { parts.push("-d ${quote(std.text.join([m.clone() for m in messages], "\n"))}") }
+    let place = "localhost"
+    if url is .Ok(u) {
+        place = "${if u.host.contains(":") && !u.host.starts_with("[") { "[${u.host}]" } else { u.host.clone() }}:${u.port ?? (if secure { 443u16 } else { 80u16 })}"
+        if u.path.len() > 1 { notes.push("grpcurl cannot call a method behind a path, so ${u.path} is not in this command.") }
+    }
+    parts.push(quote(place))
+    parts.push(quote(if method.starts_with("/") { method[1..].clone() } else { method.clone() }))
+    let lines = ""
+    for n in notes { lines.push("# ${n.replace("\n", " ").replace("\r", " ")}\n") }
+    "$lines${std.text.join(parts, NEXT)}\n"
+}
+
+/// The request without the values of its secrets.
+priv fn open_job(job: request.send.Job) -> request.send.Job {
+    let r = job.clone()
+    r.secrets = []
+    for layer in mut r.layers { layer.variables.retain { v => v.secret.is_none() } }
+    r.request.pre_vars.retain { v => v.secret.is_none() }
+    r.context.environment.variables.retain { v => v.secret.is_none() }
+    r.context.collection.defaults.pre_vars.retain { v => v.secret.is_none() }
+    for f in mut r.context.folders { f.defaults.pre_vars.retain { v => v.secret.is_none() } }
+    r
+}
+
+/// How a secret is written where nobody may read it.
+priv fn veiled(value: model.Sensitive, usual: str, mut scope: request.vars.Scope) -> str {
+    match value {
+        .Plain(text) => scope.render(text.clone(), .Text)
+        .Stored(name) => "{{$name}}"
+        .Unsaved(_) => "{{$usual}}"
+    }
+}
+
+priv layer NoSecrets: model.contract.Secrets {
+    fn get(_key: model.contract.SecretKey) -> Option<model.Secret> { .None }
+    fn put(_key: model.contract.SecretKey, move _secret: model.Secret) {}
+    fn remove(_key: model.contract.SecretKey) {}
+    fn keys(_folder: str) -> Vec<model.contract.SecretKey> { [] }
+}
+
+priv fn trust_parts(job: request.send.Job, address: str, mut scope: request.vars.Scope, mut parts: Vec<str>, mut notes: Vec<str>) {
+    let options = job.context.options.clone()
+    let rows = job.context.collection.config.certificates.clone()
+    let locked = rows.any { c => !(c.passphrase is .Plain("")) }
+    for row in mut rows { row.passphrase = .Plain("") }
+    provide { NoSecrets } { request.send.offer(mut options, .{ url: address, root: job.context.root, certificates: rows }, mut scope) ?? () }
+    if !options.verify_tls { parts.push("-insecure") }
+    if !options.ca_path.is_empty() { parts.push("-cacert ${quote(options.ca_path)}") }
+    match options.certificate {
+        .Some(.Pem { cert, key }) => {
+            parts.push("-cert ${quote(cert)}")
+            parts.push("-key ${quote(key)}")
+            if locked { notes.push("grpcurl takes no passphrase, so the key has to be one without.") }
+        }
+        .Some(.Pfx { path }) => notes.push("grpcurl cannot read $path. Turn it into a certificate and a key first.")
+        .None => {}
+    }
+}
+
+priv fn metadata_parts(job: request.send.Job, mut scope: request.vars.Scope, mut parts: Vec<str>, mut notes: Vec<str>) needs { std.sys.Random, std.sys.Clock } {
+    let r = job.clone()
+    let _ = keep_out(mut r) ?? []
+    r.request.kind = .Http
+    r.request.url = "http://localhost"
+    r.request.auth.mode = .None
+    r.request.body = model.Body {}
+    r.request.settings.omit_headers = [n.clone() for n in USUAL]
+    scope.layers = r.layers.clone()
+    match try request.prepare.wire(r.request, r.context, mut scope) {
+        .Ok(w) => for h in w.headers { parts.push("-H ${quote("${h.name}: ${h.value}")}") }
+        .Err(_) => notes.push("The metadata has a name or a value that cannot be sent.")
+    }
+    scope.layers = request.send.levels(job)
+}
+
+priv fn sign_in_part(job: request.send.Job, mut scope: request.vars.Scope, mut parts: Vec<str>, mut notes: Vec<str>) {
+    let auth = request.prepare.effective(job.request, job.context).to_owned()
+    match auth.mode {
+        .None | .Inherit => {}
+        .Basic => {
+            let user = scope.render(auth.basic.username.clone(), .Text)
+            let both = "$user:${veiled(auth.basic.password, "password", mut scope)}"
+            parts.push(if both.contains("{{") { "-H 'Authorization: Basic '\"$$(printf %s ${quote(both)} | base64)\"" }
+                else { "-H ${quote("Authorization: Basic ${std.enc.base64_str(both, .Standard)}")}" })
+        }
+        .Bearer => parts.push("-H ${quote("Authorization: Bearer ${veiled(auth.bearer, "token", mut scope)}")}")
+        .ApiKey => {
+            let name = scope.render(auth.api_key.name.clone(), .Text)
+            if auth.api_key.place is .Header { parts.push("-H ${quote("$name: ${veiled(auth.api_key.value, "api_key", mut scope)}")}") }
+            else { notes.push("grpcurl cannot send the key $name in the address.") }
+        }
+        .Oauth2 if auth.oauth2.token_place is .Header => {
+            let prefix = scope.render(auth.oauth2.token_prefix.clone(), .Text)
+            parts.push("-H ${quote("Authorization: ${"$prefix {{access_token}}".trim()}")}")
+        }
+        _ => notes.push("The sign-in of this request is made anew for each call, so it is not in this command.")
+    }
+}
+
+/// One word for zsh.
+priv fn quote(text: str) -> str {
+    let bytes: [u8] = text
+    let plain = bytes.len() > 0
+    for b in bytes { if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || std.bytes.find_byte("-_./:@%+,", 0, 9, b) < 9) { plain = false } }
+    if plain { return text.clone() }
+    if !bytes.any({ b => (b < 32 && b != '\n') || b == 127 }) { return "'${text.replace("'", "'\\''")}'" }
+    // A terminal takes such characters for keys.
+    let out = std.bytes.Bytes.new()
+    out.push_bytes("$$'")
+    for b in bytes {
+        if b == '\'' || b == '\\' { out.push_bytes("\\") }
+        if (b < 32 && b != '\n') || b == 127 { out.push_bytes("\\x${std.enc.hex_str([b])}") } else { out.push_byte(b) }
+    }
+    out.push_bytes("'")
+    out.into_str_lossy()
+}
