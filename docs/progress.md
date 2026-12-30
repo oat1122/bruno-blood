@@ -107,9 +107,11 @@ C1 กับ C2 ใช้ผู้เขียนคนเดียวแล้�
 | J4 แปลงสคริปต์ทั้ง collection พร้อมหน้าจอ | รอตรวจ | X astra high, หน้าจอโดยผู้ประสานงาน (C) | C, หน้าจอโดย X | feat/turnup, feat/turn-page | 9e73941, c018e9f, af70e91 | 0 | ไม่ทับ Lua ที่คนแก้เอง · ภาพ `docs/design/screens/scripts-*.png` |
 | W7 ส่งออก OpenAPI + ปุ่มใน W10 | รอตรวจ | X astra high, ปุ่มโดยผู้ประสานงาน (C) | C, ปุ่มโดย X | feat/apiwrite, feat/exports | 2389d3d, e733d6e | 0 | ⌥⌘E · เทสต์ 967/967 ของส่วนที่แตะ |
 | B14 NTLM | รอตรวจ | X astra high | C | feat/ntlm | 4582b07 | 0 | เทสต์ 7/7 และ 264/264 ของการส่ง · ยังไม่ได้ลองกับ server อื่น · ยังไม่มี: ยิงโหลด, proxy, Kerberos |
-| B20 เรียก gRPC | กำลังตรวจ | C opus max | X astra high | feat/grpc | 838661a | 0 | เรียกทีละครั้ง 53,151 ครั้ง/วิ · stream 100,000 ข้อความ 27 ms · ยังไม่ได้ลองกับ server อื่น |
+| B20 เรียก gRPC | ตรวจและแก้แล้ว | C opus max | X astra high | feat/grpc, feat/grpc-page | `838661a`, `d7ad8f0` | 1 | เรียกทีละครั้ง 53,151 ครั้ง/วิ · stream 100,000 ข้อความ 27 ms · ยังไม่ได้ลองกับ server อื่น |
 | X18 แท็บ App และไฟล์ข้อความเดียว | รอตรวจ | ผู้ประสานงาน (C) | X | feat/app-tab | `e659cd8` | 0 | เปิดไฟล์ app และโมดูล Lua จากแถบข้างมาแก้ได้ · ภาพ `docs/design/screens/{app-code,module}.png` |
 | X1 เทียบ collection กับ OpenAPI (engine) | รอตรวจ | C opus high | X | feat/sync | `713088c` | 0 | เทสต์ 88/88 · 5,000 endpoint เทียบใน 104 ms · เขียนกับสร้างเป็นก้อนเดียว ส่วนการลบตามหลังทีละไฟล์ ถ้าแอปดับกลางทางครั้งหน้าจะขึ้นให้ลบอีก |
+| V11 หน้า gRPC | รอตรวจ | X astra high | C | feat/grpc-page | `d7ad8f0` | 0 | เลือกเมธอดจาก .proto หรือถาม server ส่งข้อความตามชื่อ ดูสองทาง · 2,000 เมธอดเปิด 0.15 ms · 100,000 ข้อความรวม 15.5 ms · thread เริ่มเมื่อเรียกครั้งแรก · ยังไม่ได้ลองกับ server อื่น |
+| D8 สคริปต์ส่ง request และใช้ cookies | รอตรวจ | C opus max | X | feat/script-net | `2053db9d` | 0 | `bru.sendRequest`, `bru.runRequest`, `bru.cookies` · ต้องเชื่อถือ collection ก่อน · 100 ครั้งและ 10 นาทีต่อ request · หยุดได้ภายใน 6 ms · request ที่ไม่ใช้ช้าลงไม่เกิน 1 µs ต่อช่วง |
 
 ## ผลวัดของแอปล่าสุด
 
