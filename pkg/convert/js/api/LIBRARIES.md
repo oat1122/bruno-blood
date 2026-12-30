@@ -15,6 +15,8 @@ D8 requests and cookies. Names, arguments and results are fixed here: changing o
   from there on the whole run reads fields and long numbers as JavaScript does. A library that asks for it gets an error, so that a
   handwritten script never changes unnoticed. `jsHost` is only in the template for scripts that use `js`. `runner.pipeline` has to
   choose that one for scripts with such a library, as `touched.blood` does for `bru.cookies`.
+- A function of a library that writes a table of a script as JSON, as `bru.setVar` does, has to be named in `ported/leaving.blood`.
+  Else a date of a turned script arrives there as `{}`, and `undefined` as null. `json.encode` in the Lua of a library is covered.
 - *Seen* counts calls in the samples: 1,428 scripts of `compat/references`, `packages/bruno-tests`, `e2e/tests` and the Postman
   collections.
 
