@@ -1,0 +1,125 @@
+namespace net.h2.peer
+
+/// One request and how far its answer is.
+priv struct Job {
+    stream: u32
+    words: Vec<str>
+    got: u64 = 0
+    asked: bool = false
+    /// When the answer starts, and its bytes.
+    due: u64 = 0
+    left: u64 = 0
+    begun: bool = false
+    /// Bytes that go back as they came.
+    back: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv fn take_in(s: Stand, mut g: Guest, move event: http.H2StreamEvent, mut once: bool) {
+    match move event {
+        .Headers { stream, headers, end_stream } => {
+            let path = said(headers, ":path")
+            note(s, "${g.number}:$stream ${said(headers, ":method")} $path")
+            let words = [w.clone() for w in path.split("/")]
+            let job = Job { stream, words, asked: end_stream }
+            if !said(headers, "expect").is_empty() && path != "/hang" { let _ = try g.h2.send_continue(stream, mut g.out) }
+            start(mut g, mut job, mut once)
+            g.jobs.push(move job)
+        }
+        .Data { stream, bytes, end_stream } => {
+            let i = g.jobs.find_index({ j => j.stream == stream }) ?? return
+            g.jobs[i].got += bytes.len()
+            g.jobs[i].asked = end_stream
+            if g.jobs[i].words[1] == "echo" { g.jobs[i].back.push_bytes(bytes) }
+            let _ = try g.h2.release_stream_capacity(stream, bytes.len(), mut g.out)
+        }
+        .Trailers { stream, .. } => {
+            let i = g.jobs.find_index({ j => j.stream == stream }) ?? return
+            g.jobs[i].asked = true
+        }
+        .Reset { stream, code } => {
+            note(s, "${g.number}:$stream reset $code")
+            g.jobs.retain({ j => j.stream != stream })
+        }
+        .GoAway { code, .. } => note(s, "${g.number} goaway $code")
+        _ => {}
+    }
+}
+
+priv fn said(headers: Vec<http.H2Field>, name: str) -> str {
+    for f in headers { if f.named(name) { return std.text.from_utf8_lossy(f.value.view_of()) } }
+    ""
+}
+
+priv fn number_in(words: Vec<str>, at: u64) -> u64 { if at < words.len() { std.num.parse_u64(words[at]) ?? 0 } else { 0 } }
+
+/// What the path asks for, as far as that is clear from the headers.
+priv fn start(mut g: Guest, mut job: Job, mut once: bool) {
+    let what = job.words[1].clone()
+    if what == "once" {
+        what = if once { "ok" } else { "raw" }
+        once = true
+    }
+    match what {
+        "bytes" => { job.left = number_in(job.words, 2) }
+        "ok" => { job.left = 2 }
+        "wait" => {
+            job.due = std.perf.now_ns() + number_in(job.words, 2) * 1_000_000
+            job.left = number_in(job.words, 3)
+        }
+        "drop" => { g.leaving = true }
+        "raw" => {
+            let id = std.bytes.Bytes.new()
+            id.push_u32_be(job.stream)
+            g.out.push_bytes(std.enc.hex_decode_vec(job.words[2].replace("ssssssss", std.enc.hex_str(id.view_of()))) ?? [])
+            job.due = std.u64.MAX
+        }
+        "hang" => { job.due = std.u64.MAX }
+        _ => {}
+    }
+    job.words[1] = move what
+}
+
+/// Sends what can be sent now. Gives the nanoseconds until more is due.
+priv fn work_off(mut g: Guest, now: u64) -> u64 {
+    let next = std.u64.MAX
+    let i: u64 = 0
+    while i < g.jobs.len() {
+        if g.jobs[i].due > now {
+            next = std.num.min(next, g.jobs[i].due - now)
+            i += 1
+            continue
+        }
+        if answer(mut g, i) { let _ = g.jobs.try_remove(i) } else { i += 1 }
+    }
+    next
+}
+
+/// True when the answer is complete, or cannot be.
+priv fn answer(mut g: Guest, i: u64) -> bool {
+    let stream = g.jobs[i].stream
+    let echoes = g.jobs[i].words[1] == "echo"
+    if g.jobs[i].words[1] == "size" && !g.jobs[i].begun {
+        if !g.jobs[i].asked { return false }
+        g.jobs[i].back.push_str("${g.jobs[i].got}")
+    }
+    if !g.jobs[i].begun {
+        let headers: Vec<http.H2Field> = [http.H2Field.new(":status", "200"), http.H2Field.new("x-line", "${g.number}")]
+        if g.jobs[i].words[1] == "bytes" { headers.push(http.H2Field.new("content-length", "${g.jobs[i].left}")) }
+        if (try g.h2.send_headers(stream, move headers, false, mut g.out)) is .Err(_) { return true }
+        g.jobs[i].begun = true
+    }
+    while g.out.len() < 1_048_576 {
+        let credit = std.num.max(g.h2.send_credit(stream), 0).to_u64()
+        let whole = if g.jobs[i].back.is_empty() { g.jobs[i].left } else { g.jobs[i].back.len() }
+        let n = std.num.min(std.num.min(whole, credit), 16_384)
+        let end = n == whole && (!echoes || g.jobs[i].asked)
+        if n == 0 && !end { return false }
+        let sent = if g.jobs[i].back.is_empty() { try g.h2.send_data(stream, FILLER[0..n], end, mut g.out) }
+            else { try g.h2.send_data(stream, g.jobs[i].back.view_of()[0..n], end, mut g.out) }
+        if sent is .Err(_) || end { return true }
+        if g.jobs[i].back.is_empty() { g.jobs[i].left -= n } else { g.jobs[i].back.consume(n) }
+    }
+    false
+}
+
+priv const FILLER: [u8; 16384] = [120; 16384]

@@ -1,0 +1,178 @@
+/// The one worker that owns the lines of a hub. It sleeps until a connection or another worker wakes it.
+namespace net.h2
+
+/// Nanoseconds after which a line without a request is closed.
+priv const IDLE: u64 = 30_000_000_000
+/// Nanoseconds that a line may take to write its last bytes.
+priv const GOODBYE: u64 = 1_000_000_000
+/// Reads of a line that carries nothing before it is closed.
+priv const NOISE: u64 = 1000
+/// Lines beyond one for each worker.
+priv const SPARE: u64 = 32
+
+priv struct Road {
+    line: Line
+    key: net.pool.Key
+    place: str
+    /// Requests it ever carried.
+    carried: u64 = 0
+    /// Since when it carries nothing, and reads since then.
+    idle: u64 = 0
+    noise: u64 = 0
+    /// When it closes, whatever has left by then. 0 while it is open.
+    closing: u64 = 0
+}
+
+/// The request of one worker on its line.
+priv struct Ride {
+    turn: u64 = 0
+    /// The token of its line, 0 for none.
+    road: u64 = 0
+    stream: u32 = 0
+    /// Bytes of the body that wait for room, and whether nothing follows them.
+    up: std.bytes.Bytes = std.bytes.Bytes.new()
+    at: u64 = 0
+    last: bool = false
+    /// Whether the end of the request is in the line, and where.
+    ended: bool = false
+    mark: u64 = 0
+    /// Nothing more of the body is wanted.
+    enough: bool = false
+    /// The worker has no more of the body yet.
+    starved: bool = false
+    bytes: u64 = 0
+}
+
+priv struct Carrier {
+    io: net.r#loop.Connections
+    roads: Vec<Road> = []
+    /// One for each worker.
+    rides: Vec<Ride>
+    sites: Vec<Site> = []
+    /// Workers with news.
+    news: Vec<bool>
+    generation: u64 = 0
+}
+
+/// Carries the requests of all workers until `Lines.stop`. Needs layers of its own, like every worker.
+pub fn carry(lines: Lines) needs { net.r#loop.Transport, std.sys.Poll, std.sys.Net } fails { std.sys.IoError } {
+    let seats = lines.desks.len()
+    let c = Carrier {
+        io: net.r#loop.Connections.open(std.sys.SocketAddr.localhost(0), seats + SPARE)?
+        rides: [Ride {} for _ in 0u64..seats], news: Vec.filled<bool>(seats, false)
+    }
+    hang(lines.alarm, .Some(c.io.queue.waker(std.sys.WAKE_TOKEN)?))
+    let ended = try run(mut c, lines)
+    lines.orders.close()
+    hang(lines.alarm, .None)
+    wind_up(mut c, lines)
+    c.io.shutdown()?
+    ended?
+}
+
+priv fn run(mut c: Carrier, lines: Lines) needs { net.r#loop.Transport, std.sys.Poll, std.sys.Net } fails { std.sys.IoError } {
+    let events: Vec<std.sys.PollEvent> = []
+    let buf = std.bytes.Bytes.with_capacity(65536)
+    while !lines.over.load(.Acquire) {
+        while lines.orders.try_recv() is .Ok(order) { obey(mut c, lines, move order) }
+        assign(mut c, lines)
+        pump(mut c, lines)
+        let wait = tend(mut c, lines)
+        announce(mut c, lines)
+        net.r#loop.Transport.poll(mut c.io, mut events, wait)?
+        for i in 0u64..events.len() {
+            let e: std.sys.PollEvent = events[i]
+            let .Some(road) = road_of(c, e.token.raw) else { continue }
+            if e.writable { c.roads[road].line.ready() }
+            if e.readable || e.hangup || e.error { hear(mut c, lines, road, mut buf) }
+        }
+    }
+}
+
+priv fn road_of(c: Carrier, raw: u64) -> Option<u64> { c.roads.find_index({ r => r.line.id.raw == raw && raw != 0 }) }
+
+/// Writes, closes what is done, and gives the nanoseconds until something has to happen by itself.
+priv fn tend(mut c: Carrier, lines: Lines) -> u64 needs { net.r#loop.Transport } {
+    let now = std.perf.now_ns()
+    let next = std.u64.MAX
+    let i: u64 = 0
+    while i < c.roads.len() {
+        rest_or_leave(mut c.roads[i], now)
+        c.roads[i].line.flush(mut c.io)
+        report_sent(mut c, lines, i)
+        let id = c.roads[i].line.id
+        if c.roads[i].closing != 0 {
+            let left = c.roads[i].line.mute || (c.roads[i].line.waiting() == 0 && net.r#loop.Transport.flushed(mut c.io, id))
+            if left || now >= c.roads[i].closing {
+                net.r#loop.Transport.close(mut c.io, id)
+                let _ = c.roads.try_remove(i)
+                continue
+            }
+            next = std.num.min(next, c.roads[i].closing - now)
+        } else if c.roads[i].idle != 0 { next = std.num.min(next, c.roads[i].idle + IDLE - now) }
+        i += 1
+    }
+    next
+}
+
+/// Notes when a line has nothing to do, and says goodbye when that has been so for long.
+priv fn rest_or_leave(mut r: Road, now: u64) {
+    if r.closing != 0 { return }
+    if r.line.session.active() > 0 {
+        r.idle = 0
+        return
+    }
+    if r.idle == 0 { r.idle = now }
+    if r.line.session.leaving || r.line.mute || r.noise > NOISE || now >= r.idle + IDLE {
+        r.line.session.leave()
+        r.closing = now + GOODBYE
+    }
+}
+
+/// Wakes the workers that have news.
+priv fn announce(mut c: Carrier, lines: Lines) {
+    for seat in 0u64..c.news.len() {
+        if c.news[seat] {
+            c.news[seat] = false
+            ring(lines.bells[seat])
+        }
+    }
+}
+
+/// Tells a worker something, unless it has given up on this request.
+priv fn tell(mut c: Carrier, lines: Lines, seat: u64, turn: u64, move what: Told) {
+    c.news[seat] = lines.desks[seat].with { mut d =>
+        if d.turn != turn { return false }
+        d.told.push(move what)
+        true
+    } || c.news[seat]
+}
+
+/// The hub has stopped: nobody waits for a line that will not come, and nothing stays open.
+priv fn wind_up(mut c: Carrier, lines: Lines) needs { net.r#loop.Transport, std.sys.Poll, std.sys.Net } {
+    while lines.orders.try_recv() is .Ok(order) {
+        if order is .Arrived { parcel, .. } {
+            let id = next_token(mut c) ?? continue
+            if net.r#loop.take(mut c.io, id, parcel) { net.r#loop.Transport.close(mut c.io, id) }
+        }
+    }
+    for i in 0u64..c.roads.len() {
+        c.roads[i].line.session.leave()
+        c.roads[i].line.flush(mut c.io)
+        net.r#loop.Transport.close(mut c.io, c.roads[i].line.id)
+    }
+    for seat in 0u64..lines.desks.len() {
+        lines.desks[seat].with { mut d => d.told.push(.Over { end: .Lost }) }
+        ring(lines.bells[seat])
+    }
+}
+
+/// A place in the table that no line has.
+priv fn next_token(mut c: Carrier) -> Option<std.sys.Token> {
+    for slot in 0u64..c.io.capacity() {
+        if c.roads.any({ r => net.r#loop.index(r.line.id) == slot }) { continue }
+        c.generation += 65536
+        return .Some(std.sys.Token { raw: c.generation + slot })
+    }
+    .None
+}

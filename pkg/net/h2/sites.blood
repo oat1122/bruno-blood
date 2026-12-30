@@ -1,0 +1,91 @@
+/// Who rides which line: one line for a site as long as it has room, and one dial for all who start together.
+namespace net.h2
+
+/// Nanoseconds that a site is remembered to want HTTP/1.1.
+priv const REMEMBER: u64 = 600_000_000_000
+/// Sites kept in mind.
+priv const SITES: u64 = 256
+
+/// Everything of one server, proxy and certificate.
+priv struct Site {
+    key: net.pool.Key
+    waiting: Vec<Waiter> = []
+    diallers: Vec<Waiter> = []
+    /// Until when it is asked in HTTP/1.1, unless nothing but HTTP/2 will do.
+    old_until: u64 = 0
+}
+
+/// How the next one who waits goes on.
+@derive(Copy, Eq)
+priv enum Way { Ride(u64), Wait, Dial, Old }
+
+/// The place of `key` among the sites, which it gets when it has none.
+priv fn site_of(mut c: Carrier, key: net.pool.Key) -> u64 {
+    for i in 0u64..c.sites.len() { if c.sites[i].key == key { return i } }
+    if c.sites.len() >= SITES {
+        let now = std.perf.now_ns()
+        c.sites.retain({ s => !s.waiting.is_empty() || !s.diallers.is_empty() || s.old_until > now })
+    }
+    c.sites.push(Site { key: key.clone() })
+    c.sites.len() - 1
+}
+
+/// Takes one off both lists of its site. Whoever is not there any more was cancelled.
+priv fn forget(mut s: Site, w: Waiter) {
+    s.waiting.retain({ x => x.seat != w.seat })
+    s.diallers.retain({ x => x.seat != w.seat })
+}
+
+priv fn way_for(c: Carrier, s: Site, w: Waiter, now: u64) -> Way {
+    if !w.only && s.old_until > now { return .Old }
+    // What one line of this site carries, as far as a server has said so.
+    let known: u64 = 0
+    let open = false
+    for i in 0u64..c.roads.len() {
+        let session = c.roads[i].line.session
+        if c.roads[i].key != s.key || c.roads[i].closing != 0 || session.leaving { continue }
+        if session.room() > 0 { return .Ride(i) }
+        // It says how much it carries in a moment, or it takes nothing at all for a while.
+        if !session.settled() || session.active() == 0 { open = true }
+        known = std.num.max(known, session.active())
+    }
+    if open { return .Wait }
+    let wanted = if known == 0 { 1 } else { (s.waiting.len() + known - 1) / known }
+    if s.diallers.len() < wanted { .Dial } else { .Wait }
+}
+
+/// Lets everybody go on who can.
+priv fn assign(mut c: Carrier, lines: Lines) {
+    let now = std.perf.now_ns()
+    for i in 0u64..c.sites.len() {
+        while !c.sites[i].waiting.is_empty() {
+            let w = c.sites[i].waiting[0]
+            let way = way_for(c, c.sites[i], w, now)
+            if way is .Wait { break }
+            let _ = c.sites[i].waiting.try_remove(0)
+            match way {
+                .Ride(road) => board(mut c, lines, road, w, false)
+                .Old => tell(mut c, lines, w.seat, w.turn, .Old)
+                _ => {
+                    c.sites[i].diallers.push(w)
+                    tell(mut c, lines, w.seat, w.turn, .Dial)
+                }
+            }
+        }
+    }
+}
+
+/// A dial that brought no line.
+priv fn conclude(mut c: Carrier, lines: Lines, w: Waiter, key: net.pool.Key, how: Dialled) {
+    let i = site_of(mut c, key)
+    forget(mut c.sites[i], w)
+    if how is .Plain { c.sites[i].old_until = std.perf.now_ns() + REMEMBER }
+    if how is .Failed {
+        // Everybody else finds out alone what is wrong, and reports it.
+        let rest = std.mem.take(mut c.sites[i].waiting)
+        for x in rest {
+            c.sites[i].diallers.push(x)
+            tell(mut c, lines, x.seat, x.turn, .Dial)
+        }
+    }
+}

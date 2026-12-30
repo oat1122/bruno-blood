@@ -1,0 +1,92 @@
+/// What happens when the server chooses, and what an open line costs.
+namespace net.h2
+
+/// Answers every connection like a server of HTTP/1.1: `count` requests each, always with "old".
+priv fn old_server(listener: std.os.Fd, over: std.sync.Atomic<bool>) needs { std.sys.Net, std.sys.Clock } {
+    while !over.load(.Acquire) {
+        let .Ok(fd) = try std.sys.Net.accept_nonblocking(listener) else {
+            std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+            continue
+        }
+        defer std.sys.Net.close_quiet(move fd)
+        let rx = std.bytes.Bytes.new()
+        let open = true
+        while open && !over.load(.Acquire) {
+            match try std.sys.Net.recv_upto(fd, mut rx, 65536) {
+                .Ok(0) => { open = false }
+                .Ok(_) => {
+                    while std.bytes.find(rx.view_of(), 0, rx.len(), "\r\n\r\n") < rx.len() {
+                        rx.consume(std.bytes.find(rx.view_of(), 0, rx.len(), "\r\n\r\n") + 4)
+                        let _ = try std.sys.Net.send(fd, "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nold")
+                    }
+                }
+                .Err(e) => { if e.kind is .WouldBlock { std.sys.Clock.sleep(std.time.Duration { ns: 500_000 }) } else { open = false } }
+            }
+        }
+    }
+}
+
+priv fn against_old(h2: bool, dials: std.sync.Atomic<u64>, calls: Vec<Call>) -> Vec<Paper>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.tasks.Tasks, std.sys.Clock } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let port = std.sys.Net.local_port(listener)?
+    let over = std.sync.Atomic.new(false)
+    let papers: Vec<Paper> = []
+    scope {
+        let server = fork { old_server(listener, over) }
+        papers = provide { net.r#loop.Tcp, Chosen(h2, dials) } { crew(port, calls, 1) }
+        over.store(true, .Release)
+        server.join_ok()
+    }
+    papers
+}
+
+test "a server that chooses HTTP/1.1 gets it on the same connection, and is remembered" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Dns.Live } {
+        let dials = std.sync.Atomic.new(0u64)
+        let papers = against_old(false, dials, [.{ only: false }, .{ only: false }])?
+        assert papers[0].ended == "done" && papers[0].body == "old" && papers[0].notes.is_empty() && papers[0].outcome.status == 200
+        // The caller goes on with the connection that is still open.
+        assert papers[1].ended == "old" && dials.load(.Acquire) == 1
+
+        // One who wants nothing else is told so.
+        dials.store(0, .Release)
+        let forced = against_old(true, dials, [.{ only: false }])?
+        assert forced[0].ended == "Fault.Status" && forced[0].notes[forced[0].notes.len() - 1] == "foreign"
+    }
+}
+
+priv fn with_choice(dials: std.sync.Atomic<u64>, calls: Vec<Call>, workers: u64) -> (Vec<Paper>, Vec<str>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.tasks.Tasks, std.sys.Clock } fails { std.sys.IoError } {
+    let stand = net.h2.peer.Stand.open(.{})?
+    defer stand.release()
+    let papers: Vec<Paper> = []
+    scope {
+        let server = fork { let _ = try stand.serve() }
+        papers = provide { net.r#loop.Tcp, Chosen(true, dials) } { crew(stand.port, calls, workers) }
+        stand.stop()
+        server.join_ok()
+    }
+    (papers, stand.seen())
+}
+
+test "20 sends that start together share the one dial of the first" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Dns.Live } {
+        let dials = std.sync.Atomic.new(0u64)
+        let (papers, seen) = with_choice(dials, [Call { path: "/wait/50/2", only: false } for _ in 0u64..20], 20)?
+        assert papers.all({ p => p.ended == "done" }) && dials.load(.Acquire) == 1 && count_of(seen, " open") == 1
+    }
+}
+
+test "a server that wants HTTP/1.1 for a request gets it, now and for a while" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Dns.Live } {
+        let dials = std.sync.Atomic.new(0u64)
+        let (papers, seen) = with_choice(dials, [
+            .{ path: "/raw/0000040300ssssssss0000000d", only: false }, .{ only: false }, .{ only: true }
+        ], 1)?
+        assert papers[0].ended == "old" && papers[1].ended == "old" && papers[2].ended != "old"
+        assert dials.load(.Acquire) >= 1 && count_of(seen, "GET") >= 1
+    }
+}

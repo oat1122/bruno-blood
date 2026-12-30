@@ -1,0 +1,142 @@
+/// Where the workers of a hub meet the one that carries their requests.
+namespace net.h2
+
+/// The lines of one hub. Share it by view, let one worker `carry`, and give every sender a `Seat`.
+pub struct Lines {
+    priv desks: Vec<std.sync.Mutex<Desk>>
+    /// Ends the sleep of each worker, and the one of the carrier.
+    priv bells: Vec<std.sync.Mutex<Option<std.sys.Waker>>>
+    priv alarm: std.sync.Mutex<Option<std.sys.Waker>>
+    priv orders: std.sync.Channel<Order>
+    priv over: std.sync.Atomic<bool>
+}
+
+/// The place of one worker.
+@derive(Copy)
+pub struct Seat {
+    pub lines: view Lines
+    pub number: u64
+}
+
+/// The request of one worker and what became of it so far.
+priv struct Desk {
+    /// Goes up with every request and with the end of each. What is meant for an older one is dropped.
+    turn: u64 = 0
+    ask: Option<Ask> = .None
+    /// More of the body for the carrier, and whether nothing follows it.
+    up: std.bytes.Bytes = std.bytes.Bytes.new()
+    up_end: bool = false
+    told: Vec<Told> = []
+    /// Bytes of the answer, and how many the worker is done with.
+    down: std.bytes.Bytes = std.bytes.Bytes.new()
+    eaten: u64 = 0
+}
+
+priv struct Ask {
+    fields: Vec<http.H2Field>
+    /// Whether nothing follows the headers.
+    bare: bool
+}
+
+/// What the carrier tells a worker.
+priv enum Told {
+    /// Make a connection, and say what became of it.
+    Dial
+    /// This server is asked in HTTP/1.1.
+    Old
+    Riding { place: str, before: u64, made: bool }
+    Sent { bytes: u64 }
+    Interim { status: u16, fields: Vec<http.H2Field> }
+    Head { status: u16, fields: Vec<http.H2Field> }
+    /// That many more bytes in `down`.
+    Body { count: u64 }
+    Trailers { fields: Vec<http.H2Field> }
+    Leaving { last: u32, code: u32, text: str }
+    /// The answer is complete.
+    Done
+    Over { end: End }
+}
+
+/// How a dial ended that brought no line.
+@derive(Copy, Eq)
+priv enum Dialled { Plain, Failed, Quit }
+
+/// What a worker tells the carrier.
+priv enum Order {
+    Open { waiter: Waiter, key: net.pool.Key }
+    /// More of the body, more room for the answer, or nobody who waits for it any more.
+    Nudge { seat: u64 }
+    Arrived { waiter: Waiter, key: net.pool.Key, place: str, parcel: net.r#loop.Parcel }
+    Settled { waiter: Waiter, key: net.pool.Key, how: Dialled }
+}
+
+@derive(Copy, Eq)
+priv struct Waiter {
+    seat: u64
+    turn: u64
+    /// Whether nothing but HTTP/2 will do.
+    only: bool = false
+}
+
+pub fn Lines.new(seats: u64) -> Lines {
+    let desks = Vec.new_linear<std.sync.Mutex<Desk>>()
+    let bells = Vec.new_linear<std.sync.Mutex<Option<std.sys.Waker>>>()
+    for _ in 0u64..seats {
+        desks.push(std.sync.Mutex.new(Desk {}))
+        bells.push(std.sync.Mutex.new<Option<std.sys.Waker>>(.None))
+    }
+    Lines {
+        desks: move desks, bells: move bells, alarm: std.sync.Mutex.new<Option<std.sys.Waker>>(.None)
+        orders: std.sync.Channel.new<Order>(0), over: std.sync.Atomic.new(false)
+    }
+}
+
+/// Ends the carrier. Requests that are on their way end as if their line had broken.
+pub fn Lines.stop(lines: Lines) {
+    lines.over.store(true, .Release)
+    ring(lines.alarm)
+}
+
+/// Frees it after every worker and the carrier have returned.
+pub fn Lines.release(move lines: Lines) {
+    let Lines { desks, bells, alarm, orders, .. } = move lines
+    desks.drain_with { move m => { let _ = std.sync.Mutex.into_inner(move m) } }
+    bells.drain_with { move m => drop_bell(move m) }
+    drop_bell(move alarm)
+    orders.release()
+}
+
+/// Gives the carrier the way to wake a worker, from `net.h1.Client.waker`.
+pub fn sit(seat: Seat, move waker: std.sys.Waker) { hang(seat.lines.bells[seat.number], .Some(move waker)) }
+
+/// Takes it back before the queue of the worker closes.
+pub fn rise(seat: Seat) { hang(seat.lines.bells[seat.number], .None) }
+
+priv fn hang(bell: std.sync.Mutex<Option<std.sys.Waker>>, move waker: Option<std.sys.Waker>) {
+    let old = bell.with { mut b => std.mem.replace(mut b, move waker) }
+    if move old is .Some(w) { w.release() }
+}
+
+priv fn drop_bell(move bell: std.sync.Mutex<Option<std.sys.Waker>>) {
+    if std.sync.Mutex.into_inner(move bell) is .Some(w) { w.release() }
+}
+
+/// Never under a lock, where the runtime allows no wake.
+priv fn ring(bell: std.sync.Mutex<Option<std.sys.Waker>>) {
+    let waker: Option<std.sys.Waker> = bell.with { mut b => if b is .Some(w) { .Some(w.share()) } else { .None } }
+    if move waker is .Some(w) {
+        w.wake()
+        w.release()
+    }
+}
+
+/// Hands an order to the carrier. Gives it back when the carrier has ended.
+priv fn post(lines: Lines, move order: Order) -> Option<Order> {
+    match lines.orders.try_send(move order) {
+        .Ok(_) => {
+            ring(lines.alarm)
+            .None
+        }
+        .Err(.Full { item }) | .Err(.Closed { item }) => .Some(move item)
+    }
+}

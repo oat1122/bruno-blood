@@ -1,0 +1,166 @@
+/// A worker while its request is on the way.
+namespace net.h2
+
+/// Bytes of a body laid out for the carrier at once.
+priv const LAID: u64 = 262_144
+/// Bytes of an answer after which the server gets room for more.
+priv const EATEN: u64 = 1_048_576
+/// Bytes of an answer handed on at once, as many as in HTTP/1.1.
+priv const PORTION: u64 = 16_384
+/// How long a server that is asked before the body may take, in nanoseconds.
+priv const ASKED: u64 = 1_000_000_000
+
+/// Waits for what the carrier tells and hands it on, until the request has ended one way or the other.
+priv fn follow_up<S: net.h1.Stream + Follow>(mut c: net.h1.Client, x: Errand, mut t: Trip, mut stream: S) -> Fate
+    needs { net.r#loop.Transport, std.sys.Poll, std.sys.Net } fails { net.h1.Fault } {
+    loop {
+        let (told, down) = x.seat.lines.desks[x.seat.number].with { mut d =>
+            (std.mem.take(mut d.told), std.mem.replace(mut d.down, std.bytes.Bytes.new()))
+        }
+        let quiet = told.is_empty()
+        let at: u64 = 0
+        for what in move told {
+            if what is .Body { count } {
+                portion(mut c, x, mut t, mut stream, down.view_of()[at..at + count])?
+                at += count
+                continue
+            }
+            if hear_told(mut c, x, mut t, mut stream, move what)? is .Some(fate) { return fate }
+        }
+        lay_out(x, mut t, mut stream)?
+        if quiet { c.rest(if t.asks != 0 { std.num.min(t.asks, c.deadline) } else { c.deadline })? }
+    }
+}
+
+/// One thing the carrier told. Gives how the request ended, when it has.
+priv fn hear_told<S: net.h1.Stream + Follow>(mut c: net.h1.Client, x: Errand, mut t: Trip, mut stream: S, move what: Told) -> Option<Fate>
+    needs { net.r#loop.Transport, std.sys.Poll, std.sys.Net } fails { net.h1.Fault } {
+    match move what {
+        .Dial => {
+            if make(mut c, x, t, mut stream)? { return .None }
+            t.plain = true
+            c.talk(x.request, mut stream)?
+            return .Some(.Done)
+        }
+        .Old => return .Some(.Old)
+        .Riding { place, before, made } => {
+            t.on = true
+            t.out.reused = !made
+            if x.head.expect && !t.whole { t.asks = std.perf.now_ns() + ASKED }
+            Follow.note(mut stream, .Riding { place, before, made })
+        }
+        .Sent { bytes } => {
+            t.out.accepted += bytes
+            Follow.note(mut stream, .Sent { bytes })
+        }
+        .Interim { status, fields } => {
+            if status == 100 { t.asks = 0 }
+            first_byte(c, mut t)
+            answer_head(mut stream, status, fields)?
+        }
+        .Head { status, fields } => {
+            t.asks = 0
+            t.out.status = status
+            first_byte(c, mut t)
+            t.began = std.perf.now_ns()
+            answer_head(mut stream, status, fields)?
+        }
+        .Body { .. } => {}
+        .Trailers { fields } => {
+            for f in fields { if !net.h1.Stream.event(mut stream, .Trailer(pair(f))) { fail .Cancelled } }
+        }
+        .Leaving { last, code, text } => {
+            t.unwanted = code == HTTP_1_1_REQUIRED
+            Follow.note(mut stream, .Leaving { last, code, text })
+        }
+        .Done => {
+            t.out.times.body = std.perf.now_ns() - t.began
+            return .Some(.Done)
+        }
+        .Over { end } => return .Some(after(end, x, mut t, mut stream)?)
+    }
+    .None
+}
+
+/// Whether a request that ended early is sent again, and how.
+priv fn after<S: net.h1.Stream + Follow>(end: End, x: Errand, mut t: Trip, mut stream: S) -> Fate fails { net.h1.Fault } {
+    let unwanted = end is .Reset(code) && code == HTTP_1_1_REQUIRED || end is .Lost && t.unwanted
+    if unwanted && !x.only && !t.seen { return .Old }
+    // As in HTTP/1.1: only what can be asked twice, over a line that was there before, and once.
+    let stale = end is .Lost && t.out.reused && !t.out.retried && !t.seen && idempotent(x.request.method) && !(x.request.body is .Chunks)
+    if stale || (end is .Refused && t.tries + 1 < TRIES) { return .Unhandled }
+    if end is .Refused { Follow.note(mut stream, .Over { end: .Reset(REFUSED) }) } else { Follow.note(mut stream, .Over { end }) }
+    match end {
+        // Some servers say that they need no more of the request, where they should have ended the answer.
+        .Reset(0) if t.out.status >= 200 => {
+            t.out.times.body = std.perf.now_ns() - t.began
+            return .Done
+        }
+        .Broken(why) => fail why
+        .Foreign => fail .Status
+        .Heavy => fail .Request
+        _ => fail .Disconnected
+    }
+}
+
+priv fn idempotent(method: str) -> bool { ["GET", "HEAD", "PUT", "DELETE", "OPTIONS", "TRACE"].any { x => method == x } }
+
+priv fn first_byte(c: net.h1.Client, mut t: Trip) {
+    if !t.seen { t.out.times.first_byte = std.perf.now_ns() - c.start }
+    t.seen = true
+}
+
+priv fn pair(f: http.H2Field) -> net.h1.Header { .{ name: f.name.view_of(), value: f.value.view_of() } }
+
+priv fn answer_head<S: net.h1.Stream + Follow>(mut stream: S, status: u16, fields: Vec<http.H2Field>) fails { net.h1.Fault } {
+    if !net.h1.Stream.event(mut stream, .Status(status)) { fail .Cancelled }
+    for f in fields {
+        if std.bytes.starts_with(f.name.view_of(), ":") { continue }
+        if !net.h1.Stream.event(mut stream, .Header(pair(f))) { fail .Cancelled }
+    }
+    if !net.h1.Stream.event(mut stream, .Headers(status)) { fail .Cancelled }
+}
+
+/// Hands a part of the answer on, and lets the server send more once enough of it is dealt with.
+priv fn portion<S: net.h1.Stream + Follow>(mut c: net.h1.Client, x: Errand, mut t: Trip, mut stream: S, bytes: [u8]) fails { net.h1.Fault } {
+    let at: u64 = 0
+    while at < bytes.len {
+        let n = std.num.min(bytes.len - at, PORTION)
+        c.awake()?
+        if !net.h1.Stream.event(mut stream, .Body(bytes[at..at + n])) { fail .Cancelled }
+        at += n
+        t.out.bytes += n
+        t.eaten += n
+    }
+    if t.eaten >= EATEN {
+        let eaten = t.eaten
+        x.seat.lines.desks[x.seat.number].with { mut d => d.eaten += eaten }
+        t.eaten = 0
+        let _ = post(x.seat.lines, .Nudge { seat: x.seat.number })
+    }
+}
+
+/// Puts the next part of the body where the carrier takes it, when the last one is gone.
+priv fn lay_out<S: net.h1.Stream + Follow>(x: Errand, mut t: Trip, mut stream: S) fails { net.h1.Fault } {
+    if t.whole || !t.on || t.out.status >= 300 { return }
+    if t.asks != 0 && std.perf.now_ns() < t.asks { return }
+    t.asks = 0
+    if !x.seat.lines.desks[x.seat.number].with({ mut d => d.up.is_empty() }) { return }
+    let more = std.bytes.Bytes.new()
+    if x.request.body is .Memory(data) {
+        let to = std.num.min(data.len, t.laid + LAID)
+        more.push_bytes(data[t.laid..to])
+        t.whole = to == data.len
+    } else {
+        if !net.h1.Stream.upload(mut stream, mut more) { fail .Upload }
+        t.whole = more.is_empty()
+    }
+    t.laid += more.len()
+    if x.head.length is .Some(size) && (t.laid > size || (t.whole && t.laid != size)) { fail .Upload }
+    let whole = t.whole
+    x.seat.lines.desks[x.seat.number].with { mut d =>
+        if d.up.is_empty() { d.up = move more } else { d.up.push_bytes(more.view_of()) }
+        d.up_end = whole
+    }
+    let _ = post(x.seat.lines, .Nudge { seat: x.seat.number })
+}
