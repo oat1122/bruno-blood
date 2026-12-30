@@ -40,7 +40,7 @@ paths:
 - arm แรกของ `match`/`if` ที่ไม่มีชนิดคาดหวังต้องเขียนชื่อ enum เต็ม
 - array คงที่ (`[T; N]`) ไม่มี method → `X[0..X.len()]` แล้วใช้ `any`, `find_index` (ไม่มี `contains`)
 - `$$` ในสตริงคือ `$` · ไม่มี `Vec.join` (ใช้ `std.text.join`), `rfind_index`, `Range.rev`
-- ใน scope เดียว `fork` ที่สามซึ่ง `needs` มี `request.cookie.Cookies` ทำให้ build release ล้ม (`UseUninit … fork`) ทั้งที่ `check` ผ่าน → แยกงานไปอีก `scope` หรืออีก worker
+- ใน scope เดียวที่มี `fork` หลายตัว เพิ่ม `needs` ให้ตัวหนึ่ง (เจอกับ `request.cookie.Cookies` และ `store.history.History`) อาจทำให้ build release ล้ม (`UseUninit … fork`) ทั้งที่ `check` ผ่าน → แยกงานไปอีกฟังก์ชันที่มี `scope` ของตัวเอง และ build release ทุกครั้งที่แก้ `main.blood`
 - closure ที่รับค่าแบบ move ต้องเขียน `{ move x => … }` · `match` แก้ค่าข้างในไม่ได้ ใช้ `std.mem.replace(mut x, .None)` แล้วใส่คืน
 - `Vec<u8>` จากข้อความใช้ `std.bytes.of_str(s)` หรือ `v.push_bytes(s)` · ย่อเลขใช้ `.to_u32()` · `region` เป็นคำสงวน
 - `x.split("\n").next()` กับค่าชั่วคราวใช้ไม่ได้ → `x[..std.bytes.find(x, 0, x.len(), "\n")]`
