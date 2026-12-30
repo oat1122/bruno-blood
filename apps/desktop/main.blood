@@ -38,20 +38,15 @@ priv const SENDS: u64 = 8
 priv const READERS: u64 = 32
 
 /// Takes jobs until the queue closes. Each result wakes the window through `writer`.
-priv fn worker(work: std.sync.Channel<desktop.shell.Job>, replies: std.sync.Channel<desktop.shell.Completion>, changed: std.sync.Channel<bool>, writer: std.os.Fd)
-    needs { desktop.catalog.Catalog, request.send.Sends, model.contract.Files, desktop.response.body.Pictures, desktop.settings.Store, std.sys.Net, std.sys.Random, std.sys.Clock, request.cookie.Cookies } {
+priv fn worker(work: std.sync.Channel<desktop.shell.Job>, replies: std.sync.Channel<desktop.shell.Completion>, writer: std.os.Fd)
+    needs { desktop.catalog.Catalog, request.send.Sends, model.contract.Files, desktop.response.body.Pictures, desktop.settings.Store, std.sys.Net, std.sys.Random, std.sys.Clock } {
     while (try work.recv()) is .Ok(job) {
         let settings: Option<desktop.settings.Values> = if job is .Remember(values) { .Some(values.clone()) } else { .None }
-        let may_change = job is .Follow { .. } | .Cookies(_)
-        let cookies: Option<desktop.cookie.Listed> = if job is .Cookies(change) { .Some(desktop.cookie.perform(change)) } else { .None }
         desktop.shell.perform(move job) { move result =>
-            let answer = if settings is .Some(values) { desktop.shell.Completion.Remembered(keep(values)) }
-                else if std.mem.replace(mut cookies, .None) is .Some(listed) { desktop.shell.Completion.Cookies(move listed) } else { move result }
+            let answer = if settings is .Some(values) { desktop.shell.Completion.Remembered(keep(values)) } else { move result }
             // A full pipe has woken the window already.
             if replies.send(move answer) is .Ok(_) { let _ = try std.sys.Net.send(writer, [1u8]) }
         }
-        // When it is full the keeper is about to look anyway.
-        if may_change { let _ = changed.try_send(true) }
     }
 }
 
@@ -68,24 +63,23 @@ priv fn loader(work: std.sync.Channel<desktop.load.Job>, stop: std.sync.Atomic<b
 priv fn brake(stop: std.sync.Atomic<bool>, on: bool) { stop.store(on, .Release) }
 
 /// Runs folders, one at a time. The number of a run on `halts` ends it.
-priv fn batches(work: std.sync.Channel<desktop.runner.Job>, halts: std.sync.Channel<u64>, replies: std.sync.Channel<desktop.shell.Completion>, changed: std.sync.Channel<bool>, writer: std.os.Fd)
+priv fn batches(work: std.sync.Channel<desktop.runner.Job>, halts: std.sync.Channel<u64>, replies: std.sync.Channel<desktop.shell.Completion>, writer: std.os.Fd)
     needs { mac.tls.System, model.contract.Files, model.contract.Secrets, request.cookie.Cookies, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Dns, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
     while (try work.recv()) is .Ok(job) {
         desktop.runner.work(move job, halts) { move done =>
             if replies.send(.Ran(move done)) is .Ok(_) { let _ = try std.sys.Net.send(writer, [1u8]) }
         }
-        let _ = changed.try_send(true)
     }
 }
 
 /// The load tests and the runs. They have a scope of their own, because Blood 0.0.26 refuses to build a third task with
 /// the needs of `courier` in one scope, although `check` passes.
 priv fn senders(loads: std.sync.Channel<desktop.load.Job>, stop: std.sync.Atomic<bool>, runs: std.sync.Channel<desktop.runner.Job>, halts: std.sync.Channel<u64>,
-    replies: std.sync.Channel<desktop.shell.Completion>, changed: std.sync.Channel<bool>, writer: std.os.Fd)
+    replies: std.sync.Channel<desktop.shell.Completion>, writer: std.os.Fd)
     needs { mac.tls.System, model.contract.Files, model.contract.Secrets, request.cookie.Cookies, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Dns, std.tasks.Tasks, std.sys.Random, std.sys.Clock } {
     scope {
         let tests = fork { loader(loads, stop, replies, writer) }
-        let folders = fork { batches(runs, halts, replies, changed, writer) }
+        let folders = fork { batches(runs, halts, replies, writer) }
         tests.join_ok()
         folders.join_ok()
     }
@@ -118,6 +112,7 @@ priv struct Queue {
     runs: view std.sync.Channel<desktop.runner.Job>
     halts: view std.sync.Channel<u64>
     replies: view std.sync.Channel<desktop.shell.Completion>
+    cookies: view std.sync.Channel<desktop.cookie.Work>
     reader: view std.os.Fd
     writer: view std.os.Fd
 }
@@ -156,6 +151,8 @@ priv fn window(mut s: desktop.shell.State, queue: Queue, mut measure: desktop.sh
             signal.clear()
             let _ = std.sys.Net.recv_upto(queue.reader, mut signal, 64)?
             while queue.replies.try_recv() is .Ok(result) {
+                // With work on its way the cookies are looked at anyway.
+                if result is .Event { .. } | .Ran(_) && queue.cookies.len() == 0 { let _ = queue.cookies.send(.Look) }
                 let _ = r.send(mut s, ui.app.MAIN, .Complete(Box.new(move result)), desktop.shell.on)
             }
             for byte in signal.view_of() {
@@ -171,6 +168,10 @@ priv fn window(mut s: desktop.shell.State, queue: Queue, mut measure: desktop.sh
         let jobs = desktop.shell.jobs(mut s)
         if panel || !jobs.is_empty() { r.invalidate_all(); r.wake_now() }
         for job in move jobs {
+            if job is .Cookies(work) {
+                if queue.cookies.send(work.clone()) is .Err(_) { return }
+                continue
+            }
             let to = if job is .Follow { .. } { queue.sends } else { queue.files }
             if to.send(move job) is .Err(_) { return }
         }
@@ -185,16 +186,13 @@ priv fn window(mut s: desktop.shell.State, queue: Queue, mut measure: desktop.sh
     }
 }
 
-priv fn run(mut measure: desktop.shell.Measurement, hub: request.send.Hub) needs { mac.tls.System, desktop.shell.Darwin, std.sys.Stdio, ui.WindowHost, widget.editor.core.rows.Shape, desktop.shell.AppKit, mac.menu.Bar, mac.keyboard.Layout, mac.frames.Layers, desktop.session.Store, desktop.settings.Store, desktop.shell.Folders,
+priv fn run(mut measure: desktop.shell.Measurement, hub: request.send.Hub, cookies: std.sync.Channel<desktop.cookie.Work>, replies: std.sync.Channel<desktop.shell.Completion>, reader: std.os.Fd, writer: std.os.Fd) needs { mac.tls.System, desktop.shell.Darwin, std.sys.Stdio, ui.WindowHost, widget.editor.core.rows.Shape, desktop.shell.AppKit, mac.menu.Bar, mac.keyboard.Layout, mac.frames.Layers, desktop.session.Store, desktop.settings.Store, desktop.shell.Folders,
     desktop.response.SavePanel, desktop.response.body.Pictures, model.contract.Files, desktop.catalog.Catalog, request.send.Sends, std.tasks.Tasks, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Random, std.os.Libc
     std.sys.Clock, std.sys.Dns, model.contract.Secrets, request.cookie.Cookies } fails { std.sys.IoError } {
     let s = desktop.shell.initial(desktop.session.Store.read())
     s.settings = desktop.settings.initial(desktop.settings.Store.read())
     s.dark = desktop.shell.is_dark()
     s.motion = desktop.shell.preference()
-    let (reader, writer) = std.sys.Unix.pair_nonblocking()?
-    defer std.sys.Net.close_quiet(move reader)
-    defer std.sys.Net.close_quiet(move writer)
     let files = std.sync.Channel.new<desktop.shell.Job>(0)
     defer files.release()
     let sends = std.sync.Channel.new<desktop.shell.Job>(0)
@@ -208,20 +206,16 @@ priv fn run(mut measure: desktop.shell.Measurement, hub: request.send.Hub) needs
     defer runs.release()
     let halts = std.sync.Channel.new<u64>(0)
     defer halts.release()
-    let replies = std.sync.Channel.new<desktop.shell.Completion>(0)
-    defer replies.release()
-    let changed = std.sync.Channel.new<bool>(1)
-    defer changed.release()
     scope {
-        let cookies = fork { desktop.cookie.keep(changed) }
         // Waiting for a server must not hold up opening and saving files.
-        let disk = fork { worker(files, replies, changed, writer) }
-        let readers = [fork { worker(sends, replies, changed, writer) } for _ in 0..READERS]
+        // Waiting for a server must not hold up opening and saving files.
+        let disk = fork { worker(files, replies, writer) }
+        let readers = [fork { worker(sends, replies, writer) } for _ in 0..READERS]
         let couriers = [fork { courier(hub)? } for _ in 0..SENDS]
         let names = [fork { request.send.resolve(hub) } for _ in 0..2]
         let others = fork { watcher(folders, replies, writer) }
-        let runs_and_loads = fork { senders(loads, stop, runs, halts, replies, changed, writer) }
-        let outcome = try window(mut s, Queue { files, sends, folders, loads, stop, runs, halts, replies, reader, writer }, mut measure)
+        let runs_and_loads = fork { senders(loads, stop, runs, halts, replies, writer) }
+        let outcome = try window(mut s, Queue { files, sends, folders, loads, stop, runs, halts, replies, cookies, reader, writer }, mut measure)
         desktop.shell.shutdown(mut s)
         stop.store(true, .Release)
         loads.close()
@@ -241,11 +235,37 @@ priv fn run(mut measure: desktop.shell.Measurement, hub: request.send.Hub) needs
         for task in move names { task.join_ok() }
         let broken: Option<std.sys.IoError> = .None
         for task in move couriers { if task.join() is .Err(e) { broken = .Some(e) } }
-        changed.close()
-        cookies.join_ok()
         outcome?
         kept?
         if broken is .Some(e) { fail e }
+    }
+}
+
+/// Lists, changes and keeps the cookies.
+priv fn cellar(work: std.sync.Channel<desktop.cookie.Work>, replies: std.sync.Channel<desktop.shell.Completion>, writer: std.os.Fd)
+    needs { request.cookie.Cookies, model.contract.Secrets, std.sys.Clock, std.sys.Net } {
+    desktop.cookie.keep(work) { move listed =>
+        if replies.send(.Cookies(move listed)) is .Ok(_) { let _ = try std.sys.Net.send(writer, [1u8]) }
+    }
+}
+
+/// The window with its cookies, whose keeper has a scope of its own for the same reason as that of `senders`.
+priv fn lasting(mut measure: desktop.shell.Measurement, hub: request.send.Hub) needs { mac.tls.System, desktop.shell.Darwin, std.sys.Stdio, ui.WindowHost, widget.editor.core.rows.Shape, desktop.shell.AppKit, mac.menu.Bar, mac.keyboard.Layout, mac.frames.Layers, desktop.session.Store, desktop.settings.Store, desktop.shell.Folders,
+    desktop.response.SavePanel, desktop.response.body.Pictures, model.contract.Files, desktop.catalog.Catalog, request.send.Sends, std.tasks.Tasks, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Random, std.os.Libc
+    std.sys.Clock, std.sys.Dns, model.contract.Secrets, request.cookie.Cookies } fails { std.sys.IoError } {
+    let (reader, writer) = std.sys.Unix.pair_nonblocking()?
+    defer std.sys.Net.close_quiet(move reader)
+    defer std.sys.Net.close_quiet(move writer)
+    let replies = std.sync.Channel.new<desktop.shell.Completion>(0)
+    defer replies.release()
+    let cookies = std.sync.Channel.new<desktop.cookie.Work>(0)
+    defer cookies.release()
+    scope {
+        let keeper = fork { cellar(cookies, replies, writer) }
+        let outcome = try run(mut measure, hub, cookies, replies, reader, writer)
+        cookies.close()
+        keeper.join_ok()
+        outcome?
     }
 }
 
@@ -265,7 +285,7 @@ priv fn live(mut measure: desktop.shell.Measurement, hub: request.send.Hub) -> u
     provide { mac.keychain.Login(mac.keychain.SERVICE.clone()), mac.trash.Finder, store.disk.Renames.Mac, store.disk.Volume
         store.disk.Journal("${directory()}/journal"), desktop.catalog.Catalog.Disk("${directory()}/index"), Disk, SettingsFile(directory())
         desktop.shell.Folders.Mac, request.send.Sends.Live(hub) } {
-        report(try run(mut measure, hub))
+        report(try lasting(mut measure, hub))
     }
 }
 
@@ -277,7 +297,7 @@ priv fn measured(mut measure: desktop.shell.Measurement, hub: request.send.Hub) 
 } {
     provide { store.secret.Missing, model.contract.Files.Fake, desktop.catalog.Catalog.Fake, desktop.session.Store.Fake, desktop.settings.Store.Fake, desktop.shell.Folders.Fake(.Some("/demo/orders-api"))
         request.send.Sends.Live(hub) } {
-        report(try run(mut measure, hub))
+        report(try lasting(mut measure, hub))
     }
 }
 
