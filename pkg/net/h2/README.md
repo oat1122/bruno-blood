@@ -88,4 +88,20 @@ drive(mut io: net.r#loop.Connections, load: Load, stop: std.sync.Atomic<bool>, o
 - `secure`: the server has to choose HTTP/2 while the connection is made, else the requests fail with `Protocol`.
 - A request that no server has handled goes out again up to 3 times and counts once. A time limit ends the request, not the connection. `Report.lines` is the largest number of connections open at once.
 
+## Numbers
+
+Release builds on an M4 with nothing else running, 30 December 2026, against `net.h2.peer` in the same process and without TLS.
+
+| | HTTP/1.1, 16 connections | HTTP/2, 1 connection, 16 at once | HTTP/2, 1 connection, 100 at once |
+|---|---:|---:|---:|
+| 1,000 GETs to a server that takes 20 ms, 5 rounds | 1,708–1,735 ms | 1,407–1,417 ms | 252–259 ms |
+
+| Load run, one thread, answers of 11 bytes, 3 rounds of 3 s | Requests per second |
+|---|---:|
+| 50 at once, 1 connection | 605,517–612,450 |
+| 50 at once, 5 connections | 1,002,717–1,006,570 |
+| 500 at once, 5 connections | 1,099,267–1,104,467 |
+
+A connection without requests holds 6.0 kB of ours, whatever TLS adds. The commands are at the top of [speed_tests](speed_tests.blood) and [load/speed_tests](load/speed_tests.blood).
+
 `net.h2.peer` is a server for tests and measurements on this Mac. Nothing in the app uses it.
