@@ -1,0 +1,145 @@
+namespace store.history
+
+priv fn exchange_of(url: str, cause: model.contract.Cause) -> model.contract.Exchange {
+    model.contract.Exchange {
+        cause, started: 1_798_600_000_123
+        sent: .{ method: .Custom("PURGE"), url: url.clone(), headers: [.{ name: "A", value: "ก\r\n" }, .{ name: "", value: "" }], body: [0, 255], body_size: 9 }
+        head: .Some(.{ status: 207, status_text: "Multi", protocol: .Http2, headers: [.{ name: "X", value: "1" }], remote: "127.0.0.1:1" })
+        body: [1, 2, 3], body_size: 3
+        failure: .Some(.{ kind: .Tls(.WrongHost), phase: .Tls, detail: "no" })
+        timing: .{ resolve: 1, connect: 2, tls: 3, send: 4, wait: 5, receive: 6, total: 21 }
+        log: [.{ at: 7, kind: .Resolve, text: "localhost" }, .{ at: 8, kind: .Error, text: "" }]
+    }
+}
+
+priv fn past_of(url: str) -> Past {
+    Past { timeline: .{ exchanges: [exchange_of(url, .Request)] }, body: std.bytes.of_str("hello"), size: 5, took: 42 }
+}
+
+priv const OWNER: model.Id = model.Id.none()
+
+priv fn files_in(folder: str) -> u64 needs { std.sys.Fs } { (std.sys.Fs.list(folder) catch { _ => [] }).len() }
+
+test "a send comes back exactly as it was kept" {
+    let past = past_of("http://localhost/a")
+    past.timeline.exchanges.push(exchange_of("http://localhost/b", .Script(.Tests)))
+    assert unpack(pack(past).view_of()) == .Some(past.clone())
+    assert unpack(pack(Past {}).view_of()) == .Some(Past {})
+}
+
+test "every cause and failure keeps its name" {
+    for cause in CAUSES { for kind in FAILURES {
+        let e = exchange_of("u", cause)
+        e.failure = .Some(.{ kind })
+        let past = Past { timeline: .{ exchanges: [move e] } }
+        assert unpack(pack(past).view_of()) == .Some(past.clone())
+    } }
+}
+
+/// Fails to compile when a kind is new, as a reminder that `FAILURES` and `CAUSES` need it too.
+priv fn listed(kind: model.contract.FailureKind, cause: model.contract.Cause) -> bool {
+    let known = match kind {
+        .InvalidRequest | .MissingFile | .MissingSecret | .SignIn | .Resolve | .Refused | .Unreachable | .Timeout | .Proxy | .Protocol | .Closed | .TooLarge | .Cancelled => true
+        .Tls(reason) => match reason { .Expired | .NotYetValid | .WrongHost | .UnknownIssuer | .Revoked | .NeedsCertificate | .Handshake => true }
+    }
+    known && match cause { .Request | .Redirect | .SignIn | .Oauth2 => true, .Script(phase) => !phase.function().is_empty() }
+}
+
+test "the lists name each kind once" {
+    for i in 0..FAILURES.len() { for k in 0..i { assert FAILURES[i] != FAILURES[k] } }
+    for i in 0..CAUSES.len() { for k in 0..i { assert CAUSES[i] != CAUSES[k] } }
+    assert listed(FAILURES[0], CAUSES[4])
+}
+
+test "bytes that were cut or changed are refused and never crash" {
+    let whole = pack(past_of("http://localhost/")).view_of().to_vec()
+    for size in 0..whole.len() { assert unpack(whole[..size]).is_none() }
+    for i in 0..whole.len() {
+        let other = whole.clone()
+        other[i] = 255
+        let _ = unpack(other)
+    }
+}
+
+test "a long body keeps its start and its size" {
+    let past = Past { body: Vec.filled(KEPT + 10, 7u8), size: KEPT + 10 }
+    past.timeline.exchanges.push(exchange_of("u", .Request))
+    past.timeline.exchanges[0].body = Vec.filled(KEPT, 8u8)
+    past.timeline.exchanges.push(exchange_of("u", .Request))
+    let .Some(back) = unpack(pack(past).view_of()) else { assert false; return }
+    assert back.body.len() == KEPT && back.size == KEPT + 10
+    assert back.timeline.exchanges[0].body.len() == KEPT - 2 && back.timeline.exchanges[1].body.is_empty()
+}
+
+test "the line tells about the request, not about its sign-in or scripts" {
+    let first = exchange_of("http://localhost/start", .Request)
+    let last = exchange_of("http://localhost/end", .Redirect)
+    last.head = .Some(.{ status: 404 })
+    let past = Past { size: 5, took: 42 }
+    past.timeline.exchanges = [exchange_of("http://localhost/token", .Oauth2), move first, move last, exchange_of("http://localhost/hook", .Script(.PostResponse))]
+    let entry = line(OWNER, past, Spot {})
+    assert "${entry.url} ${entry.status} ${entry.took} ${entry.size} ${entry.method.text()}" == "http://localhost/start 404 42 5 PURGE"
+    past.timeline.exchanges = [exchange_of("http://localhost/token", .Oauth2)]
+    assert "${line(OWNER, past, Spot {}).url} ${line(OWNER, past, Spot {}).status}" == "http://localhost/token 0"
+}
+
+test "sends are read again from a file that nobody can see" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("history")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let folder = "${std.r#test.TempDir.path(temp)}/new"
+        provide { Scratch(folder.clone()) } {
+            let entries: Vec<Entry> = []
+            for i in 0..50 {
+                let .Some(entry) = History.keep(OWNER, past_of("http://localhost/$i")) else { assert false; return }
+                entries.push(move entry)
+            }
+            assert files_in(folder) == 0
+            for i in 0..50 { assert History.open(entries[49 - i]) == .Some(past_of("http://localhost/${49 - i}")) }
+            History.clear()
+            assert History.open(entries[0]).is_none()
+            let .Some(after) = History.keep(OWNER, past_of("http://localhost/after")) else { assert false; return }
+            assert History.open(after) == .Some(past_of("http://localhost/after"))
+            assert History.open(entries[0]).is_none()
+        }
+    }
+}
+
+test "the oldest sends make room for new ones" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("history")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        provide { Scratch(std.r#test.TempDir.path(temp).clone()) } {
+            let big = Past { body: Vec.filled(KEPT, 1u8), size: KEPT }
+            let first = History.keep(OWNER, big)
+            for _ in 0..80 { assert History.keep(OWNER, big).is_some() }
+            let last = History.keep(OWNER, big)
+            assert first is .Some(old) && History.open(old).is_none()
+            assert last is .Some(new) && History.open(new) == .Some(big.clone())
+        }
+    }
+}
+
+test "a folder that cannot be written costs only the history" {
+    provide { std.sys.SystemFs } {
+        provide { Scratch("/dev/null/history") } { assert History.keep(OWNER, Past {}).is_none() }
+    }
+}
+
+@tag("slow")
+test "keeping a send costs little" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("history")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        provide { Scratch(std.r#test.TempDir.path(temp).clone()) } {
+            let past = past_of("http://localhost/some/address?with=a&query=b")
+            past.timeline.exchanges[0].head = .Some(.{ status: 200, headers: [.{ name: "header-$i", value: "a value of a usual length" } for i in 0..15] })
+            past.body = Vec.filled(2_000, 65u8)
+            let start = std.perf.now_ns()
+            for _ in 0..10_000 { assert History.keep(OWNER, past).is_some() }
+            let took = std.perf.now_ns() - start
+            std.sys.Stdio.write_out("one send ${took / 10_000} ns\n")?
+            assert took / 10_000 < 20_000
+        }
+    }
+}
