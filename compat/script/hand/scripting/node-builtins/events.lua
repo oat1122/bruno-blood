@@ -1,0 +1,51 @@
+-- In developer mode check events, listeners, detail, removal and once.
+function pre_request()
+  if bru.isSafeMode() then bru.runner.skipRequest() return end
+end
+function tests()
+  test("Event, EventTarget, CustomEvent exist", function()
+    expect(Event).to.be.a("function")
+    expect(EventTarget).to.be.a("function")
+    expect(CustomEvent).to.be.a("function")
+  end)
+  test("Event properties", function()
+    local e = Event("click",{bubbles=true,cancelable=true})
+    expect(e.type).to.equal("click")
+    expect(e.bubbles).to.equal(true)
+    expect(e.cancelable).to.equal(true)
+  end)
+  test("CustomEvent with detail", function()
+    local e = CustomEvent("custom",{detail={foo="bar"}})
+    expect(e.type).to.equal("custom")
+    expect(e.detail).to.deep.equal({foo="bar"})
+  end)
+  test("EventTarget addEventListener and dispatchEvent", function()
+    local target,fired,detail = EventTarget(),false,null
+    target.addEventListener("test",function(e) fired=true detail=e.detail end)
+    target.dispatchEvent(CustomEvent("test",{detail="hello"}))
+    expect(fired).to.equal(true)
+    expect(detail).to.equal("hello")
+  end)
+  test("Multiple event listeners", function()
+    local target,n = EventTarget(),0
+    target.addEventListener("inc",function() n=n+1 end)
+    target.addEventListener("inc",function() n=n+1 end)
+    target.dispatchEvent(Event("inc"))
+    expect(n).to.equal(2)
+  end)
+  test("removeEventListener", function()
+    local target,removed = EventTarget(),true
+    local function listener() removed=false end
+    target.addEventListener("test",listener)
+    target.removeEventListener("test",listener)
+    target.dispatchEvent(Event("test"))
+    expect(removed).to.equal(true)
+  end)
+  test("addEventListener with once option", function()
+    local target,n = EventTarget(),0
+    target.addEventListener("test",function() n=n+1 end,{once=true})
+    target.dispatchEvent(Event("test"))
+    target.dispatchEvent(Event("test"))
+    expect(n).to.equal(1)
+  end)
+end
