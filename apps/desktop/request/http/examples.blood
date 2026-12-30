@@ -8,8 +8,9 @@ pub enum Half { Body, Headers, Request }
 /// What can be done with the examples of a request. An id is that of the page, whose name field gets the focus.
 pub enum Sampling {
     Add(ui.Id)
-    Double(ui.Id)
-    Drop
+    /// The example goes with it: another one may be on screen when the last keys are in.
+    Double(ui.Id, model.Id)
+    Drop(model.Id)
     Name(ui.FieldChange)
     About(ui.FieldChange)
     Status(ui.FieldChange)
@@ -19,6 +20,8 @@ pub enum Sampling {
 }
 
 priv const SHAPES: [model.ExampleFormat; 5] = [.Json, .Text, .Xml, .Html, .Binary]
+/// How many rows can be typed into the request of an example.
+priv const ITS_IDS: u64 = 1 << 24
 /// Below this height the description gives its place to the body.
 priv const ROOMY: f32 = 330.0
 
@@ -119,6 +122,28 @@ priv fn copied(e: model.Example, name: str, mut ids: model.Ids) -> model.Example
     }
 }
 
+/// The words of an answer that is kept as Base64. Some bytes are no text.
+priv fn unpacked(body: str) -> Option<str> {
+    let plain: Vec<u8> = [b for b in std.bytes.of_str(body) if b > 32]
+    let .Ok(bytes) = try std.enc.base64_decode_vec(plain, .Standard) else { return .Some(body.clone()) }
+    if (try std.text.from_utf8(bytes)) is .Ok(text) { .Some(text) } else { .None }
+}
+
+priv fn is_text(s: State) -> bool {
+    s.example() is .Some(e) && (!(e.response.format is .Binary) || unpacked(e.response.body).is_some())
+}
+
+/// The answer keeps its bytes when it is told to be something else. False: they are no text.
+priv fn reshape(mut r: model.ExampleResponse, format: model.ExampleFormat) -> bool {
+    if format is .Binary { r.body = std.enc.base64_str(r.body, .Standard) }
+    else if r.format is .Binary {
+        let .Some(text) = unpacked(r.body) else { return false }
+        r.body = text
+    }
+    r.format = format
+    true
+}
+
 /// The request as it is now, with this answer.
 priv fn example_now(s: State, move response: model.ExampleResponse) -> model.Example {
     let r = s.document
@@ -152,17 +177,21 @@ pub fn keep(mut s: State, move answer: model.ExampleResponse, scope: ui.Id, mut 
     let _ = add_example(mut s, e, name, scope.child("request"), mut c)
 }
 
-priv fn drop_example(mut s: State) -> Action {
-    let at = s.sample.at
-    if at >= s.document.examples.len() { return .None }
-    let id = s.document.examples[at].id
-    s.grid = widget.table.State.new()
-    s.before = Opening {}
+priv fn drop_example(mut s: State, id: model.Id) -> Action {
+    let .Some(at) = s.document.examples.find_index({ e => e.id == id }) else { return .None }
+    let shown = s.tab is .Examples && at == s.sample.at
+    if shown {
+        s.grid = widget.table.State.new()
+        s.before = Opening {}
+    }
     s.drafts.retain { d => d.sheet != .Answer(id) }
     s.asked.retain { e => e.document.id != id }
     let _ = s.document.examples.try_remove(at)
-    resume(mut s)
+    if at < s.sample.at { s.sample.at -= 1 }
+    if !shown { return .Changed }
+    // The one that is left decides which rows come back.
     load_sample(mut s)
+    resume(mut s)
     open_asked(mut s)
     load_code(mut s)
     .Changed
@@ -170,7 +199,7 @@ priv fn drop_example(mut s: State) -> Action {
 
 priv fn sample_event(mut s: State, move msg: Sampling, mut c: ui.Cmds<Msg>) -> Action {
     // The last keys belong to the example that is on screen now.
-    if s.is_behind() && msg is .Add(_) | .Double(_) | .Drop {
+    if s.is_behind() && msg is .Add(_) | .Double(_, _) | .Drop(_) {
         c.after(std.time.millis(1), .Sample(move msg))
         return .None
     }
@@ -180,11 +209,12 @@ priv fn sample_event(mut s: State, move msg: Sampling, mut c: ui.Cmds<Msg>) -> A
             let e = example_now(s, model.ExampleResponse {})
             return add_example(mut s, e, "example", page, mut c)
         }
-        .Double(page) => if at < s.document.examples.len() {
-            let e = s.document.examples[at].clone()
-            return add_example(mut s, e, example_name(s.document, at), page, mut c)
+        .Double(page, id) => {
+            let .Some(i) = s.document.examples.find_index({ e => e.id == id }) else { return .None }
+            let e = s.document.examples[i].clone()
+            return add_example(mut s, e, example_name(s.document, i), page, mut c)
         }
-        .Drop => return drop_example(mut s)
+        .Drop(id) => return drop_example(mut s, id)
         .Show(half) => return switch_to(mut s, .Half(half))
         .Name(change) => if at < s.document.examples.len() && s.sample.name.apply_change(change) is .Changed {
             s.document.examples[at].name = s.sample.name.value.clone()
@@ -224,17 +254,18 @@ priv fn asked(mut s: State, i: u64, move msg: Msg, mut c: ui.Cmds<Msg>) -> Actio
 /// The editor of the request of the example on screen, if that is what is asked for.
 priv fn open_asked(mut s: State) {
     if !(s.sample.half is .Request) || s.example().is_none() || asked_at(s).is_some() { return }
-    let editor = initial(asked_of(s.document, s.sample.at), s.ids.split(100000))
+    let editor = initial(asked_of(s.document, s.sample.at, s.saves), s.ids.split(ITS_IDS))
     editor.inner = true
     editor.known = s.known.clone()
     s.asked.push(move editor)
 }
 
-priv fn asked_of(r: model.Request, at: u64) -> model.Request {
+/// `source` only has to say whether the file was saved since. A copy of the file for each example would be a lot of memory.
+priv fn asked_of(r: model.Request, at: u64, saves: u64) -> model.Request {
     let e = r.examples[at]
     model.Request {
         id: e.id, kind: r.kind, name: e.name.clone(), method: e.method.clone(), url: e.url.clone(), query_params: e.query_params.clone()
-        path_params: e.path_params.clone(), headers: e.headers.clone(), body: e.body.clone(), source: r.source.clone()
+        path_params: e.path_params.clone(), headers: e.headers.clone(), body: e.body.clone(), source: "$saves"
     }
 }
 
@@ -252,9 +283,10 @@ priv fn take_asked(mut s: State, i: u64) {
 
 /// The request was saved, so its rows have other places in the file.
 priv fn renew_asked(mut s: State) {
+    s.saves += 1
     for i in 0..s.asked.len() {
         let id = s.asked[i].document.id
-        if s.document.examples.find_index({ e => e.id == id }) is .Some(at) { s.asked[i].document = asked_of(s.document, at) }
+        if s.document.examples.find_index({ e => e.id == id }) is .Some(at) { s.asked[i].document = asked_of(s.document, at, s.saves) }
     }
 }
 
@@ -285,8 +317,8 @@ priv fn examples(s: State, mut v: ui.View<Msg>, layout: Layout) {
         trigger(mut v, t, .Example, "${s.sample.at + 1}/${s.document.examples.len()}")
         widget.control.field(mut v, small, .{ key: "name", label: "ชื่อตัวอย่าง", words: true }, s.sample.name) { move change => .Sample(.Name(move change)) }
         widget.control.button(mut v, small, .{ key: "add", label: "เพิ่มตัวอย่าง", kind: .Quiet, symbol: .Some(.Plus) }, .Sample(.Add(page)))
-        widget.control.button(mut v, small, .{ key: "double", label: "ทำสำเนาตัวอย่างนี้", kind: .Quiet, symbol: .Some(.Copy) }, .Sample(.Double(page)))
-        widget.control.button(mut v, small, .{ key: "drop", label: "ลบตัวอย่างนี้", kind: .Quiet, symbol: .Some(.Trash) }, .Sample(.Drop))
+        widget.control.button(mut v, small, .{ key: "double", label: "ทำสำเนาตัวอย่างนี้", kind: .Quiet, symbol: .Some(.Copy) }, .Sample(.Double(page, e.id)))
+        widget.control.button(mut v, small, .{ key: "drop", label: "ลบตัวอย่างนี้", kind: .Quiet, symbol: .Some(.Trash) }, .Sample(.Drop(e.id)))
     }
     if tall {
         v.row("about", ui.Box { h: .Fixed(36.0), align: .Center }) { mut v =>
