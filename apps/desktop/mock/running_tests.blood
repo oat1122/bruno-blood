@@ -1,0 +1,107 @@
+namespace desktop.mock
+
+/// What the server at `port` answers to a GET.
+priv fn fetch(port: u16, path: str) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, "GET $path HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?
+    let rx = std.bytes.Bytes.new()
+    while std.sys.Net.recv_upto(fd, mut rx, 32768)? != 0 {}
+    rx.to_str()?
+}
+
+/// Lets the worker at the first desk do what the page asked, until it told `count` things.
+priv fn relay(mut s: State, calls_to: std.sync.Channel<Call>, news: std.sync.Channel<News>, count: u64) needs { std.r#test.Asserts } {
+    for (_, call) in move calls(mut s) { assert calls_to.send(move call) is .Ok(_) }
+    for _ in 0..count { if (try news.recv()) is .Ok(told) { hear(mut s, move told, 1_000) } }
+}
+
+@timeout(ms: 20000)
+test "a server runs, answers with the newest edit, tells what it answered and gives its port back" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks, model.contract.Files.Fake, model.contract.Secrets.Fake } { provide { desktop.catalog.Catalog.Disk("/cache") } {
+        let s = shop()
+        let _ = tell(mut s, .New { from: .Empty, home: 0 })
+        let _ = tell(mut s, .AddRoute)
+        fill(mut s, .Port, "0")
+        fill(mut s, .Place, "/coffee")
+        write_body(mut s, "one")
+        let to = std.sync.Channel.new<Call>(0)
+        defer to.release()
+        let from = std.sync.Channel.new<News>(0)
+        defer from.release()
+        scope {
+            let worker = fork { attend(to) { move news => let _ = from.send(move news) } }
+            defer { to.close(); assert std.tasks.Task.join_ok(move worker) == () }
+            let _ = tell(mut s, .Run)
+            assert s.list[0].phase is .Starting
+            relay(mut s, to, from, 1)
+            let port = s.list[0].port
+            assert s.list[0].phase is .Running && port != 0 && address(s.list[0]) == "http://localhost:$port"
+            assert fetch(port, "/coffee")?.ends_with("\r\n\r\none")
+            write_body(mut s, "two")
+            relay(mut s, to, from, 0)
+            let now = ""
+            for _ in 0..200 { now = fetch(port, "/coffee")?; if now.ends_with("two") { break } }
+            assert now.ends_with("two")
+            assert fetch(port, "/tea")?.starts_with("HTTP/1.1 404")
+            let _ = tell(mut s, .Show(.Log))
+            assert wakeup(s, 5) == .Some(5)
+            ask(mut s, 5)
+            assert wakeup(s, 6) == .Some(5 + LOOK)
+            relay(mut s, to, from, 1)
+            let log = s.list[0].log
+            assert log.len() >= 3 && log[0].status == 200 && log[0].path == "/coffee" && log[log.len() - 1].status == 404 && log[log.len() - 1].bad
+            // The port is taken as long as it runs.
+            let _ = tell(mut s, .Duplicate)
+            fill(mut s, .Port, "$port")
+            let other = s.list[1].key
+            match (try mock.engine.start(s.list[1].file.server.clone())) {
+                .Err(e) => hear(mut s, .Stopped { key: other, why: refusal(e) }, 0)
+                .Ok(live) => { (move live).release(); assert false }
+            }
+            assert trouble(s, s.list[1]).contains("พอร์ต $port มีโปรแกรมอื่นใช้อยู่")
+            let _ = tell(mut s, .Choose(s.list[0].key))
+            let _ = tell(mut s, .Run)
+            relay(mut s, to, from, 1)
+            assert s.list[0].phase is .Still && s.desks[0] == 0
+            let gone: Option<str> = try fetch(port, "/coffee")
+            assert gone.is_none()
+        }
+    } }
+}
+
+test "four servers run at most, and one that moves starts again on its new port" {
+    provide { model.contract.Files.Fake, model.contract.Secrets.Fake, std.tasks.PoolTasks, desktop.catalog.Catalog.Disk("/cache") } {
+        let s = shop()
+        for n in 0..5u64 {
+            let _ = tell(mut s, .New { from: .Empty, home: 0 })
+            let _ = tell(mut s, .Run)
+            if n < DESKS { hear(mut s, .Listening { key: s.chosen, port: (4000 + n).to_u16() }, 0) }
+        }
+        assert runs(s) == DESKS && at(s) is .Some(i) && s.list[i].trouble.contains("4 server")
+        let _ = calls(mut s)
+        let _ = tell(mut s, .Choose(s.list[0].key))
+        fill(mut s, .Port, "4100")
+        assert has_moved(s.list[0])
+        let _ = calls(mut s)
+        let _ = tell(mut s, .Run)
+        let stops = calls(mut s)
+        assert stops.len() == 1 && stops[0].1 is .Stop
+        hear(mut s, .Stopped { key: s.chosen, why: "" }, 0)
+        let starts = calls(mut s)
+        assert starts.len() == 1 && starts[0].0 == stops[0].0 && starts[0].1 is .Start { server, .. } && server.port == 4100
+    }
+}
+
+test "the log keeps the newest rows and says how many went" {
+    provide { model.contract.Files.Fake, model.contract.Secrets.Fake, std.tasks.PoolTasks, desktop.catalog.Catalog.Disk("/cache") } {
+        let s = shop()
+        let _ = tell(mut s, .New { from: .Empty, home: 0 })
+        let key = s.chosen
+        for n in 0..3u64 { hear(mut s, .Answered { key, rows: [.{ time_ns: n * 10_000 + i, method: "GET", path: "/$i", status: 200, delay_ms: 0, reason: .Fallback, name: "A", error: "" } for i in 0..4_000u64] }, 7) }
+        assert s.list[0].log.len() == LINES && s.list[0].lost == 2_000
+        assert s.list[0].log[LINES - 1].path == "/3999" && s.list[0].log[LINES - 1].at == 24_006
+        let _ = tell(mut s, .Clear)
+        assert s.list[0].log.is_empty() && s.list[0].lost == 0
+    }
+}
