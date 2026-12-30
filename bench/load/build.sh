@@ -5,11 +5,9 @@ root=$PWD
 d=$root/bench/load/.blood
 mkdir -p "$d"
 stage=$(mktemp -d "$d/build.XXXXXX")
-mkdir "$stage"/{client,ramp,pkg}
-for name in model net request runner mac store collection convert script; do
-    cp -R "pkg/$name" "$stage/pkg/"
-done
-cp -R vendor/{brotli,yaml,lua} "$stage/pkg/"
+mkdir "$stage"/{client,ramp}
+# The lock file fits only the whole workspace.
+cp -R apps pkg vendor package.lock "$stage/"
 cp bench/load/measure.blood.in "$stage/pkg/runner/load/engine/measure.blood"
 cp bench/load/client.blood.in "$stage/client/main.blood"
 cat > "$stage/client/package.blood" <<'MANIFEST'
@@ -24,7 +22,7 @@ Package {
     ]
 }
 MANIFEST
-sed 's|members: .*|members: ["client","ramp","pkg/*"]|' workspace.blood > "$stage/workspace.blood"
+sed 's|members: .*|members: ["client","ramp","apps/*","pkg/*","vendor/*"]|' workspace.blood > "$stage/workspace.blood"
 git show feat/s7:spikes/engine/bench/ramp.blood.in | sed 's|spikes/engine/.blood/engine|bench/load/.blood/engine|' > "$stage/ramp/main.blood"
 echo 'Package { name: "ramp", ffi: Ffi { symbols: ["proc_pidinfo", "proc_pid_rusage", "wait4"] } }' > "$stage/ramp/package.blood"
 (cd "$stage" && "$root/tools/blood.sh" build client.main --opt 3 -o "$d/engine")
