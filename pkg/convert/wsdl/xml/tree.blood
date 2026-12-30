@@ -1,0 +1,154 @@
+// The elements of one document, each a number. Texts stay where they are in the file.
+namespace convert.wsdl
+
+/// How deep elements can be in each other.
+priv const DEEPEST: u64 = 96
+/// In all documents together.
+priv const MOST_NODES: u64 = 1_000_000
+priv const MOST_ATTRIBUTES: u64 = 4_000_000
+/// Prefixes that one element sees.
+priv const MOST_PREFIXES: u32 = 500
+
+@derive(Copy)
+priv struct Node {
+    /// Without its prefix.
+    name: Piece
+    space: u32
+    scope: u32
+    first: u32
+    count: u32
+    /// 0 is the root, so it also says that there is none.
+    child: u32 = 0
+    after: u32 = 0
+    inside: Piece = Piece {}
+}
+
+@derive(Copy)
+priv struct Binding { prefix: Piece, space: u32 }
+
+/// The prefixes that one element declares, and the scope around it.
+@derive(Copy)
+priv struct Scope { above: u32 = 0, first: u32 = 0, count: u32 = 0, seen: u32 = 0 }
+
+priv struct Tree {
+    text: str
+    nodes: Vec<Node> = []
+    attributes: Vec<Attribute> = []
+    scopes: Vec<Scope> = [Scope {}]
+    bindings: Vec<Binding> = []
+}
+
+/// Every namespace of all documents has a number, and 0 is none.
+priv struct Spaces {
+    numbers: std.BTreeMap<str, u32> = std.BTreeMap.new()
+    names: Vec<str> = [""]
+    /// How many elements and attributes were read so far.
+    nodes: u64 = 0
+    attributes: u64 = 0
+}
+
+priv const XML: u32 = 1
+priv const XSD: u32 = 2
+/// Has its own copy of the simple types, and arrays.
+priv const ENCODING: u32 = 3
+
+priv fn known_spaces() -> Spaces {
+    let s = Spaces {}
+    for name in ["http://www.w3.org/XML/1998/namespace", "http://www.w3.org/2001/XMLSchema", "http://schemas.xmlsoap.org/soap/encoding/"] { let _ = number_of(mut s, name) }
+    for old in ["http://www.w3.org/1999/XMLSchema", "http://www.w3.org/2000/10/XMLSchema"] { s.numbers.insert(old.clone(), XSD) }
+    s
+}
+
+priv fn number_of(mut s: Spaces, name: str) -> u32 {
+    if name.is_empty() { return 0 }
+    if s.numbers.get_cloned(name) is .Some(n) { return n }
+    let n = s.names.len().to_u32()
+    s.names.push(name.clone())
+    s.numbers.insert(name.clone(), n)
+    n
+}
+
+@derive(Copy)
+priv struct Around { node: u32, name: Piece, last: u32 = 0 }
+
+priv fn build(move text: str, mut spaces: Spaces) -> Tree fails { Fault } {
+    let t = Tree { text }
+    let src: [u8] = t.text
+    let at: u64 = 0
+    let open: Vec<Around> = []
+    loop {
+        let token = next_token(src, mut at)?
+        match token.mark {
+            .End => break
+            .Text | .Raw => if open.is_empty() && !std.bytes.trim_ascii(cut(src, token.rest)).is_empty() { fail Fault { at: token.from, why: .Outside } }
+            .Close => {
+                let .Some(around) = last_of(open) else { fail Fault { at: token.from, why: .WrongEnd } }
+                if !std.bytes.eq(cut(src, around.name), cut(src, token.name)) { fail Fault { at: token.from, why: .WrongEnd } }
+                t.nodes[around.node.to_u64()].inside.to = token.from.to_u32()
+                open.truncate(open.len() - 1)
+            }
+            .Open | .Empty => {
+                if open.is_empty() && !t.nodes.is_empty() { fail Fault { at: token.from, why: .Outside } }
+                if open.len() == DEEPEST { fail Fault { at: token.from, why: .TooDeep } }
+                let n = t.nodes.len().to_u32()
+                let above: u32 = if last_of(open) is .Some(a) { t.nodes[a.node.to_u64()].scope } else { 0 }
+                let node = started(src, token, above, mut t.attributes, mut t.scopes, mut t.bindings, mut spaces)?
+                spaces.nodes += 1
+                spaces.attributes += node.count.to_u64()
+                if spaces.nodes > MOST_NODES || spaces.attributes > MOST_ATTRIBUTES { fail Fault { at: token.from, why: .TooMuch } }
+                node.inside = piece(at, at)
+                t.nodes.push(node)
+                if !open.is_empty() {
+                    let i = open.len() - 1
+                    if open[i].last == 0 { t.nodes[open[i].node.to_u64()].child = n } else { t.nodes[open[i].last.to_u64()].after = n }
+                    open[i].last = n
+                }
+                if token.mark is .Open { open.push(.{ node: n, name: token.name }) }
+            }
+        }
+    }
+    if !open.is_empty() || t.nodes.is_empty() { fail Fault { at, why: .Unfinished } }
+    t
+}
+
+priv fn last_of(open: Vec<Around>) -> Option<Around> { if open.is_empty() { .None } else { .Some(open[open.len() - 1]) } }
+
+priv fn started(src: [u8], token: Token, above: u32, mut attributes: Vec<Attribute>, mut scopes: Vec<Scope>, mut bindings: Vec<Binding>, mut spaces: Spaces) -> Node fails { Fault } {
+    let first = attributes.len()
+    read_attributes(src, token.rest, mut attributes)?
+    let scope = above
+    let start = bindings.len()
+    for i in first..attributes.len() {
+        let name = cut(src, attributes[i].name)
+        if !std.bytes.starts_with(name, "xmlns") || (name.len > 5 && name[5] != ':') { continue }
+        let from = attributes[i].name.from + std.num.min(name.len, 6).to_u32()
+        let space = number_of(mut spaces, plain(cut(src, attributes[i].value)))
+        bindings.push(.{ prefix: .{ from, to: attributes[i].name.to }, space })
+    }
+    if bindings.len() > start {
+        let count = (bindings.len() - start).to_u32()
+        let seen = scopes[above.to_u64()].seen + count
+        if seen > MOST_PREFIXES { fail Fault { at: token.from, why: .TooMuch } }
+        scope = scopes.len().to_u32()
+        scopes.push(.{ above, first: start.to_u32(), count, seen })
+    }
+    let name = cut(src, token.name)
+    let colon = std.bytes.find_byte(name, 0, name.len, ':')
+    let local = if colon == name.len { token.name } else { Piece { from: token.name.from + colon.to_u32() + 1, to: token.name.to } }
+    let prefix = if colon == name.len { name[0..0] } else { name[..colon] }
+    Node { name: local, space: bound(src, scopes, bindings, scope, prefix) ?? 0, scope, first: first.to_u32(), count: (attributes.len() - first).to_u32() }
+}
+
+/// The namespace that a prefix stands for. `None` when nobody declares it.
+priv fn bound(src: [u8], scopes: Vec<Scope>, bindings: Vec<Binding>, from: u32, prefix: [u8]) -> Option<u32> {
+    let at = from
+    while at != 0 {
+        let scope = scopes[at.to_u64()]
+        for i in scope.first..scope.first + scope.count {
+            let b = bindings[i.to_u64()]
+            if std.bytes.eq(cut(src, b.prefix), prefix) { return .Some(b.space) }
+        }
+        at = scope.above
+    }
+    .None
+}

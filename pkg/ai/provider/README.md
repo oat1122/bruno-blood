@@ -35,7 +35,8 @@ Reply.text / Reply.calls;  pub fn earlier(text: Cleared) -> Reply
 pub enum Event { Thinking, Text(str), Call(ToolCall), Usage(Usage), Finished { why: EndReason, reply: Reply }, Failed(Failure) }
 pub enum EndReason { Done, Tools, Length, Other }
 pub struct Usage { input: u64, cached: u64, output: u64 }
-pub struct Failure { kind: FailureKind, detail: str = "", status: u16 = 0 }
+pub struct Failure { kind: FailureKind, detail: str = "", status: u16 = 0, left: bool = false }
+Failure.may_cost
 pub struct Model { id: str, name: str, max_input: u64 = 0, max_output: u64 = 0 }
 ```
 
@@ -74,14 +75,18 @@ while Assistant.next(id) is .Some(event) {
 ```
 
 - Keep `system`, `tools` and all earlier turns as they are and only add at the end. Anthropic refuses a conversation whose thinking no longer fits what came before it.
-- `Call` comes only when the answer is complete and ended with `Tools`. The arguments are a JSON object, or `damaged` is set; nobody has compared them with the schema. Answer every call. One without a result is told to the model as "Not run."
+- `Call` comes only when the answer is complete and ended with `Tools`. The arguments are a JSON object, or `damaged` is set. A call without any has `{}`. Never run a damaged call. Nobody has compared the arguments with the schema. Answer every call. One without a result is told to the model as "Not run."
 - After `Failed` leave the turn out, or write your own `earlier(..)` from cleared text. After `Declined` it helps to take out the question that was declined.
 - `Reply` holds the thinking and its signatures unread. Another provider, format or address gets only its text and calls.
 - `Usage` comes at most once, before the end. A cancelled question has none, but may cost.
 
 ## Failures
 
-`Off` · `NoKey`, `Keychain`, `KeyRefused`, `NotAllowed` · `Quota` (money, no use waiting) · `RateLimited { wait_ms }`, `Overloaded`, `Server` · `UnknownModel`, `TooLong`, `Rejected` · `Address` (not usable, or no provider there), `Insecure` (http to another computer with a key), `Redirected` · `Network(kind)`, `Silent`, `Broken` · `Declined` · `Cancelled`. `detail` has the words of the provider. Show it for `Rejected` and `Declined`, where only they say what to do.
+`Off` · `NoKey`, `Keychain`, `KeyRefused`, `NotAllowed` · `Quota` (money, no use waiting) · `RateLimited { wait_ms }`, `Overloaded`, `Server` · `UnknownModel`, `TooLong`, `Rejected` · `Address` (not usable, or no provider there), `Insecure` (http to another computer with a key), `Redirected` · `Network(kind)`, `Silent`, `Broken` · `Declined` · `Cancelled`. `detail` has the words of the provider. Show it for `Rejected` and `Declined`, where only they say what to do. `Rejected` with status 0 comes from here: nothing was sent.
+
+`may_cost` is true when the connection broke after the question had begun to leave, and for `Silent` and `Broken`. The answer may have been paid for although it is lost, so only a person may ask again.
+
+An event that cannot be read ends the answer with `Broken`: a piece of another type than documented, one for a block that never began, or an end of Responses without its `response`.
 
 Anthropic says "prompt is too long" only in words that may change, with the code of any other mistake. That arrives as `Rejected` with those words, not as `TooLong`.
 
@@ -90,13 +95,15 @@ Anthropic says "prompt is too long" only in words that may change, with the code
 - Its name in the Keychain contains the provider and `scheme://host:port`. After an edit of the address nothing is found, and the question fails with `NoKey`. Call `forget_key` with the old provider before an edit or a removal, else the old key stays there unused.
 - http is accepted with a key only for `localhost`, `127.x.x.x` and `::1`; those never go through a proxy. Certificates are always checked, also when the app is set not to. `ca_path` works.
 - Redirects are not followed. Exchanges of `Transport` have no cookies and no timeline.
-- In everything a server says the key becomes `<hidden>`, also when it is cut between pieces. Keys shorter than 8 characters, such as `ollama`, are not hidden.
+- In everything a server says the key becomes `<hidden>`, also when it is cut between pieces. `keep_key` takes none under 8 characters, because it could be an ordinary word. A server on this computer that wants no real key gets an endpoint with `keyed: false`.
+- The key leaves only in its header. When it is anywhere else in what would go out, in whatever spelling, the question fails with `Rejected` and nothing is sent. A key that is an ordinary word of the question stops it, too.
+- A list of models whose next page would have to be asked for with the key fails with `Broken`. To end there would show a part as the whole list.
 
 ## Retries, silence, limits
 
-- At most two more tries, and none once an answer has begun: for 408, 409, 429 and 5xx, unless `x-should-retry` says otherwise, and when no connection was made or it closed before any answer. The wait is what `retry-after-ms` or `retry-after` says, else 0.5 s and 1 s. A longer wait than 10 s is not waited for; it is in `RateLimited`. Never for `Quota`.
+- At most two more tries, and only when nothing of the question can have been taken: when no connection was made, or for 429, 503 and 529, unless `x-should-retry` is `false`. After a break or any other status only a person asks again. The wait is what `retry-after-ms` or `retry-after` says, else 0.5 s and 1 s. A longer wait than 10 s is not waited for; it is in `RateLimited`. Never for `Quota`.
 - `silence_ms` counts from the last bytes of the provider, so the pings of Anthropic count as life.
-- An event over 16 MB, an answer over 64 MB and a list over 8 MB are `Broken`.
+- An event over 16 MB, as it came over the network and however it was cut, an answer over 64 MB and a list over 8 MB are `Broken`.
 - `max_output: 0`: Anthropic, which wants a number, is asked for 64,000 tokens, or fewer when the list of models was fetched and says so. The others get none.
 
 ## What was read

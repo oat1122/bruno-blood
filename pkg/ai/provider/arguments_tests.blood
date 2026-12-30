@@ -1,0 +1,74 @@
+namespace ai.provider
+
+/// The calls of an answer with one call whose arguments are `written` in the JSON.
+priv fn call_with(format: Format, written: str) -> Vec<ToolCall> fails { Failure } {
+    let t = silent_talk(format)?
+    take_in(mut t, match format {
+        .Messages => named([
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"a","name":"edit","input":{}}}"#
+            "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":$written}}"
+            r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"}}"#, r#"{"type":"message_stop"}"#
+        ])
+        .ChatCompletions => chunks([
+            "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"a\",\"function\":{\"name\":\"edit\",\"arguments\":$written}}]}}]}"
+            r#"{"choices":[{"finish_reason":"tool_calls","delta":{}}]}"#, "[DONE]"
+        ])
+        .Responses => named([
+            "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"name\":\"edit\",\"call_id\":\"a\",\"arguments\":$written}}"
+            r#"{"type":"response.completed","response":{"status":"completed"}}"#
+        ])
+    })
+    let reply = reply_of(drained(mut t))
+    // What goes back has to be readable for the provider.
+    assert format is .ChatCompletions || (try std.json.Cursor.new(reply.raw).raw()) is .Ok(_)
+    reply.calls().to_owned()
+}
+
+test "arguments that are no text of an object damage the call in every format" {
+    for format in FORMATS {
+        for bad in ["[1,2]", "{\"a\":1}", "5", "true", r#""[1]""#, r#""null""#, r#""{\"a\":""#] {
+            let calls = call_with(format, bad)?
+            if calls.len() != 1 || !calls[0].damaged || calls[0].arguments == "{}" { std.test.fail_msg("$format $bad: $calls") }
+        }
+        assert call_with(format, r#""{\"a\":1}""#)? == [.{ id: "a", name: "edit", arguments: "{\"a\":1}" }]
+    }
+    for format in [Format.ChatCompletions, .Responses] {
+        // As some servers write a call without arguments. The tool finds out what it lacks.
+        for none in ["null", r#""""#] { assert call_with(format, none)? == [.{ id: "a", name: "edit", arguments: "{}" }] }
+    }
+}
+
+test "the input at the start of a call counts when no piece follows" {
+    for (input, damaged) in [("{}", false), ("{\"a\":1}", false), ("[1]", true), ("null", false), ("\"x\"", true)] {
+        let t = silent_talk(.Messages)?
+        take_in(mut t, named([
+            "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"a\",\"name\":\"edit\",\"input\":$input}}"
+            r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"}}"#, r#"{"type":"message_stop"}"#
+        ]))
+        let reply = reply_of(drained(mut t))
+        assert reply.calls().len() == 1 && reply.calls()[0].damaged == damaged
+        let read = if input == "null" { "{}" } else { input }
+        if !damaged { assert reply.calls()[0].arguments == read && reply.raw.contains("\"input\":$read") }
+    }
+}
+
+test "a piece that nobody can place or read breaks the answer" {
+    let lost: Vec<(Format, str)> = [
+        (.Messages, r#"{"type":"content_block_delta","index":7,"delta":{"type":"input_json_delta","partial_json":"{}"}}"#)
+        (.Messages, r#"{"type":"content_block_delta","index":0}"#)
+        (.Messages, r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":5}}"#)
+        (.ChatCompletions, r#"{"choices":[{"delta":{"content":[1]}}]}"#)
+        (.ChatCompletions, r#"{"choices":[{"delta":{"tool_calls":[{"index":"1","function":{"arguments":"{}"}}]}}]}"#)
+        (.Responses, r#"{"type":"response.output_text.delta","delta":5}"#)
+        (.Responses, r#"{"type":"response.output_item.done","output_index":0}"#)
+        (.Responses, r#"{"type":"response.completed","response":"done"}"#)
+        (.Responses, r#"{"type":"response.incomplete"}"#)
+        (.Responses, r#"{"type":"response.failed"}"#)
+    ]
+    for (format, event) in lost {
+        let t = silent_talk(format)?
+        take_in(mut t, if format is .ChatCompletions { chunks([event.clone()]) } else { named([event.clone()]) })
+        let events = drained(mut t)
+        if kind_of(events) != .Some(.Broken) || endings(events) != 1 { std.test.fail_msg("$event: $events") }
+    }
+}
