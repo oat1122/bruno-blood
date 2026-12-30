@@ -13,7 +13,7 @@ pub fn begin_token(mut s: State, tab: model.Id, aim: request.send.Aim, url: str,
 pub fn awaits(s: State, address: str) -> bool                                             // a send still waits for the browser there
 pub fn lost_token(timeline: model.contract.Timeline) -> bool                              // the Keychain did not take a new token
 pub fn expect_checks(mut s: State, tab: model.Id)                                         // scripts will look at the answer
-pub fn checks(mut s: State, tab: model.Id, move found: desktop.response.pane.Findings)     // tests, assertions, what was printed, problems
+pub fn checks(mut s: State, tab: model.Id, move found: desktop.response.pane.Findings)     // of the last send: tests, assertions, what was printed, problems
 pub fn hold(mut s: State, tab: model.Id, move why: Held)                                  // the request did not go out: Stopped, Skipped, Broken(why), Question(name)
 pub fn replace_body(mut s: State, tab: model.Id, move bytes: Vec<u8>)                     // what a script put in the place of the body
 pub fn forget(mut s: State, tab: model.Id)                                                // tab closed
@@ -58,6 +58,7 @@ if desktop.response.settle(mut s.replies, s.tabs.active, mut slot.sh, mut slot.s
 ```
 
 - `settle` must run every turn, also for a tab without an answer: it moves the clock and frees pictures.
+- While the tab shows an earlier answer from the timeline, `checks` and `replace_body` change nothing, because what they bring belongs to the last send.
 - `Cancel` also comes while scripts still look at an answer that is here. `Trust`: the person lets the scripts of this collection read secrets.
 - The results of the scripts are drawn by `pane.Results`, which cuts them into lines and draws only those in sight. The runner page uses it too: `pane.results(found)`, then `settle` once a turn and `draw`.
 - `Visit`: open the address in the browser, but look at `awaits` just before, because the tab may be closed by then. `Bring`: pass the address to `Sends.answer`. An empty one asks for the address to open while the port of the callback is taken.
@@ -65,6 +66,10 @@ if desktop.response.settle(mut s.replies, s.tabs.active, mut slot.sh, mut slot.s
 - Copy hands over what was on screen when it was pressed, at the next `settle`, even if the values were revealed, the mode changed, a new send began or the tab was closed in between.
 - `feed(.Finished)` lays out JSON at once only while the body and its layout stay under `body.SMALL`; else the reply is `.Preparing` until its job is done.
 - Events may come in any number per turn. Take all that wait before drawing: one event per turn makes a 50 MB body slow.
+
+## Keeping an answer
+
+`Action.Keep(entry)`: the person wants the answer on screen as an example. The shell reads it again from the history on a worker, because the history has it without its secrets and cookies. The button is there for a finished answer of HTTP or GraphQL, also for an earlier one of the timeline. `Action.Tell(text)` says why an answer cannot be kept, as when the history does not have it.
 
 ## Connections that stay open
 
@@ -81,6 +86,15 @@ cut(mut s, tab, now)                            // the person does not wait for 
 - `when` is taken by the thread that listens, at the event: the time on the wall, and how far it is ahead of the clock of the engine.
 - A new connection of the same tab goes on below the old one. The list keeps the newest `MOST` rows and `ROOM` bytes and says how many are gone.
 - The list draws the rows in sight and nothing while the connection is idle.
+
+## Answers that come as events
+
+A 2xx answer whose `Content-Type` is `text/event-stream` is listed event by event while the server still sends, with the list of `stream/`; `flow.blood` holds it. The bytes stay beside it and can be shown instead ("ดูแบบดิบ") once it is over.
+
+- `State.wall` is the time on the wall, in nanoseconds. Set it before `feed`: it is the time in front of each row.
+- `State.flows(tab)` is true from the head to the last event. The person ends such an answer: `Cancelled` then leaves it `Done`, with what came, and `Failed` does the same with the reason in the last row.
+- The last event counts without its empty line when the server ends the answer, not when it was cut off. An answer from the history shows its events without their times.
+- `replace_body` puts the body in the place of the list.
 
 ## Secrets
 

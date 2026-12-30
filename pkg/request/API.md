@@ -36,6 +36,8 @@ pub struct request.send.Inputs { host: str, uses: Vec<request.vars.Use>, lacking
 pub fn request.send.Job.inputs(job: Job) -> Inputs
 pub fn request.send.references(secret: model.Secret) -> Vec<str>
 pub fn request.send.Veil.response(v: Veil, mut result: model.contract.SendResult, stop: std.sync.Atomic<bool>)
+pub fn request.send.Veil.with_base64(v: Veil) -> Veil
+pub fn request.send.Veil.screened(v: Veil, a: model.contract.Response, stop: std.sync.Atomic<bool>) -> Option<model.contract.Response>
 pub fn request.send.levels(job: Job) -> Vec<model.contract.VarLayer>   // every level, the weakest first
 pub const request.send.UNSAVED: str                                    // see "OAuth 2.0"
 pub fn request.send.collect(request: model.Id, id: model.contract.SendId) -> model.contract.SendResult needs { Sends }
@@ -95,7 +97,7 @@ fn sender(hub: request.send.Hub) needs {
 
 The timeline and the detail of a failure show `<hidden>` in these places. Ordinary sends give the caller the original answer (`Headers`, `Body`).
 
-- Every secret this send knows, wherever it stands: `scope.secrets`, secret variables, sign-ins that are marked secret, and what they became once their own placeholders were filled in (`scope.filled`).
+- Every secret this send knows, wherever it stands: `scope.secrets`, secret variables, sign-ins that are marked secret, and what they became once their own placeholders were filled in (`scope.filled`). Of the variables of level `Process` that the request does not name, only values of 8 characters and more count, because `SHLVL=1` would hide every 1.
 - What a sign-in wrote, marked secret or not, by its place: the header of an API key whatever its name, the parameter of an API key in the query, `X-WSSE`, and `Authorization` after its first word. The same text elsewhere is hidden from 8 characters on, because a shorter one is also part of ordinary words and numbers.
 - A sign-in written into the address. It is sent as `Authorization` only when the request has none of its own.
 
@@ -105,9 +107,11 @@ Where a text is cut, because the timeline shows only the start of it or because 
 
 For ordinary sends, cookies that servers set stay visible in the window. What goes to disk passes through `Keepsake.covered` first, which hides every cookie and also secrets that a server repeats in Base64. For a runner job with a snapshot, `next` and `collect` deliver timing, wire size, the masked timeline and the terminal outcome. The real response stays private. After `collect`, the runner must call `take_reply` once, including for a cancelled attempt. This moves the real response into the result for checks and captures, and returns a veil when redaction is needed. Before publishing, the runner uses `Veil.response` on the result and `Veil.text` on assertion, test and problem text. Discarded attempts release the private response without publishing it. OAuth 2 token exchanges do not use the jar.
 
+A program that may not learn the secrets, such as a script of a collection that nobody trusted, gets `veil.with_base64().screened(answer, stop)`: the answer with `<hidden>` in its body, headers, status, address and trailers, also where a secret stands in Base64 or in another alphabet. `None` says that there was nothing to hide. JSON stays JSON, because a number or a word in which something was hidden becomes a text. The person still sees the original answer.
+
 ## What decides what
 
-- Time limit: `request.settings.timeout`, else `context.options.timeout_ms`; 0 is no limit. It counts for each exchange, with the name lookup.
+- Time limit: `request.settings.timeout`, else `context.options.timeout_ms`; 0 is no limit. It counts for each exchange, with the name lookup. With `Job.attended` a 2xx `text/event-stream` answer only has to bring its head in that time and then goes on until the server or `cancel` ends it; without somebody who watches the limit holds for the whole answer.
 - Secrets: a `Stored` name is asked for only when the request uses it, first in `job.secrets`, then in `model.contract.Secrets`, always by its whole key. That is `{ folder: context.root, environment: its name, name }` for a variable of an environment, `folder: job.workspace` for one of a global environment, and an empty `environment` for everything else, such as sign-ins and the passphrase of a certificate. A missing one ends the send with `MissingSecret` and its name. With `job.sealed` only the passphrase of a certificate that a redirect selects is still read from the store.
 - Digest: of all challenges in the `WWW-Authenticate` lines of a 401 the strongest one this app can answer is taken (`request.auth.basic.select_digest`), and the request goes out once more with it. Only the site where the send started gets one, unless `settings.forward_auth` is set.
 - AWS Signature V4 and OAuth 1.0 (`request.auth.sign`) sign every exchange anew, over the headers and cookies it goes out with. Redirects go by the address before it was signed. Another site gets no signature for AWS, and one of OAuth 1.0 only with `settings.forward_auth`. A body from a file is read once for its hash and once more to send it. Set `hub.home` to the home folder, or no AWS profile is found. The RSA methods of OAuth 1.0 sign through `model.contract.Keys` (`mac.tls.Keys` in the app); a key file stands in the folder of the collection and has no passphrase.

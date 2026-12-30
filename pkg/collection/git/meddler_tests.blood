@@ -1,0 +1,110 @@
+// Another program that saves a file at the worst moment, which is between two commands of one action.
+namespace collection.git
+
+/// Git, with a word more in a file right before its command number `turn`.
+priv layer Meddler(turn: u64, path: str): Git needs { Git, std.sys.Fs } {
+    let count: Shared<Mutex<u64>> = Shared.new_mutex(0u64)
+    fn run(call: Invocation, transfer: Transfer) -> Output fails { Problem } {
+        // Git writes over a file with conflicts when it takes a merge back, whatever is in it by then.
+        let last = call.args.contains("--abort")
+        if count.with_mutex({ mut n => n += 1; n }) == turn && !last {
+            try {
+                let was = if std.sys.Fs.exists(path)? { std.sys.Fs.read_text(path)? } else { "" }
+                std.sys.write_text(path, "$was late")?
+            } catch { _ => fail io_problem() }
+        }
+        Git.run(call, transfer)?
+    }
+}
+
+/// Everything that can still be found, one text after the other.
+priv fn all_there(repo: Repo, bin: str) -> str needs { Git, std.sys.Fs } fails { Problem, std.sys.IoError, std.Malformed } {
+    let history = read(repo, ["log", "--all", "--reflog", "-m", "-p", "--format=", "--no-renames"])?
+    "$history ${read(repo, ["diff", "--cached", "--no-renames"])?} ${lies_in(repo)?} ${std.text.join(thrown(bin)?, " ")}"
+}
+
+/// Counts the commands.
+priv layer Counted(calls: std.sync.Atomic<u64>): Git needs { Git } {
+    fn run(call: Invocation, transfer: Transfer) -> Output fails { Problem } {
+        let _ = calls.fetch_add(1, .AcqRel)
+        Git.run(call, transfer)?
+    }
+}
+
+/// A repository right before the action `what`, with what a person has seen of it.
+priv struct Moment { what: str, repo: Repo, all: Vec<Change>, proof: Option<AbortProof> = .None, sides: Option<Sides> = .None }
+
+priv fn moment(dir: str, what: str) -> Moment needs { Git, std.sys.Fs } fails { Problem, std.sys.IoError, std.NotFound } {
+    if ["pull", "resolve", "remove", "abort"].any({ it => it == what }) {
+        let (a, repo) = pair(dir)?
+        let _ = edit(a, "theirs")?
+        push(a, Transfer {})?
+        if what == "pull" { return Moment { what: what.clone(), all: [], repo } }
+        let _ = edit(repo, "mine")?
+        let .Conflicted(proof) = pull(repo, .Merge, Transfer {})? else { fail malformed() }
+        return Moment { what: what.clone(), all: [], proof: .Some(proof), sides: .Some(conflict(repo, "doc")?), repo }
+    }
+    let repo = started(dir, "shop")?
+    match what {
+        "change" | "commit" => play(repo, "doc=mine")?
+        "split" => play(repo, "doc=mine add doc=more")?
+        "new" => play(repo, "doc=mine new=more")?
+        "add" => play(repo, "doc=mine new=more add")?
+        "rename" => play(repo, "doc>new add new=more")?
+        _ => { create_branch(repo, "other")?; switch_branch(repo, "other")?; let _ = edit(repo, "mine")? }
+    }
+    Moment { what: what.clone(), all: reviewed(repo)?, repo }
+}
+
+/// Acts while somebody saves a file, and says whether it came to its end.
+priv fn act(m: Moment, turn: u64, calls: std.sync.Atomic<u64>) -> bool needs { Git, std.sys.Fs, model.contract.Files } {
+    provide { Meddler(turn, "${m.repo.root}/doc"), Counted(calls) } {
+        let done = try {
+            match m.what {
+                "commit" => { let _ = commit(m.repo, "x", ["doc"])? }
+                "switch" => switch_branch(m.repo, "main")?
+                "pull" => { let _ = pull(m.repo, .FastForward, Transfer {})? }
+                "resolve" => if m.sides is .Some(it) { resolve(m.repo, it, "ours")? }
+                "remove" => if m.sides is .Some(it) { resolve_deleted(m.repo, it)? }
+                "abort" => abort_merge(m.repo, m.proof)?
+                _ => discard(m.repo, m.all)?
+            }
+        }
+        done is .Ok(_)
+    }
+}
+
+@timeout(ms: 240000)
+test "a save between any two commands of an action is not lost, and neither is what was there before" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("meddler")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let top = tmp.path()
+        let installation = isolated(top)?
+        for what in ["change", "split", "new", "add", "rename", "commit", "switch", "pull", "resolve", "remove", "abort"] {
+            let turn = 0u64
+            loop {
+                turn += 1
+                let dir = "$top/$what$turn"
+                for folder in [dir.clone(), "$dir/bin"] { std.sys.Fs.create_dir(folder)? }
+                provide { Mac(installation), Bin("$dir/bin"), store.disk.Disk } {
+                    let calls = std.sync.Atomic.new(0u64)
+                    let m = moment(dir, what)?
+                    let done = act(m, turn, calls)
+                    let now = all_there(m.repo, "$dir/bin")?
+                    let commands = calls.load(.Acquire)
+                    let saved = turn <= commands && !(what == "abort" && turn == commands)
+                    if saved && !now.contains("late") { std.sys.Stdio.eprintln("$what $turn: the late save is gone") }
+                    assert !saved || now.contains("late")
+                    assert what == "pull" || what == "rename" || now.contains("mine")
+                    assert !["split", "new", "add", "rename"].any({ it => it == what }) || now.contains("more")
+                    if turn > commands {
+                        if !done { std.sys.Stdio.eprintln("$what did not even work without anybody else") }
+                        assert done
+                        break
+                    }
+                }
+            }
+        }
+    }
+}
