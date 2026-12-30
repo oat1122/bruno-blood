@@ -1,0 +1,121 @@
+// The disk of an app that is not alone.
+namespace collection.edit
+
+/// Takes in that the app has changed something after `seen`, be it to save what it replaces.
+priv fn acted(town: Shared<Mutex<Town>>, top: str, seen: Map<str, str>, saved: bool) needs { model.contract.Files } fails { model.contract.FileError } {
+    let after = things(top)?
+    town.with_mutex { mut t =>
+        t.changes = t.changes.saturating_sub(1)
+        // To save is to replace the text that was read. To put right after a stop is not.
+        if saved && t.live { for place in differing(seen, after) { let _ = t.kept.remove(seen.lookup(place) ?? "") } }
+    }
+}
+
+/// Whether the app lives long enough to note something now. It can die after a change, but also after a note.
+priv fn can_note(town: Shared<Mutex<Town>>) -> bool {
+    town.with_mutex { mut t =>
+        if t.changes > 0 { return true }
+        let can = t.notes > 0
+        t.notes = t.notes.saturating_sub(1)
+        can
+    }
+}
+
+/// Now and then there is no room for a note, though the app goes on.
+priv fn is_lost(town: Shared<Mutex<Town>>, path: str) -> bool {
+    town.with_mutex { mut t => t.plan.steps.any({ step => start_of(step) == path }) && t.rng.next() % 16 == 0 }
+}
+
+/// Others may do something before each thing that the app does, from the moment when it has a plan.
+priv layer Crowd(town: Shared<Mutex<Town>>, top: str): model.contract.Files needs { model.contract.Files, Hands } {
+    fn remember(plan: [u8]) -> str fails { model.contract.FileError } {
+        let name = model.contract.Files.remember(plan)?
+        let all = things(top)?
+        town.with_mutex { mut t =>
+            t.changes = t.changes.saturating_sub(1)
+            t.plan = std.json.decode<Plan>(std.text.from_utf8_lossy(plan)) ?? Plan { steps: [], marks: [] }
+            for what in all.values_view() { let _ = t.kept.insert(what.clone()) }
+        }
+        name
+    }
+    fn read(path: str) -> Vec<u8> fails { model.contract.FileError } { let _ = stir(town, top, path)?; model.contract.Files.read(path)? }
+    fn info(path: str) -> Option<model.contract.FileInfo> fails { model.contract.FileError } { let _ = stir(town, top, path)?; model.contract.Files.info(path)? }
+    fn list(path: str) -> Vec<model.contract.FileInfo> fails { model.contract.FileError } { let _ = stir(town, top, path)?; model.contract.Files.list(path)? }
+    fn create(path: str, content: [u8]) fails { model.contract.FileError } {
+        let seen = stir(town, top, path)?
+        model.contract.Files.create(path, content)?
+        acted(town, top, seen, true)?
+    }
+    fn replace(path: str, was: [u8], content: [u8]) fails { model.contract.FileError } {
+        let seen = stir(town, top, path)?
+        model.contract.Files.replace(path, was, content)?
+        acted(town, top, seen, true)?
+    }
+    fn supersede(path: str, content: [u8]) fails { model.contract.FileError } {
+        let seen = stir(town, top, path)?
+        model.contract.Files.supersede(path, content)?
+        acted(town, top, seen, false)?
+    }
+    fn remove(path: str, was: [u8]) fails { model.contract.FileError } {
+        let seen = stir(town, top, path)?
+        model.contract.Files.remove(path, was)?
+        acted(town, top, seen, false)?
+    }
+    fn make_folder(path: str) fails { model.contract.FileError } {
+        let seen = stir(town, top, path)?
+        model.contract.Files.make_folder(path)?
+        acted(town, top, seen, false)?
+    }
+    fn move_to(from: str, to: str) fails { model.contract.FileError } {
+        let seen = stir(town, top, from)?
+        model.contract.Files.move_to(from, to)?
+        acted(town, top, seen, false)?
+    }
+    fn trash(path: str) fails { model.contract.FileError } {
+        let seen = stir(town, top, path)?
+        model.contract.Files.trash(path)?
+        acted(town, top, seen, false)?
+    }
+    fn follow(name: str, made: Vec<model.contract.Made>, paths: Vec<str>) fails { model.contract.FileError } {
+        if can_note(town) { model.contract.Files.follow(name, made, paths)? }
+    }
+    fn done(path: str) -> model.contract.Made {
+        if !can_note(town) { return model.contract.Made {} }
+        if is_lost(town, path) { Hands.lose_note(path) }
+        model.contract.Files.done(path)
+    }
+    ..
+}
+
+/// Lets nothing run at the same time. Then it can be told who did what, and a seed always leads to the same.
+priv layer InTurn: std.tasks.Tasks needs { std.tasks.Tasks } {
+    fn width() -> u64 { 1 }
+    ..
+}
+
+/// A journal in which nothing can be written anymore after so many times, or out of which nothing can go, or both.
+priv layer Stuck(how: u64, after: u64): model.contract.Files needs { model.contract.Files, Hands } {
+    let times: Shared<Mutex<u64>> = Shared.new_mutex(0u64)
+    fn follow(name: str, made: Vec<model.contract.Made>, paths: Vec<str>) fails { model.contract.FileError } {
+        if how % 2 == 1 && times.with_mutex({ mut n => n += 1; n }) > after { fail model.contract.FileError { kind: .Denied, path: name.clone() } }
+        model.contract.Files.follow(name, made, paths)?
+    }
+    fn done(path: str) -> model.contract.Made {
+        if how % 2 == 1 && times.with_mutex({ mut n => n += 1; n }) > after { Hands.lose_note(path) }
+        model.contract.Files.done(path)
+    }
+    fn forget(name: str) fails { model.contract.FileError } {
+        if how >= 2 { fail model.contract.FileError { kind: .Denied, path: name.clone() } }
+        model.contract.Files.forget(name)?
+    }
+    ..
+}
+
+/// Puts what goes to the Trash where it can be seen.
+priv layer AtticOnDisk(bin: str): store.disk.Trash needs { std.sys.Fs } {
+    fn put(path: str) fails { model.contract.FileError } {
+        try { std.sys.Fs.rename(path, "$bin/gone ${std.perf.now_ns()} ${last_part(path)}")? } catch {
+            std.sys.IoError { path: at, .. } => fail model.contract.FileError { kind: .Other, path: at }
+        }
+    }
+}
