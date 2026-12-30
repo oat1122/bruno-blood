@@ -75,7 +75,7 @@ while Assistant.next(id) is .Some(event) {
 ```
 
 - Keep `system`, `tools` and all earlier turns as they are and only add at the end. Anthropic refuses a conversation whose thinking no longer fits what came before it.
-- `Call` comes only when the answer is complete and ended with `Tools`. The arguments are a JSON object, or `damaged` is set, also when there are none at all. Never run a damaged call. Nobody has compared the arguments with the schema. Answer every call. One without a result is told to the model as "Not run."
+- `Call` comes only when the answer is complete and ended with `Tools`. The arguments are a JSON object, or `damaged` is set. A call without any has `{}`. Never run a damaged call. Nobody has compared the arguments with the schema. Answer every call. One without a result is told to the model as "Not run."
 - After `Failed` leave the turn out, or write your own `earlier(..)` from cleared text. After `Declined` it helps to take out the question that was declined.
 - `Reply` holds the thinking and its signatures unread. Another provider, format or address gets only its text and calls.
 - `Usage` comes at most once, before the end. A cancelled question has none, but may cost.
