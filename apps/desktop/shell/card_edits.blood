@@ -1,0 +1,153 @@
+// Values that are typed in the card. Each goes where its variable is defined: into the open tab or page when there is one,
+// or else into the file.
+namespace desktop.shell
+
+priv const BUSY: str = "กำลังบันทึกอยู่ ลองอีกครั้ง"
+priv const AS_TEXT: str = "ตารางตัวแปรเปิดเป็นข้อความอยู่ ออกจาก Bulk edit ก่อน"
+
+priv fn keep_typed(mut s: State, change: desktop.variables.card.Change, mut c: ui.Cmds<Msg>) {
+    let (level, folder) = if change.offer is .Some(offer) { (offer.level, offer.folder) } else { (s.card.about.level, s.card.about.folder) }
+    let why = put_typed(mut s, level, folder, change)
+    let _ = c
+    s.card.note = why.clone()
+    if !why.is_empty() { return }
+    desktop.variables.card.settled(mut s.card, "")
+    ask_card(mut s, false)
+}
+
+/// Answers why it cannot, or nothing.
+priv fn put_typed(mut s: State, level: model.contract.VarLevel, folder: u64, change: desktop.variables.card.Change) -> str {
+    let which = if level is .Global { SHARED } else { OWN }
+    match level {
+        .Request => { let id = s.tabs.active; put_in_tab(mut s, id, change) }
+        .Folder => if folder_above(s, folder) is .Some(id) { put_in_settings(mut s, id, change) } else { "ไม่พบโฟลเดอร์นี้" }
+        .Collection => if s.tree.items.find({ item => item.path.is_empty() }) is .Some(root) { let id = root.id; put_in_settings(mut s, id, change) } else { "ไม่พบ collection" }
+        .Environment | .Global if s.environments.open && s.paged == which => {
+            if s.environments.is_busy() { return BUSY }
+            if s.environments.grid.bulk { return AS_TEXT }
+            let row = variable_in(s.environments.variables(), change.name, change.secret)
+            put_in_table(mut s, .None, row, change.name, change.value, change.secret)
+            ""
+        }
+        .Environment | .Global => put_in_environment(mut s, which, change)
+        _ => "แก้ค่านี้จากที่นี่ไม่ได้"
+    }
+}
+
+/// The variable of this name that counts.
+priv fn variable_in(rows: Vec<model.Variable>, name: str, secret: bool) -> Option<model.Variable> {
+    for i in 0..rows.len() {
+        let v = rows[rows.len() - 1 - i]
+        if v.enabled && v.name == name && v.secret.is_some() == secret { return .Some(v.clone()) }
+    }
+    .None
+}
+
+/// As `variable_in`. A secret counts before a value that can be read.
+priv fn any_variable(rows: Vec<model.Variable>, name: str) -> Option<model.Variable> {
+    let secret = variable_in(rows, name, true)
+    if secret.is_some() { secret } else { variable_in(rows, name, false) }
+}
+
+priv fn put_value(mut rows: Vec<model.Variable>, change: desktop.variables.card.Change, mut ids: model.Ids) {
+    let id = if variable_in(rows, change.name, change.secret) is .Some(v) { v.id } else {
+        let id = ids.next()
+        rows.push(.{ id, name: change.name.clone() })
+        id
+    }
+    for row in mut rows {
+        if row.id != id { continue }
+        if change.secret { row.value = ""; row.secret = .Some(model.Sensitive.from_text(change.value.clone())) } else { row.value = change.value.clone() }
+    }
+}
+
+/// Into a tab, as if it was typed there. A table that is not on screen hears of it when it is.
+priv fn put_in_tab(mut s: State, id: model.Id, change: desktop.variables.card.Change) -> str {
+    let .Some(i) = document(s, id) else { return "กำลังอ่านไฟล์อยู่ ลองอีกครั้ง" }
+    let e = s.documents[i].editor
+    let on_screen = shows_vars(e)
+    if on_screen && e.grid.bulk || e.drafts.any({ d => d.sheet is .Vars(false) && d.grid.bulk }) { return AS_TEXT }
+    if on_screen {
+        let row = variable_in(e.document.pre_vars, change.name, change.secret)
+        put_in_table(mut s, .Some(id), row, change.name, change.value, change.secret)
+        return ""
+    }
+    let parked = e.drafts.any({ d => d.sheet is .Vars(false) })
+    let ids = s.ids.split(1)
+    put_value(mut s.documents[i].editor.document.pre_vars, change, mut ids)
+    if parked && variable_in(s.documents[i].editor.document.pre_vars, change.name, change.secret) is .Some(v) { s.carding.late.push((id, v)) }
+    edited(mut s, id)
+    ""
+}
+
+priv fn shows_vars(e: desktop.request.http.State) -> bool { e.tab is .Vars && !e.post }
+
+/// Settings of a folder or of the collection. Requests get what is in the file, so a tab without other edits is saved.
+priv fn put_in_settings(mut s: State, id: model.Id, change: desktop.variables.card.Change) -> str {
+    let .Some(item) = s.tree.item(id) else { return "ไม่พบไฟล์นี้" }
+    let (path, name) = (desktop.catalog.file_path(item), item.name.clone())
+    if s.tabs.find(id).is_some() {
+        let had = is_touched(s, id)
+        let why = put_in_tab(mut s, id, change)
+        if !why.is_empty() || !s.environments.open && s.tabs.active == id { return why }
+        if had { return "ค่าใหม่อยู่ในแท็บ $name ที่ยังไม่ได้บันทึก บันทึกแท็บนั้นก่อนจึงมีผล" }
+        return save(mut s, id)
+    }
+    // As with saves: beside each other, but each file once at a time. A send that follows waits for it.
+    if s.carding.keeps.contains((path.clone(), change.clone())) { return "" }
+    if s.changing || !s.wishes.all({ wish => wish is .Save(_) }) || s.carding.keeps.any({ keep => keep.0 == path }) { return BUSY }
+    if path == "collection.api" { let root = s.workspace.collection.id; overrule(mut s, root, [change.name.clone()]) }
+    s.carding.keeps.push((path.clone(), change.clone()))
+    let ids = s.ids.split(1000000)
+    let folder = s.workspace.folder.clone()
+    write(mut s, .CardKeep { folder, path, change: change.clone(), ids })
+    ""
+}
+
+/// What a worker does for `put_in_settings`.
+priv fn card_kept(move folder: str, path: str, change: desktop.variables.card.Change, move ids: model.Ids) -> Completion needs { desktop.catalog.Catalog } {
+    let rows = ids.split(1)
+    match move desktop.catalog.Catalog.read(folder, path, move ids) {
+        .Err(problem) => .CardKept { folder, path: path.clone(), done: .{ problem: move problem } }
+        .Ok(stored) => {
+            put_value(mut stored.request.pre_vars, change, mut rows)
+            let page = desktop.collection.initial(move stored.extra, model.Ids.new())
+            let file = desktop.collection.file(page, stored.request)
+            let done = desktop.catalog.Catalog.keep(folder, path, file, stored.api, [])
+            .CardKept { folder, path: path.clone(), done }
+        }
+    }
+}
+
+priv fn card_saved(mut s: State, folder: str, path: str, move done: desktop.catalog.Kept, mut c: ui.Cmds<Msg>) {
+    if folder != s.workspace.folder { return }
+    s.carding.keeps.retain { keep => keep.0 != path }
+    if done.written > 0 {
+        give_back(mut s, done.replaced)
+        settings_saved(mut s, done.files[..done.written])
+        // A tab that was opened meanwhile has what was there before.
+        look(mut s)
+    }
+    if done.problem.is_empty() { return }
+    if s.card.open { s.card.note = done.problem.clone() } else { c.send(.Notice(.Show(.Error("เก็บค่าของตัวแปรไม่ได้ ${done.problem}")))) }
+}
+
+priv fn put_in_environment(mut s: State, which: u64, change: desktop.variables.card.Change) -> str {
+    let shelf = s.workspace.shelves[which]
+    let .Some(at) = shelf.list.find_index({ e => e.id == shelf.chosen }) else { return "ไม่ได้ใช้ environment อยู่" }
+    if s.changing { return BUSY }
+    let was = shelf.list[at].clone()
+    let path = shelf.files[at].clone()
+    // What is on its way to the file counts already.
+    let last = was.clone()
+    let coming = s.edits.clone()
+    for wish in s.wishes { if wish is .Environments { edits, .. } { coming.append_move(edits.clone()) } }
+    for edit in coming { if edit is .Write { now, .. } && now.id == was.id { last = now.clone() } }
+    let now = last.clone()
+    let ids = s.ids.split(1)
+    put_value(mut now.variables, change, mut ids)
+    if now == last { overrule(mut s, was.id, [change.name.clone()]); return "" }
+    let edits: Vec<desktop.catalog.EnvironmentEdit> = [.Write { path, was: was.name.clone(), now: move now }]
+    if is_writing(s) { s.wishes.push(.Environments { which, edits }) } else { write_environments(mut s, which, edits) }
+    ""
+}
