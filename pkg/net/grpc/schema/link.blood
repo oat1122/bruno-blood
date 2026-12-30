@@ -1,17 +1,32 @@
 namespace net.grpc.schema
 
 priv fn finish(move d: Draft) -> Book fails { model.Problem } {
-    imports(d.units)?
+    imports(d.units, d.told)?
     add_builtin(mut d)?
-    let b = move d.book
+    let Draft { units, book, extensions, told } = move d
+    let b = move book
+    index_types(mut b, units)?
+    link_methods(mut b, units)?
+    for x in move extensions { attach(mut b, units, move x, told)? }
+    let features = [features_of(b, m, units[m.site.file]) for m in b.messages]
+    for i in 0u64..b.messages.len() {
+        link_message(mut b.messages[i], b.types, b.enums.view_of(), Around { file: units[b.messages[i].site.file], features: features[i] })?
+    }
+    link_maps(mut b, units)?
+    b
+}
+
+/// Gives every name its place, and every enum its values.
+priv fn index_types(mut b: Book, units: [Unit]) fails { model.Problem } {
     for i in 0u64..b.messages.len() {
         let m = b.messages[i]
-        if b.types.contains(m.name) { fail issue(d.units[m.site.file].path, m.site.line, "duplicate ${m.name}") }
+        if b.types.contains(m.name) { fail issue(units[m.site.file].path, m.site.line, "duplicate ${m.name}") }
         b.types.insert(m.name.clone(), .Msg(i))
+        b.messages[i].special = special_of(b.messages[i].name)
     }
     let enum_index = 0u64
     for e in mut b.enums {
-        let file = d.units[e.site.file]
+        let file = units[e.site.file]
         if b.types.contains(e.name) { fail issue(file.path, e.site.line, "duplicate ${e.name}") }
         if e.values.is_empty() || (file.syntax == "proto3" && e.values[0].1 != 0) {
             fail issue(file.path, e.site.line, "expected enum values, starting with zero in proto3")
@@ -26,8 +41,11 @@ priv fn finish(move d: Draft) -> Book fails { model.Problem } {
         b.types.insert(e.name.clone(), .Enum(enum_index))
         enum_index += 1
     }
+}
+
+priv fn link_methods(mut b: Book, units: [Unit]) fails { model.Problem } {
     for s in mut b.services {
-        let file = d.units[s.site.file]
+        let file = units[s.site.file]
         if b.types.contains(s.name) { fail issue(file.path, s.site.line, "duplicate ${s.name}") }
         b.types.insert(s.name.clone(), .Rpc)
         let seen = std.BTreeMap.new<str, bool>()
@@ -41,91 +59,75 @@ priv fn finish(move d: Draft) -> Book fails { model.Problem } {
             }
         }
     }
-    for m in mut b.messages { link_message(mut m, b.types, d.units[m.site.file])? }
-    let entries = std.BTreeMap.new<str, (str, str)>()
-    for m in b.messages {
-        if m.entry {
-            if m.fields.len() != 2 || m.fields[0].number != 1 || m.fields[1].number != 2 || !map_key(m.fields[0].kind) {
-                fail issue(d.units[m.site.file].path, m.site.line, "invalid map entry")
-            }
-            entries.insert(m.name.clone(), (m.fields[0].kind.clone(), m.fields[1].kind.clone()))
-        }
-    }
-    for m in mut b.messages {
-        for f in mut m.fields {
-            if entries.get_cloned(f.kind) is .Some(pair) {
-                if !f.repeated { fail issue(d.units[m.site.file].path, f.line, "invalid map field") }
-                f.map_key = pair.0.clone()
-                f.kind = pair.1.clone()
-                f.repeated = false
-            }
-        }
-    }
-    b
 }
 
+/// The type that a name means in a scope, looked for from the inside out. Services are no types.
 priv fn resolve(types: std.BTreeMap<str, Symbol>, scope: str, name: str) -> str {
     if name.starts_with(".") { return name[1..].clone() }
-    if scalar(name) { return name.clone() }
+    if scalar(name) is .Some(_) { return name.clone() }
     let end = scope.len()
     while end > 0 {
         let candidate = qualify(scope[..end], name)
-        if types.contains(candidate) { return candidate }
+        if types.get_cloned(candidate) is .Some(.Msg(_)) | .Some(.Enum(_)) { return candidate }
         end = scope[..end].rfind(".") ?? 0
     }
     name.clone()
 }
 
-priv fn link_message(mut m: Message, types: std.BTreeMap<str, Symbol>, file: Unit) fails { model.Problem } {
-    for i in 0u64..m.fields.len() {
-        let f = m.fields[i]
-        if f.number == 0 || f.number > 536870911 || (f.number >= 19000 && f.number <= 19999) {
-            fail issue(file.path, f.line, "invalid or reserved field number ${f.number}")
-        }
-        if m.tags.contains(f.number) { fail issue(file.path, f.line, "duplicate field number ${f.number}") }
-        m.tags.insert(f.number, i)
-        let alias = camel(f.name)
-        let json = if f.json_name.is_empty() { alias.clone() } else { f.json_name.clone() }
-        for name in [f.name.clone(), alias, json.clone()] {
-            if name.len() > 256 || name == "@unknown" || (m.names.get_cloned(name) ?? i) != i {
-                fail issue(file.path, f.line, "invalid or ambiguous field name $name")
-            }
-            m.names.insert(name.clone(), i)
-        }
-        let kind = resolve(types, m.name, f.kind)
-        let sym = types.get_cloned(kind)
-        if !scalar(kind) && (sym is .None | .Some(.Rpc)) { fail issue(file.path, f.line, "unknown type $kind") }
-        if (f.descriptor_type == 11 && !(sym is .Some(.Msg(_)))) || (f.descriptor_type == 14 && !(sym is .Some(.Enum(_)))) {
-            fail issue(file.path, f.line, "descriptor type mismatch for $kind")
-        }
-        if !f.map_key.is_empty() && !map_key(f.map_key) { fail issue(file.path, f.line, "invalid map key ${f.map_key}") }
-        let packable = f.repeated && kind != "string" && kind != "bytes" && !(sym is .Some(.Msg(_)))
-        if f.packing.is_some() && !packable { fail issue(file.path, f.line, "field cannot be packed") }
-        let packed = packable && (f.packing ?? (file.syntax != "proto2"))
-        m.fields[i].kind = kind
-        m.fields[i].json_name = json
-        m.fields[i].packed = packed
+/// Puts an extension among the fields of its message. Those of options say nothing about messages on the wire.
+priv fn attach(mut b: Book, units: [Unit], move x: Extension, told: bool) fails { model.Problem } {
+    let Extension { target, scope, field, file } = move x
+    let owner = resolve(b.types, scope, target)
+    if owner.starts_with("google.protobuf.") && owner.ends_with("Options") { return }
+    let .Some(.Msg(i)) = b.types.get_cloned(owner) else {
+        if told { return }
+        fail issue(units[file].path, field.line, "unknown message $owner")
     }
+    let f = move field
+    f.name = "[${qualify(scope, f.name)}]"
+    f.json_name = f.name.clone()
+    f.extends = .Some(scope)
+    if f.features.packing == 0 { f.features.packing = usual(units[file].syntax).packing }
+    b.messages[i].fields.push(move f)
 }
 
-priv fn map_key(name: str) -> bool {
-    match name {
-        "int32" | "int64" | "uint32" | "uint64" | "sint32" | "sint64" | "fixed32" | "fixed64" |
-        "sfixed32" | "sfixed64" | "bool" | "string" => true,
-        _ => false
+/// The features that hold for the fields of a message, from the messages and the file around it.
+priv fn features_of(b: Book, m: Message, file: Unit) -> Features {
+    let features = m.features
+    let end = m.name.rfind(".") ?? 0
+    while end > 0 {
+        if b.types.get_cloned(m.name[..end].clone()) is .Some(.Msg(i)) { features = within(features, b.messages[i].features) }
+        end = m.name[..end].rfind(".") ?? 0
     }
+    within(within(features, file.features), usual(file.syntax))
 }
 
-priv fn scalar(name: str) -> bool { map_key(name) || name == "bytes" || name == "double" || name == "float" }
-
-priv fn camel(name: str) -> str {
-    let bytes: [u8] = name
-    let out = std.bytes.Bytes.new()
-    let upper = false
-    for c in bytes {
-        if c == '_' { upper = true; continue }
-        out.push_byte(if upper && c >= 'a' && c <= 'z' { c - 32 } else { c })
-        upper = false
+/// Descriptors tell a map as a list of entries. Those fields become maps.
+priv fn link_maps(mut b: Book, units: [Unit]) fails { model.Problem } {
+    let entries = std.BTreeMap.new<str, u64>()
+    for i in 0u64..b.messages.len() {
+        let m = b.messages[i]
+        if !m.entry { continue }
+        if m.fields.len() != 2 || m.fields[0].number != 1 || m.fields[1].number != 2 || !map_key(m.fields[0].kind) {
+            fail issue(units[m.site.file].path, m.site.line, "invalid map entry")
+        }
+        entries.insert(m.name.clone(), i)
     }
-    out.to_str() ?? ""
+    if entries.is_empty() { return }
+    for i in 0u64..b.messages.len() {
+        for j in 0u64..b.messages[i].fields.len() {
+            let f = b.messages[i].fields[j]
+            let .Some(e) = entries.get_cloned(f.kind) else { continue }
+            if !f.repeated { fail issue(units[b.messages[i].site.file].path, f.line, "invalid map field") }
+            let key = b.messages[e].fields[0].kind.clone()
+            let kind = b.messages[e].fields[1].kind.clone()
+            let (key_form, form) = (b.messages[e].fields[0].form, b.messages[e].fields[1].form)
+            b.messages[i].fields[j].map_key = move key
+            b.messages[i].fields[j].kind = move kind
+            b.messages[i].fields[j].key_form = key_form
+            b.messages[i].fields[j].form = form
+            b.messages[i].fields[j].repeated = false
+            b.messages[i].fields[j].rest = "{}"
+        }
+    }
 }
