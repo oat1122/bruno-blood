@@ -1,0 +1,134 @@
+// What the page wants of the disk. All of it runs on a worker.
+namespace desktop.openapi.spec
+
+/// One thing to do. Only `run` looks inside.
+pub enum Task {
+    Open(str)
+    Read { revision: u64, text: str }
+    Save { path: str, revision: u64, was: str, text: str }
+    /// Looks whether another program changed the file.
+    Peek { path: str, was: str }
+    /// Makes a file in `folder`, and puts it in the list of the workspace if there is one.
+    Make { root: str, folder: str, what: Made }
+    Enlist { root: str, path: str, name: str }
+    /// Gives it another name in the list, or takes it off without one.
+    Name { root: str, path: str, name: Option<str> }
+    Trash { root: str, path: str }
+    Try(Trial)
+}
+
+/// What became of a task.
+pub struct Done { wrote: bool, priv outcome: Outcome }
+
+priv enum Outcome {
+    Opened { path: str, text: str, read: Result<desktop.openapi.spec.sheet.Sheet, desktop.openapi.spec.sheet.Trouble> }
+    Read { revision: u64, read: Result<desktop.openapi.spec.sheet.Sheet, desktop.openapi.spec.sheet.Trouble> }
+    Saved { path: str, revision: u64, text: str, problem: str, changed: bool }
+    /// What the file holds now, if that is something else.
+    Peeked { path: str, now: Option<Outside> }
+    Made { path: str, notes: Vec<desktop.notice.Note>, problem: str }
+    Listed(str)
+    Trashed { path: str, problem: str }
+    Tried { folder: str, path: str, made: bool }
+    Failed { path: str, problem: str }
+}
+
+/// Whether the task writes files.
+pub fn Task.writes(t: Task) -> bool { !(t is .Open(_) | .Read { .. } | .Peek { .. }) }
+
+/// Does a task. It blocks.
+pub fn run(move task: Task) -> Done needs { desktop.catalog.Catalog, model.contract.Files } {
+    let wrote = task.writes()
+    Done { wrote, outcome: outcome_of(move task) }
+}
+
+priv fn outcome_of(move task: Task) -> Outcome needs { desktop.catalog.Catalog, model.contract.Files } {
+    match move task {
+        .Open(path) => match held(path) {
+            .Ok(text) => .Opened { path, read: desktop.openapi.spec.sheet.read(text), text }
+            .Err(problem) => .Failed { path, problem }
+        }
+        .Read { revision, text } => .Read { revision, read: desktop.openapi.spec.sheet.read(text) }
+        .Save { path, revision, was, text } => save(path, revision, was, move text)
+        .Peek { path, was } => {
+            let there = (try model.contract.Files.info(path)) is .Ok(.Some(_))
+            if !there { return .Peeked { path, now: .Some(.{ text: "", gone: true }) } }
+            let now: Option<Outside> = if held(path) is .Ok(text) && text != was { .Some(.{ text }) } else { .None }
+            .Peeked { path, now }
+        }
+        .Make { root, folder, what } => make(root, folder, move what)
+        .Enlist { root, path, name } => .Listed(enlist(root, path, name))
+        .Name { root, path, name } => .Listed(rename(root, path, name))
+        .Trash { root, path } => {
+            let problem = said(try model.contract.Files.trash(path))
+            // Without its file it has no place in the list.
+            if problem.is_empty() && !root.is_empty() { problem = rename(root, path, .None) }
+            .Trashed { path, problem }
+        }
+        .Try(trial) => try_out(trial)
+    }
+}
+
+priv fn held(path: str) -> Result<str, str> needs { model.contract.Files } {
+    let text = try { collection.exchange.contents(path)? } catch { p => return .Err(match p.kind {
+        .NotText => "ไฟล์นี้ไม่ใช่ข้อความแบบ UTF-8"
+        _ => if p.detail.contains("missing") { "ไม่พบ ${std.path.file_name(path) ?? path} ไฟล์อาจถูกย้ายหรือลบไปแล้ว" } else { "อ่าน ${std.path.file_name(path) ?? path} ไม่ได้" }
+    }) }
+    if text.len() > convert.source.MOST_TEXT { .Err("ไฟล์ใหญ่เกิน 64 MiB") } else { .Ok(text) }
+}
+
+priv fn save(path: str, revision: u64, was: str, move text: str) -> Outcome needs { model.contract.Files } {
+    let _ = try model.contract.Files.enter(std.path.parent(path) ?? "/")
+    let result: Result<(), model.contract.FileError> = match try model.contract.Files.info(path) {
+        .Ok(.Some(_)) => try model.contract.Files.replace(path, was, text)
+        // The person knows by now that it is gone: the page has said so.
+        .Ok(.None) => try model.contract.Files.create(path, text)
+        .Err(e) => .Err(e.clone())
+    }
+    let changed = result is .Err(e) && e.kind is .Changed | .Exists
+    .Saved { path: path.clone(), revision, text, problem: said(result), changed }
+}
+
+priv fn said(result: Result<(), model.contract.FileError>) -> str {
+    let .Err(e) = result else { return "" }
+    let name = std.path.file_name(e.path) ?? e.path
+    match e.kind {
+        .NotFound => "ไม่พบ $name"
+        .Denied => "ไม่มีสิทธิ์เขียน $name"
+        .Changed => "โปรแกรมอื่นแก้ $name ไปแล้ว จึงยังไม่ได้บันทึก"
+        .Exists => "มี $name อยู่แล้ว"
+        _ => "เขียน $name ไม่ได้: ${e.detail}"
+    }
+}
+
+/// Where the descriptions that the app makes go in a workspace.
+priv const SHELF: str = "apispec"
+
+priv fn make(root: str, folder: str, move what: Made) -> Outcome needs { desktop.catalog.Catalog, model.contract.Files } {
+    let into = if root.is_empty() { folder.clone() } else { "$root/$SHELF" }
+    let (name, yaml) = match what { .Text { name, yaml, .. } | .From { name, yaml, .. } => (name.clone(), yaml) }
+    let _ = try model.contract.Files.enter(if root.is_empty() { folder } else { root })
+    let made = said(try model.contract.Files.make_folder(into))
+    if !made.is_empty() { return .Made { path: "", notes: [], problem: made } }
+    let text = match what { .Text { text, .. } => text.clone(), .From { .. } => "" }
+    let stem = "$into/${collection.edit.file_name(name)}"
+    let path = "$stem${if yaml { ".yaml" } else { ".json" }}"
+    for number in 2..1000 {
+        let result = try model.contract.Files.create(path, text)
+        if result is .Ok(_) { break }
+        if !(result is .Err(e) && e.kind is .Exists) || number == 999 { return .Made { path: "", notes: [], problem: said(result) } }
+        path = "$stem-$number${if yaml { ".yaml" } else { ".json" }}"
+    }
+    let notes: Vec<desktop.notice.Note> = []
+    if what is .From { folder: from, .. } {
+        match move desktop.catalog.Catalog.give(from, path, .Openapi) {
+            .Ok(all) => notes = move all
+            .Err(problem) => {
+                let _ = try model.contract.Files.remove(path, "")
+                return .Made { path: "", notes: [], problem: "สร้างคำอธิบายจาก collection ไม่ได้: $problem" }
+            }
+        }
+    }
+    let problem = if root.is_empty() { "" } else { enlist(root, path, name) }
+    .Made { path, notes, problem }
+}
