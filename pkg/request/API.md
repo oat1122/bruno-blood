@@ -22,6 +22,7 @@ pub struct request.send.Job {
     secrets: Vec<(model.contract.SecretKey, model.Secret)>  // secrets the caller holds already
     snapshot: Option<request.cookie.Snapshot> = .None
     run_keys: Option<request.send.RunKeys> = .None
+    sealed: bool                            // false; true: what `secrets` lacks is missing, nothing is read from the store later
     send_cookies: bool                      // true
     store_cookies: bool                     // true
 }
@@ -98,7 +99,7 @@ For ordinary sends, cookies that servers set stay visible. A runner job with a s
 ## What decides what
 
 - Time limit: `request.settings.timeout`, else `context.options.timeout_ms`; 0 is no limit. It counts for each exchange, with the name lookup.
-- Secrets: a `Stored` name is asked for only when the request uses it, first in `job.secrets`, then in `model.contract.Secrets`, always by its whole key. That is `{ folder: context.root, environment: its name, name }` for a variable of an environment, `folder: job.workspace` for one of a global environment, and an empty `environment` for everything else, such as sign-ins and the passphrase of a certificate. A missing one ends the send with `MissingSecret` and its name.
+- Secrets: a `Stored` name is asked for only when the request uses it, first in `job.secrets`, then in `model.contract.Secrets`, always by its whole key. That is `{ folder: context.root, environment: its name, name }` for a variable of an environment, `folder: job.workspace` for one of a global environment, and an empty `environment` for everything else, such as sign-ins and the passphrase of a certificate. A missing one ends the send with `MissingSecret` and its name. With `job.sealed` only the passphrase of a certificate that a redirect selects is still read from the store.
 - Digest: of all challenges in the `WWW-Authenticate` lines of a 401 the strongest one this app can answer is taken (`request.auth.basic.select_digest`), and the request goes out once more with it. Only the site where the send started gets one, unless `settings.forward_auth` is set.
 - Client certificate: the first enabled one in `collection.config.certificates` whose domain fits the address of the hop. `*` stands for any text and a port may follow. One in `context.options` is offered to the first site only.
 - TLS: `context.options` has `verify_tls`, `ca_path` (PEM, added to the authorities of this Mac, or used alone when `system_cas` is off) and a client certificate with its passphrase. The files are read again for every connection. Another file, content or passphrase gets a new connection, and an empty file is refused instead of counting as none.
