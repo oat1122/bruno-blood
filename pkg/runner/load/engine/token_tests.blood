@@ -1,0 +1,55 @@
+namespace runner.load.engine
+
+/// A job whose sign-in takes its names from every level: the collection, the environment, a folder and the request.
+priv fn leveled(url: str) -> request.send.Job {
+    let j = request.send.Job { request: .{ url: url.clone() } }
+    j.context.root = "/shop"
+    j.request.auth = model.Auth { mode: .Oauth2, oauth2: model.Oauth2 {
+        grant: .ClientCredentials, token_url: "{{server}}/token", client_id: "{{client}}", scope: "{{scope}}", token_id: "{{own}}"
+        token_prefix: "{{prefix}}", client_secret: .Stored("not on this Mac")
+    } }
+    j.context.collection.defaults.pre_vars = [.{ name: "server", value: "http://localhost:1" }, .{ name: "scope", value: "weak" }]
+    let client = model.Variable { name: "client", secret: .Some(.Stored("client")) }
+    j.context.environment = model.Environment { name: "Live", variables: [client, .{ name: "prefix", value: "Token" }] }
+    j.context.folders = [model.Folder { name: "orders", defaults: .{ pre_vars: [.{ name: "scope", value: "read" }] } }]
+    j.request.pre_vars = [.{ name: "own", value: "mine" }]
+    j
+}
+
+/// What a send leaves in the Keychain once it signed in for `leveled`.
+priv fn signed_in() needs { model.contract.Secrets } fails { model.contract.SecretError } {
+    model.contract.Secrets.put(.{ folder: "/shop", environment: "Live", name: "client" }, model.Secret.new("made-up-app"))?
+    let plain = model.Oauth2 {
+        grant: .ClientCredentials, token_url: "http://localhost:1/token", client_id: "made-up-app", scope: "read", token_id: "mine"
+    }
+    let scope = request.vars.Scope {}
+    let key = request.auth.oauth2.slot(request.auth.oauth2.named(plain, mut scope), "/shop")
+    let token = request.auth.oauth2.Token { fields: [.{ name: "access_token", value: "made-up-saved" }] }
+    model.contract.Secrets.put(key, token.pack())?
+}
+
+test "a load finds the token by the variables of every level, and only that one" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, model.contract.Secrets.Fake } {
+        let j = leveled("http://localhost:8080/orders")
+        assert (try prepare(j)) is .Err(.Secret)
+        signed_in()?
+        assert std.bytes.to_str(prepare(j)?.bytes)?.contains("Authorization: Token made-up-saved\r\n")
+        j.request.pre_vars.push(.{ name: "scope", value: "write" })
+        assert (try prepare(j)) is .Err(.SignIn)
+        j.request.auth.oauth2.auto_fetch = false
+        assert !std.bytes.to_str(prepare(j)?.bytes)?.contains("Authorization")
+    }
+}
+
+@timeout(ms: 8000)
+test "every send of a load has the token with its prefix, also when the request changes from send to send" {
+    provide { Fixture, net.r#loop.Tcp } {
+        let listener = door()?
+        defer std.sys.Net.close_quiet(move listener)
+        signed_in()?
+        let j = leveled("http://127.0.0.1:${std.sys.Net.local_port(listener)?}/?id={{$$randomUUID}}")
+        let (r, heard) = play(prepare(j)?, listener, .{ connections: 1, count: 40 }, Script {})?
+        assert r.requests == 40 && heard.heads.len() == 40 && heard.heads[0] != heard.heads[1]
+        for head in heard.heads { assert head.contains("Authorization: Token made-up-saved\r\n") }
+    }
+}
