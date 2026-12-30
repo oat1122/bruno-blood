@@ -1,0 +1,107 @@
+namespace request.grpc
+
+priv fn hidden(text: str) -> model.Sensitive { .Unsaved(model.Secret.new(text.clone())) }
+
+priv fn kept_token(asked_at: i64) -> model.Secret {
+    model.Secret.new("{\"asked_at\":$asked_at,\"fields\":{\"access_token\":\"made-up-token\",\"token_type\":\"Bearer\",\"expires_in\":\"600\"}}")
+}
+
+priv fn signed(mode: model.AuthMode) -> request.send.Job {
+    let job = call_job("One")
+    job.request.auth.mode = mode
+    job
+}
+
+@timeout(ms: 20000)
+test "basic, bearer, keys in both places and WSSE reach the server and are hidden in what comes back" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake } {
+        let basic = signed(.Basic)
+        basic.request.auth.basic = .{ username: "me", password: hidden("made-up-1") }
+        let bearer = with_metadata(signed(.Bearer), [("x-status", "7"), ("x-message", "bad token made-up-2")])
+        bearer.request.auth.bearer = hidden("made-up-2")
+        let key = signed(.ApiKey)
+        key.request.auth.api_key = .{ name: "X-Key", value: hidden("made-up-3") }
+        let query = signed(.ApiKey)
+        query.request.auth.api_key = .{ name: "key", value: hidden("made-up-4"), place: .Query }
+        let wsse = signed(.Wsse)
+        wsse.request.auth.wsse = .{ username: "me", password: hidden("made-up-5") }
+        let (seen, logs) = play([Act { job: move basic }, Act { job: move bearer }, Act { job: move key }, Act { job: move query }, Act { job: move wsse }], net.grpc.call.peer.Manner {})?
+        let lines = calls_in(seen)
+        assert lines.len() == 5
+        assert lines[0].contains("authorization=Basic ${std.enc.base64_str("me:made-up-1", .Standard)}|")
+        assert lines[1].contains("authorization=Bearer made-up-2|") && ending_of(logs[1]).message == "bad token <hidden>"
+        assert lines[2].contains("x-key=made-up-3|")
+        assert lines[3].contains(" /t.S/One?key=made-up-4 ")
+        assert lines[4].contains("x-wsse=UsernameToken ") && !lines[4].contains("made-up-5")
+        assert !"${[l.events.clone() for l in logs]}".contains("made-up")
+    }
+}
+
+test "a sign-in with a gap never goes out" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake } {
+        let nobody = signed(.Bearer)
+        nobody.request.auth.bearer = .Plain("{{nobody}}")
+        let lost = signed(.Bearer)
+        lost.request.auth.bearer = .Stored("lost")
+        for job in [signed(.Basic), signed(.Bearer), signed(.ApiKey), signed(.Wsse), signed(.Oauth2), signed(.AwsV4), signed(.Oauth1), nobody, lost] {
+            let (seen, log) = once(job.clone(), [])?
+            assert log.names[log.names.len() - 1].starts_with("failed ") && failure_of(log).len() > 20
+            assert calls_in(seen).is_empty()
+        }
+    }
+}
+
+test "digest, NTLM and EdgeGrid say why they cannot" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake } {
+        for (mode, word) in [(model.AuthMode.Digest, "Digest"), (.Ntlm, "NTLM"), (.EdgeGrid, "EdgeGrid")] {
+            let (seen, log) = once(signed(mode), [])?
+            assert failure_of(log).contains("$word cannot sign a gRPC call in") && calls_in(seen).is_empty()
+        }
+    }
+}
+
+test "AWS signs what goes out with the call, and a stream only when it may leave the messages out" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake } {
+        let job = signed(.AwsV4)
+        job.request.auth.aws = .{ access_key_id: "AKIDEXAMPLE", secret_access_key: hidden("made-up-key"), region_name: "eu-west-1", service: "x" }
+        let stream = job.clone()
+        stream.request.grpc.method = "/t.S/Echo"
+        let open = with_metadata(stream.clone(), [("x-amz-content-sha256", "UNSIGNED-PAYLOAD")])
+        let (seen, logs) = play([Act { job: move job }, Act { job: move stream, deeds: [Deed.End] }, Act { job: move open, deeds: [Deed.Tell("{}"), .End] }], net.grpc.call.peer.Manner {})?
+        let lines = calls_in(seen)
+        assert lines.len() == 2 && lines[0].contains("authorization=AWS4-HMAC-SHA256 ") && lines[1].contains("authorization=AWS4-HMAC-SHA256 ")
+        assert ending_of(logs[0]).code == 0 && failure_of(logs[1]).contains("UNSIGNED-PAYLOAD") && logs[2].heard == [note_json("", 0)]
+        assert !"${[l.events.clone() for l in logs]}".contains("made-up-key")
+    }
+}
+
+test "OAuth 1 signs in the header, and not in a body that is not there" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake } {
+        let job = signed(.Oauth1)
+        job.request.auth.oauth1.consumer_key = "made-up-consumer"
+        job.request.auth.oauth1.consumer_secret = hidden("made-up-key")
+        let body = job.clone()
+        body.request.auth.oauth1.place = .Body
+        let (seen, logs) = play([Act { job: move job }, Act { job: move body }], net.grpc.call.peer.Manner {})?
+        let lines = calls_in(seen)
+        assert lines.len() == 1 && lines[0].contains("authorization=OAuth ") && lines[0].contains("oauth_signature=")
+        assert ending_of(logs[0]).code == 0 && failure_of(logs[1]).contains("body of a gRPC call")
+    }
+}
+
+test "a token of OAuth 2.0 that was fetched before goes along, and an old one does not" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake } {
+        let job = signed(.Oauth2)
+        job.request.auth.oauth2 = .{ grant: .ClientCredentials, token_url: "http://127.0.0.1:1/token", client_id: "me", client_secret: hidden("made-up-key") }
+        let key = token_key(job) ?? fail model.Problem { kind: .Syntax, detail: "no key" }
+        let now = std.time.wall_ns() / 1_000_000
+        let old = job.clone()
+        job.secrets = [(key.clone(), kept_token(now))]
+        old.secrets = [(key, kept_token(now - 700_000))]
+        let (seen, logs) = play([Act { job: move job }, Act { job: move old }], net.grpc.call.peer.Manner {})?
+        let lines = calls_in(seen)
+        assert lines.len() == 1 && lines[0].contains("authorization=Bearer made-up-token|")
+        assert failure_of(logs[1]) == "Sign in with OAuth 2.0 before this call."
+        assert !"${[l.events.clone() for l in logs]}".contains("made-up-token")
+    }
+}

@@ -1,0 +1,120 @@
+namespace request.grpc
+
+/// Why a message was not taken.
+@derive(Eq, Show)
+pub enum Refusal {
+    /// The call is over, was finished, or is one that sends its only message by itself.
+    Closed
+    TooLarge
+    /// 64 MiB or 65,536 messages wait already.
+    Full
+    /// It does not fit the schema. The words say at which field.
+    Invalid(str)
+}
+
+/// A message that went over the wire. `size` is without the envelope, `at` in monotonic nanoseconds.
+@derive(Eq, Show)
+pub enum Item {
+    Said { at: u64, json: str, size: u64 }
+    Heard { at: u64, json: str, size: u64 }
+    /// It came whole, but the schema cannot read it, for this reason.
+    Unread { at: u64, bytes: Vec<u8>, reason: str }
+}
+
+/// How the server, or what stood in its place, ended the call.
+@derive(Eq, Show)
+pub struct Ending {
+    code: u32
+    /// `NOT_FOUND`. Empty for a code that has no name.
+    name: str
+    message: str = ""
+    /// Each as JSON, with its kind in `@type`.
+    details: Vec<str> = []
+    trailers: Vec<model.contract.Header> = []
+    /// Whether the server gave the status. Otherwise `message` says what happened instead.
+    said: bool = true
+    /// The HTTP status, 0 when nothing answered, and the start of a body that was not gRPC.
+    http: u16 = 0
+    page: Vec<u8> = []
+    timing: model.contract.Timing = model.contract.Timing {}
+}
+
+/// What one call shows. Only messages bypass the veil.
+@derive(Eq, Show)
+pub enum Event {
+    Started { at: u64 }
+    /// Where it goes, its variables filled in and their secrets hidden, and the inherited metadata that gRPC sets itself and
+    /// that stayed behind.
+    Aimed { address: str, left_out: Vec<str> }
+    Connected { remote: str, reused: bool }
+    TlsDone { version: str, protocol: str }
+    /// The headers of the answer.
+    Answered { status: u16, metadata: Vec<model.contract.Header> }
+    Batch(Vec<Item>)
+    Ended(Ending)
+    Failed(model.contract.Failure)
+    Cancelled
+}
+
+/// True for the unique last event of a call.
+pub fn Event.is_last(e: Event) -> bool { e is .Ended(_) | .Failed(_) | .Cancelled }
+
+/// Commands from the window and a blocking, single-reader stream for its worker.
+pub shareable service Calls {
+    /// Submit without waiting for a worker. The kind of the call is what `schema` says about the method.
+    fn open(move job: request.send.Job, move schema: Shared<net.grpc.schema.Book>) -> model.contract.SendId
+    /// Queue one message of a client or bidi stream in order, even before the call is open.
+    fn say(id: model.contract.SendId, move json: str) -> Result<(), Refusal>
+    /// No more messages from us. False when that was said or the call is over.
+    fn finish(id: model.contract.SendId) -> bool
+    /// Wait until there is something to display, or return None after the end.
+    fn next(id: model.contract.SendId) -> Option<Event>
+    /// Discard unread events, end the call on both sides and wake reader and worker.
+    fn cancel(id: model.contract.SendId)
+    /// Whether nothing more goes over the wire. Events may still be unread.
+    fn is_over(id: model.contract.SendId) -> bool
+    /// Ask the server for its schema. `learned` has the answer, `cancel` stops it.
+    fn learn(move job: request.send.Job) -> model.contract.SendId
+    /// Wait for what `learn` brought. Only once for each.
+    fn learned(id: model.contract.SendId) -> Result<net.grpc.schema.Book, model.contract.Failure>
+}
+
+/// Ask the server of this request for its schema and wait for it.
+pub fn services(move job: request.send.Job) -> net.grpc.schema.Book needs { Calls } fails { model.contract.Failure } {
+    let id = Calls.learn(move job)
+    Calls.learned(id)?
+}
+
+/// Provide the window with the hub's calls.
+pub layer Calls.Live(hub: Hub): Calls {
+    fn open(move job: request.send.Job, move schema: Shared<net.grpc.schema.Book>) -> model.contract.SendId {
+        let path = job.request.grpc.method.clone()
+        let shape = schema.with { book => shape_of(book, path) }
+        let id = hub.board.with { mut b => register(mut b, move job, move shape, .Some(move schema)) }
+        let _ = hub.jobs.try_send(id)
+        model.contract.SendId.from_number(id)
+    }
+
+    fn say(id: model.contract.SendId, move json: str) -> Result<(), Refusal> { submit(hub, id.number(), move json) }
+
+    fn finish(id: model.contract.SendId) -> bool { finish_one(hub, id.number()) }
+
+    fn next(id: model.contract.SendId) -> Option<Event> { read_next(hub, id.number()) }
+
+    fn cancel(id: model.contract.SendId) { cancel_one(hub, id.number()) }
+
+    fn is_over(id: model.contract.SendId) -> bool {
+        hub.board.with { mut b =>
+            let .Some(i) = find(b, id.number()) else { return true }
+            b.calls[i].over
+        }
+    }
+
+    fn learn(move job: request.send.Job) -> model.contract.SendId {
+        let id = hub.board.with { mut b => register(mut b, move job, .None, .None) }
+        let _ = hub.jobs.try_send(id)
+        model.contract.SendId.from_number(id)
+    }
+
+    fn learned(id: model.contract.SendId) -> Result<net.grpc.schema.Book, model.contract.Failure> { read_lesson(hub, id.number()) }
+}

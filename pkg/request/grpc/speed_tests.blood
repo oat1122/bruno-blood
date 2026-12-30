@@ -1,0 +1,91 @@
+/// Numbers for API.md. One at a time, with nothing else running:
+/// `tools/queue.sh alone tools/blood.sh test pkg/request/grpc/speed_tests.blood --tag slow --release --show-output -k "<name>"`
+namespace request.grpc
+
+priv fn cpu_ms() -> u64 needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", "exec /bin/ps -o time= -p $$PPID"]
+    let time = std.sys.Process.run_status(cmd)?.stdout.trim().clone()
+    let colon = std.bytes.find_byte(time, 0, time.len(), ':')
+    let minutes = std.num.parse_u64(time[..colon]) ?? 0
+    let ticks = std.num.parse_u64(time[std.num.min(colon + 1, time.len())..].clone().replace(".", "")) ?? 0
+    minutes * 60000 + ticks * 10
+}
+
+/// Opens this many streams, one worker each, and leaves them alone for five seconds.
+priv fn leave_idle(hub: Hub, port: u16, schema: Shared<net.grpc.schema.Book>, count: u64) -> str needs {
+    std.sys.Clock, std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Random, std.tasks.Tasks, model.contract.Secrets, std.sys.Process
+} fails { std.sys.IoError } {
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0u64..count { tasks.push(fork { let _ = try sender(hub) }) }
+        std.sys.Clock.sleep(.{ ns: 200_000_000 })
+        let before = std.perf.rss_bytes() ?? 0
+        open_streams(hub, port, schema, count)
+        std.sys.Clock.sleep(.{ ns: 300_000_000 })
+        let after = std.perf.rss_bytes() ?? 0
+        let from = try cpu_ms()
+        std.sys.Clock.sleep(.{ ns: 5_000_000_000 })
+        let to = try cpu_ms()
+        hub.stop()
+        tasks.drain_with { move t => t.join_ok() }
+        "$count idle streams: ${(after.to_i64() - before.to_i64()) / 1024} KiB more with their server, ${to? - from?} ms of processor in 5000 ms"
+    }
+}
+
+priv fn open_streams(hub: Hub, port: u16, schema: Shared<net.grpc.schema.Book>, count: u64) {
+    provide { Calls.Live(hub) } {
+        for _ in 0u64..count {
+            let job = call_job("Echo")
+            job.request.url = "127.0.0.1:$port"
+            let id = Calls.open(move job, schema.share())
+            let _ = Calls.say(id, "{\"text\":\"one\"}")
+            while Calls.next(id) is .Some(e) { if e is .Batch(items) && items.any({ x => x is .Heard { .. } }) || e.is_last() { break } }
+        }
+    }
+}
+
+@tag("slow")
+@timeout(ms: 60000)
+test "eight idle streams" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake } {
+        let stand = net.grpc.call.peer.Stand.open(.{}, .{})?
+        defer stand.release()
+        let hub = Hub.new(8)
+        defer hub.release()
+        let schema = Shared.new(notes()?)
+        defer schema.release()
+        let told = scope {
+            let peer = fork { let _ = try stand.serve() }
+            let told = try leave_idle(hub, stand.port, schema, 8)
+            stand.stop()
+            peer.join_ok()
+            move told
+        }
+        std.sys.Stdio.eprintln(told?)
+    }
+}
+
+@tag("slow")
+@timeout(ms: 60000)
+test "first and later calls" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake } {
+        let acts = [Act { job: call_job("One") } for _ in 0u64..1001]
+        let (_, logs) = play(move acts, net.grpc.call.peer.Manner {})?
+        let later: Vec<u64> = [l.elapsed / 1000 for l in logs]
+        let first = later.try_remove(0) ?? 0
+        later.sort()
+        for l in logs { assert ending_of(l).code == 0 }
+        std.sys.Stdio.eprintln("first call $first us, 1000 later calls median ${later[500]} us, 99 of 100 below ${later[990]} us, max ${later[999]} us")
+    }
+}
+
+@tag("slow")
+@timeout(ms: 120000)
+test "a stream of 100,000 messages through the schema" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake } {
+        let (_, log) = once(with_metadata(call_job("Many"), [("x-count", "100000")]), [])?
+        assert log.heard.len() == 100_000
+        std.sys.Stdio.eprintln("100000 messages as JSON in ${log.elapsed / 1_000_000} ms")
+    }
+}

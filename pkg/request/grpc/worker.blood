@@ -1,0 +1,120 @@
+namespace request.grpc
+
+@derive(Copy)
+priv struct Worker { hub: view Hub, desk: u64, id: u64, link: view request.send.Link }
+
+/// What a worker has for all its calls: `client` makes connections, `line` carries the calls over them.
+priv struct Hands { client: net.h1.Client, line: net.grpc.call.Post }
+
+/// Serve one call at a time until the hub stops. Give each worker its own transport and TLS link.
+pub fn work(hub: Hub, link: request.send.Link) needs {
+    net.r#loop.Transport, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Clock
+    model.contract.Secrets, model.contract.Keys
+} fails { std.sys.IoError } {
+    let desk = hub.taken.fetch_add(1, .AcqRel)
+    if desk >= hub.flags.len() { return }
+    let h = Hands { client: net.h1.Client.open(hub.names, hub.flags[desk])?, line: net.grpc.call.Post.open()? }
+    let ended = try serve(mut h, hub, desk, link)
+    let Hands { client, line } = move h
+    line.close()?
+    client.close()?
+    ended?
+}
+
+priv fn serve(mut h: Hands, hub: Hub, desk: u64, link: request.send.Link) needs {
+    net.r#loop.Transport, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Clock
+    model.contract.Secrets, model.contract.Keys
+} fails { std.sys.IoError } {
+    let dial = h.client.waker()?
+    defer dial.release()
+    let wake = h.line.waker()?
+    defer wake.release()
+    loop {
+        let next = next_job(mut h, hub)
+        let .Some(id) = next else { break }
+        let worker = Worker { hub, desk, id, link }
+        hub.flags[desk].store(false, .Release)
+        let taken = hub.board.with { mut b => sit(mut b, worker, Wakers { dial: dial.share(), wake: wake.share() }) }
+        let .Some(job) = move taken else { continue }
+        tell(worker, .Started { at: std.perf.now_ns() })
+        one_job(mut h, worker, move job)
+    }
+    // Nobody else is there to close them once the last worker has left.
+    while outdated(hub, std.u64.MAX) is .Some(p) { close_parked(mut h, move p) }
+}
+
+priv linear struct Wakers { dial: std.sys.Waker, wake: std.sys.Waker }
+
+/// Waits for a call, and closes connections that nobody wanted for a while.
+priv fn next_job(mut h: Hands, hub: Hub) -> Option<u64> needs { net.r#loop.Transport, std.sys.Net, std.sys.Poll } {
+    loop {
+        while outdated(hub, std.perf.now_ns()) is .Some(p) { close_parked(mut h, move p) }
+        let .Some(until) = next_outdated(hub) else { return if (try hub.jobs.recv()) is .Ok(id) { .Some(id) } else { .None } }
+        match hub.jobs.recv_timeout(until.saturating_sub(std.perf.now_ns()) + 1) {
+            .Ok(id) => return .Some(id)
+            .Err(.Timeout) => {}
+            .Err(_) => return .None
+        }
+    }
+}
+
+priv fn close_parked(mut h: Hands, move p: Parked) needs { net.r#loop.Transport, std.sys.Net, std.sys.Poll } {
+    let Parked { rested, .. } = move p
+    h.line.discard(move rested)
+}
+
+/// Takes the job of a call that nobody has cancelled yet.
+priv fn sit(mut b: Board, worker: Worker, move wakers: Wakers) -> Option<request.send.Job> {
+    let Wakers { dial, wake } = move wakers
+    let i = find(b, worker.id) ?? std.u64.MAX
+    if i == std.u64.MAX || b.calls[i].over {
+        dial.release()
+        wake.release()
+        return .None
+    }
+    b.calls[i].desk = .Some(worker.desk)
+    ring(std.mem.replace(mut b.calls[i].dial, .Some(move dial)))
+    ring(std.mem.replace(mut b.calls[i].wake, .Some(move wake)))
+    b.calls[i].job.take()
+}
+
+priv fn one_job(mut h: Hands, worker: Worker, move job: request.send.Job) needs {
+    net.r#loop.Transport, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Clock
+    model.contract.Secrets, model.contract.Keys
+} {
+    let (book, shape) = worker.hub.board.with { mut b =>
+        let i = find(b, worker.id) ?? std.u64.MAX
+        if i < b.calls.len() && b.calls[i].book is .Some(book) { return (Option<Shared<net.grpc.schema.Book>>.Some(book.share()), b.calls[i].shape.clone()) }
+        (Option<Shared<net.grpc.schema.Book>>.None, Option<Shape>.None)
+    }
+    let .Some(schema) = move book else {
+        teach(worker, try learn_schema(mut h, worker, move job))
+        return
+    }
+    let ended = try call(mut h, worker, move job, Part { book: schema, shape })
+    schema.release()
+    match move ended {
+        .Ok(ending) => tell(worker, .Ended(move ending))
+        .Err(why) => tell(worker, .Failed(move why))
+    }
+}
+
+priv fn tell(worker: Worker, move event: Event) {
+    let id = worker.id
+    worker.hub.board.with { mut b => if find(b, id) is .Some(i) { deliver(mut b.calls[i], move event) } }
+}
+
+priv fn teach(worker: Worker, move lesson: Result<net.grpc.schema.Book, model.contract.Failure>) {
+    let id = worker.id
+    worker.hub.board.with { mut b =>
+        let .Some(i) = find(b, id) else { return }
+        if b.calls[i].over { return }
+        b.calls[i].over = true
+        b.calls[i].lesson = .Some(move lesson)
+        let _ = b.calls[i].bell.try_send(())
+    }
+}
+
+priv fn raised(flag: std.sync.Atomic<bool>) -> bool { flag.load(.Acquire) }
+
+priv fn halted(worker: Worker) -> bool { raised(worker.hub.flags[worker.desk]) }

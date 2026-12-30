@@ -1,0 +1,163 @@
+namespace request.grpc
+
+priv const PROTO: str = r#"syntax = "proto3";
+package t;
+message Note { string text = 1; int64 number = 2; }
+service S {
+  rpc One(Note) returns (Note);
+  rpc Many(Note) returns (stream Note);
+  rpc Last(stream Note) returns (Note);
+  rpc Echo(stream Note) returns (stream Note);
+  rpc Gone(Note) returns (Note);
+}"#
+
+priv fn notes() -> net.grpc.schema.Book fails { model.Problem } { net.grpc.schema.read([net.grpc.schema.File { path: "t.proto", text: PROTO }])? }
+
+priv fn sender(hub: Hub) needs {
+    std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, model.contract.Secrets
+} fails { std.sys.IoError } {
+    let link = request.send.Link.new()
+    defer link.release()
+    provide { net.r#loop.Tcp, model.contract.Keys.None } { work(hub, link)? }
+}
+
+/// A note as an answer shows it: with all its fields.
+priv fn note_json(text: str, number: u64) -> str { "{\"text\":\"${text.replace("\"", "\\\"")}\",\"number\":\"$number\"}" }
+
+/// What the window does with a call after it was opened.
+priv enum Deed {
+    Tell(str)
+    End
+    Halt
+    Idle(u64)
+}
+
+priv struct Act { job: request.send.Job, deeds: Vec<Deed> = [] }
+
+priv struct Log {
+    /// The names of the events in order, batches left out.
+    names: Vec<str> = []
+    events: Vec<Event> = []
+    said: Vec<str> = []
+    heard: Vec<str> = []
+    refusals: Vec<str> = []
+    elapsed: u64 = 0
+}
+
+priv fn name_of(e: Event) -> str {
+    match e {
+        .Started { .. } => "started"
+        .Aimed { .. } => "aimed"
+        .Connected { reused, .. } => if reused { "reused" } else { "connected" }
+        .TlsDone { .. } => "tls"
+        .Answered { status, .. } => "answered $status"
+        .Batch(_) => "batch"
+        .Ended(x) => "ended ${x.code} ${x.message}"
+        .Failed(x) => "failed ${"${x.kind}".replace("FailureKind.", "")}: ${x.detail}"
+        .Cancelled => "cancelled"
+    }
+}
+
+/// PORT in the address becomes the port of the server.
+priv fn call_job(method: str) -> request.send.Job {
+    let job = request.send.Job { request: .{ kind: .Grpc, url: "127.0.0.1:PORT", messages: [.{ content: r#"{"text":"one"}"# }] } }
+    job.request.grpc.method = "/t.S/$method"
+    job.context.options.proxy = .Direct
+    job
+}
+
+priv fn with_metadata(move job: request.send.Job, rows: Vec<(str, str)>) -> request.send.Job {
+    for (name, value) in rows { job.request.headers.push(.{ name: name.clone(), value: value.clone() }) }
+    job
+}
+
+priv fn perform(id: model.contract.SendId, deeds: Vec<Deed>) -> Vec<str> needs { Calls, std.sys.Clock } {
+    let refusals: Vec<str> = []
+    for deed in deeds {
+        match deed {
+            .Tell(json) => { if Calls.say(id, json.clone()) is .Err(why) { refusals.push("$why") } }
+            .End => { if !Calls.finish(id) { refusals.push("finish") } }
+            .Halt => Calls.cancel(id)
+            .Idle(ms) => std.sys.Clock.sleep(.{ ns: (ms * 1_000_000).to_i64() })
+        }
+    }
+    refusals
+}
+
+priv fn gather_log(id: model.contract.SendId) -> Log needs { Calls } {
+    let log = Log {}
+    while Calls.next(id) is .Some(event) {
+        if event is .Batch(items) {
+            for item in items {
+                match item {
+                    .Said { json, .. } => log.said.push(json.clone())
+                    .Heard { json, .. } => log.heard.push(json.clone())
+                    .Unread { reason, .. } => log.heard.push("unread: $reason")
+                }
+            }
+        } else {
+            log.names.push(name_of(event))
+            log.events.push(move event)
+        }
+    }
+    log
+}
+
+priv fn talk(move act: Act, move schema: Shared<net.grpc.schema.Book>) -> Log needs { Calls, std.sys.Clock, std.tasks.Tasks } {
+    let start = std.perf.now_ns()
+    let id = Calls.open(move act.job, move schema)
+    let deeds = move act.deeds
+    let log = scope {
+        let hand = fork { perform(id, deeds) }
+        let log = gather_log(id)
+        log.refusals = hand.join_ok()
+        log
+    }
+    log.elapsed = std.perf.now_ns() - start
+    log
+}
+
+priv fn talk_all(hub: Hub, move acts: Vec<Act>, schema: Shared<net.grpc.schema.Book>) -> Vec<Log> needs { std.sys.Clock, std.tasks.Tasks } {
+    let logs: Vec<Log> = []
+    provide { Calls.Live(hub) } { for act in move acts { logs.push(talk(move act, schema.share())) } }
+    logs
+}
+
+/// All acts one after another on one worker, and what the server saw.
+priv fn play(move acts: Vec<Act>, manner: net.grpc.call.peer.Manner) -> (Vec<str>, Vec<Log>) needs {
+    std.sys.Clock, std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Random, std.tasks.Tasks, model.contract.Secrets
+} fails { std.sys.IoError, model.Problem } {
+    let stand = net.grpc.call.peer.Stand.open(manner, net.grpc.call.peer.Known {})?
+    defer stand.release()
+    let hub = Hub.new(1)
+    defer hub.release()
+    let schema = Shared.new(notes()?)
+    defer schema.release()
+    for act in mut acts { act.job.request.url = act.job.request.url.replace("PORT", "${stand.port}") }
+    let (served, worked, logs) = scope {
+        let peer = fork { stand.serve()? }
+        let worker = fork { sender(hub)? }
+        let logs = talk_all(hub, move acts, schema)
+        hub.stop()
+        let worked = worker.join()
+        stand.stop()
+        (peer.join(), move worked, move logs)
+    }
+    served?
+    worked?
+    (stand.seen(), move logs)
+}
+
+priv fn once(move job: request.send.Job, move deeds: Vec<Deed>) -> (Vec<str>, Log) needs {
+    std.sys.Clock, std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Random, std.tasks.Tasks, model.contract.Secrets
+} fails { std.sys.IoError, model.Problem } {
+    let (seen, logs) = play([Act { job: move job, deeds: move deeds }], net.grpc.call.peer.Manner {})?
+    (move seen, logs.pop() ?? Log {})
+}
+
+priv fn ending_of(log: Log) -> Ending { if log.events.len() > 0 && log.events[log.events.len() - 1] is .Ended(x) { x.clone() } else { Ending { code: 99, name: "none" } } }
+
+priv fn failure_of(log: Log) -> str { if log.events.len() > 0 && log.events[log.events.len() - 1] is .Failed(x) { x.detail.clone() } else { "no failure: ${log.names}" } }
+
+/// The lines of calls, without those of connections.
+priv fn calls_in(seen: Vec<str>) -> Vec<str> { [line.clone() for line in seen if line.contains(" /")] }

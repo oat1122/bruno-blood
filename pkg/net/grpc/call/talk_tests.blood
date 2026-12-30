@@ -1,0 +1,192 @@
+/// Calls against the server of `net.grpc.call.peer`, over sockets of this Mac.
+namespace net.grpc.call
+
+priv struct Wish {
+    path: str = "/t.S/Echo"
+    metadata: Vec<(str, str)> = []
+    messages: Vec<str> = ["one"]
+    finish: bool = true
+    timeout_ms: u64 = 0
+    /// Cancels after so many messages of the server.
+    leave_at: u64 = std.u64.MAX
+    /// Nanoseconds the reader takes for a message.
+    slow: u64 = 0
+}
+
+priv struct Heard {
+    /// `head 200`, `wrote 1`, `said one`, `refused`, `over 0 OK`, in order.
+    news: Vec<str> = []
+    messages: Vec<str> = []
+    metadata: Vec<Pair> = []
+    over: Option<Status> = .None
+}
+
+priv fn ask_of(w: Wish, port: u16) -> Ask {
+    Ask {
+        secure: false, authority: "127.0.0.1:$port", path: w.path.clone(), timeout_ns: w.timeout_ms * 1_000_000
+        metadata: [Pair { name: p.0.clone(), value: p.1.clone() } for p in w.metadata]
+    }
+}
+
+priv fn request_to(port: u16) -> net.h1.Request {
+    net.h1.Request { key: net.pool.Key { host: "127.0.0.1", port, scheme: .Http }, method: "POST", target: "/", headers: [], timeout_ns: 5_000_000_000 }
+}
+
+priv fn short(text: str) -> str { if text.len() > 40 { "${text.len()} bytes" } else { text.clone() } }
+
+/// Puts all wishes on one road and hears them to the end.
+priv fn hear_all(mut p: Post, wishes: Vec<Wish>, port: u16) -> Vec<Heard> needs { net.r#loop.Transport } fails { std.sys.IoError } {
+    let out = [Heard {} for _ in wishes]
+    for i in 0u64..wishes.len() {
+        let c = Call.new(i, ask_of(wishes[i], port))
+        for m in wishes[i].messages { c.put(m) }
+        if wishes[i].finish { c.finish() }
+        p.road.start(move c)
+    }
+    let limit = std.perf.now_ns() + 20_000_000_000
+    while p.road.active() > 0 && std.perf.now_ns() < limit {
+        p.turn(limit)?
+        for i in 0u64..wishes.len() { note(mut p, mut out[i], wishes[i], i) }
+    }
+    out
+}
+
+priv fn note(mut p: Post, mut h: Heard, w: Wish, owner: u64) {
+    while p.road.next(owner) is .Some(news) {
+        match move news {
+            .Head(head) => {
+                h.news.push("head ${head.status}")
+                h.metadata = move head.metadata
+            }
+            .Written(n) => h.news.push("wrote $n")
+            .Message(m) => {
+                let text = std.text.from_utf8_lossy(m.bytes)
+                h.news.push("said ${short(text)}")
+                h.messages.push(move text)
+                let until = std.perf.now_ns() + w.slow
+                while w.slow > 0 && std.perf.now_ns() < until {}
+                if h.messages.len() >= w.leave_at { return p.road.cancel(owner) }
+            }
+            .Refused(_) => {
+                h.news.push("refused")
+                if p.road.lift(owner) is .Some(c) { if p.is_ready() { p.road.start(move c) } else { h.news.push("lifted") } }
+            }
+            .Over(status) => {
+                h.news.push("over ${status.code} ${status.message}")
+                h.over = .Some(move status)
+            }
+        }
+    }
+}
+
+priv fn client_side(names: net.r#loop.Resolver, wishes: Vec<Wish>, port: u16) -> Vec<Heard>
+    needs { net.r#loop.Transport, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let stop = std.sync.Atomic.new(false)
+    let client = net.h1.Client.open(names, stop)?
+    let p = Post.open()?
+    let out: Vec<Heard> = []
+    if (try p.dial(mut client, request_to(port))) is .Ok(_) { out = hear_all(mut p, wishes, port)? }
+    p.close()?
+    client.close()?
+    out
+}
+
+/// What the wishes heard, and what the server saw.
+priv fn play(wishes: Vec<Wish>, manner: peer.Manner = peer.Manner {}) -> (Vec<Heard>, Vec<str>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.tasks.Tasks } fails { std.sys.IoError } {
+    let stand = peer.Stand.open(manner, peer.Known {})?
+    let names = net.r#loop.Resolver.new()
+    let heard: Vec<Heard> = []
+    scope {
+        let resolver = fork { names.serve() }
+        let server = fork { let _ = try stand.serve() }
+        provide { net.r#loop.Tcp } { if (try client_side(names, wishes, stand.port)) is .Ok(h) { heard = move h } }
+        stand.stop()
+        names.stop()
+        server.join_ok()
+        resolver.join_ok()
+    }
+    let seen = stand.seen()
+    stand.release()
+    names.release()
+    (move heard, move seen)
+}
+
+priv fn one(w: Wish) -> Heard needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.tasks.Tasks } fails { std.sys.IoError } {
+    let (heard, _) = play([w.clone()])?
+    if heard.is_empty() { Heard {} } else { heard[0].clone() }
+}
+
+priv fn ended(h: Heard) -> str { if h.over is .Some(s) { "${s.code} ${s.message}" } else { "nothing" } }
+
+test "all four kinds of calls, with and without a path in front, in one order each" {
+    let (heard, seen) = provide { std.sys.Host, std.tasks.PoolTasks } {
+        play([
+            Wish {}, Wish { path: "/api/V1/t.S/Many", metadata: [("x-count", "3")] }
+            Wish { path: "/t.S/Last", messages: ["a", "", "c"] }, Wish { messages: ["1", "2", "3"] }
+        ])?
+    }
+    assert [h.messages.clone() for h in heard] == [["one"], ["one", "one", "one"], ["c"], ["1", "2", "3"]]
+    assert heard[0].news == ["wrote 1", "head 200", "said one", "over 0 "] && heard.all({ h => ended(h) == "0 " })
+    assert seen.count({ l => l.ends_with(" open") }) == 1 && seen.any({ l => l.contains("/api/V1/t.S/Many") })
+    let line = seen.find({ l => l.contains(" /t.S/Echo ") }) ?? ""
+    for part in [":method=POST|:scheme=http|:path=/t.S/Echo|:authority=127.0.0.1:", "te=trailers|content-type=application/grpc|user-agent=bruno-blood|grpc-accept-encoding=identity,deflate,gzip|"] { assert line.contains(part) }
+    assert !line.contains("grpc-timeout")
+}
+
+test "metadata goes out in small letters, bytes as Base64, and comes back with the trailers" {
+    let (heard, seen) = provide { std.sys.Host, std.tasks.PoolTasks } {
+        play([Wish { timeout_ms: 5000, metadata: [
+            ("X-Name", "Value "), ("trace-BIN", "AAEC/w=="), ("User-Agent", "mine/1"), ("x-status", "5"), ("x-message", "not%20found%zz%E0%B8%81")
+            ("x-details", "CAUSAm5vGgUKAWEQAQ"), ("x-trailer", "last")
+        ] }])?
+    }
+    let line = seen.find({ l => l.contains(" /t.S/Echo ") }) ?? ""
+    for part in ["x-name=Value|trace-bin=AAEC/w|x-status", "user-agent=mine/1 bruno-blood|", "grpc-timeout=5000000u|"] {
+        if !line.contains(part) { std.test.fail_msg("no $part in $line") }
+    }
+    assert heard[0].metadata.any({ m => m.name == "x-line" && m.value == "1" })
+    let .Some(s) = heard[0].over else { return std.test.fail_msg("no end") }
+    assert s.code == 5 && s.message == "not found%zzก" && s.said && s.http == 200 && s.details == [[10u8, 1, 97, 16, 1]]
+    assert s.trailers.any({ t => t.name == "x-trailer" && t.value == "last" })
+}
+
+test "odd details cost only themselves, and a status that is no number is told" {
+    let details = provide { std.sys.Host, std.tasks.PoolTasks } { one(Wish { metadata: [("x-status", "3"), ("x-message", "bad"), ("x-details", "not base64!")] })? }
+    let word = provide { std.sys.Host, std.tasks.PoolTasks } { one(Wish { metadata: [("x-status", "fine")] })? }
+    let large = provide { std.sys.Host, std.tasks.PoolTasks } { one(Wish { metadata: [("x-status", "77")] })? }
+    assert ended(details) == "3 bad" && ended(large) == "77 "
+    assert ended(word) == "2 The server sent the status \"fine\", which is not a number."
+}
+
+test "an answer of headers only has a status and no metadata of its own" {
+    let bare = provide { std.sys.Host, std.tasks.PoolTasks } { one(Wish { metadata: [("x-bare", "1"), ("x-status", "16"), ("x-message", "who?")] })? }
+    let unknown = provide { std.sys.Host, std.tasks.PoolTasks } { one(Wish { path: "/t.S/Nothing" })? }
+    assert bare.news[bare.news.len() - 1] == "over 16 who?" && !bare.news.any({ n => n.starts_with("head") }) && bare.over is .Some(x) && x.said
+    assert ended(unknown) == "12 unknown method"
+}
+
+test "a page of a proxy comes with its status and its start" {
+    let page = "<html>Bad gateway</html>"
+    let heard = provide { std.sys.Host, std.tasks.PoolTasks } {
+        play([
+            Wish { metadata: [("x-http", "502"), ("x-type", "text/html"), ("x-page", page.clone())] }
+            Wish { metadata: [("x-http", "200"), ("x-type", "text/html"), ("x-page", page.clone())] }
+            Wish { metadata: [("x-http", "401"), ("x-type", "text/html"), ("x-page", page.clone()), ("x-hang", "1")] }
+        ])?.0
+    }
+    assert ended(heard[0]) == "14 The server gave HTTP 502 Bad Gateway and no gRPC status."
+    assert ended(heard[1]) == "2 The server gave an answer that is not gRPC and no gRPC status."
+    assert ended(heard[2]) == "16 The server gave HTTP 401 Unauthorized and no gRPC status."
+    for h in heard {
+        let .Some(s) = h.over else { return std.test.fail_msg("no end") }
+        assert !s.said && std.text.from_utf8_lossy(s.page) == page && h.metadata.any({ m => m.value == "text/html" })
+    }
+}
+
+test "messages cut anywhere, packed ones and empty ones are whole again" {
+    for cut in ["1", "3", "7"] {
+        let h = provide { std.sys.Host, std.tasks.PoolTasks } { one(Wish { messages: ["first", "", "a longer third one"], metadata: [("x-cut", cut.clone()), ("x-gzip", "1")] })? }
+        assert h.messages == ["first", "", "a longer third one"] && ended(h) == "0 "
+    }
+}
