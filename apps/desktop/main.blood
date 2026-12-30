@@ -5,6 +5,9 @@ priv fn directory() -> str needs { std.sys.Env } {
     std.path.join(home, "Library/Application Support/bruno-blood")
 }
 
+/// The folder that macOS gives each person for what may go away.
+priv fn scratch() -> str needs { std.sys.Env } { std.path.join(std.sys.Env.var("TMPDIR") ?? directory(), "bruno-blood") }
+
 priv layer Disk: desktop.session.Store needs { std.sys.Env, std.sys.Fs } {
     fn read() -> desktop.session.Snapshot {
         let text = std.sys.Fs.read_text(std.path.join(directory(), "session.json")) ?? ""
@@ -39,14 +42,30 @@ priv const READERS: u64 = 32
 
 /// Takes jobs until the queue closes. Each result wakes the window through `writer`.
 priv fn worker(work: std.sync.Channel<desktop.shell.Job>, replies: std.sync.Channel<desktop.shell.Completion>, writer: std.os.Fd)
-    needs { desktop.catalog.Catalog, request.send.Sends, model.contract.Files, desktop.response.body.Pictures, desktop.settings.Store, std.sys.Net, std.sys.Random, std.sys.Clock } {
+    needs { desktop.catalog.Catalog, request.send.Sends, model.contract.Files, desktop.response.body.Pictures, desktop.settings.Store, store.history.History, std.sys.Net, std.sys.Random, std.sys.Clock } {
     while (try work.recv()) is .Ok(job) {
+        if job is .Recall { number, entry } {
+            if replies.send(desktop.shell.recall(number, entry)) is .Ok(_) { let _ = try std.sys.Net.send(writer, [1u8]) }
+            continue
+        }
         let settings: Option<desktop.settings.Values> = if job is .Remember(values) { .Some(values.clone()) } else { .None }
         desktop.shell.perform(move job) { move result =>
-            let answer = if settings is .Some(values) { desktop.shell.Completion.Remembered(keep(values)) } else { move result }
+            let answer = if settings is .Some(values) { desktop.shell.Completion.Remembered(keep(values)) } else { desktop.shell.keep_sent(move result) }
             // A full pipe has woken the window already.
             if replies.send(move answer) is .Ok(_) { let _ = try std.sys.Net.send(writer, [1u8]) }
         }
+    }
+}
+
+/// The workers of the window. Waiting for a server must not hold up opening and saving files. They have a scope of their
+/// own for the same reason as `senders`.
+priv fn workers(files: std.sync.Channel<desktop.shell.Job>, sends: std.sync.Channel<desktop.shell.Job>, replies: std.sync.Channel<desktop.shell.Completion>, writer: std.os.Fd)
+    needs { desktop.catalog.Catalog, request.send.Sends, model.contract.Files, desktop.response.body.Pictures, desktop.settings.Store, store.history.History, std.tasks.Tasks, std.sys.Net, std.sys.Random, std.sys.Clock } {
+    scope {
+        let disk = fork { worker(files, replies, writer) }
+        let readers = [fork { worker(sends, replies, writer) } for _ in 0..READERS]
+        disk.join_ok()
+        for task in move readers { task.join_ok() }
     }
 }
 
@@ -118,7 +137,7 @@ priv struct Queue {
 }
 
 priv fn window(mut s: desktop.shell.State, queue: Queue, mut measure: desktop.shell.Measurement)
-    needs { desktop.shell.Darwin, desktop.shell.AppKit, std.sys.Stdio, ui.WindowHost, widget.editor.core.rows.Shape, desktop.shell.Folders, desktop.response.SavePanel, request.send.Sends, std.sys.Net, mac.menu.Bar, mac.keyboard.Layout, mac.frames.Layers } fails { std.sys.IoError } {
+    needs { desktop.shell.Darwin, desktop.shell.AppKit, std.sys.Stdio, ui.WindowHost, widget.editor.core.rows.Shape, desktop.shell.Folders, desktop.response.SavePanel, request.send.Sends, std.sys.Net, mac.menu.Bar, mac.keyboard.Layout, mac.frames.Layers, mac.zone.Zones } fails { std.sys.IoError } {
     let r = ui.app.Runner.open<ui.app.Main, desktop.shell.Msg>()
     defer r.close()
     r.set_idle_wait_ms(60000)
@@ -150,6 +169,7 @@ priv fn window(mut s: desktop.shell.State, queue: Queue, mut measure: desktop.sh
             s.ready = false
             signal.clear()
             let _ = std.sys.Net.recv_upto(queue.reader, mut signal, 64)?
+            s.replies.earlier.zone = mac.zone.ahead()
             while queue.replies.try_recv() is .Ok(result) {
                 // With work on its way the cookies are looked at anyway.
                 if result is .Event { .. } | .Ran(_) && queue.cookies.len() == 0 { let _ = queue.cookies.send(.Look) }
@@ -186,7 +206,7 @@ priv fn window(mut s: desktop.shell.State, queue: Queue, mut measure: desktop.sh
     }
 }
 
-priv fn run(mut measure: desktop.shell.Measurement, hub: request.send.Hub, cookies: std.sync.Channel<desktop.cookie.Work>, replies: std.sync.Channel<desktop.shell.Completion>, reader: std.os.Fd, writer: std.os.Fd) needs { mac.tls.System, desktop.shell.Darwin, std.sys.Stdio, ui.WindowHost, widget.editor.core.rows.Shape, desktop.shell.AppKit, mac.menu.Bar, mac.keyboard.Layout, mac.frames.Layers, desktop.session.Store, desktop.settings.Store, desktop.shell.Folders,
+priv fn run(mut measure: desktop.shell.Measurement, hub: request.send.Hub, cookies: std.sync.Channel<desktop.cookie.Work>, replies: std.sync.Channel<desktop.shell.Completion>, reader: std.os.Fd, writer: std.os.Fd) needs { mac.tls.System, desktop.shell.Darwin, std.sys.Stdio, ui.WindowHost, widget.editor.core.rows.Shape, desktop.shell.AppKit, mac.menu.Bar, mac.keyboard.Layout, mac.frames.Layers, mac.zone.Zones, store.history.History, desktop.session.Store, desktop.settings.Store, desktop.shell.Folders,
     desktop.response.SavePanel, desktop.response.body.Pictures, model.contract.Files, desktop.catalog.Catalog, request.send.Sends, std.tasks.Tasks, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Random, std.os.Libc
     std.sys.Clock, std.sys.Dns, model.contract.Secrets, request.cookie.Cookies } fails { std.sys.IoError } {
     let s = desktop.shell.initial(desktop.session.Store.read())
@@ -207,9 +227,7 @@ priv fn run(mut measure: desktop.shell.Measurement, hub: request.send.Hub, cooki
     let halts = std.sync.Channel.new<u64>(0)
     defer halts.release()
     scope {
-        // Waiting for a server must not hold up opening and saving files.
-        let disk = fork { worker(files, replies, writer) }
-        let readers = [fork { worker(sends, replies, writer) } for _ in 0..READERS]
+        let desks = fork { workers(files, sends, replies, writer) }
         let couriers = [fork { courier(hub)? } for _ in 0..SENDS]
         let names = [fork { request.send.resolve(hub) } for _ in 0..2]
         let others = fork { watcher(folders, replies, writer) }
@@ -227,10 +245,9 @@ priv fn run(mut measure: desktop.shell.Measurement, hub: request.send.Hub, cooki
         files.close()
         sends.close()
         hub.stop()
-        disk.join_ok()
+        desks.join_ok()
         others.join_ok()
         runs_and_loads.join_ok()
-        for task in move readers { task.join_ok() }
         for task in move names { task.join_ok() }
         let broken: Option<std.sys.IoError> = .None
         for task in move couriers { if task.join() is .Err(e) { broken = .Some(e) } }
@@ -249,7 +266,7 @@ priv fn cellar(work: std.sync.Channel<desktop.cookie.Work>, replies: std.sync.Ch
 }
 
 /// The window with its cookies, whose keeper has a scope of its own for the same reason as that of `senders`.
-priv fn lasting(mut measure: desktop.shell.Measurement, hub: request.send.Hub) needs { mac.tls.System, desktop.shell.Darwin, std.sys.Stdio, ui.WindowHost, widget.editor.core.rows.Shape, desktop.shell.AppKit, mac.menu.Bar, mac.keyboard.Layout, mac.frames.Layers, desktop.session.Store, desktop.settings.Store, desktop.shell.Folders,
+priv fn lasting(mut measure: desktop.shell.Measurement, hub: request.send.Hub) needs { mac.tls.System, desktop.shell.Darwin, std.sys.Stdio, ui.WindowHost, widget.editor.core.rows.Shape, desktop.shell.AppKit, mac.menu.Bar, mac.keyboard.Layout, mac.frames.Layers, mac.zone.Zones, store.history.History, desktop.session.Store, desktop.settings.Store, desktop.shell.Folders,
     desktop.response.SavePanel, desktop.response.body.Pictures, model.contract.Files, desktop.catalog.Catalog, request.send.Sends, std.tasks.Tasks, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Random, std.os.Libc
     std.sys.Clock, std.sys.Dns, model.contract.Secrets, request.cookie.Cookies } fails { std.sys.IoError } {
     let (reader, writer) = std.sys.Unix.pair_nonblocking()?
@@ -278,12 +295,12 @@ priv fn report(outcome: Result<(), std.sys.IoError>) -> u8 needs { std.sys.Stdio
 
 priv fn live(mut measure: desktop.shell.Measurement, hub: request.send.Hub) -> u8 needs {
     mac.tls.System, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Stdio, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Dns, std.os.Libc, std.tasks.Tasks
-    ui.WindowHost, widget.editor.core.rows.Shape, desktop.shell.AppKit, desktop.shell.Darwin, mac.trash.Files, mac.keychain.Security, mac.menu.Bar, mac.keyboard.Layout, mac.frames.Layers, request.cookie.Cookies
+    ui.WindowHost, widget.editor.core.rows.Shape, desktop.shell.AppKit, desktop.shell.Darwin, mac.trash.Files, mac.keychain.Security, mac.menu.Bar, mac.keyboard.Layout, mac.frames.Layers, mac.zone.Zones, request.cookie.Cookies
     desktop.response.SavePanel, desktop.response.body.Pictures, store.disk.LibSystem
 } {
     provide { mac.keychain.Login(mac.keychain.SERVICE.clone()), mac.trash.Finder, store.disk.Renames.Mac, store.disk.Volume
         store.disk.Journal("${directory()}/journal"), desktop.catalog.Catalog.Disk("${directory()}/index"), Disk, SettingsFile(directory())
-        desktop.shell.Folders.Mac, request.send.Sends.Live(hub) } {
+        desktop.shell.Folders.Mac, request.send.Sends.Live(hub), store.history.Scratch(scratch()) } {
         report(try lasting(mut measure, hub))
     }
 }
@@ -291,11 +308,11 @@ priv fn live(mut measure: desktop.shell.Measurement, hub: request.send.Hub) -> u
 /// The made-up shop with the real sender. `--measure URL CONNECTIONS` also times sends and load runs to that address.
 priv fn measured(mut measure: desktop.shell.Measurement, hub: request.send.Hub) -> u8 needs {
     mac.tls.System, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Stdio, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Dns, std.os.Libc, std.tasks.Tasks
-    ui.WindowHost, widget.editor.core.rows.Shape, desktop.shell.AppKit, desktop.shell.Darwin, mac.menu.Bar, mac.keyboard.Layout, mac.frames.Layers, request.cookie.Cookies
+    ui.WindowHost, widget.editor.core.rows.Shape, desktop.shell.AppKit, desktop.shell.Darwin, mac.menu.Bar, mac.keyboard.Layout, mac.frames.Layers, mac.zone.Zones, request.cookie.Cookies
     desktop.response.SavePanel, desktop.response.body.Pictures
 } {
     provide { store.secret.Missing, model.contract.Files.Fake, desktop.catalog.Catalog.Fake, desktop.session.Store.Fake, desktop.settings.Store.Fake, desktop.shell.Folders.Fake(.Some("/demo/orders-api"))
-        request.send.Sends.Live(hub) } {
+        request.send.Sends.Live(hub), store.history.Scratch(scratch()) } {
         report(try lasting(mut measure, hub))
     }
 }
@@ -308,7 +325,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Unix, 
     let hub = request.send.Hub.new(SENDS)
     defer hub.release()
     hub.home = std.sys.Env.var("HOME") ?? ""
-    provide { ui.WindowHost, widget.editor.core.rows.Shape.Host, desktop.shell.AppKit, desktop.shell.Darwin, mac.trash.Files, mac.keychain.Security, mac.menu.Bar, mac.keyboard.Layout, mac.frames.Layers, store.disk.LibSystem, std.tasks.PoolTasks, std.os.Libc
+    provide { ui.WindowHost, widget.editor.core.rows.Shape.Host, desktop.shell.AppKit, desktop.shell.Darwin, mac.trash.Files, mac.keychain.Security, mac.menu.Bar, mac.keyboard.Layout, mac.frames.Layers, mac.zone.Zones, store.disk.LibSystem, std.tasks.PoolTasks, std.os.Libc
         request.cookie.Cookies.Memory
         desktop.response.Panel, desktop.response.SavePanel.Mac, desktop.response.body.Quartz, desktop.response.body.Pictures.Mac } {
         provide { std.Unsafe } { provide { mac.tls.System } {
