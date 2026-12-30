@@ -33,6 +33,7 @@ pull(repo: Repo, policy: Policy, t: Transfer) -> Pull *
 push(repo: Repo, t: Transfer) -> ()
 conflict(repo: Repo, path: str) -> Sides *
 resolve(repo: Repo, reviewed: Sides, text: str) -> () *
+resolve_deleted(repo: Repo, reviewed: Sides) -> () *
 finish_merge(repo: Repo, message: str) -> Commit *
 abort_merge(repo: Repo, proof: Option<AbortProof>) -> () *
 ```
@@ -58,4 +59,4 @@ abort_merge(repo: Repo, proof: Option<AbortProof>) -> () *
 - Use a fresh `Transfer {}` per call. A worker reads `t.stop` and publishes the latest Git phase percentage to `t.percent`. Call `t.stop.store(true, .Release)` from another task and read progress with `.load(.Acquire)`. Percentage can restart at each phase. Completion comes from the call result. The engine drains both pipes and stops the process group. Clone cleans up only its own new destination.
 - Branch names from `branches` are full refs. Pass a short branch name when creating or switching. Push and pull use the current branch's upstream, defaulting to the same name on origin. First push sets the upstream. Multiple effective URLs for one direction are refused. Fetch updates remote-tracking branches without pruning.
 - Use `Policy.FastForward` by default. Only pass `Policy.Merge` on explicit request. Pull fetches then merges FETCH_HEAD with a clean tree, bypassing pull.rebase. Refresh after `Pull.Updated`. On `Pull.Conflicted(proof)`, retain the proof while displaying conflicts.
-- Load `conflict`, edit a copy of `marked`, then pass the original `Sides` to `resolve`. A missing stage is None. Resolution compares the reviewed content before replacing and staging the file. Review the entire index before `finish_merge`. Abort only accepts an unchanged merge with the proof from this session. Without it the engine refuses to guess whether local work was present.
+- Load `conflict`, edit a copy of `marked`, then pass the original `Sides` to `resolve`. A missing stage is None. Resolution compares the reviewed content before replacing and staging the file. `resolve_deleted` agrees with the side that deleted the file. Review the entire index before `finish_merge`. Abort only accepts an unchanged merge with the proof from this session. Without it the engine refuses to guess whether local work was present.

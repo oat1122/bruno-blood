@@ -1,0 +1,135 @@
+// What the page asks of its worker, the only thread that runs Git.
+namespace desktop.git
+
+pub struct Order {
+    /// The folder that this is about.
+    folder: str
+    repo: Option<collection.git.Repo> = .None
+    task: Task
+}
+
+pub enum Task {
+    /// Finds the repository around the folder, what changed in it, and which programs of its own it would run.
+    Look
+    /// What changed in a file, or both sides of one that two people changed.
+    Read(collection.git.Change)
+    /// The commits after the first `skip`.
+    Past(u64)
+    /// The branches and the remotes.
+    Places
+    Start
+    Commit { message: str, paths: Vec<str> }
+    Fetch(str)
+    Pull(collection.git.Policy)
+    Push
+    /// Makes a branch at the last commit and goes on in it.
+    Branch(str)
+    Switch(str)
+    /// Decides a file that two people changed. Without a text the file goes.
+    Settle { sides: collection.git.Sides, text: Option<str> }
+    Finish(str)
+    Abort(Option<collection.git.AbortProof>)
+    AddRemote { name: str, url: str }
+    MoveRemote { name: str, url: str }
+    DropRemote(str)
+}
+
+/// Whether Git may write to the files of the folder meanwhile, so nobody else should.
+pub fn Task.holds_files(task: Task) -> bool {
+    task is .Commit { .. } | .Pull(_) | .Branch(_) | .Switch(_) | .Settle { .. } | .Finish(_) | .Abort(_)
+}
+
+/// Whether another computer has to answer.
+pub fn Task.travels(task: Task) -> bool { task is .Fetch(_) | .Pull(_) | .Push }
+
+priv fn only_reads(task: Task) -> bool { task is .Look | .Read(_) | .Past(_) | .Places }
+
+/// How the repository was at one moment. There may be none.
+pub struct Seen {
+    repo: Option<collection.git.Repo> = .None
+    status: collection.git.Status = collection.git.Status {}
+    risks: Vec<collection.git.Risk> = []
+}
+
+pub enum Answer {
+    Nothing
+    Changed(collection.git.Diff)
+    Sides(collection.git.Sides)
+    Commits(collection.git.History)
+    Places { branches: Vec<collection.git.Branch>, remotes: Vec<collection.git.Remote> }
+    /// The merge stopped where two people changed the same lines. The proof allows to take it back.
+    Stopped(collection.git.AbortProof)
+}
+
+pub struct Done {
+    order: Order
+    result: Result<Answer, collection.git.Problem>
+    /// How it was after a task that may have changed something, and after a look.
+    seen: Option<Seen>
+}
+
+priv const PAGE: u64 = 200
+
+/// Carries out orders until the channel closes. `transfer` stops the one under way and tells how far it is.
+pub fn work(orders: std.sync.Channel<Order>, transfer: collection.git.Transfer, send: |move Done| -> ()) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let found: Option<collection.git.Installation> = .None
+    while (try orders.recv()) is .Ok(order) {
+        // Git may be installed while the app is open.
+        if found.is_none() {
+            match try collection.git.discover() {
+                .Ok(it) => found = .Some(move it)
+                .Err(problem) => { send(Done { order: move order, result: .Err(problem), seen: .None }); continue }
+            }
+        }
+        let .Some(installation) = found else { continue }
+        provide { collection.git.Mac(installation) } { send(carry_out(move order, transfer)) }
+    }
+}
+
+priv fn carry_out(move order: Order, transfer: collection.git.Transfer) -> Done needs { collection.git.Git, std.sys.Fs } {
+    let result = try answer(order, transfer)
+    let seen: Option<Seen> = .None
+    if order.task is .Look || !only_reads(order.task) {
+        // A task that failed may have changed something too.
+        match try look(order.folder) {
+            .Ok(now) => seen = .Some(move now)
+            .Err(problem) => if result is .Ok(_) { result = .Err(problem) }
+        }
+    }
+    Done { order: move order, result: move result, seen: move seen }
+}
+
+priv fn look(folder: str) -> Seen needs { collection.git.Git, std.sys.Fs } fails { collection.git.Problem } {
+    let .Some(repo) = collection.git.find(folder)? else { return Seen {} }
+    Seen { status: collection.git.status(repo)?, risks: collection.git.risks(repo)?, repo: .Some(repo) }
+}
+
+priv fn answer(order: Order, transfer: collection.git.Transfer) -> Answer needs { collection.git.Git, std.sys.Fs } fails { collection.git.Problem } {
+    if order.task is .Start { let _ = collection.git.init(order.folder)? }
+    let .Some(repo) = order.repo else { return .Nothing }
+    match order.task {
+        .Look | .Start => {}
+        .Read(change) => {
+            if change.conflict { return .Sides(collection.git.conflict(repo, change.path)?) }
+            return .Changed(collection.git.diff(repo, change.path, if change.unstaged == "." { .Staged } else { .Working })?)
+        }
+        .Past(skip) => return .Commits(collection.git.log(repo, skip, PAGE)?)
+        .Places => return .Places { branches: collection.git.branches(repo)?, remotes: collection.git.remotes(repo)? }
+        .Commit { message, paths } => { let _ = collection.git.commit(repo, message, paths)? }
+        .Fetch(remote) => collection.git.fetch(repo, remote, transfer)?
+        .Pull(policy) => if collection.git.pull(repo, policy, transfer)? is .Conflicted(proof) { return .Stopped(proof) }
+        .Push => collection.git.push(repo, transfer)?
+        .Branch(name) => {
+            collection.git.create_branch(repo, name)?
+            collection.git.switch_branch(repo, name)?
+        }
+        .Switch(name) => collection.git.switch_branch(repo, name)?
+        .Settle { sides, text } => if text is .Some(text) { collection.git.resolve(repo, sides, text)? } else { collection.git.resolve_deleted(repo, sides)? }
+        .Finish(message) => { let _ = collection.git.finish_merge(repo, message)? }
+        .Abort(proof) => collection.git.abort_merge(repo, proof)?
+        .AddRemote { name, url } => { let _ = collection.git.add_remote(repo, name, url)? }
+        .MoveRemote { name, url } => { let _ = collection.git.set_remote(repo, name, url)? }
+        .DropRemote(name) => collection.git.remove_remote(repo, name)?
+    }
+    .Nothing
+}
