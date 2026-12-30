@@ -1,0 +1,118 @@
+namespace net.grpc.call.peer
+
+/// Sends what can be sent now. Gives the nanoseconds until more is due.
+priv fn work_off(mut g: Guest, now: u64) -> u64 {
+    let next = std.u64.MAX
+    if g.mute { return next }
+    let i: u64 = 0
+    while i < g.jobs.len() {
+        if g.jobs[i].due > now {
+            next = std.num.min(next, g.jobs[i].due - now)
+            i += 1
+            continue
+        }
+        if answer(mut g, i) { let _ = g.jobs.try_remove(i) } else { i += 1 }
+    }
+    next
+}
+
+priv fn known(what: str) -> bool { what == "Echo" || what == "Many" || what == "Last" || what == "ServerReflectionInfo" }
+
+/// True when the answer is complete, or cannot be.
+priv fn answer(mut g: Guest, i: u64) -> bool {
+    let stream = g.jobs[i].stream
+    if !g.jobs[i].begun {
+        if has(g.jobs[i], "x-raw") { return raw(mut g, i) }
+        if !known(g.jobs[i].what) || has(g.jobs[i], "x-bare") {
+            let status: Vec<http.H2Field> = if known(g.jobs[i].what) { ending(g.jobs[i]) } else { [http.H2Field.new("grpc-status", "12"), http.H2Field.new("grpc-message", "unknown method")] }
+            g.h2.send_headers(stream, with_status(status, "200"), true, mut g.out) ?? ()
+            return true
+        }
+        // The first message says whether there is an answer, as with most servers.
+        if g.jobs[i].what != "Echo" && !g.jobs[i].asked && g.jobs[i].count == 0 { return false }
+        if begin(mut g, i) { return true }
+    }
+    while g.out.len() < 1_048_576 {
+        if g.jobs[i].left > 0 && g.jobs[i].back.len() < 65_536 {
+            let n = std.num.min(g.jobs[i].left, 65_536 / g.jobs[i].first.len() + 1)
+            for _ in 0u64..n {
+                let first = g.jobs[i].first.clone()
+                g.jobs[i].back.push_bytes(first.view_of())
+            }
+            g.jobs[i].left -= n
+        }
+        let whole = g.jobs[i].back.len()
+        if whole == 0 { return finished(mut g, i) }
+        let credit = std.num.max(g.h2.send_credit(stream), 0).to_u64()
+        let n = std.num.min(std.num.min(whole, credit), number(g.jobs[i], "x-cut", 16_384))
+        if n == 0 { return false }
+        if (try g.h2.send_data(stream, g.jobs[i].back.view_of()[0..n], false, mut g.out)) is .Err(_) { return true }
+        g.jobs[i].back.consume(n)
+    }
+    false
+}
+
+/// Sends the headers, or all of an answer that is a page.
+priv fn begin(mut g: Guest, i: u64) -> bool {
+    let stream = g.jobs[i].stream
+    g.jobs[i].begun = true
+    let kind = if has(g.jobs[i], "x-type") { want(g.jobs[i], "x-type") } else { "application/grpc" }
+    let headers: Vec<http.H2Field> = [http.H2Field.new("content-type", kind), http.H2Field.new("x-line", "${g.number}")]
+    if has(g.jobs[i], "x-gzip") { headers.push(http.H2Field.new("grpc-encoding", "gzip")) }
+    if has(g.jobs[i], "x-encoding") { headers.push(http.H2Field.new("grpc-encoding", want(g.jobs[i], "x-encoding"))) }
+    let status = if has(g.jobs[i], "x-http") { want(g.jobs[i], "x-http") } else { "200" }
+    if (try g.h2.send_headers(stream, with_status(headers, status), false, mut g.out)) is .Err(_) { return true }
+    if has(g.jobs[i], "x-page") {
+        let page = want(g.jobs[i], "x-page")
+        g.h2.send_data(stream, page, !has(g.jobs[i], "x-hang"), mut g.out) ?? ()
+        return true
+    }
+    if has(g.jobs[i], "x-body") {
+        g.jobs[i].back.clear()
+        g.jobs[i].back.push_bytes(std.enc.hex_decode_vec(want(g.jobs[i], "x-body")) ?? [])
+    }
+    false
+}
+
+/// All messages are out. True when the call is over with that.
+priv fn finished(mut g: Guest, i: u64) -> bool {
+    let stream = g.jobs[i].stream
+    if has(g.jobs[i], "x-hang") { return false }
+    if has(g.jobs[i], "x-reset") {
+        let id = std.bytes.Bytes.new()
+        id.push_bytes([0u8, 0, 4, 3, 0])
+        id.push_u32_be(stream)
+        id.push_u32_be(number(g.jobs[i], "x-reset", 0).to_u32())
+        g.out.push_bytes(id.view_of())
+        return true
+    }
+    if !g.jobs[i].asked && !has(g.jobs[i], "x-body") { return false }
+    if has(g.jobs[i], "x-silent") { g.h2.send_data(stream, "", true, mut g.out) ?? () }
+    else { g.h2.send_trailers(stream, ending(g.jobs[i]), mut g.out) ?? () }
+    true
+}
+
+priv fn ending(j: Job) -> Vec<http.H2Field> {
+    let out: Vec<http.H2Field> = [http.H2Field.new("grpc-status", if has(j, "x-status") { want(j, "x-status") } else { "0" })]
+    if has(j, "x-message") { out.push(http.H2Field.new("grpc-message", want(j, "x-message"))) }
+    if has(j, "x-details") { out.push(http.H2Field.new("grpc-status-details-bin", want(j, "x-details"))) }
+    if has(j, "x-trailer") { out.push(http.H2Field.new("x-trailer", want(j, "x-trailer"))) }
+    out
+}
+
+priv fn with_status(fields: Vec<http.H2Field>, status: str) -> Vec<http.H2Field> {
+    let out: Vec<http.H2Field> = [http.H2Field.new(":status", status)]
+    if status == "200" && !fields.any({ f => f.named("content-type") }) { out.push(http.H2Field.new("content-type", "application/grpc")) }
+    for f in fields { out.push(f.clone()) }
+    out
+}
+
+/// Frames of the test in place of an answer.
+priv fn raw(mut g: Guest, i: u64) -> bool {
+    let id = std.bytes.Bytes.new()
+    id.push_u32_be(g.jobs[i].stream)
+    let text = want(g.jobs[i], "x-raw").replace("ssssssss", std.enc.hex_str(id.view_of()))
+    g.out.push_bytes(std.enc.hex_decode_vec(text) ?? [])
+    g.leaving = has(g.jobs[i], "x-drop")
+    true
+}

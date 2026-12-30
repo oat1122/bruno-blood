@@ -1,6 +1,6 @@
 namespace net.grpc.schema
 
-priv struct Context { site: Site, scope: str, explicit: bool, depth: u64 = 0 }
+priv struct Context { site: Site, scope: str, depth: u64 = 0 }
 
 priv fn proto_name(data: [u8]) -> str fails { model.Problem } {
     let name = attribute(data, 1)?
@@ -8,16 +8,19 @@ priv fn proto_name(data: [u8]) -> str fails { model.Problem } {
     name
 }
 
-priv fn message_proto(mut b: Book, data: [u8], ctx: Context) fails { model.Problem } {
+priv fn message_proto(mut d: Draft, data: [u8], ctx: Context) fails { model.Problem } {
     let name = qualify(ctx.scope, proto_name(data)?)
     if ctx.depth >= MAX_DEPTH || name.len() > 512 { fail problem("descriptor nesting limit") }
-    let child = Context { site: ctx.site, scope: name.clone(), explicit: ctx.explicit, depth: ctx.depth + 1 }
+    let child = Context { site: ctx.site, scope: name.clone(), depth: ctx.depth + 1 }
     let m = Message { name, site: ctx.site }
     let groups: Vec<str> = []
     let at = 0u64
     while at < data.len() {
         let t = take_tag(data, mut at)?
-        if t.number == 7 { m.entry = (option_bits(payload(data, t)?, 7)? ?? 0) != 0 }
+        if t.number == 7 {
+            m.entry = (option_bits(payload(data, t)?, 7)? ?? 0) != 0
+            m.features = features_in(payload(data, t)?, 12)?
+        }
         if t.number == 8 {
             if groups.len() >= MAX_FIELDS { fail problem("too many oneofs") }
             groups.push(proto_name(payload(data, t)?)?)
@@ -29,35 +32,31 @@ priv fn message_proto(mut b: Book, data: [u8], ctx: Context) fails { model.Probl
         match t.number {
             2 => {
                 if m.fields.len() >= MAX_FIELDS { fail problem("too many fields") }
-                m.fields.push(field_proto(payload(data, t)?, groups, ctx)?)
+                m.fields.push(field_proto(payload(data, t)?, groups)?)
             },
-            3 => message_proto(mut b, payload(data, t)?, child)?,
-            4 => enum_proto(mut b, payload(data, t)?, child)?,
+            3 => message_proto(mut d, payload(data, t)?, child)?,
+            4 => enum_proto(mut d.book, payload(data, t)?, child)?,
+            6 => extension_proto(mut d, payload(data, t)?, child)?,
             _ => ()
         }
-        type_limit(b)?
+        type_limit(d.book)?
     }
-    b.messages.push(move m)
+    d.book.messages.push(move m)
 }
 
-priv fn field_proto(data: [u8], groups: [str], ctx: Context) -> Field fails { model.Problem } {
+priv fn field_proto(data: [u8], groups: [str]) -> Field fails { model.Problem } {
     let name = proto_name(data)?
     let number = option_bits(data, 3)? ?? 0
     let label = option_bits(data, 4)? ?? 1
     let code = option_bits(data, 5)? ?? 0
     let kinds = ["", "double", "float", "int64", "uint64", "int32", "fixed64", "fixed32", "bool",
         "string", "", "", "bytes", "uint32", "", "sfixed32", "sfixed64", "sint32", "sint64"]
-    if code >= 19 || code == 10 || label < 1 || label > 3 { fail problem("bad descriptor type or label for $name") }
+    if code >= 19 || label < 1 || label > 3 { fail problem("bad descriptor type or label for $name") }
     let kind = if kinds[code] == "" { attribute(data, 6)? } else { kinds[code].clone() }
     if kind.is_empty() || kind.len() > 513 { fail problem("invalid type of $name") }
     let optional = (option_bits(data, 17)? ?? 0) != 0
-    let f = Field { name, number, kind, descriptor_type: code, repeated: label == 3, required: label == 2,
-        json_name: attribute(data, 10)?, presence: ctx.explicit || optional }
-    if option_bits(data, 9)? is .Some(i) {
-        if i >= groups.len() || label != 1 { fail problem("bad oneof index") }
-        if !optional { f.oneof = groups[i].clone() }
-        f.presence = true
-    }
+    let f = Field { name, number, kind, descriptor_type: if code == 10 { 11 } else { code }, repeated: label == 3, required: label == 2,
+        json_name: attribute(data, 10)? }
     let at = 0u64
     while at < data.len() {
         let t = take_tag(data, mut at)?
@@ -67,12 +66,25 @@ priv fn field_proto(data: [u8], groups: [str], ctx: Context) -> Field fails { mo
         }
         if t.number == 8 {
             let opts = payload(data, t)?
-            if option_bits(opts, 2)? is .Some(value) { f.packing = .Some(value != 0) }
-            let mode = feature(opts, 21)?
-            if mode > 0 { f.presence = mode != 2; f.required = mode == 3 }
+            f.features = features_in(opts, 21)?
+            if option_bits(opts, 2)? is .Some(value) { f.features.packing = if value != 0 { 1 } else { 2 } }
         }
     }
+    if code == 10 { f.features.coding = 2 }
+    if optional { f.features.presence = 1 }
+    if option_bits(data, 9)? is .Some(i) {
+        if i >= groups.len() || label != 1 { fail problem("bad oneof index") }
+        if !optional { f.oneof = groups[i].clone() }
+        f.features.presence = 1
+    }
     f
+}
+
+priv fn extension_proto(mut d: Draft, data: [u8], ctx: Context) fails { model.Problem } {
+    if d.extensions.len() >= MAX_FIELDS { fail problem("too many extensions") }
+    let field = field_proto(data, [])?
+    field.features.presence = 1
+    d.extensions.push(Extension { target: attribute(data, 2)?, scope: ctx.scope.clone(), field: move field, file: ctx.site.file })
 }
 
 priv fn enum_proto(mut b: Book, data: [u8], ctx: Context) fails { model.Problem } {
@@ -83,7 +95,7 @@ priv fn enum_proto(mut b: Book, data: [u8], ctx: Context) fails { model.Problem 
         if t.number == 2 {
             let value = payload(data, t)?
             if e.values.len() >= MAX_FIELDS { fail problem("too many enum values") }
-            let n = option_bits(value, 2)? ?? fail problem("missing enum number")
+            let n = option_bits(value, 2)? ?? 0
             e.values.push((proto_name(value)?, n.to_i32()))
         }
     }

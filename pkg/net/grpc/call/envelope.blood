@@ -1,0 +1,88 @@
+/// Messages of one direction in their envelopes: a flag, four bytes of length, and the message.
+namespace net.grpc.call
+
+/// Bytes of one message, packed or not.
+pub const LARGEST: u64 = 67_108_864
+
+/// Bytes that came, cut anywhere, until whole messages are taken out.
+priv struct Pile {
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Bytes at the start that were taken.
+    at: u64 = 0
+    /// Bytes for which the server has no new room yet.
+    owed: u64 = 0
+}
+
+/// A message as it came. `size` is what it took on the wire without its envelope.
+pub struct Message { pub bytes: Vec<u8>, pub size: u64, pub packed: bool = false }
+
+priv enum Drawn {
+    One(Message)
+    /// The next one is not whole yet.
+    Partly
+    Bad(Status)
+}
+
+/// Adds a message in its envelope, not packed.
+pub fn wrap(mut out: std.bytes.Bytes, message: [u8]) {
+    out.push_byte(0)
+    out.push_u32_be(message.len().to_u32())
+    out.push_bytes(message)
+}
+
+priv fn add(mut p: Pile, bytes: [u8]) {
+    if p.at == p.bytes.len() {
+        p.bytes.clear()
+        p.at = 0
+    }
+    p.bytes.push_bytes(bytes)
+    p.owed += bytes.len()
+}
+
+/// Whether bytes lie here that are no whole message.
+priv fn has_rest(p: Pile) -> bool { p.at < p.bytes.len() }
+
+/// Takes the next message out. Its length is judged before a byte of it is kept.
+priv fn draw(mut p: Pile, encoding: str) -> Drawn {
+    let left = p.bytes.len() - p.at
+    if left < 5 { return .Partly }
+    let data = p.bytes.view_of()
+    let flag = data[p.at]
+    let size = std.bytes.load_u32_be(data, p.at + 1).to_u64()
+    if flag > 1 { return .Bad(made_up(INTERNAL, "The server sent a message with the unknown flag $flag.")) }
+    if size > LARGEST { return .Bad(made_up(RESOURCE_EXHAUSTED, "The server announced a message of $size bytes. The most that is taken is $LARGEST.")) }
+    if left - 5 < size {
+        p.bytes.reserve(std.num.min(size + 5 - left, 1_048_576))
+        return .Partly
+    }
+    let from = p.at + 5
+    let found: Drawn = if flag == 0 { .One(Message { bytes: data[from..from + size].to_vec(), size }) } else { unpacked(data[from..from + size], encoding) }
+    p.at = from + size
+    // Moves what is left only when that is little next to what was taken.
+    if p.at == p.bytes.len() {
+        if p.bytes.cap() > 1_048_576 { p.bytes = std.bytes.Bytes.new() } else { p.bytes.clear() }
+        p.at = 0
+    } else if p.at > 65_536 && p.at > p.bytes.len() / 2 {
+        p.bytes.consume(p.at)
+        p.at = 0
+    }
+    move found
+}
+
+priv fn unpacked(data: [u8], encoding: str) -> Drawn {
+    if encoding.is_empty() || encoding == "identity" { return .Bad(made_up(INTERNAL, "The server sent a packed message without saying how it is packed.")) }
+    let bytes: Vec<u8> = []
+    match try inflate(data, encoding, mut bytes) {
+        .Ok(_) => .One(Message { bytes: move bytes, size: data.len(), packed: true })
+        .Err(.Unsupported) => .Bad(made_up(UNIMPLEMENTED, "The server packs its messages as \"$encoding\", which nobody here can unpack."))
+        .Err(.Limit) => .Bad(made_up(RESOURCE_EXHAUSTED, "A packed message of the server is larger than $LARGEST bytes."))
+        .Err(_) => .Bad(made_up(INTERNAL, "A message of the server is not the $encoding it says it is."))
+    }
+}
+
+priv fn inflate(data: [u8], encoding: str, mut out: Vec<u8>) fails { net.decode.Error } {
+    let d = net.decode.Decoder.new(encoding, LARGEST)?
+    d.push(data)
+    d.end()
+    while d.step()? is .Some(part) { out.append_move(move part) }
+}

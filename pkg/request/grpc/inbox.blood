@@ -1,0 +1,139 @@
+namespace request.grpc
+
+/// Bytes and messages of ours that may wait, and what may lie here unread before the server has to pause.
+priv const OUT_BYTES: u64 = 67_108_864
+priv const OUT_COUNT: u64 = 65_536
+priv const IN_BYTES: u64 = 1_048_576
+priv const IN_COUNT: u64 = 4096
+
+/// What the schema says about the method of a call.
+priv struct Shape { input: str, output: str, client: bool, server: bool }
+
+/// One of our messages, as it was written and as it goes out.
+priv struct Letter { json: str, bytes: Vec<u8> }
+
+priv linear struct Inbox {
+    id: u64
+    job: Option<request.send.Job>
+    /// `None` for a question about the schema.
+    book: Option<Shared<net.grpc.schema.Book>>
+    shape: Option<Shape>
+    lesson: Option<Result<net.grpc.schema.Book, model.contract.Failure>> = .None
+    desk: Option<u64> = .None
+    /// Ends the wait of the worker for a connection, and the one for the call.
+    dial: Option<std.sys.Waker> = .None
+    wake: Option<std.sys.Waker> = .None
+    over: bool = false
+    finished: bool = false
+    out: std.VecDeque<Letter> = std.VecDeque.new<Letter>()
+    /// Bytes and number of our messages that nobody has read as `Said` yet.
+    bytes: u64 = 0
+    count: u64 = 0
+    head: Vec<Event> = []
+    items: Vec<Item> = []
+    size: u64 = 0
+    last: Option<Event> = .None
+    bell: std.sync.Channel<()>
+    ear: std.sync.Receiver<()>
+}
+
+priv fn dispose(move x: Inbox) {
+    let Inbox { bell, ear, dial, wake, book, .. } = move x
+    ring(move dial)
+    ring(move wake)
+    if move book is .Some(b) { b.release() }
+    ear.release()
+    bell.release()
+}
+
+priv fn ring(move wake: Option<std.sys.Waker>) {
+    if move wake is .Some(w) { w.wake(); w.release() }
+}
+
+priv fn shape_of(book: net.grpc.schema.Book, path: str) -> Option<Shape> {
+    let m = book.method(path)?
+    .Some(Shape { input: m.input.clone(), output: m.output.clone(), client: m.client_streaming, server: m.server_streaming })
+}
+
+priv fn register(mut b: Board, move job: request.send.Job, move shape: Option<Shape>, move book: Option<Shared<net.grpc.schema.Book>>) -> u64 {
+    b.last += 1
+    let bell = std.sync.Channel.new<()>(1)
+    let ear = bell.with_receiver { r => r.share() }
+    let x = Inbox { id: b.last, job: .Some(move job), book: move book, shape: move shape, bell: move bell, ear: move ear }
+    if b.stopped { deliver(mut x, .Cancelled) }
+    b.calls.push(move x)
+    b.last
+}
+
+priv fn deliver(mut x: Inbox, move event: Event) {
+    if x.over { return }
+    if event.is_last() {
+        x.over = true
+        x.last = .Some(move event)
+    } else { x.head.push(move event) }
+    let _ = x.bell.try_send(())
+}
+
+priv fn full(x: Inbox) -> bool { x.size >= IN_BYTES || x.items.len() >= IN_COUNT }
+
+priv fn wake_of(x: Inbox) -> Option<std.sys.Waker> {
+    if x.wake is .Some(w) { return .Some(w.share()) }
+    .None
+}
+
+priv enum Taken { Ready(Event, Option<std.sys.Waker>), Wait(std.sync.Receiver<()>), Gone }
+
+priv fn take_next(mut b: Board, id: u64) -> Taken {
+    let .Some(i) = find(b, id) else { return .Gone }
+    if b.calls[i].head.try_remove(0) is .Some(e) { return .Ready(move e, .None) }
+    if !b.calls[i].items.is_empty() {
+        let wake = if full(b.calls[i]) { wake_of(b.calls[i]) } else { Option<std.sys.Waker>.None }
+        b.calls[i].size = 0
+        let items = std.mem.take(mut b.calls[i].items)
+        // The message that goes out with a call of one was never counted.
+        for item in items {
+            if item is .Said { size, .. } {
+                b.calls[i].bytes = b.calls[i].bytes.saturating_sub(size)
+                b.calls[i].count = b.calls[i].count.saturating_sub(1)
+            }
+        }
+        return .Ready(.Batch(move items), move wake)
+    }
+    if b.calls[i].last.take() is .Some(e) {
+        if b.calls.try_remove(i) is .Some(done) { dispose(move done) }
+        return .Ready(move e, .None)
+    }
+    .Wait(b.calls[i].ear.share())
+}
+
+priv fn read_next(hub: Hub, id: u64) -> Option<Event> {
+    loop {
+        let found = hub.board.with { mut b => take_next(mut b, id) }
+        match move found {
+            .Gone => return .None
+            .Ready(e, wake) => { ring(move wake); return .Some(move e) }
+            .Wait(r) => { r.recv() ?? (); r.release() }
+        }
+    }
+}
+
+priv enum Lesson { Ready(Result<net.grpc.schema.Book, model.contract.Failure>), Wait(std.sync.Receiver<()>) }
+
+priv fn take_lesson(mut b: Board, id: u64) -> Lesson {
+    let cancelled = model.contract.Failure { kind: .Cancelled }
+    let .Some(i) = find(b, id) else { return .Ready(.Err(move cancelled)) }
+    let told = b.calls[i].lesson.take()
+    if told.is_none() && !b.calls[i].over { return .Wait(b.calls[i].ear.share()) }
+    if b.calls.try_remove(i) is .Some(done) { dispose(move done) }
+    .Ready(move told ?? .Err(move cancelled))
+}
+
+priv fn read_lesson(hub: Hub, id: u64) -> Result<net.grpc.schema.Book, model.contract.Failure> {
+    loop {
+        let found = hub.board.with { mut b => take_lesson(mut b, id) }
+        match move found {
+            .Ready(told) => return move told
+            .Wait(r) => { r.recv() ?? (); r.release() }
+        }
+    }
+}
