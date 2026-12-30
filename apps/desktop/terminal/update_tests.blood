@@ -1,0 +1,116 @@
+namespace desktop.terminal
+
+priv fn page() -> State {
+    let s = initial()
+    open_session(mut s, "/tmp/orders")
+    let _ = orders(mut s)
+    s
+}
+
+priv fn press(mut s: State, move msg: Msg) -> Action { on(mut s, move msg, mut ui.Cmds.new<Msg>()) }
+
+priv fn writes(mut s: State) -> str {
+    let text = ""
+    for order in move orders(mut s) {
+        if order is .Write { data, .. } { text.push(std.text.from_utf8_lossy(data.view_of())) }
+    }
+    text
+}
+
+test "closing asks first, keeps the same shell on cancel and rejects stale events" {
+    let s = page()
+    let _ = press(mut s, .New("/tmp/orders/refunds"))
+    let next = orders(mut s)
+    assert next.len() == 1 && next[0] is .Start { id: 2, folder: "/tmp/orders/refunds" }
+    output(mut s, 1, "\x1b]0;งานใหม่\x07")
+    assert s.sessions[1].title == "งานใหม่"
+    let _ = press(mut s, .Choose(1))
+    let _ = press(mut s, .Close(2))
+    assert asking(s) && orders(mut s).is_empty()
+    assert press(mut s, .Cancel) is .Cancelled
+    assert orders(mut s).is_empty() && s.active == 1
+    let _ = press(mut s, .Close(2))
+    let _ = press(mut s, .Confirm)
+    let stop = orders(mut s)
+    assert stop.len() == 1 && stop[0] is .Stop(2)
+    receive(mut s, .Bytes { id: 2, data: std.bytes.Bytes.from_vec(std.bytes.of_str("late")), secret: false })
+    assert s.sessions.len() == 1 && !s.sessions[0].pane.term.row_text(0).contains("late")
+    let ack = orders(mut s)
+    assert ack.len() == 1 && ack[0] is .Next
+    let _ = press(mut s, .CloseAll)
+    assert s.active == 1 && orders(mut s).is_empty()
+    assert press(mut s, .Confirm) is .Closed
+    assert !visible(s) && orders(mut s)[0] is .Stop(1)
+}
+
+test "a hidden panel keeps its shells and what they said" {
+    let s = page()
+    assert press(mut s, .Hide) is .Hidden
+    assert !visible(s) && is_open(s) && height(s, 800.0) == 0.0 && orders(mut s).is_empty()
+    receive(mut s, .Bytes { id: 1, data: std.bytes.Bytes.from_vec(std.bytes.of_str("while away")), secret: false })
+    assert orders(mut s).len() == 1 && wakeup(s).is_none()
+    let _ = press(mut s, .Show)
+    assert visible(s) && s.sessions[0].pane.term.row_text(0).contains("while away")
+    let _ = press(mut s, .Hide)
+    let _ = press(mut s, .CloseAll)
+    assert asking(s)
+    let _ = press(mut s, .Cancel)
+    assert !visible(s) && is_open(s)
+    let _ = press(mut s, .New("/tmp/orders/refunds"))
+    assert visible(s) && s.active == 2
+}
+
+test "untrusted output cannot access clipboard, host paths or reflected replies" {
+    let s = page()
+    output(mut s, 0, "\x1b]52;c;?\x07\x1b]52;c;SGk=\x07\x1b]1337;Copy=SGk=\x07\x1b]7;file:///untrusted\x07")
+    output(mut s, 0, "\x1b_Ga=T,t=t,f=32,s=1,v=1;L3RtcC9ub25l\x1b\\")
+    assert !asking(s) && s.copy.is_none() && s.paste.is_none() && s.sessions[0].folder == "/tmp/orders"
+    assert orders(mut s).is_empty()
+    output(mut s, 0, "\x1b[5n\x1b[6n")
+    assert writes(mut s) == "\x1b[0n\x1b[1;1R"
+    assert !reply("\x1b[0n\recho\r") && !reply("\x1b[1;2\r3R")
+}
+
+test "paste is explicit and bracketed only by request" {
+    let s = page()
+    paste(mut s, 0, "one\rtwo")
+    assert asking(s) && orders(mut s).is_empty()
+    let _ = press(mut s, .Cancel)
+    assert orders(mut s).is_empty()
+    paste(mut s, 0, "one\ntwo\n")
+    let _ = press(mut s, .Confirm)
+    assert writes(mut s) == "one\rtwo\r"
+    output(mut s, 0, "\x1b[?2004h")
+    paste(mut s, 0, "one\ntwo")
+    assert writes(mut s) == "\x1b[200~one\ntwo\x1b[201~"
+    paste(mut s, 0, "one\x1b[201~\rtwo")
+    assert orders(mut s).is_empty()
+}
+
+test "alternate screen, composition, mouse and search" {
+    let s = page()
+    output(mut s, 0, "กั้界\x1b[?1049hother\x1b[?1000h\x1b[?1006h")
+    assert s.sessions[0].pane.term.is_alt_screen()
+    apply_input(mut s, 0, .PointerDown { button: .Left, col: 1, row: 0, x_pt: 20.0, y_pt: 10.0, clicks: .Single, mods: .{} })
+    assert writes(mut s).starts_with("\x1b[<0;2;1M")
+    output(mut s, 0, "\x1b[?1049l")
+    assert s.sessions[0].pane.term.row_text(0).contains("กั้界")
+    apply_input(mut s, 0, .Preedit { text: "日本", cursor: 6 })
+    assert orders(mut s).is_empty() && s.sessions[0].pane.ime is .Preedit { .. }
+    apply_input(mut s, 0, .Commit { text: "日", composed: true })
+    assert writes(mut s) == "日"
+    let _ = press(mut s, .Find)
+    apply_input(mut s, 0, .Commit { text: "界", composed: true })
+    assert s.sessions[0].pane.overlay is .Find(f) && f.matches.len() == 1
+}
+
+test "links require command click and confirmation of the actual target" {
+    let s = page()
+    output(mut s, 0, "\x1b]8;;https://localhost/orders\x07shop\x1b]8;;\x07")
+    for cmd in [false, true] {
+        apply_input(mut s, 0, .PointerDown { button: .Left, col: 1, row: 0, x_pt: 20.0, y_pt: 10.0, clicks: .Single, mods: .{ super_key: cmd, ctrl: !cmd } })
+        assert asking(s) == cmd
+    }
+    assert press(mut s, .Confirm) is .Visit("https://localhost/orders")
+    assert !web("file:///tmp/no") && !web("https://name@localhost") && !web("https://localhost/\r")
+}

@@ -1,0 +1,113 @@
+namespace desktop.terminal
+
+@repr(C)
+priv struct Usage { words: [u64; 12] = [0u64; 12] }
+@repr(C) @derive(Copy)
+priv struct Scale { numer: u32 = 0, denom: u32 = 0 }
+
+priv extern service Kernel {
+    fn pid() -> i32 = "getpid"
+    fn usage(pid: i32, flavor: i32, mut out: Usage) -> i32 = "proc_pid_rusage"
+    fn timebase(mut out: Scale) -> i32 = "mach_timebase_info"
+}
+
+priv fn sample(pids: [i32]) -> (u64, u64) needs { Kernel, std.r#test.Asserts } {
+    let scale = Scale {}
+    assert Kernel.timebase(mut scale) == 0
+    let cpu = 0u64
+    let memory = 0u64
+    for pid in pids {
+        let u = Usage {}
+        assert Kernel.usage(pid, 0, mut u) == 0
+        cpu += u.words[2] + u.words[3]
+        memory += u.words[9]
+    }
+    (cpu * scale.numer.to_u64() / scale.denom.to_u64(), memory)
+}
+
+priv fn running(w: Wire, dir: str, id: u64) -> i32 needs { std.os.Libc } fails { std.sys.IoError, std.NotFound, std.Malformed, std.Overflow } {
+    send_order(w, .Start { id, folder: dir.clone() })
+    type_line(w, id, "printf '\\npid=%s-%s\\n' $$$$ ready\r")
+    let got = until(w, "-ready\r\n")?
+    let row = got.split_once("\r\npid=")?
+    std.num.parse_i64(row.after.split_once("-ready")?.before)?.to_i32()
+}
+
+@tag("slow")
+@timeout(ms: 60000)
+test "eight idle login shells and their worker" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, Groups, std.tasks.PoolTasks, Kernel } {
+        with_worker { w, dir =>
+            let pids: Vec<i32> = [Kernel.pid()]
+            for id in 1..=8 { pids.push(running(w, dir, id)?) }
+            while w.events.recv_timeout(100_000_000) is .Ok(_) { send_order(w, .Next) }
+            let start = std.perf.now_ns()
+            let before = sample(pids)
+            assert w.events.recv_timeout(2_000_000_000) is .Err(.Timeout)
+            let after = sample(pids)
+            let wall = std.perf.now_ns() - start
+            std.sys.Stdio.write_out("idle_sessions=8 wall_ns=$wall cpu_ns=${after.0-before.0} footprint_bytes=${after.1} events=${w.events.len()}\n")?
+            assert w.events.len() == 0
+        }?
+    }
+}
+
+@tag("slow")
+@timeout(ms: 900000)
+test "yes through 100 MB, echo and interrupt" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, Groups, std.tasks.PoolTasks, Kernel, ui.WindowHost } {
+        with_worker { w, dir =>
+            let pid = running(w, dir, 1)?
+            let s = page()
+            let scene = ui.Scene.open<Msg>(512, 1280.0, 800.0)
+            defer scene.close()
+            scene.prefer(.Instant)
+            let sh = ui.Window.open(1280.0, 800.0, "terminal", .Dark, .Headless { scale: .Scale1x })
+            defer sh.close()
+            for _ in 0..3 {
+                scene.invalidate()
+                let _ = scene.step_host_with(s, mut sh, paint)
+                let _ = settle(mut s, mut sh, mut scene)
+            }
+            for job in move orders(mut s) { send_order(w, move job) }
+            let echoes: Vec<u64> = []
+            for _ in 0..10 {
+                let key_at = std.perf.now_ns()
+                type_line(w, 1, "x")
+                let _ = until(w, "x")?
+                echoes.push(std.perf.now_ns() - key_at)
+            }
+            echoes.sort()
+            type_line(w, 1, "\x15echo ready-$$TERM\r")
+            let _ = until(w, "ready-xterm-256color")?
+            let before = sample([Kernel.pid(), pid])
+            let times: Vec<u64> = []
+            let count = 0u64
+            let start = std.perf.now_ns()
+            type_line(w, 1, "/usr/bin/yes\r")
+            while count < 100_000_000 {
+                let .Ok(event) = w.events.recv_timeout(5_000_000_000) else { fail std.sys.io(.TimedOut, "yes") }
+                if event is .Bytes { data, .. } { count += data.len() } else { fail std.sys.io(.Invalid, "yes") }
+                let frame = std.perf.now_ns()
+                receive(mut s, move event)
+                scene.invalidate()
+                let _ = scene.step_host_with(s, mut sh, paint)
+                let _ = settle(mut s, mut sh, mut scene)
+                times.push(std.perf.now_ns() - frame)
+                for job in move orders(mut s) { send_order(w, move job) }
+            }
+            let elapsed = std.perf.now_ns() - start
+            let after = sample([Kernel.pid(), pid])
+            let interrupt = std.perf.now_ns()
+            type_line(w, 1, "\x03")
+            type_line(w, 1, "echo stopped-$$TERM\r")
+            let _ = until(w, "stopped-xterm-256color")?
+            let stopped = std.perf.now_ns() - interrupt
+            let rows = s.sessions[0].pane.term.scrollback_len()
+            std.sys.Stdio.write_out("bytes=$count bytes_per_second=${count * 1_000_000_000 / elapsed} rows=$rows before_bytes=${before.1} after_bytes=${after.1}\n")?
+            std.sys.Stdio.write_out(desktop.response.measure.frames_of("yes", move times))?
+            std.sys.Stdio.write_out("echo_ns_min=${echoes[0]} median=${echoes[5]} max=${echoes[9]} interrupt_to_command_ns=$stopped\n")?
+            assert rows > 0 && rows < 4096
+        }?
+    }
+}
