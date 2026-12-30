@@ -1,5 +1,5 @@
 #!/bin/sh
-# compile <คำสั่ง>: ใช้ช่องใดช่องหนึ่งจากสองช่อง · alone <คำสั่ง>: ถือทั้งสองช่อง ใช้ตอนวัดความเร็ว
+# compile <คำสั่ง>: ใช้ช่องใดช่องหนึ่งจากสองช่อง และหลีกทางให้โปรแกรมอื่น · alone <คำสั่ง>: ถือทั้งสองช่อง ใช้ตอนวัดความเร็ว
 # QUEUE_WAIT = วินาทีที่ยอมรอ · ออกด้วย 75 = คิวไม่ว่าง ยังไม่ได้รันอะไร ไม่ใช่เทสต์ไม่ผ่าน
 dir=/Volumes/SSD1TB/caches/blood
 one=$dir/bruno-blood.lock
@@ -22,7 +22,7 @@ fi
 until=$(($(date +%s) + wait))
 while :; do
     for lock in "$one" "$two"; do
-        lockf -s -k -t 0 "$lock" env BRUNO_QUEUE_HELD=1 "$@"
+        lockf -s -k -t 0 "$lock" nice -n 10 env BRUNO_QUEUE_HELD=1 "$@"
         code=$?
         [ $code -ne 75 ] && exit $code
     done
