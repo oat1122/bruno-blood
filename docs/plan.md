@@ -367,7 +367,7 @@ codex exec -C <worktree> -m gpt-6.3-astra --effort high -s workspace-write -c sa
 | X7 | หน้า Git ที่ออกแบบเอง | `apps/desktop/git/` | X6, U6 | 3 | C | ดูไฟล์ที่เปลี่ยน, diff, เลือกไฟล์, commit, push, pull และแสดง conflict โดยไม่ทำงานหาย |
 | X8 | terminal | `apps/desktop/terminal/` | S3 | 2 | X | `06:P12` |
 | X9 | Devtools รวมกราฟ RAM และ CPU ของแอปเอง | `apps/desktop/devtools/` | X8, D19 | 2 | C | `04:U16` |
-| X10 ⚡ | ค้นหาทั้งแอป และหา collection ในเครื่อง | `pkg/store/search/`, `pkg/collection/discover/` | U16 | 2 | X | `06:P9`, `06:P10` |
+| X10 ⚡ | ค้นหาทั้งแอป และหา collection ในเครื่อง | `apps/desktop/search/`, `pkg/store/search/`, `pkg/collection/discover/` | U16 | 2 | X | `06:P9`, `06:P10` หน้าค้นหา ⌘K จากชื่อ โฟลเดอร์ URL เสร็จแล้ว (C) เหลือค้นในเนื้อไฟล์และหา collection ในเครื่อง |
 | X11 | AI: เชื่อมต่อผู้ให้บริการและรับคำตอบแบบไหล | `pkg/ai/provider/` | A8, B10 | 3 | C | `06:P14`, Q18 |
 | X16 | AI: ปิดบังค่าลับและเครื่องมือที่ AI เรียกได้ | `pkg/ai/redact/`, `pkg/ai/tools/` | X11, B10 | 3 | X | `06:P14` ค่าลับทดสอบต้องไม่อยู่ในข้อมูลที่ส่งออก |
 | X17 | AI: Copilot | `pkg/ai/copilot/` | X11 | 2 | C | `06:P14`, Q18 |

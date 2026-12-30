@@ -27,6 +27,7 @@
 | ไฟล์ที่ถูกแก้จากนอกแอป | [outside.blood](outside.blood) |
 | ส่งและรับผล | [sender.blood](sender.blood), [route.blood](route.blood) |
 | ตรวจ assertion และเก็บตัวแปรจากคำตอบ | [checking.blood](checking.blood) |
+| ค้นหาทั้ง collection (⌘K) | [search.blood](search.blood), [../search/](../search/) |
 | วางคำสั่ง cURL ในช่อง URL | [pasting.blood](pasting.blood) |
 | ถามค่าก่อนส่ง (`{{?ชื่อ}}`) | [asking.blood](asking.blood) |
 | เปิดหน้ายิงโหลด และเตรียม request ให้มัน | [load.blood](load.blood), [../load/](../load/) |
