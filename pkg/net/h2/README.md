@@ -112,14 +112,14 @@ Release builds on an M4 with nothing else running, 30 December 2026, against `ne
 
 | | HTTP/1.1, 16 connections | HTTP/2, 1 connection, 16 at once | HTTP/2, 1 connection, 100 at once |
 |---|---:|---:|---:|
-| 1,000 GETs to a server that takes 20 ms, 5 rounds | 1,665–1,707 ms | 1,394–1,407 ms | 244–249 ms |
+| 1,000 GETs to a server that takes 20 ms, 15 rounds | 1,688–1,728 ms | 1,399–1,426 ms | 248–259 ms |
 
-| Load run, one thread, answers of 11 bytes, 3 rounds of 3 s | Requests per second |
+| Load run, one thread, answers of 11 bytes, 9 rounds of 3 s | Requests per second |
 |---|---:|
-| 50 at once, 1 connection | 550,867–588,217 |
-| 50 at once, 5 connections | 958,934–964,857 |
-| 500 at once, 5 connections | 1,095,933–1,097,567 |
+| 50 at once, 1 connection | 586,317–598,733 |
+| 50 at once, 5 connections | 936,663–955,967 |
+| 500 at once, 5 connections | 1,066,867–1,083,400 |
 
-HTTP/1.1 is answered by a server of its own here, with a thread for each connection, so a small difference says nothing. A connection without requests holds 6.1 kB of ours, whatever TLS adds. The commands are at the top of [speed_tests](speed_tests.blood) and [load/speed_tests](load/speed_tests.blood).
+HTTP/1.1 is answered by a server of its own here, with a thread for each connection, so a small difference says nothing. With 500 at once the one thread of the test server is the limit. A connection without requests holds 6.6 kB of ours, whatever TLS adds. The commands are at the top of [speed_tests](speed_tests.blood) and [load/speed_tests](load/speed_tests.blood).
 
 `net.h2.peer` is a server for tests and measurements on this Mac. Nothing in the app uses it.
