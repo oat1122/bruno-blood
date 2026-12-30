@@ -9,6 +9,7 @@ namespace desktop.terminal
 
 pub fn initial() -> State
 pub fn visible(s: State) -> bool
+pub fn is_open(s: State) -> bool
 pub fn asking(s: State) -> bool
 pub fn height(s: State, window: f32) -> f32
 pub fn focus() -> ui.Id
