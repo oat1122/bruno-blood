@@ -1,0 +1,134 @@
+namespace script.api.http
+
+priv struct Path {
+    steps: Vec<script.value.Step> = []
+    ends: Vec<u64> = []
+    indexed: u64 = 0
+    last: str = ""
+    end: u64 = 0
+}
+
+priv fn prefix(path: str) -> Path fails { script.engine.Failure } {
+    let p = Path {}
+    while p.end < path.len() {
+        let i = p.end
+        if path[i..].starts_with("..") || path[i..].starts_with("[?]") { break }
+        if path.byte(i) == '.' { p.end += 1; continue }
+        if p.steps.len() >= 512 { fail script.engine.refusal("query path too deep") }
+        let bracket = path.byte(i) == '['
+        let end = if bracket { std.bytes.find_byte(path, i, path.len(), ']') }
+            else { std.bytes.find_byte2(path, i, path.len(), '.', '[') }
+        if bracket && end == path.len() { fail script.engine.refusal("unclosed index") }
+        let start = if bracket { i + 1 } else { i }
+        p.last = path[start..end].clone()
+        let index: Option<u64> = try std.num.parse_u64(p.last)
+        if index is .Some(n) { p.steps.push(.Index(n)); p.indexed = p.steps.len() }
+        else { p.steps.push(.Key(p.last.clone())) }
+        p.end = if bracket { end + 1 } else { end }
+        p.ends.push(p.end)
+    }
+    p
+}
+
+priv fn continue_with(move values: Vec<lua.Value>, rest: str, last: str) -> Vec<lua.Value> {
+    if values.len() == 1 { values.push(.Nil) }
+    values.push(lua.Value.from_str(rest))
+    values.push(lua.Value.from_str(last))
+    values
+}
+
+priv fn query(bytes: [u8], input: str, run: script.engine.Run) -> Vec<lua.Value> fails { script.engine.Failure } {
+    size_guard(input.len(), 4096)?
+    size_guard(bytes.len, MAX_BODY)?
+    let path = std.text.join(std.text.split_whitespace(input), "")
+    let p = prefix(path)?
+    let data = without_bom(bytes)
+    if p.indexed > 0 {
+        let span = indexed(data, p.steps[..p.indexed], run) ?? Selection.Project
+        match span {
+            .Missing => return [.Nil]
+            .Found(a,b) => return walk(data[a..b], .{ path, p, start: p.indexed }, run)?
+            .Project => {}
+        }
+    }
+    walk(data, .{ path, p, start: 0 }, run)?
+}
+
+@derive(Copy)
+priv struct Remaining { path: view str, p: view Path, start: u64 }
+
+priv fn walk(data: [u8], rest: Remaining, run: script.engine.Run) -> Vec<lua.Value> fails { script.engine.Failure } {
+    let p = rest.p
+    let path = rest.path
+    if p.end == path.len() && !p.steps.is_empty() {
+        let selected = script.value.at(data, p.steps[rest.start..]) ?? { return [.Nil] }
+        if move selected is .Some(v) {
+            if !(v is .Table(_)) { return [move v] }
+            return continue_with([move v, .Table([])], "", p.last)
+        }
+        let first = std.json.skip_ws(data, 0)
+        if p.steps.len() - rest.start == 1 && first < data.len && data[first] == '{' { return [.Nil] }
+    }
+    let doc = std.json.Doc.parse_bytes_with(data, max_depth: 1000) ?? { return [.Nil] }
+    let node = doc.root()
+    for i in rest.start..p.steps.len() {
+        if node.is_array() && p.steps[i] is .Key(_) {
+            let end = if i == 0 { 0u64 } else { p.ends[i - 1] }
+            return project(node, path[end..], run)?
+        }
+        if i > 0 && node.is_array() && p.steps[i] is .Index(_) {
+            return continue_with(script.value.results(node.raw_bytes(), .Some(run))?, path[p.ends[i - 1]..], "")
+        }
+        node = child_of(node, p.steps[i]) ?? { return [.Nil] }
+    }
+    let tail = path[p.end..]
+    if tail.starts_with("..") { return project(node, tail, run)? }
+    size_guard(node.raw_bytes().len, MAX_BODY)?
+    continue_with(script.value.results(node.raw_bytes(), .Some(run))?, tail, p.last)
+}
+
+priv fn child_of(node: std.json.DocNode, step: script.value.Step) -> Option<std.json.DocNode> from { node } {
+    match step { .Key(k) => node.get(k), .Index(n) => node.at(n) }
+}
+
+priv struct Projection {
+    key: view str
+    deep: bool
+    run: script.engine.Run
+}
+
+// Only matching subtrees cross into Lua, even for a search from the root.
+priv fn gather(node: std.json.DocNode, search: Projection, mut matches: std.bytes.Bytes) fails { script.engine.Failure } {
+    if search.run.stopped() { fail script.engine.refusal("query stopped") }
+    if node.is_array() {
+        let it = node.elems()
+        while it.next(node) is .Some(child) { gather(child, search, mut matches)? }
+    } else if node.is_object() {
+        if node.get(search.key) is .Some(v) && !v.is_null() {
+            let bytes = v.raw_bytes()
+            size_guard(matches.len() + bytes.len() + 2, MAX_BODY)?
+            let delimiter = if matches.is_empty() { '[' } else { ',' }
+            matches.push_byte(delimiter)
+            matches.push_bytes(bytes)
+        }
+        if search.deep {
+            let it = node.fields()
+            while it.next(node) is .Some(f) {
+                if !std.bytes.eq(f.key(), search.key) { gather(f.value, search, mut matches)? }
+            }
+        }
+    }
+}
+
+priv fn project(node: std.json.DocNode, path: str, run: script.engine.Run) -> Vec<lua.Value> fails { script.engine.Failure } {
+    let deep = path.starts_with("..")
+    let start = if deep { 2u64 } else if path.starts_with(".") { 1u64 } else { 0u64 }
+    let end = std.bytes.find_byte2(path, start, path.len(), '.', '[')
+    let key = path[start..end]
+    let search = Projection { key, deep, run }
+    let matches = std.bytes.Bytes.new()
+    gather(node, search, mut matches)?
+    if matches.is_empty() { return [.Nil] }
+    matches.push_byte(']')
+    continue_with(script.value.results(matches, .Some(run))?, path[end..], key)
+}
