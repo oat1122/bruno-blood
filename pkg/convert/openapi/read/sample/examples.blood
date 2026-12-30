@@ -10,7 +10,14 @@ priv struct Case {
     status: str = ""
 }
 
-priv fn cases(d: Spec, parent: u32, status: str) -> Vec<Case> {
+priv fn add_case(mut list: Vec<Case>, move c: Case, mut bytes: u64) fails { model.Problem } {
+    bytes += std.mem.size_of<Case>() + c.name.len() + c.docs.len() + c.key.len() + c.status.len() + c.mime.len()
+    if bytes > MAX_REQUEST || list.len() >= 10000 { fail too_large() }
+    list.push(move c)
+}
+
+priv fn cases(d: Spec, parent: u32, status: str) -> Vec<Case> fails { model.Problem } {
+    let bytes: u64 = 0
     let out: Vec<Case> = []
     let content = get(d, parent, "content")
     let basic = Case { status: status.clone(), name: "$status Response", docs: field(d, parent, "description") }
@@ -20,26 +27,29 @@ priv fn cases(d: Spec, parent: u32, status: str) -> Vec<Case> {
         if named != 0 {
             for e in fields(d, named) {
                 let name = otherwise(field(d, e.id, "summary"), e.key)
-                out.push(.{
+                add_case(mut out, .{
                     status: status.clone(), key: e.key.clone(), name, docs: field(d, e.id, "description"), mime: f.key.clone()
-                    value: either(get(d, e.id, "value"), e.id)
-                })
+                    raw: get(d, f.id, "schema"), value: either(get(d, e.id, "value"), e.id)
+                }, mut bytes)?
             }
         } else if get(d, f.id, "example") != 0 {
-            out.push(.{ mime: f.key.clone(), value: get(d, f.id, "example"), ..basic.clone() })
+            add_case(mut out, .{ mime: f.key.clone(), raw: get(d, f.id, "schema"), value: get(d, f.id, "example"), ..basic.clone() }, mut bytes)?
         } else if get(d, f.id, "schema") != 0 {
-            out.push(.{ mime: f.key.clone(), raw: get(d, f.id, "schema"), ..basic.clone() })
+            add_case(mut out, .{ mime: f.key.clone(), raw: get(d, f.id, "schema"), ..basic.clone() }, mut bytes)?
         }
     }
     out
 }
 
-priv fn swagger_cases(d: Spec, op: u32, f: Field) -> Vec<Case> {
+priv fn swagger_cases(d: Spec, op: u32, f: Field) -> Vec<Case> fails { model.Problem } {
     if f.key == "default" { return [] }
     let named = get(d, f.id, "examples")
     let basic = Case { status: f.key.clone(), name: "${f.key} Response", docs: field(d, f.id, "description") }
     if named != 0 {
-        return [Case { mime: e.key.clone(), value: e.id, ..basic.clone() } for e in fields(d, named)]
+        let out: Vec<Case> = []
+        let bytes: u64 = 0
+        for e in fields(d, named) { add_case(mut out, .{ mime: e.key.clone(), raw: get(d, f.id, "schema"), value: e.id, ..basic.clone() }, mut bytes)? }
+        return out
     }
     if get(d, f.id, "schema") != 0 {
         let mime = otherwise(text(d, first(d, media(d, op, "produces"))), "application/json")
@@ -50,17 +60,25 @@ priv fn swagger_cases(d: Spec, op: u32, f: Field) -> Vec<Case> {
 
 priv fn examples(mut d: Spec, op: u32, q: model.Request) -> Vec<model.Example> fails { model.Problem } {
     let out: Vec<model.Example> = []
-    let requests = cases(d, get(d, op, "requestBody"), "")
-    let named = [i for i in 0..requests.len() if !requests[i].key.is_empty()]
+    let requests = cases(d, get(d, op, "requestBody"), "")?
+    let named: Vec<u64> = []
+    let by_key = std.BTreeMap.new<str, u64>()
+    for i in 0..requests.len() {
+        let key = requests[i].key
+        if key.is_empty() { continue }
+        if !by_key.contains(key) { by_key.insert(key.clone(), named.len()) }
+        named.push(i)
+    }
     let bytes: u64 = 0
+    let fixed = q.url.len() + row_bytes(q.headers) + row_bytes(q.query_params) + row_bytes(q.path_params) + std.mem.size_of<model.Example>()
     for f in fields(d, get(d, op, "responses")).to_vec() {
-        let replies = if d.swagger { swagger_cases(d, op, f) } else { cases(d, f.id, f.key) }
+        let replies = if d.swagger { swagger_cases(d, op, f)? } else { cases(d, f.id, f.key)? }
         for reply in replies {
             let answer = response(mut d, reply)
-            let pair = named.find_index { i => requests[i].key == reply.key }
+            let pair = by_key.get_cloned(reply.key)
             let count = if pair.is_some() { 1u64 } else { std.num.max(1, named.len()) }
             for i in 0..count {
-                if out.len() >= 10000 || bytes > 32_000_000 { fail too_large() }
+                if bytes + fixed + answer.body.len() > MAX_REQUEST || out.len() >= 10000 || d.limited { fail too_large() }
                 let e = model.Example {
                     id: d.ids.next(), description: reply.docs.clone(), method: q.method.clone(), url: q.url.clone()
                     query_params: q.query_params.clone(), path_params: q.path_params.clone(), headers: q.headers.clone()
@@ -73,13 +91,16 @@ priv fn examples(mut d: Spec, op: u32, q: model.Request) -> Vec<model.Example> f
                         name.push(" (${rb.name})")
                         if e.description.is_empty() { e.description = rb.docs.clone() }
                     }
-                    if rb.raw == 0 || i != 0 || rb.mime != key_of(d, get(d, get(d, op, "requestBody"), "content")) {
-                        let raw = if rb.raw != 0 { rb.raw } else { changed(mut d, 0, .{ key: "example", id: rb.value }) }
+                    if rb.value != 0 || i != 0 || rb.mime != key_of(d, get(d, get(d, op, "requestBody"), "content")) {
+                        let raw = if rb.value == 0 { rb.raw } else { changed(mut d, rb.raw, .{ key: "example", id: rb.value }) }
+                        if !rb.key.is_empty() { note(mut d.notes, "example", .{ name: rb.key, value: d.nodes[rb.value.to_u64()].scalar }) }
                         populate(mut d, Media { mime: rb.mime.clone(), raw }, mut e.body)
                     }
                 }
                 e.name = otherwise(name.replace("\r\n", " ").replace("\n", " ").trim(), "${reply.status} Response")
-                bytes += e.body.json.len() + e.body.xml.len() + e.response.body.len() + (e.headers.len()+e.query_params.len()+e.path_params.len())*160
+                bytes += example_bytes(e)
+                if bytes > MAX_REQUEST || d.limited { fail too_large() }
+                note_body(mut d.notes, e.body)
                 out.push(move e)
             }
         }
@@ -91,11 +112,14 @@ priv fn response(mut d: Spec, reply: Case) -> model.ExampleResponse {
     let n = std.num.parse_u64(reply.status) ?? 0
     let status = if n <= 999 { n.to_u16() } else { 0u16 }
     let ty = format(reply.mime)
-    let value = if reply.raw != 0 { generated(mut d, reply.raw, .Response) } else { reply.value }
+    let value = if reply.value == 0 && reply.raw != 0 { generated(mut d, reply.raw, .Response) } else { reply.value }
+    note_sample(mut d, value)
+    if !reply.key.is_empty() { note(mut d.notes, "example", .{ name: reply.key, value: d.nodes[value.to_u64()].scalar }) }
     let body = if ty is .Xml && kind(d, value) is .Object | .Array {
-        let wrapped = changed(mut d, 0, .{ key: "example", id: value })
+        let wrapped = changed(mut d, reply.raw, .{ key: "example", id: value })
         xml(mut d, wrapped)
-    } else if kind(d, value) is .Object | .Array | .Null { pretty(d, value) } else { text(d, value) }
+    } else if ty is .Text && kind(d, value) is .Array { sample_text(mut d, value) }
+    else if kind(d, value) is .Object | .Array | .Null { pretty(mut d, value) } else { text(d, value) }
     let out = model.ExampleResponse { status, status_text: reason(status), format: ty, body }
     if !reply.mime.is_empty() { out.headers.push(.{ id: d.ids.next(), name: "Content-Type", value: reply.mime.clone() }) }
     out
