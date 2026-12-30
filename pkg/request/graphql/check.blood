@@ -1,0 +1,188 @@
+// What a server would refuse about a query, found before it is sent.
+namespace request.graphql
+
+@derive(Copy, Eq, Show)
+pub enum FaultKind {
+    /// `meant` belongs where `word` is.
+    Syntax
+    /// `word` is no field of `of`; `meant` is one that is written nearly like it.
+    Field
+    Argument
+    /// `of` cannot be used without the argument `word`.
+    Missing
+    /// `word` has fields, and none is chosen.
+    NoParts
+    /// `word` has no fields.
+    Parts
+    Type
+    Value
+    /// The variable `word` is not declared.
+    Undeclared
+    Unused
+    Fragment
+    Directive
+    /// The server has no `word`: no mutations, or no subscriptions.
+    Root
+    /// An operation without a name has to be the only one.
+    Nameless
+    /// Several operations: a server has to be told which one to run.
+    Several
+}
+
+/// Something wrong at a place. The words for it belong to whoever shows it.
+pub struct Fault { at: Span, kind: FaultKind, word: str = "", of: str = "", meant: str = "" }
+
+/// How many faults are worth telling at once.
+priv const MOST_FAULTS: u64 = 50
+
+/// `fragments` are the names of those in the text.
+priv struct Check { s: view Schema, fragments: Vec<str>, out: Vec<Fault> = [], used: Vec<str> = [], spread: Vec<str> = [] }
+
+/// Everything in a query that does not fit the schema. Only what cannot be read when there is such a thing.
+pub fn check(s: Schema, text: str) -> Vec<Fault> {
+    let o = outline(text)
+    if o.broken is .Some(f) { return [.{ at: f.at, kind: f.kind, word: f.word.clone(), of: f.of.clone(), meant: f.meant.clone() }] }
+    let c = Check { s, fragments: [x.name.clone() for x in o.operations if x.word == "fragment"] }
+    let count: u64 = 0
+    for one in o.operations {
+        c.used = []
+        if one.word != "fragment" {
+            count += 1
+            let root = root_of(s, one.word).to_owned()
+            if root.is_empty() { c.add(.{ from: one.at.from, to: one.head }, .Root, one.word, "", ""); continue }
+            within(mut c, one, one.parts, root)
+            for v in one.variables {
+                let of = named(v.value).to_owned()
+                if s.type_of(of).is_none() { c.add(v.value_at, .Type, of, "", near(of, [t.name.clone() for t in s.types])) }
+                // A fragment can use it as well, and says so in its own place.
+                if !c.used.contains(v.name) && c.spread.is_empty() { c.add(v.at, .Unused, v.name, "", "") }
+            }
+        } else {
+            if s.type_of(one.of).is_none() { c.add(one.at, .Type, one.of, "", near(one.of, [t.name.clone() for t in s.types])); continue }
+            within(mut c, one, one.parts, one.of)
+        }
+    }
+    for one in o.operations {
+        if one.word != "fragment" && count > 1 { c.add(.{ from: one.at.from, to: std.num.max(one.head, one.at.from + 1) }, if one.name.is_empty() { .Nameless } else { .Several }, one.name, "", ""); break }
+    }
+    c.out.sort_by { a, b => a.at.from.cmp(b.at.from) }
+    c.out
+}
+
+/// The type that an operation starts at, or "" when the server has none.
+pub fn root_of(s: Schema, word: str) -> view str from { s } {
+    match word { "query" => s.query, "mutation" => s.mutation, "subscription" => s.subscription, _ => "" }
+}
+
+priv fn Check.add(mut c: Check, at: Span, kind: FaultKind, word: str, of: str, meant: str) {
+    if c.out.len() < MOST_FAULTS { c.out.push(.{ at, kind, word: word.clone(), of: of.clone(), meant: meant.clone() }) }
+}
+
+priv fn within(mut c: Check, one: Operation, parts: Vec<Part>, of: str) {
+    for p in parts {
+        for m in p.marks {
+            if c.s.directive(m.name).is_none() { c.add(m.at, .Directive, m.name, "", near(m.name, [d.name.clone() for d in c.s.directives])) }
+            variables_in(mut c, one, m.value, m.value_at)
+        }
+        match p.kind {
+            .Spread => {
+                c.spread.push(p.name.clone())
+                if !c.fragments.contains(p.name) { c.add(p.name_at, .Fragment, p.name, "", "") }
+            }
+            .On => {
+                let to = if p.name.is_empty() { of } else { p.name }
+                if c.s.type_of(to).is_none() { c.add(p.name_at, .Type, to, "", near(to, [t.name.clone() for t in c.s.types])) }
+                else { within(mut c, one, p.parts, to) }
+            }
+            .Field => field(mut c, one, p, of)
+        }
+    }
+}
+
+priv fn field(mut c: Check, one: Operation, p: Part, of: str) {
+    if p.name.starts_with("{") || p.name == "__typename" || (p.name == "__schema" || p.name == "__type") && of == c.s.query { return }
+    let .Some(known) = c.s.field_of(of, p.name) else {
+        let names = if c.s.type_of(of) is .Some(t) { [x.name.clone() for x in t.fields] } else { [] }
+        c.add(p.name_at, .Field, p.name, of, near(p.name, names))
+        return
+    }
+    let f = known.to_owned()
+    for a in p.args {
+        if f.args.find_index({ x => x.name == a.name }) is .Some(i) { fits(mut c, one, a, f.args[i].of) }
+        else { c.add(a.at, .Argument, a.name, p.name, near(a.name, [x.name.clone() for x in f.args])) }
+    }
+    let missing: Vec<str> = [a.name.clone() for a in f.args if a.is_required() && !p.args.any({ x => x.name == a.name })]
+    let has = c.s.has_parts(f.of)
+    let own = named(f.of).to_owned()
+    for name in missing { c.add(p.name_at, .Missing, name, p.name, "") }
+    if has && p.parts.is_empty() { c.add(p.name_at, .NoParts, p.name, own, "") }
+    if !has && p.body.to > 0 { c.add(p.name_at, .Parts, p.name, own, "") }
+    if has { within(mut c, one, p.parts, own) }
+}
+
+/// Whether the value of an argument can be one of its type. Lists and objects are left to the server.
+priv fn fits(mut c: Check, one: Operation, a: Given, of: str) {
+    variables_in(mut c, one, a.value, a.value_at)
+    if a.value.starts_with("$") || a.value.starts_with("{") || a.value.starts_with("[") { return }
+    if a.value == "null" { if of.ends_with("!") { c.add(a.value_at, .Value, a.value, of, "") }; return }
+    let .Some(t) = c.s.type_of(named(of)) else { return }
+    let first = a.value.byte(0)
+    let is_number = first == '-' || first >= '0' && first <= '9'
+    let good = match t.shape {
+        .Enum => t.choices.any({ x => x.name == a.value })
+        .Input => false
+        _ => match t.name {
+            "Int" => is_number && !a.value.contains(".") && !a.value.contains("e") && !a.value.contains("E")
+            "Float" => is_number
+            "Boolean" => a.value == "true" || a.value == "false"
+            "String" => first == '"'
+            "ID" => first == '"' || is_number
+            _ => true
+        }
+    }
+    if !good { c.add(a.value_at, .Value, a.value, of, if t.shape is .Enum { near(a.value, [x.name.clone() for x in t.choices]) } else { "" }) }
+}
+
+/// Every `$name` in a value has to be declared. A fragment has no place of its own to declare one.
+priv fn variables_in(mut c: Check, one: Operation, value: str, at: Span) {
+    let all = tokens(value)
+    for i in 1..all.len() {
+        if value[all[i - 1].from..all[i - 1].to] != "$" { continue }
+        let name = value[all[i].from..all[i].to].clone()
+        c.used.push(name.clone())
+        if one.word != "fragment" && !one.variables.any({ v => v.name == name }) { c.add(.{ from: at.from + all[i - 1].from, to: at.from + all[i].to }, .Undeclared, name, "", near(name, [v.name.clone() for v in one.variables])) }
+    }
+}
+
+/// The name that `word` is most likely meant to be, or "" when none is close.
+priv fn near(word: str, names: Vec<str>) -> str {
+    let best = ""
+    let least = word.len() / 3 + 1
+    for name in names {
+        if name.starts_with("__") || name == word { continue }
+        let far = if std.text.eq_ignore_ascii_case(name, word) { 0 } else { distance(word, name, least) }
+        if far < least || far == least && best.is_empty() { least = far; best = name.clone() }
+    }
+    best
+}
+
+/// How many letters have to change, with two that changed places as one, or more than `limit` as soon as that is sure.
+priv fn distance(a: str, b: str, limit: u64) -> u64 {
+    if a.len() > b.len() + limit || b.len() > a.len() + limit { return limit + 1 }
+    let wide = b.len() + 1
+    let last: Vec<u64> = [0 for _ in 0..wide]
+    let above: Vec<u64> = [i for i in 0..wide]
+    for i in 0..a.len() {
+        let row: Vec<u64> = [i + 1]
+        let least = i + 1
+        for j in 0..b.len() {
+            let far = std.num.min(std.num.min(row[j], above[j + 1]) + 1, above[j] + if a.byte(i) == b.byte(j) { 0 } else { 1 })
+            if i > 0 && j > 0 && a.byte(i) == b.byte(j - 1) && a.byte(i - 1) == b.byte(j) { far = std.num.min(far, last[j - 1] + 1) }
+            row.push(far)
+            least = std.num.min(least, far)
+        }
+        if least > limit { return limit + 1 }
+        last = std.mem.replace(mut above, row)
+    }
+    above[b.len()]
+}
