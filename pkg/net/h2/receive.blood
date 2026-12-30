@@ -1,0 +1,131 @@
+namespace net.h2
+
+/// Goes over bytes that just came in. Once for every buffer, before `next`.
+pub fn Session.look(mut s: Session, mut rx: [u8]) {
+    pass(mut s.walk, mut rx)
+    while (try s.walk.lean.pop()) is .Ok(id) {
+        if place_of(s, id) is .Some(i) { s.live[i].lean = true }
+    }
+}
+
+/// The next thing the bytes from `at` on tell. `None` when all of them are used up.
+pub fn Session.next(mut s: Session, rx: [u8], mut at: u64) -> Option<Event> {
+    loop {
+        if (try s.refused.pop()) is .Ok(owner) { return .Some(.Over { owner, end: .Refused }) }
+        if s.failed { return .None }
+        match try s.h2.try_receive_data_slice(rx, mut at, mut s.out) {
+            .Ok(.DataSlice { stream, start, stop, end_stream }) => {
+                let .Some(owner) = heard(mut s, stream, stop - start, end_stream) else { continue }
+                return .Some(owner_or_fault(owner, .Body { owner: owner.0, start, stop, end: end_stream }))
+            }
+            .Ok(_) => {}
+            .Err(e) => {
+                if lost(mut s, e) is .Some(event) { return .Some(move event) }
+                continue
+            }
+        }
+        match try s.h2.receive_stream(rx, mut at, mut s.out) {
+            .Ok(.None) => return .None
+            .Ok(.Some(event)) => { if told(mut s, move event) is .Some(out) { return .Some(move out) } }
+            .Err(e) => { if lost(mut s, e) is .Some(event) { return .Some(move event) } }
+        }
+    }
+}
+
+/// `event`, or the end of the stream when the body has no place in the answer.
+priv fn owner_or_fault(owner: (u64, bool), move event: Event) -> Event {
+    if owner.1 { event } else { .Over { owner: owner.0, end: .Broken(.Length) } }
+}
+
+/// Whose body this is, and whether the answer may have one.
+priv fn heard(mut s: Session, id: u32, count: u64, end: bool) -> Option<(u64, bool)> {
+    let i = place_of(s, id)?
+    let owner = s.live[i].owner
+    if s.live[i].lean && count > 0 {
+        s.cancel(id, .Protocol)
+        return .Some((owner, false))
+    }
+    if end { finish(mut s, i) }
+    .Some((owner, true))
+}
+
+/// The answer is complete. What is left of the request is not needed any more.
+priv fn finish(mut s: Session, i: u64) {
+    s.h2.reset(s.live[i].id, .NoError, mut s.out)
+    let _ = s.live.try_remove(i)
+}
+
+priv fn told(mut s: Session, move event: http.H2StreamEvent) -> Option<Event> {
+    match move event {
+        .Headers { stream, headers, end_stream } => {
+            let i = place_of(s, stream)?
+            let owner = s.live[i].owner
+            let status = if s.live[i].lean { 204 } else { status_of(headers) }
+            s.live[i].headed = true
+            if end_stream { finish(mut s, i) }
+            .Some(.Head { owner, status, fields: move headers, end: end_stream })
+        }
+        .Data { stream, bytes, end_stream } => {
+            let owner = heard(mut s, stream, bytes.len(), end_stream)?
+            .Some(owner_or_fault(owner, .Piece { owner: owner.0, bytes: move bytes, end: end_stream }))
+        }
+        .Trailers { stream, trailers } => {
+            let i = place_of(s, stream)?
+            let owner = s.live[i].owner
+            finish(mut s, i)
+            .Some(.Trailers { owner, fields: move trailers })
+        }
+        .Informational { stream, headers } => {
+            let i = place_of(s, stream)?
+            let owner = s.live[i].owner
+            let status = status_of(headers)
+            s.live[i].interim += 1
+            // As in HTTP/1.1: no change of protocol, and an end to notes before the answer.
+            if status == 101 || s.live[i].interim > 16 {
+                s.cancel(stream, .Protocol)
+                return .Some(.Over { owner, end: .Broken(.Status) })
+            }
+            .Some(.Interim { owner, status, fields: move headers })
+        }
+        .Reset { stream, code } => {
+            let i = place_of(s, stream)?
+            let owner = s.live[i].owner
+            let _ = s.live.try_remove(i)
+            .Some(.Over { owner, end: if code == REFUSED { .Refused } else { .Reset(code) } })
+        }
+        .GoAway { last, code } => {
+            s.leaving = true
+            let i: u64 = 0
+            while i < s.live.len() {
+                if s.live[i].id > last {
+                    s.refused.push(s.live[i].owner)
+                    let _ = s.live.try_remove(i)
+                } else { i += 1 }
+            }
+            .Some(.Leaving { last, code })
+        }
+    }
+}
+
+/// REFUSED_STREAM of RFC 9113.
+priv const REFUSED: u32 = 7
+
+/// What a broken rule ends: one stream or the line.
+priv fn lost(mut s: Session, e: http.H2Error) -> Option<Event> {
+    if e.stream == 0 {
+        s.leaving = true
+        s.failed = true
+        return .Some(.Failed { code: e.code.to_u32() })
+    }
+    let i = place_of(s, e.stream)?
+    let was = s.live[i]
+    let _ = s.live.try_remove(i)
+    let fault: net.h1.Fault = if e.code is .EnhanceYourCalm { .HeadersTooLarge } else if !was.headed { .Header }
+        else if e.code is .Protocol { .Length } else { .Framing }
+    .Some(.Over { owner: was.owner, end: .Broken(fault) })
+}
+
+priv fn status_of(fields: Vec<http.H2Field>) -> u16 {
+    for f in fields { if f.named(":status") { return http.h2.parse_status_bytes(f.value.view_of()) ?? 0 } }
+    0
+}
