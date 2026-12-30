@@ -132,7 +132,27 @@ A program that may not learn the secrets, such as a script of a collection that 
   - A server that wants HTTP/1.1 (code 13) gets it at once for a request that it has not handled, and for all others in the next 10 minutes. With `Http2` the send ends instead and says why.
   - An `http` address behind a proxy that is not a tunnel gets HTTP/1.1. With `Http2` that send is refused.
   - `Hub.new(n)` makes a hub without HTTP/2: `Auto` is HTTP/1.1 there, and `Http2` is refused.
-- Refused with the number of their work item: NTLM B14, gRPC B20, WebSocket B21.
+- Refused with the number of their work item: gRPC B20, WebSocket B21.
+
+## NTLMv2
+
+Set `auth.mode` to `Ntlm` on the request, a folder or the collection. The nearest explicit setting wins. With an empty domain, `DOMAIN\user` and `user@domain` supply it. The password can be a template or a stored secret.
+
+`Sends` uses HTTP/1.1 for NTLM, even with HTTP/2 selected. Two bodyless GETs to the same URL ask for the available schemes and the challenge. Only the final request carries the requested method, body and proof. The server must protect GET on this path too. A closed handshake starts over once. Once the transport has accepted any bytes of the final request, the sender never repeats it for sign-in. A final 401 is the server's answer. The same worker can use an authenticated connection again for the same origin, Host, credentials and transport settings. An origin change always ends NTLM, even with `forward_auth`.
+
+`request.auth.ntlm` handles the messages without I/O to the server. The two strings it returns are sensitive Authorization values. The sender hides the account, password and exchanged tokens from its timeline and log.
+
+```blood
+pub struct Account { user: str, domain: str, password: model.Secret }
+pub enum Scheme { Ntlm, Negotiate }
+pub enum Error { Malformed, Legacy, Entropy, TooLarge, Mechanism }
+pub fn offer(head: model.contract.ResponseHead) -> Option<Scheme>
+pub fn Scheme.start(s: Scheme) -> str
+pub fn Scheme.answer(s: Scheme, head: model.contract.ResponseHead, account: Account) -> str
+    needs { std.sys.Clock, std.sys.Random } fails { Error }
+```
+
+The sender prefers NTLM and accepts Negotiate with NTLM. Kerberos, NTLM proxy authentication (407), NTLMv1 and LM are unsupported. The separate load engine uses `net.pool.drive` directly and does not perform this exchange.
 
 ## OAuth 2.0
 
