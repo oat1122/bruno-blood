@@ -1,0 +1,65 @@
+// What scripts reach outside of their own request: the network, the other requests, the cookies and the clock on the wall.
+namespace runner.pipeline
+
+/// How a send went that a script asked for, with what hides its secrets.
+pub struct Delivery { result: model.contract.SendResult, veil: Option<request.send.Veil> = .None }
+
+/// Give `before`, `after` and `runner.batch.run` the layer `Outside.Live`. Without it scripts send nothing and count in UTC.
+pub shareable service Outside default Outside.Nothing {
+    /// Sends a job and waits for the whole answer. Raising `stop` cancels it, and so does the moment `until` of `std.perf.now_ns`.
+    fn deliver(move job: request.send.Job, stop: std.sync.Atomic<bool>, until: u64) -> Delivery
+    /// Asks the store for secrets that the scripts of a job may read.
+    fn unseal(mut job: request.send.Job, keys: Vec<model.contract.SecretKey>, stop: std.sync.Atomic<bool>)
+    /// The saved request at `path` in the collection folder `root`.
+    fn find(root: str, path: str) -> Option<runner.plan.Found>
+    /// The cookies that go to `url`, or all of them when it is empty.
+    fn cookies(key: Option<request.cookie.Snapshot>, url: str) -> Vec<request.cookie.Cookie>
+    /// Takes a `Set-Cookie` line as from an answer of `url`.
+    fn keep(key: Option<request.cookie.Snapshot>, url: str, line: str)
+    /// How many seconds the clock on the wall is ahead of UTC at a moment in Unix milliseconds.
+    fn zone(ms: f64) -> f64
+}
+
+pub layer Outside.Nothing: Outside {
+    fn deliver(move job: request.send.Job, _stop: std.sync.Atomic<bool>, _until: u64) -> Delivery {
+        let failure = model.contract.Failure { kind: .InvalidRequest, detail: "Scripts cannot send requests here." }
+        Delivery { result: .{ request: job.request.id, outcome: .Failed(move failure) } }
+    }
+    fn unseal(mut _job: request.send.Job, _keys: Vec<model.contract.SecretKey>, _stop: std.sync.Atomic<bool>) {}
+    fn find(_root: str, _path: str) -> Option<runner.plan.Found> { .None }
+    fn cookies(_key: Option<request.cookie.Snapshot>, _url: str) -> Vec<request.cookie.Cookie> { [] }
+    fn keep(_key: Option<request.cookie.Snapshot>, _url: str, _line: str) {}
+    fn zone(_ms: f64) -> f64 { 0.0 }
+}
+
+pub layer Outside.Live: Outside
+    needs { request.send.Sends, request.cookie.Cookies, model.contract.Files, std.sys.Clock, std.tasks.Tasks } {
+    fn deliver(move job: request.send.Job, stop: std.sync.Atomic<bool>, until: u64) -> Delivery {
+        // Only for a job with a view of its own on the cookies the sender keeps what hides its secrets.
+        let own: Option<request.cookie.Snapshot> = if job.snapshot.is_some() { .None } else { .Some(request.cookie.Cookies.snapshot()) }
+        if own.is_some() { job.snapshot = own }
+        let asker = job.request.id
+        let id = request.send.Sends.send(move job)
+        // Not by a second task: the layers of the script that waits here cannot be shared.
+        let result = request.send.collect_while(asker, id, { => !raised(stop) && !std.tasks.scope_cancelled() && std.perf.now_ns() < until })
+        let veil = request.send.Sends.take_reply(id, mut result)
+        if own is .Some(key) { request.cookie.Cookies.finish(key, .Merge) }
+        Delivery { result: move result, veil }
+    }
+    fn unseal(mut job: request.send.Job, keys: Vec<model.contract.SecretKey>, stop: std.sync.Atomic<bool>) {
+        runner.batch.unseal(mut job, keys, stop)
+    }
+    fn find(root: str, path: str) -> Option<runner.plan.Found> { runner.plan.find(root, path) }
+    fn cookies(key: Option<request.cookie.Snapshot>, url: str) -> Vec<request.cookie.Cookie> { request.cookie.Cookies.seen(key, url) }
+    fn keep(key: Option<request.cookie.Snapshot>, url: str, line: str) {
+        if key is .Some(k) { request.cookie.Cookies.record(k, url, [line.clone()]) } else { request.cookie.Cookies.keep(url, [line.clone()]) }
+    }
+    fn zone(ms: f64) -> f64 { zone_at(ms) }
+}
+
+/// 0 for a moment that no calendar has.
+priv fn zone_at(ms: f64) -> f64 needs { std.sys.Clock } {
+    if !(ms.abs() <= 8.64e15) { return 0.0 }
+    let seconds = std.sys.Clock.zone_offset(.{ ns: ms.to_i64().saturating_mul(1_000_000) }) ?? 0
+    seconds.to_f64()
+}

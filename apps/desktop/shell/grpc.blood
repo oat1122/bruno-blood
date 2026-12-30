@@ -1,0 +1,193 @@
+namespace desktop.shell
+
+/// Simultaneous calls and reflection requests, one reader per worker.
+pub const RPC_WORKERS: u64 = 4
+
+priv fn rpc_room(mut s: State, i: u64) -> bool {
+    if s.tabs.opened.count({ tab => tab.kind is .Grpc && tab.run != 0 }) < RPC_WORKERS { return true }
+    s.documents[i].editor.rpc[0].open = true
+    s.documents[i].editor.rpc[0].trouble = "เรียก gRPC พร้อมกันได้ $RPC_WORKERS สาย"
+    false
+}
+
+priv fn rpc_at(s: State, id: model.Id) -> Option<u64> {
+    let i = document(s, id)?
+    if s.documents[i].editor.rpc.is_empty() { .None } else { .Some(i) }
+}
+
+priv fn rpc_source(s: State, i: u64) -> str {
+    let file = s.documents[i].editor.document.grpc.proto_path
+    if file.is_empty() { server_of(s, i) } else { "file\n$file" }
+}
+
+priv fn sync_rpc(mut s: State, i: u64) {
+    let key = rpc_source(s, i)
+    if key == s.documents[i].editor.rpc[0].source { return }
+    desktop.request.grpc.use_source(mut s.documents[i].editor.rpc[0], key)
+    desktop.request.http.example_message(mut s.documents[i].editor, .None)
+}
+
+priv fn rpc_event(mut s: State, id: model.Id, move msg: desktop.request.grpc.Msg, mut c: ui.Cmds<Msg>) {
+    let (.Some(i), .Some(at)) = (rpc_at(s, id), s.tabs.find(id)) else { return }
+    if s.documents[i].editor.is_behind() { c.after(std.time.millis(1), .Http { id, msg: .Rpc(move msg) }); return }
+    let live = s.tabs.opened[at].run != 0
+    if live && msg is .File | .Server | .Reload | .Choose | .Move { turn: .Pick { .. }, .. } { return }
+    sync_rpc(mut s, i)
+    let old = s.documents[i].editor.document.grpc.proto_path.clone()
+    let page = s.documents[i].editor.rpc.pop() ?? return
+    let action = desktop.request.grpc.on(mut page, mut s.documents[i].editor.document, move msg)
+    s.documents[i].editor.rpc.push(move page)
+    match move action {
+        .None => {}
+        .File => s.proto = .Some(id)
+        .Load => {
+            if old != s.documents[i].editor.document.grpc.proto_path { edited(mut s, id) }
+            load_rpc(mut s, id, i)
+        }
+        .Finish => {
+            s.documents[i].editor.rpc[0].finishing = true
+            finish_rpc(mut s, id, i)
+        }
+        .Example(text) => { desktop.request.http.example_message(mut s.documents[i].editor, .Some(move text)); edited(mut s, id) }
+        .Changed => { desktop.request.http.example_message(mut s.documents[i].editor, .None); edited(mut s, id) }
+    }
+}
+
+priv fn choose_proto(mut s: State) needs { Folders } {
+    let .Some(id) = s.proto.take() else { return }
+    let .Some(i) = rpc_at(s, id) else { return }
+    let .Some(path) = Folders.file("เลือกไฟล์ .proto") else { return }
+    let relative = std.path.relative(s.workspace.folder, path)
+    if relative != s.documents[i].editor.document.grpc.proto_path {
+        s.documents[i].editor.document.grpc.proto_path = move relative
+        edited(mut s, id)
+    }
+    load_rpc(mut s, id, i)
+}
+
+priv fn load_rpc(mut s: State, id: model.Id, i: u64) {
+    let .Some(at) = s.tabs.find(id) else { return }
+    sync_rpc(mut s, i)
+    if s.documents[i].editor.document.grpc.proto_path.is_empty() && !rpc_room(mut s, i) { return }
+    let from = new_run(mut s, id)
+    s.tabs.opened[at].run = from.run
+    s.documents[i].editor.rpc[0].learning = true
+    s.documents[i].editor.rpc[0].trouble = ""
+    let key = rpc_source(s, i)
+    s.documents[i].editor.rpc[0].loading = key.clone()
+    let job = outgoing(s, i)
+    job.request.messages = []
+    if job.request.grpc.proto_path.is_empty() { set_out(mut s, from, move job) }
+    else { s.pending.push(.Proto { from, key, job: move job }) }
+}
+
+priv fn rpc_send(mut s: State, id: model.Id, i: u64, mut c: ui.Cmds<Msg>) {
+    let .Some(at) = s.tabs.find(id) else { return }
+    sync_rpc(mut s, i)
+    let run = s.tabs.opened[at].run
+    if run == 0 {
+        let r = s.documents[i].editor.document
+        let found = s.documents[i].editor.rpc[0].schema() is .Some(k) && k.book.method(r.grpc.method).is_some()
+        if !found {
+            desktop.request.http.show(mut s.documents[i].editor, .Messages)
+            s.documents[i].editor.rpc[0].open = true
+            s.documents[i].editor.rpc[0].trouble = "เลือกเมธอดจาก schema ก่อนเรียก"
+            if s.documents[i].editor.rpc[0].schema().is_some() { s.documents[i].editor.rpc[0].trouble = "" }
+            return
+        }
+        if rpc_room(mut s, i) { set_off(mut s, id, .Send, mut c) }
+        return
+    }
+    let page = s.documents[i].editor.rpc[0]
+    if !page.client || page.finishing || page.learning { return }
+    if page.sending || page.call.is_none() || unapplied(s, id) {
+        c.send(.Notice(.Show(.Error("ยังส่งไม่ได้ รอให้พร้อมแล้วกดส่งอีกครั้ง"))))
+        return
+    }
+    let .Some(m) = s.documents[i].editor.message() else { return }
+    let job = outgoing(s, i)
+    job.request.messages = [m.to_owned()]
+    s.documents[i].editor.rpc[0].sending = true
+    set_out(mut s, .{ tab: id, run }, move job)
+}
+
+priv fn finish_rpc(mut s: State, tab: model.Id, i: u64) {
+    let .Some(at) = s.tabs.find(tab) else { return }
+    let page = s.documents[i].editor.rpc[0]
+    if page.finishing && !page.sending && page.call is .Some(id) {
+        s.rpc_writes.push((Run { tab, run: s.tabs.opened[at].run }, .Finish(id)))
+    }
+}
+
+/// Take work after the usual preparation, secret lookup and prompts.
+pub fn rpc_calls(mut s: State) -> Vec<(Run, desktop.request.grpc.Read)> needs { request.grpc.Calls } {
+    for id in std.mem.take(mut s.rpc_cancel) { request.grpc.Calls.cancel(id) }
+    let out: Vec<(Run, desktop.request.grpc.Read)> = []
+    for next in move std.mem.take(mut s.rpc_out) {
+        let from = next.from
+        if running(s, from).is_none() { continue }
+        let .Some(i) = rpc_at(s, from.tab) else { continue }
+        let page = s.documents[i].editor.rpc[0]
+        if page.call is .Some(id) {
+            desktop.request.grpc.protect(mut s.documents[i].editor.rpc[0].answer, next.job)
+            s.rpc_writes.push((from, .Say(id, move next.job)))
+            continue
+        }
+        let book: Option<net.grpc.schema.Book> = .None
+        if !page.learning {
+            let .Some(schema) = page.schema() else { stop(mut s, from.tab); continue }
+            let .Some(m) = schema.book.method(next.job.request.grpc.method) else { stop(mut s, from.tab); continue }
+            book = .Some(schema.book.clone())
+            s.documents[i].editor.rpc[0].client = m.client_streaming
+        }
+        let key = s.documents[i].editor.rpc[0].loading.clone()
+        let line = desktop.request.grpc.open(move next.job, move book, move key)
+        s.documents[i].editor.rpc[0].call = .Some(line.id)
+        out.push((from, move line))
+    }
+    out
+}
+
+priv fn rpc_heard(mut s: State, from: Run, move news: desktop.request.grpc.News, mut c: ui.Cmds<Msg>) {
+    let (.Some(i), .Some(at)) = (rpc_at(s, from.tab), running(s, from)) else { return }
+    match move news {
+        .Schema(result) => {
+            desktop.request.grpc.learned(mut s.documents[i].editor.rpc[0], move result)
+            desktop.request.http.example_message(mut s.documents[i].editor, .None)
+        }
+        .Event(e, ahead) => {
+            let ended = e.is_last()
+            if e is .Connected { .. } || ended { s.tabs.opened[at].pulse.on(if e is .Failed(_) { .Failed } else { .Arrived }, s.now) }
+            desktop.request.grpc.hear(mut s.documents[i].editor.rpc[0].answer, move e, ahead)
+            if !ended { return }
+        }
+        .Wrote(problem) => {
+            let pending = s.documents[i].editor.rpc[0].sending
+            s.documents[i].editor.rpc[0].sending = false
+            if !problem.is_empty() { c.send(.Notice(.Show(.Error(move problem)))) }
+            if pending { finish_rpc(mut s, from.tab, i) }
+            return
+        }
+    }
+    stop_asking(mut s, from.tab)
+    s.tabs.opened[at].run = 0
+    s.documents[i].editor.rpc[0].sending = false
+    s.documents[i].editor.rpc[0].call = .None
+}
+
+priv fn rpc_stream(mut s: State, id: model.Id, move msg: desktop.response.stream.Msg, mut c: ui.Cmds<Msg>) {
+    let .Some(i) = rpc_at(s, id) else { return }
+    let turn = s.ids.next().number()
+    let action = scoped(mut c, |move m: desktop.response.stream.Msg| -> Msg { .Reply { id, msg: .Stream(move m) } }) {
+        mut child => desktop.response.stream.on(mut s.documents[i].editor.rpc[0].answer.stream, move msg, turn, mut child)
+    }
+    match move action {
+        .None => {}
+        .Copy(text) => s.rpc_copy = .Some(move text)
+        .Save { bytes } => s.rpc_save = .Some(move bytes)
+        .Prepare { bytes } => s.pending.push(.Reply(.Prepare { tab: id, turn, bytes, content_type: "" }))
+    }
+}
+
+/// Whether the first call or reflection is ready to leave.
+pub fn needs_rpc(s: State) -> bool { !s.rpc_out.is_empty() }
