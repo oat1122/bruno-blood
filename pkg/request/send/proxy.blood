@@ -1,0 +1,127 @@
+/// The proxy of an exchange. Every hop chooses anew.
+namespace request.send
+
+priv fn barred(detail: str) -> model.contract.Failure { model.contract.Failure { kind: .Proxy, detail: detail.clone() } }
+
+/// The proxy that the options of an exchange name.
+priv fn via_of(options: model.contract.WireOptions, scheme: net.pool.Scheme) -> Option<net.proxy.Via> fails { model.contract.Failure } {
+    let .Through(text) = options.proxy else { return .None }
+    let server = server_of(text, options.proxy_auth)?
+    let tunnel = !server.forwards(scheme)
+    .Some(net.proxy.Via { server, tunnel })
+}
+
+priv fn server_of(text: str, login: model.Secret) -> net.proxy.Server fails { model.contract.Failure } {
+    match try net.proxy.Server.parse(text) {
+        .Ok(server) => {
+            if !login.is_empty() { server.login = login.clone() }
+            server.clone()
+        }
+        .Err(no) => { fail barred(no.detail) }
+    }
+}
+
+@derive(Copy)
+priv struct Bearing { leg: Leg, url: view str }
+
+/// Writes the proxy for one address into the options of its exchange.
+priv fn choose_proxy(mut c: net.h1.Client, mut trip: Trip, to: Bearing, mut options: model.contract.WireOptions)
+    needs { net.r#loop.Transport, std.sys.Poll, std.sys.Net, std.sys.Fs, std.tasks.Tasks, model.contract.Secrets } fails { model.contract.Failure } {
+    // An address that cannot be read is refused by the exchange itself.
+    let .Ok(url) = try std.url.parse(to.url) else { return }
+    let secure = url.scheme == "https"
+    let target = net.proxy.Target { secure, host: url.host, port: url.port ?? (if secure { 443u16 } else { 80u16 }) }
+    leave(to.leg.post.hub, to.leg.post.desk)
+    let settled = try settle_proxy(mut options, to.leg.job.context.collection.config.proxy, mut trip.scope)
+    return_to(to.leg.post.hub, to.leg.post.desk)
+    settled?
+    let found: Option<net.proxy.Server> = match way(to.leg, options, target)? {
+        .Direct => .None
+        .Through(server) => .Some(server.clone())
+        .Script(at) => ask_script(mut c, .{ leg: to.leg, at, options }, target)?
+    }
+    options.proxy = .Direct
+    options.proxy_bypass = ""
+    options.proxy_auth = model.Secret.new("")
+    let .Some(server) = found else { return }
+    options.proxy = .Through(server.text())
+    if server.login.is_empty() { return }
+    options.proxy_auth = server.login.clone()
+    let login = server.login.open()
+    let colon = std.bytes.find_byte(login, 0, login.len(), 58)
+    hide_long(mut trip.mask, login[..colon].clone())
+    if colon + 1 < login.len() { hide(mut trip.mask, login[colon + 1..].clone()) }
+    hide(mut trip.mask, std.enc.base64_str(login, .Standard))
+}
+
+/// What the settings of the app say, else this Mac.
+priv fn way(leg: Leg, options: model.contract.WireOptions, target: net.proxy.Target) -> net.proxy.Way
+    needs { net.r#loop.Transport } fails { model.contract.Failure } {
+    let passed = net.proxy.bypassed(options.proxy_bypass, target.host, target.port)
+    match options.proxy {
+        .Direct => .Direct
+        .Through(text) => if passed { .Direct } else { .Through(server_of(text, options.proxy_auth)?) }
+        .Script(at) => {
+            if passed { return .Direct }
+            let _ = machine_now(leg)
+            .Script(at.clone())
+        }
+        .ThisMac => {
+            let machine = machine_now(leg)
+            match try machine.way(target) {
+                .Ok(way) => way.clone()
+                .Err(no) => { fail barred("The proxy this Mac is set to cannot be used. ${no.detail}") }
+            }
+        }
+    }
+}
+
+/// What this Mac is set to. Another network can make a script answer in another way, so its answers go.
+priv fn machine_now(leg: Leg) -> net.proxy.Machine needs { net.r#loop.Transport } {
+    let machine = net.r#loop.Transport.proxies()
+    if machine.changed { leg.post.hub.scripts.with { mut known => known.clear() } }
+    machine
+}
+
+/// Lets a collection that says something about proxies win over the options.
+pub fn settle_proxy(mut options: model.contract.WireOptions, p: model.Proxy, mut scope: request.vars.Scope) needs { model.contract.Secrets }
+    fails { model.contract.Failure } {
+    match p.mode {
+        .Inherit => return
+        .Off => { options.proxy = .Direct; return }
+        .Custom => {}
+    }
+    let host = revealed(mut scope, .Plain(p.host.clone()))?.trim()
+    let port = revealed(mut scope, .Plain(p.port.clone()))?.trim()
+    if host.is_empty() { fail barred("The proxy of the collection has no host.") }
+    let address = if host.contains(":") && !host.starts_with("[") { "[$host]" } else { host }
+    let login = ""
+    if p.auth_enabled {
+        let user = revealed(mut scope, .Plain(p.username.clone()))?
+        let password = revealed(mut scope, p.password)?
+        if !user.is_empty() || !password.is_empty() { login = "$user:$password" }
+    }
+    options.proxy = .Through("${p.protocol}://$address${if port.is_empty() { "" } else { ":$port" }}")
+    options.proxy_auth = model.Secret.new(login)
+    options.proxy_bypass = revealed(mut scope, .Plain(p.bypass.clone()))?
+}
+
+/// Finds out which variables and secrets the proxy of a collection needs.
+pub fn proxy_inputs(mut scope: request.vars.Scope, p: model.Proxy) {
+    if !(p.mode is .Custom) { return }
+    for text in [p.bypass.clone(), p.host.clone(), p.port.clone()] { let _ = scope.render(text.clone(), .Text) }
+    if !p.auth_enabled { return }
+    let _ = scope.render(p.username.clone(), .Text)
+    require_key(mut scope, p.password)
+    let _ = scope.credential(p.password)
+}
+
+/// Blames the proxy for a connection that did not get past it.
+priv fn by_proxy(via: Option<net.proxy.Via>, f: model.contract.Failure) -> model.contract.Failure {
+    let .Some(v) = via else { return f.clone() }
+    if f.kind is .Proxy { return model.contract.Failure { phase: .Connect, ..f.clone() } }
+    let past = f.kind is .Cancelled | .InvalidRequest | .MissingFile || !(f.phase is .Resolve | .Connect | .Tls) || (v.tunnel && f.phase is .Tls)
+    if past { return f.clone() }
+    let detail = if f.kind is .Timeout { "It did not answer in time." } else { v.server.blame(f.detail) }
+    model.contract.Failure { kind: .Proxy, phase: .Connect, detail: "The proxy ${net.proxy.joined(v.server.host, v.server.port)} cannot be reached: $detail" }
+}

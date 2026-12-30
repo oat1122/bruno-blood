@@ -49,9 +49,6 @@ priv fn exchange(mut c: net.h1.Client, post: Post, step: Step) -> Passage
 }
 
 priv fn supported(options: model.contract.WireOptions) fails { model.contract.Failure } {
-    if !options.proxy.is_empty() {
-        fail model.contract.Failure { kind: .Proxy, detail: "B16: sending through a proxy is not built yet." }
-    }
     if options.version == .Http2 { fail refuse("B17: sending only over HTTP/2 is not built yet.") }
 }
 
@@ -67,22 +64,38 @@ priv fn pass(mut c: net.h1.Client, post: Post, step: Step, mut out: Passage)
     let length = "${out.asked_size}"
     let login = if to.login.is_empty() { "" } else { "Basic ${std.enc.base64_str(to.login, .Standard)}" }
     let headers = lines(step.headers, login)
+    let whole_address = to.via is .Some(v) && !v.tunnel
+    let host = to.text[std.bytes.find(to.text, 0, to.text.len(), "://") + 3..].clone()
+    host = host[..std.bytes.find_byte(host, 0, host.len(), 47)].clone()
+    let pass_word = if to.via is .Some(v) && whole_address { v.server.authorization() } else { "" }
+    if whole_address && !has(step.headers, "host") { headers.insert(0, .{ name: "Host", value: host }) ?? {} }
+    if !pass_word.is_empty() && !has(step.headers, "proxy-authorization") {
+        headers.push(net.h1.Header { name: "Proxy-Authorization", value: pass_word })
+    }
     if body.from_disk && !has(step.headers, "transfer-encoding") && !has(step.headers, "content-length") {
         headers.push(net.h1.Header { name: "Content-Length", value: length })
     }
     let limit = if step.request.options.timeout_ms == 0 { std.u64.MAX }
         else { step.request.options.timeout_ms.saturating_mul(1_000_000) }
     let request = net.h1.Request {
-        key: to.key.clone(), method: step.request.method.text().to_owned(), target: to.target.clone(), headers
+        key: to.key.clone(), via: to.via.clone(), method: step.request.method.text().to_owned(), target: to.target.clone(), headers
         body: if body.from_disk { .Chunks } else if step.request.body is .Empty { .Empty } else { .Memory(memory) }
         connect_ns: std.u64.MAX, timeout_ns: limit
     }
-    post.link.options.with { mut o => o = step.request.options.clone() }
+    let options = step.request.options.clone()
+    if whole_address {
+        // The certificate of the person is for the target, not for the proxy.
+        options.certificate = .None
+        options.passphrase = model.Secret.new("")
+    }
+    post.link.options.with { mut o => o = options.clone() }
     while post.link.report.try_recv() is .Ok(_) {}
     post.trace.with { mut t =>
         t.phase = .Resolve
         t.body = out.asked_size
-        t.secure = to.key.scheme == .Https
+        t.secure = to.key.scheme == .Https || (to.via is .Some(v) && v.tunnel)
+        if to.via is .Some(v) { t.proxy = v.server.text() }
+        t.tunnel = !whole_address
     }
     let pieces = std.sync.Channel.new<Vec<u8>>(4)
     defer pieces.release()
@@ -107,9 +120,12 @@ priv fn pass(mut c: net.h1.Client, post: Post, step: Step, mut out: Passage)
     let deadline = ear.deadline
     let answer = std.sync.Mutex.into_inner(move heard)
     if outcome.fault is .None { close_body(mut answer, post, deadline, outcome.bytes) }
-    out.failure = verdict(post, outcome, answer.failure, unread)
+    out.failure = verdict(post, outcome, answer.failure, unread).map { move f => by_proxy(to.via, f) }
     if outcome.fault is .Some(.Upload) && end >= deadline && !stopped(post) {
         out.failure = .Some(explain(.Timeout, .Send))
+    }
+    if out.failure is .None && to.via is .Some(v) && whole_address && answer.head.status == 407 {
+        out.failure = .Some(.{ kind: .Proxy, phase: .Receive, detail: net.proxy.unknown(v.server) })
     }
     measured(mut out, post, outcome, end)
     out.head = if answer.complete { .Some(move answer.head) } else { .None }
@@ -145,7 +161,7 @@ priv fn reported(post: Post, late: bool) -> Option<model.contract.Failure> {
     let why: Option<model.contract.Failure> = .None
     while post.link.report.try_recv() is .Ok(event) {
         let .Failed { failure, .. } = event else { continue }
-        if late != (failure.kind is .Timeout && failure.phase == .Tls) { continue }
+        if late != (failure.kind is .Timeout | .Proxy && failure.phase == .Tls) { continue }
         if !(why is .Some(known) && known.kind is .Tls(_)) { why = .Some(failure.clone()) }
     }
     why

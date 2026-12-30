@@ -113,8 +113,11 @@ For ordinary sends, cookies that servers set stay visible in the window. What go
 - AWS Signature V4 and OAuth 1.0 (`request.auth.sign`) sign every exchange anew, over the headers and cookies it goes out with. Redirects go by the address before it was signed. Another site gets no signature for AWS, and one of OAuth 1.0 only with `settings.forward_auth`. A body from a file is read once for its hash and once more to send it. Set `hub.home` to the home folder, or no AWS profile is found. The RSA methods of OAuth 1.0 sign through `model.contract.Keys` (`mac.tls.Keys` in the app); a key file stands in the folder of the collection and has no passphrase.
 - Client certificate: the first enabled one in `collection.config.certificates` whose domain fits the address of the hop. `*` stands for any text and a port may follow. One in `context.options` is offered to the first site only.
 - TLS: `context.options` has `verify_tls`, `ca_path` (PEM, added to the authorities of this Mac, or used alone when `system_cas` is off) and a client certificate with its passphrase. The files are read again for every connection. Another file, content or passphrase gets a new connection, and an empty file is refused instead of counting as none.
-- `collection.config.proxy`: `Off` drops `context.options.proxy`; `Custom` is refused with B16.
-- Refused with the number of their work item: proxy B16, HTTP/2 only B17, NTLM B14, gRPC B20, WebSocket B21.
+- Proxy, chosen anew for every hop and for the token server of OAuth 2.0: `collection.config.proxy` comes first (`Off` is direct; `Custom` may hold variables in every field, and its bypass list decides). With `Inherit`, `context.options.proxy` counts: `ThisMac` (the default), `Direct`, `Through("scheme://host:port")` with `proxy_auth` as `user:password`, or `Script(address)` for a PAC file. `proxy_bypass` belongs to the last two.
+  - `ThisMac` reads `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` first, in small or capital letters, then the settings of macOS. `localhost`, `127.0.0.0/8` and `::1` go direct there. A raw exchange (`Exchanges`) treats `ThisMac` as direct.
+  - Every proxy failure has the kind `Proxy`. The timeline names the proxy without its sign-in, which is hidden everywhere, and the target never gets it.
+  - A PAC script is read for up to 5 s, kept for 5 minutes and asked once for each scheme, host and port until the network changes. One that names a kind macOS leaves out (`SOCKS5`, `SOCKS4`, `HTTPS`, `HTTP`), cannot be read or does not answer within 10 s ends the send. It never goes direct instead.
+- Refused with the number of their work item: HTTP/2 only B17, NTLM B14, gRPC B20, WebSocket B21.
 
 ## OAuth 2.0
 
@@ -122,7 +125,7 @@ A send whose sign-in is OAuth 2.0 looks for its token first: in memory, then in 
 
 A token that ran out is renewed (`auto_refresh`), or a new one is asked for (`auto_fetch`). When the server refuses to renew and `auto_fetch` is off, the send ends and the old token stays. Sends that need the same token wait for the first of them. When there is no token of the kind that was chosen (`token_source`), the request is not sent.
 
-The token request is in the timeline as an exchange with the cause `Oauth2`. None of its events is passed on. When it fails, the request is not sent and `Failure.kind` is `SignIn`, also when the token server refused the connection, closed it or did not answer in time: `detail` names its host and the reason then.
+The token request is in the timeline as an exchange with the cause `Oauth2`. None of its events is passed on. When it fails, the request is not sent and `Failure.kind` is `SignIn` (`Proxy` when the proxy on the way failed), also when the token server refused the connection, closed it or did not answer in time: `detail` names its host and the reason then.
 
 What the token server answered is in the timeline, with its secrets hidden, only when all of it arrived and it reads as an answer of OAuth 2.0 in JSON or as a form. Of every other one the timeline says how many bytes came. `Location` and other headers with an address are shown without sign-in, query and fragment.
 

@@ -1,0 +1,103 @@
+/// Asking a PAC script through macOS, which runs it in a daemon of its own and sets it no time limit. So the question is
+/// put on a thread of the system, and only the waiting for it can end early.
+namespace mac.proxy
+
+/// The memory of one question. Two hold it: the thread that asks and the worker that waits.
+priv const Q_SCRIPT: u64 = 0
+priv const Q_URL: u64 = 8
+/// The `CFArray` that came, or 0, and then the error if there was one.
+priv const Q_LIST: u64 = 16
+priv const Q_ERROR: u64 = 24
+priv const Q_BELL: u64 = 32
+/// Counts those that are done with it.
+priv const Q_LEFT: u64 = 40
+priv const Q_DONE: u64 = 48
+priv const Q_BYTES: u64 = 56
+
+priv const LONGEST_NS: u64 = 10_000_000_000
+priv const LOOK_NS: i64 = 10_000_000
+
+/// Our own callback, and what it reaches memory with.
+pub shareable extern service Asked {
+    @c_symbol("mac_proxy_ask") priv fn ask() -> std.ffi.CFn<fn(u64)>
+}
+
+/// On a thread of the system. It can take as long as the script does.
+@c_fn("mac_proxy_ask")
+priv fn on_ask(q: u64) needs { Proxies } {
+    let error: u64 = 0
+    let list = Proxies.run(word(q, Q_SCRIPT), word(q, Q_URL), mut error)
+    set(q, Q_LIST, list)
+    set(q, Q_ERROR, error)
+    set(q, Q_DONE, 1)
+    let _ = Proxies.ring(word(q, Q_BELL))
+    forget(q)
+}
+
+/// Lets go of a question. The last one to do so frees it.
+pub fn forget(q: u64) needs { Proxies } {
+    if q == 0 || Proxies.add(q + Q_LEFT, 1, 5) == 0 { return }
+    for at in [Q_SCRIPT, Q_URL, Q_LIST, Q_ERROR] { if word(q, at) != 0 { Proxies.release(word(q, at)) } }
+    Proxies.drop(word(q, Q_BELL))
+    Proxies.free(q)
+}
+
+/// Asks what `script` says about `address`. A question that was given up stays in `asked`, and the next one waits for its
+/// end first: a script that never ends holds one thread of each worker and no more.
+pub fn consult(script: str, address: str, mut asked: u64, stop: std.sync.Atomic<bool>) -> net.proxy.Answer
+    needs { Proxies, Asked } {
+    if asked != 0 {
+        if ended(asked, stop) is .Some(early) { return early }
+        forget(asked)
+        asked = 0
+    }
+    let place = string(address)
+    let url = Proxies.url(0, place, 0)
+    Proxies.release(place)
+    if url == 0 { return .Failed("The address cannot be given to the proxy script.") }
+    let q = Proxies.calloc(1, Q_BYTES)
+    set(q, Q_SCRIPT, string(script))
+    set(q, Q_URL, url)
+    set(q, Q_BELL, Proxies.bell(0))
+    Proxies.later(Proxies.queue(0, 0), q, Asked.ask())
+    asked = q
+    if ended(q, stop) is .Some(early) { return early }
+    let answer = answer_of(q)
+    forget(q)
+    asked = 0
+    answer
+}
+
+/// Waits for the end of a question. Answers when the wait ended before.
+priv fn ended(q: u64, stop: std.sync.Atomic<bool>) -> Option<net.proxy.Answer> needs { Proxies } {
+    let limit = std.perf.now_ns() + LONGEST_NS
+    while word(q, Q_DONE) == 0 {
+        if stop.load(.Acquire) { return .Some(.Stopped) }
+        if std.perf.now_ns() > limit { return .Some(.Failed("The proxy script did not answer within 10 seconds.")) }
+        let _ = Proxies.wait(word(q, Q_BELL), Proxies.time(0, LOOK_NS))
+    }
+    .None
+}
+
+priv fn answer_of(q: u64) -> net.proxy.Answer needs { Proxies } {
+    let list = word(q, Q_LIST)
+    if list == 0 {
+        let error = word(q, Q_ERROR)
+        let words = if error == 0 { 0u64 } else { Proxies.describe(error) }
+        defer { if words != 0 { Proxies.release(words) } }
+        return .Failed("The proxy script could not be run. ${text_of(words)}".trim())
+    }
+    if Proxies.kind(list) != Proxies.array_kind() || Proxies.count(list) == 0 { return .Failed("The proxy script named no proxy.") }
+    let first = Proxies.at(list, 0)
+    let host = text_of(Proxies.get(first, constant(Proxies.host_key())))
+    let port = number_of(Proxies.get(first, constant(Proxies.port_key())))
+    let scheme = match text_of(Proxies.get(first, constant(Proxies.type_key()))) {
+        "kCFProxyTypeNone" => return .Direct
+        // Both are plain HTTP to the proxy. The second is for an https address.
+        "kCFProxyTypeHTTP" | "kCFProxyTypeHTTPS" => "http"
+        "kCFProxyTypeSOCKS" => "socks5"
+        other => return .Failed("The proxy script named a proxy of the kind $other.")
+    }
+    if host.is_empty() || port <= 0 || port > 65535 { return .Failed("The proxy script named a proxy without a host or a port.") }
+    .Through("$scheme://${net.proxy.joined(host, port.to_u16())}")
+}

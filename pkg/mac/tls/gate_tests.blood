@@ -1,0 +1,187 @@
+/// A proxy for the tests: HTTP, SOCKS4, SOCKS4a and SOCKS5 on one port, told apart by the first byte.
+/// Every name it is asked for is this Mac, so a name that exists nowhere shows who looked it up.
+namespace mac.tls
+
+/// `login` is `user:password`, or empty when everybody may pass. A `drip` gate sends its replies one byte at a time.
+priv struct Rules { login: str = "", drip: bool = false }
+
+/// What a gate was asked, one line for each question, and the heads of the plain requests it answered itself.
+priv struct Gate { port: u16, book: std.sync.Mutex<Vec<str>>, over: std.sync.Atomic<bool>, rules: Rules }
+
+priv struct Passage {
+    near: std.os.Fd
+    far: Option<std.os.Fd> = .None
+    greeted: bool = false
+    signed: bool = false
+    /// Bytes on their way to the target, and to the client.
+    up: std.bytes.Bytes
+    down: std.bytes.Bytes
+    done: bool = false
+}
+
+/// Runs `act` beside a gate and gives what the gate was asked.
+@inline
+priv fn gated(rules: Rules, act: |u16| -> ()) -> Vec<str> needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let gate = Gate {
+        port: std.sys.Net.local_port(listener)?, book: std.sync.Mutex.new<Vec<str>>([]), over: std.sync.Atomic.new(false), rules: rules.clone()
+    }
+    scope {
+        let keeper = fork { keep(listener, gate) }
+        act(gate.port)
+        gate.over.store(true, .Release)
+        keeper.join_ok()
+    }
+    let Gate { book, .. } = move gate
+    std.sync.Mutex.into_inner(move book)
+}
+
+priv fn keep(listener: std.os.Fd, gate: Gate) needs { std.sys.Net, std.sys.Clock } {
+    let all: Vec<Passage> = []
+    while !gate.over.load(.Acquire) {
+        let busy = false
+        while (try std.sys.Net.accept_nonblocking(listener)) is .Ok(fd) {
+            let _ = try std.sys.Net.set_nonblocking(fd, true)
+            all.push(Passage { near: move fd, up: std.bytes.Bytes.new(), down: std.bytes.Bytes.new() })
+            busy = true
+        }
+        let i: u64 = 0
+        while i < all.len() {
+            if serve_one(mut all[i], gate) { busy = true }
+            if all[i].done { if (try all.swap_remove(i)) is .Ok(gone) { leave_gate(move gone) } } else { i += 1 }
+        }
+        if !busy { nap(1) }
+    }
+    for p in move all { leave_gate(move p) }
+}
+
+priv fn leave_gate(move p: Passage) needs { std.sys.Net } {
+    let Passage { near, far, .. } = move p
+    std.sys.Net.close_quiet(move near)
+    if move far is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+}
+
+/// Moves what can be moved. True when something did.
+priv fn serve_one(mut p: Passage, gate: Gate) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let moved = pull(p.near, mut p.up, mut p.done)
+    if p.far is .None && moved && !p.done { admit(mut p, gate) }
+    if p.far is .Some(far) {
+        if pull(far, mut p.down, mut p.done) { moved = true }
+        if pour(far, mut p.up, mut p.done) { moved = true }
+    }
+    if pour(p.near, mut p.down, mut p.done) { moved = true }
+    moved
+}
+
+priv fn pull(fd: std.os.Fd, mut into: std.bytes.Bytes, mut done: bool) -> bool needs { std.sys.Net } {
+    if into.len() > 1_000_000 { return false }
+    match try std.sys.Net.recv_upto(fd, mut into, 65536) {
+        .Ok(0) => { done = true; false }
+        .Ok(_) => true
+        .Err(e) => { if !(e.kind is .WouldBlock) { done = true }; false }
+    }
+}
+
+priv fn pour(fd: std.os.Fd, mut from: std.bytes.Bytes, mut done: bool) -> bool needs { std.sys.Net } {
+    if from.is_empty() { return false }
+    match try std.sys.Net.send_from(fd, from, 0) {
+        .Ok(n) => { from = std.bytes.Bytes.from_vec(from.view_of()[n..].to_vec()); n > 0 }
+        .Err(e) => { if !(e.kind is .WouldBlock) { done = true }; false }
+    }
+}
+
+priv fn note(gate: Gate, line: str) { gate.book.with { mut book => book.push(line.clone()) } }
+
+priv fn reply(mut p: Passage, gate: Gate, bytes: [u8]) needs { std.sys.Net, std.sys.Clock } {
+    if !gate.rules.drip { p.down.push_bytes(bytes); return }
+    for i in 0u64..bytes.len() {
+        let _ = try std.sys.Net.send(p.near, bytes[i..i + 1])
+        nap(1)
+    }
+}
+
+/// Opens the way to the target. Every name is this Mac.
+priv fn reach(mut p: Passage, port: u16) -> bool needs { std.sys.Net } {
+    let .Ok(fd) = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) else { return false }
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    let before = std.mem.replace(mut p.far, .Some(move fd))
+    if move before is .Some(old) { std.sys.Net.close_quiet(move old) }
+    true
+}
+
+priv fn admit(mut p: Passage, gate: Gate) needs { std.sys.Net, std.sys.Clock } {
+    match p.up.view_of()[0] {
+        4 => admit_old(mut p, gate)
+        5 => admit_new(mut p, gate)
+        1 if p.greeted => admit_new(mut p, gate)
+        _ => admit_http(mut p, gate)
+    }
+}
+
+priv fn admit_http(mut p: Passage, gate: Gate) needs { std.sys.Net, std.sys.Clock } {
+    let end = std.bytes.find(p.up.view_of(), 0, p.up.len(), "\r\n\r\n")
+    if end >= p.up.len() { return }
+    let head = std.text.from_utf8_lossy(p.up.view_of()[..end])
+    p.up = std.bytes.Bytes.from_vec(p.up.view_of()[end + 4..].to_vec())
+    note(gate, head)
+    let wanted = "Proxy-Authorization: Basic ${std.enc.base64_str(gate.rules.login, .Standard)}"
+    if !gate.rules.login.is_empty() && !head.contains(wanted) {
+        reply(mut p, gate, "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"gate\"\r\nContent-Length: 4\r\n\r\nnope")
+        return
+    }
+    if !head.starts_with("CONNECT ") {
+        reply(mut p, gate, "HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nby gate")
+        return
+    }
+    let place = head.split(" ")[1].clone()
+    let port = std.num.parse_u64(place.split(":")[place.split(":").len() - 1]) ?? 0
+    if reach(mut p, port.to_u16()) { reply(mut p, gate, "HTTP/1.1 200 Connection established\r\nX-Gate: yes\r\n\r\n") }
+    else { reply(mut p, gate, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 15\r\n\r\nnobody is there") }
+}
+
+/// SOCKS4 and 4a.
+priv fn admit_old(mut p: Passage, gate: Gate) needs { std.sys.Net, std.sys.Clock } {
+    let seen = p.up.view_of().to_vec()
+    if seen.len() < 9 || seen[seen.len() - 1] != 0 { return }
+    let port = seen[2].to_u16() * 256 + seen[3].to_u16()
+    let user_end = std.bytes.find_byte(seen, 8, seen.len(), 0)
+    let by_name = seen[4] == 0 && seen[5] == 0 && seen[6] == 0
+    if by_name && user_end + 1 == seen.len() { return }
+    let host = if by_name { std.text.from_utf8_lossy(seen[user_end + 1..seen.len() - 1]) } else { "${seen[4]}.${seen[5]}.${seen[6]}.${seen[7]}" }
+    note(gate, "SOCKS4 $host:$port")
+    p.up = std.bytes.Bytes.new()
+    let known = gate.rules.login.is_empty() || gate.rules.login.starts_with("${std.text.from_utf8_lossy(seen[8..user_end])}:")
+    let code: u8 = if !known { 93 } else if reach(mut p, port) { 90 } else { 91 }
+    let answer: Vec<u8> = [0, code, 0, 0, 0, 0, 0, 0]
+    reply(mut p, gate, answer)
+}
+
+priv fn admit_new(mut p: Passage, gate: Gate) needs { std.sys.Net, std.sys.Clock } {
+    let seen = p.up.view_of().to_vec()
+    p.up = std.bytes.Bytes.new()
+    if !p.greeted {
+        p.greeted = true
+        let wanted: u8 = if gate.rules.login.is_empty() { 0 } else { 2 }
+        let offered = std.bytes.find_byte(seen, 2, seen.len(), wanted) < seen.len()
+        let answer: Vec<u8> = [5, if offered { wanted } else { 255 }]
+        p.signed = wanted == 0
+        reply(mut p, gate, answer)
+        return
+    }
+    if !p.signed {
+        let user = std.text.from_utf8_lossy(seen[2..2 + seen[1].to_u64()])
+        let word = std.text.from_utf8_lossy(seen[3 + seen[1].to_u64()..])
+        p.signed = "$user:$word" == gate.rules.login
+        let answer: Vec<u8> = [1, if p.signed { 0 } else { 1 }]
+        reply(mut p, gate, answer)
+        return
+    }
+    let n = seen.len()
+    let port = seen[n - 2].to_u16() * 256 + seen[n - 1].to_u16()
+    let host = if seen[3] == 3 { std.text.from_utf8_lossy(seen[5..n - 2]) } else { "address of the kind ${seen[3]}" }
+    note(gate, "SOCKS5 $host:$port")
+    let answer: Vec<u8> = [5, if reach(mut p, port) { 0 } else { 5 }, 0, 1, 0, 0, 0, 0, 0, 0]
+    reply(mut p, gate, answer)
+}
