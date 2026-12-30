@@ -34,6 +34,13 @@ paths:
 - `assert` ไม่รับข้อความท้าย · ชื่อฟังก์ชันซ้ำใน namespace เดียวกันไม่ได้ รวมไฟล์เทสต์
 - เทสต์ใน `pkg/request/send` ที่ `assert` ล้มภายใน `stage { }` จะค้างจนหมดเวลา ให้คืนค่าออกมาก่อนแล้วค่อย `assert`
 - เทสต์ความเร็วต้องรันแบบ `--release`
+- `check` ผ่านยังไม่แปลว่า `build --release` ผ่าน → build หลังรวมงานใหญ่
+- `std.bytes.find_byte(buf, from, to, x)` คืน `to` เมื่อไม่พบ ไม่ใช่ `Option`
+- `text[a..b]` เป็น view → `.clone()` ก่อนเก็บ · `.clone()` ของ `view T` ยังเป็น view → `.to_owned()`
+- arm แรกของ `match`/`if` ที่ไม่มีชนิดคาดหวังต้องเขียนชื่อ enum เต็ม
+- array คงที่ (`[T; N]`) ไม่มี method → `X[0..X.len()]` แล้วใช้ `any`, `find_index` (ไม่มี `contains`)
+- `$$` ในสตริงคือ `$` · ไม่มี `Vec.join` (ใช้ `std.text.join`), `rfind_index`, `Range.rev`
+- struct ที่มี field `priv` สร้างจาก namespace อื่นไม่ได้ · เขียน field `priv` จาก namespace อื่นก็ไม่ได้ (รวมในเทสต์)
 
 ## UI
 - หน้าจอ = `draw(state, mut v)` วาดอย่างเดียว + `on(mut state, msg, cmds)` แก้ state อย่างเดียว
