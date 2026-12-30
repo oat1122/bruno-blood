@@ -19,28 +19,43 @@ priv fn listing(q: convert.js.lua.Query, ask: Ask) -> Option<convert.js.lua.Deci
     }
     if ask.form == .Before { return .Some(called_back(q, own) ?? prepared(q, own) ?? by_table(own, LIST)?) }
     if own.form == .Call && own.key == "idx()" {
-        if own.args.is_empty() { own.args = [text_of(q.id?, "0")] }
+        if own.args.is_empty() && ask.key.ends_with("get()") { own.args = [text_of(q.id?, "0")] }
+        if own.args.is_empty() { return .Some(refused("api", "${ask.said}: it needs a position.")) }
         own.args[0].lua = after(own.args[0].lua)
     }
-    if own.form == .Call { keep_this(mut own) }
+    if own.form == .Call {
+        for (name, _, most, _) in WITH_FUNCTION {
+            if name == own.key && own.args.len() > most + 1 { return .Some(refused("api", "${ask.said}: it takes a function and the `this` of it here.")) }
+        }
+        keep_this(mut own)
+    }
+    let row = row_name(q, owner)
     if own.form == .Call && plain_name(own.key) is .Some(name) && !takes_rows(q, own.key) {
         let args: Vec<str> = ["$owner.all()", convert.js.lua.quote(name)]
         for a in own.args { args.push(a.lua.clone()) }
-        let kind: convert.js.lua.Kind = if name is "map" | "filter" { .List } else if name == "find" { .Optional } else { .Unknown }
-        return .Some(.Lua { text: "js.method(${std.text.join(args, ", ")})", kind })
+        let text = "js.method(${std.text.join(args, ", ")})"
+        if name == "find" { return .Some(.Root { text, kind: .Maybe, root: row }) }
+        return .Some(.Lua { text, kind: if name is "map" | "filter" { .List } else { .Unknown } })
     }
-    by_table(own, LIST)
+    let d = by_table(own, LIST)?
+    if d is .Root { text, kind, .. } { return .Some(.Root { text: text.clone(), kind, root: row }) }
+    .Some(d)
+}
+
+/// The root of a row. Postman keeps the names of headers as the server spells them, and only there it matters.
+priv fn row_name(q: convert.js.lua.Query, owner: str) -> str {
+    if owner == "res.headerList" && q.path[0] == "pm" { "@small_row" } else { "@row" }
 }
 
 priv const LIST: [(str, str, convert.js.lua.Kind); 23] = [
     ("get()", "^.get(@)", .Unknown)
-    ("one()", "^.one(@)", .Optional)
-    ("idx()", "^.idx(@)", .Optional)
+    ("one()", "^.one(@) -> @row", .Maybe)
+    ("idx()", "^.idx(@) -> @row", .Maybe)
     ("all()", "^.all(@)", .Json)
     ("count()", "^.count(@)", .Number)
     ("indexOf()", "math.max(^.indexOf(@1) - 1, -1)", .Number)
     ("has()", "^.has(@)", .Bool)
-    ("find()", "^.find(@)", .Optional)
+    ("find()", "^.find(@) -> @row", .Maybe)
     ("filter()", "^.filter(@)", .Json)
     ("each()", "^.each(@)", .Unknown)
     ("map()", "^.map(@)", .List)
@@ -94,10 +109,10 @@ priv fn called_back(q: convert.js.lua.Query, own: Ask) -> Option<convert.js.lua.
     let row = WITH_FUNCTION[0..WITH_FUNCTION.len()].find_index({ r => r.0 == own.key })?
     if ids.is_empty() || !is_function(q, ids[0]) { return .None }
     let (_, _, before, returns) = WITH_FUNCTION[row]
-    let item = if own.on == "res.headerList" && q.path[0] == "pm" { "@small_row" } else { "@row" }
+    let item = row_name(q, own.on)
     let roots: Vec<str> = if before == 1 { [item.clone()] } else { ["", item.clone()] }
     let rows = takes_rows(q, own.key)
-    let args: Vec<convert.js.lua.Part> = [.Function { id: ids[0], roots, returns: if rows || returns == .Nothing { returns } else { .Value } }]
+    let args: Vec<convert.js.lua.Part> = [.Function { id: ids[0], roots, returns: if returns == .Nothing { left_alone(q, ids[0]) } else if rows { returns } else { .Value } }]
     for id in ids[1..] { args.push(.Value { id }) }
     .Some(.Arrange { args })
 }
@@ -105,32 +120,57 @@ priv fn called_back(q: convert.js.lua.Query, own: Ask) -> Option<convert.js.lua.
 /// `add({ key: "Accept", value: "text/html" })` reads better with two arguments. A place in the list means nothing here.
 priv fn row_given(q: convert.js.lua.Query, owner: str) -> convert.js.lua.Decision {
     let ids = given(q) ?? { return .Pass }
-    if ids.len() > 1 && q.path[q.path.len - 1] is "insert" | "insertAfter" { ids.truncate(1) }
+    if ids.len() > 1 && q.path[q.path.len - 1] is "insert" | "insertAfter" {
+        if ids.len() > 2 || !convert.js.lua.is_still(q.program, ids[1]) {
+            return refused("api", "insert: a place in the list means nothing here. Leave the second argument away.")
+        }
+        ids.truncate(1)
+    }
     if ids.is_empty() || owner == "bru.cookies" { return calling_back(q, ids, "@value") }
-    if row_of(q.program, ids[0]) is .Some(row) { return .Arrange { args: [.Value { id: row.key }, .Value { id: row.value }] } }
+    if fields_of(q.program, ids[0]) is .Some(fields) && fields.any({ f => f.0 == "disabled" }) {
+        return refused("api", "disabled: every row of this list is sent. Leave out the one that is not.")
+    }
+    if ids.len() == 1 && row_of(q.program, ids[0]) is .Some(row) { return .Arrange { args: [.Value { id: row.key }, .Value { id: row.value }] } }
     .Arrange { args: [convert.js.lua.Part.Value { id } for id in ids] }
 }
 
 @derive(Copy)
 priv struct Row { key: script.js.ExprId, value: script.js.ExprId }
 
-/// `{ key: k, value: v }` and nothing else that matters.
+/// `{ key: k, value: v }` and nothing else that matters. The key comes first here, so the order must not matter either.
 priv fn row_of(p: script.js.Program, id: script.js.ExprId) -> Option<Row> {
     let key: Option<script.js.ExprId> = .None
     let value: Option<script.js.ExprId> = .None
+    let in_order = true
     for (name, x) in fields_of(p, id)? {
-        match name { "key" | "name" => key = .Some(x), "value" => value = .Some(x), "description" | "type" => {}, _ => return .None }
+        match name {
+            "key" | "name" => {
+                if key.is_some() { return .None }
+                key = .Some(x)
+                if value.is_some() { in_order = false }
+            }
+            "value" => value = .Some(x)
+            "description" | "type" if convert.js.lua.is_still(p, x) => {}
+            _ => return .None
+        }
     }
-    .Some(Row { key: key?, value: value? })
+    let row = Row { key: key?, value: value? }
+    if in_order || may_swap(p, row.key, row.value) { .Some(row) } else { .None }
 }
 
-/// The fields of an object literal in which every name is plain.
+/// The fields of an object literal in which every name is plain and stands once.
 priv fn fields_of(p: script.js.Program, id: script.js.ExprId) -> Option<Vec<(str, script.js.ExprId)>> {
     let .Object { members } = p.expr(id).kind else { return .None }
     let out: Vec<(str, script.js.ExprId)> = []
     for m in members {
         let .Value { key, value } = m.kind else { return .None }
-        match key.kind { .Name { name } | .Text { value: name } => out.push((name.clone(), value)), _ => return .None }
+        match key.kind {
+            .Name { name } | .Text { value: name } => {
+                if out.any({ f => f.0 == name }) { return .None }
+                out.push((name.clone(), value))
+            }
+            _ => return .None
+        }
     }
     .Some(out)
 }

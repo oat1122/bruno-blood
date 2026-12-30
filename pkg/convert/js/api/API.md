@@ -38,6 +38,7 @@ pub fn postman(q: convert.js.lua.Query) -> convert.js.lua.Decision
 | `module` | `require` of something that is not here |
 | `library` | A function of a known library that is not here |
 | `assertion` | Words of chai that `script.expect` does not have |
+| `limit` | A file that is longer than the engine takes. Nothing of the script stands in it |
 | `syntax`, `dynamic`, `unicode`, `unsupported`, `generator`, `depth`, `lua` | [The language itself](../lua/API.md#j4-diagnostics) |
 
 ## Where the scripts come from
@@ -69,6 +70,11 @@ Names with `@` stand for what a script holds: `@reply` is an answer of `bru.send
 | an assertion | `words.blood`, then `expect.blood`, `assert.blood`, `response.blood` for `pm.response.to` |
 | a library | `modules.blood`, then `digests.blood`, `bytes.blood`, `schemas.blood`, `lodash.blood`, `fakes.blood` |
 | a global of the language's host | `globals.blood`, `plain.blood` |
+| `test`, `pm.test` and functions that a host calls | `cases.blood`, `callbacks.blood` |
+| the order in which arguments are evaluated | `order.blood` |
+
+No check may pass that fails in Bruno or Postman. Where a rule cannot be exact, it answers with an issue. `kinds_tests.blood`
+runs usual checks against twelve kinds of answers and says which of them pass.
 
 A new row needs a row in the test table of the same subject: JavaScript, the exact Lua, and what it does where the module exists.
 `corpus_tests.blood` turns every script of the samples and counts. `golden_tests.blood` holds usual scripts whole.

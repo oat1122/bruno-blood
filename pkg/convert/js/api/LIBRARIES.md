@@ -9,7 +9,7 @@ D8 requests and cookies. Names, arguments and results are fixed here: changing o
 - Wrong arguments raise an error with a text that a person understands. A missing optional argument is `nil`.
 - Where Bruno or Postman take a callback, it is the last argument and gets `(error, result)`. `error` is `nil` or a table
   with `message`. It is called before the function returns. Without a callback the error is raised as a text: a turned `catch`
-  makes a `js.Error` of it, which seven tests of Bruno ask for with `instanceof Error`.
+  gets a `js.Error` made of it, which seven tests of Bruno ask for with `instanceof Error`.
 - Lists start at 1. Results that come from JSON use `null` of `script.value` for null.
 - *Seen* counts calls in the samples: 1,428 scripts of `compat/references`, `packages/bruno-tests`, `e2e/tests` and the Postman
   collections.
@@ -104,7 +104,7 @@ An unknown option is an error. No DTD, no entities from outside.
 | `lodash.chunk(list, size)` | Lists of up to `size` items | `_.chunk` | 2 |
 | `lodash.capitalize(text)` | The first letter large, all others small | `_.capitalize` | 1 |
 
-`js.Date` counts in UTC. `date.format` has to use the same zone, whichever is chosen.
+`date.format` shows local time, as `js.Date` does.
 `moment().unix()`, `.valueOf()` and `.toISOString()` need no module. 44 functions of lodash are written with `js` or plain Lua
 (`lodash.blood`, end of `modules.blood`).
 

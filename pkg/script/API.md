@@ -113,7 +113,7 @@ fn at(text: [u8], path: [Step]) -> Option<lua.Value> fails { script.engine.Failu
 
 - `decode` and `encode` convert host values. `at(text, [.Key("a"), .Index(0), .Key("c")])` selects one value without building the rest. Source indexes start at zero. Missing paths give `.None` and JSON null gives `.Some`. Duplicate names keep the last value in the first position.
 - To expose JSON to Lua, return `script.value.results(text, .Some(c.run))?` in the host and use `json.wrap(host.body)` in the module. In a running script the equivalent is `json.value(host.body())`. The wrapper restores null identity and numeric metatables. It also joins pieces of deep trees across the VM's 512-level limit. Direct host calls and `engine.eval` still have that limit.
-- Lua has `json.decode(text)`, `json.encode(value [, indent])`, `json.array(t)` and `null`. Arrays start at one. An unmarked empty table encodes as `{}`. A marked empty list encodes as `[]`. The marker is visible as the boolean key `true` in `pairs`. Boolean keys are reserved for the bridge. `nil` encodes as JSON null. Indentation is clamped to 0–10 spaces.
+- Lua has `json.decode(text)`, `json.encode(value [, indent])`, `json.array(t)` and `null`. Arrays start at one. An unmarked empty table encodes as `{}`. A marked empty list encodes as `[]`. The marker is visible as the boolean key `true` in `pairs`. Boolean keys are reserved for the bridge. `nil` encodes as JSON null. Indentation is clamped to 0–10 spaces. A field of `null` cannot be read or written: `null.x` fails like a field of nil. `print` shows a table as JSON.
 - Objects retain field order. JSON containers may nest 1,000 deep. Errors from `json.encode` use paths such as `body.items[3].price`. Raw table entries are read without invoking user metamethods.
 - A number matching its double's shortest decimal is an ordinary Lua number, including negative zero. Its spelling can change, e.g. `1.00` becomes `1`. Other numbers keep their original bytes for `tostring` and encoding. Arithmetic produces an ordinary double. Two such boxed numbers compare by their nearest doubles. Lua 5.1 only dispatches comparison metamethods between tables. For comparison with a plain number use `x + 0 > 3` or `x + 0 == 3`. Direct mixed equality is false and mixed ordering raises an error.
 
@@ -189,6 +189,9 @@ end)
 - `property` changes the subject. `own` ignores metatable lookup. `nested.property` and `jsonBody` read dotted and bracketed paths, including quoted keys. Assertion indices count from zero, Lua array access from one. `jsonBody()` checks for an object or list, one table checks deep equality, one path checks existence, and a path with a value checks deep equality there.
 - `include` also modifies `keys`, `members` and `oneOf`. `have.all.keys` requires an exact set, `include.all.keys` allows extras, and `Not` inverts the selected condition. Both length words can precede order checks. String length counts UTF-16 units.
 - `a("array")` recognizes dense lists and marked arrays. Plain `{}` is an object. `Nil` and `Undefined` mean Lua nil. `Null` means JSON null. `ok` uses JavaScript truthiness. Numeric comparisons use the nearest double for boxed numbers, as in `script.value`. Reports preserve their digits. Deep equality tracks pairs of tables to handle cycles.
+- What chai refuses to compare fails, also behind `Not`: `empty`, `include` or a length of nil or a number, `property` of nil, `members` of no list, an order check of a text. So `expect(body.missing).to.Not.include("a")` does not pass.
+- A table can say more about itself in its metatable, as the values of `script.ported` do. `__type` is the name for `a`. `__inside` is a function that gives what the table holds, for deep equality, or `true` if it equals only itself.
+  Two values of the type `date` also have an order, by the first thing that they hold.
 - `throw([substring])` checks a Lua error message. Lua has no JS error classes or RegExp objects. `match` accepts a JavaScript pattern string, bare or delimited like `"/a.c/i"`. It uses `script.check.run` with `Matches`. Flags `i m s` affect matching, `y` anchors the start, `d g u` need no extra state for a single UTF-8 search. Missing values never match. JS class assertions and `assert.*` are outside D4. `jsonSchema` belongs to D5.
 
 ### Limits and cost
@@ -254,7 +257,7 @@ layer Bru(state: view std.sync.Mutex<script.api.http.State>, renderer: view Inte
 
 - D11 constructs `script.api.bru.Interpolation { fill: fill }` on the worker. The function gets the current context under the request lock. Build a `request.vars.Scope` from its layers and call its cycle-bounded `render` once in the corresponding mode. Return the expanded text and all secret values used, including nested and expanded values. Do not re-enter the mutex. Only trusted requests may resolve secrets. Resolve `.Stored` to `.Unsaved` before use and supply permitted process variables in a `.Process` layer. D7 never reads the OS environment.
 - `getVar` follows Global < Collection < Environment < Folder < Request < Oauth2 < Runtime < Prompt. A later peer wins. `hasVar`, `getAllVars` and the unqualified setters and deletions address Runtime. The four `getAll…Vars` return ordered, unexpanded copies. Process values are also literal. `bru.interpolate` accepts text or a JSON table. Numbers, null and empty lists use `script.value`. Names allow ASCII letters, digits, underscore, dot and hyphen. Empty sets fail.
-- Read `state.context.layers` for the current variables and hand `state.outcome.changes` directly to batch. Entries are ordered `model.contract.VarChange` values. Text is unquoted, other values are JSON, null is `.Object` with text `null`, and deletion has `value: .None`. Environment, Global and Collection changes have `keep` set. `state.clears` records each delete-all as `Clear { level, keep, start, count }` with its zero-based range of individual deletions, even when empty. Leave disabled rows alone when saving.
+- Read `state.context.layers` for the current variables and hand `state.outcome.changes` directly to batch. Entries are ordered `model.contract.VarChange` values. Text is unquoted, other values are JSON, null is `.Object` with text `null`, and deletion has `value: .None`. A setter that gets nil deletes. Environment, Global and Collection changes have `keep` set. `state.clears` records each delete-all as `Clear { level, keep, start, count }` with its zero-based range of individual deletions, even when empty. Leave disabled rows alone when saving.
 - `outcome.next` is `.Following` until a script sets a name or explicitly supplies nil (`.Stop`). `skip` and `stop` are independent. Populate `outcome.tests` and `state.assertions` for the two result readers. Assertion `rhsExpr` and `rhsOperand` use the available `expected` text. Capture prints in a host layer and redact prints and failures with `state.secrets` before reporting. Direct secret reads, bulk reads and renderer disclosures accumulate there across failures.
 - New variables are limited to 4,096 rows across layers, 1,024 bytes per name, and 1 MiB per value. The journal holds at most 8,192 changes and clear markers and 8 MiB of names and values. Secret reads retain at most 4,096 distinct values totalling 8 MiB. Expanded text and bulk tables are limited to 8 MiB each. The pipeline owns the initial input and must bound expansion while producing it.
 - `isSafeMode()` always returns true. Both minifiers are available. XML minification handles element whitespace, comments, CDATA and quoted attributes without resolving entities. `sleep` checks cancellation every 10 ms. D8 and the OAuth credential functions can be attached by later modules extending `bru`. The remaining differences are listed in [differences.md](../../docs/differences.md).
@@ -281,12 +284,15 @@ A direct delay can use `bru.sleep` even in the ordinary template.
 ```blood
 fn module() -> script.engine.Module
 fn library() -> Library fails { script.engine.Failure }
-struct Inputs { now: fn() -> f64, random: fn() -> f64 }
+struct Inputs { now: fn() -> f64, random: fn() -> f64, zone: Option<fn(f64) -> f64> = .None }
 layer Runtime(lib: view Library, inputs: view Inputs): script.engine.Host needs { script.engine.Host }
 ```
 
 Compile both libraries once. Supply named functions returning UTC milliseconds since the
-Unix epoch and a random number in [0, 1). Tests can supply fixed values.
+Unix epoch and a random number in [0, 1). Tests can supply fixed values. `zone` gives the
+seconds that the clock on the wall is ahead of UTC at a time in milliseconds. `js.Date` reads
+and shows local time with it. Without it that clock shows UTC. A layer that answers `now` and
+`random` of `jsHost` itself has to answer `zone` too.
 
 ```blood
 let lib = script.ported.library()?
@@ -304,8 +310,13 @@ Additional methods load by group on first use. Each VM has its own metadata, glo
 promise queue and timer list. The writer emits `js.flush()` when the queue needs draining.
 `js.missing(reason)` raises the same text recorded on the import issue.
 
+Mistakes fail as in JavaScript instead of giving nothing: `js.iter` and `js.spread` of what is
+no list, `js.get` and `js.len` of null, an unknown method. A `catch` gets `js.caught(e)`: an error
+of Lua or of a host becomes a `js.Error` with `name` and `message`, a thrown text stays a text.
+`js.waits(f)` is a test that runs until it calls `done`, and fails with what it gives to `done`.
+
 JSON conversion uses `script.value`. Native helpers handle number formatting and parsing,
-UTF-16, UTC dates, base64, large integers and regular expressions. Patterns use the Blood
+UTF-16, dates, base64, large integers and regular expressions. Patterns use the Blood
 PCRE matcher with its search budget, a 4,096 byte pattern limit and 1 MiB of input.
 The match is synchronous. A stop cannot interrupt the matcher mid-call. See the
 [J2 differences](../../docs/differences.md) for language and representation limits.

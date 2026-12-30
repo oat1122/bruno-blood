@@ -9,6 +9,7 @@ fn field(name: str) -> str
 fn call_text(name: str, args: [Argument]) -> str
 fn unmarked(text: str) -> str
 fn bare(text: str) -> str
+fn is_still(p: script.js.Program, id: script.js.ExprId, getters: bool = false) -> bool
 ```
 
 Call `port(source, plain)` for standard JavaScript. If you already have the tree from
@@ -45,9 +46,11 @@ times, because it learns on the way which names change and which paths are lists
 | `.Set` | `x.name = value`, `x[key] = value` | the value, or the key and the value |
 
 An `Argument` has its original `id`, its emitted `lua`, inferred `kind`, a `spread` flag and the
-`path` that rules gave it. Inspect `q.program.expr(arg.id).kind` for a literal or a function. Use
+`path` that rules gave it. `shape` is there for a function that can be no other one: its `length`, and
+whether something may come back from it. Inspect `q.program.expr(arg.id).kind` for a literal or a function. Use
 `quote` for new text. When emitting a replacement, preserve evaluation order and evaluate each
-argument once.
+argument once. `is_still` tells whether it does not matter when an expression is evaluated. Where a
+replacement would change the order of others, answer an issue.
 
 For `expect(x).to.not.equal(y)` the last call has path `["expect","to","not","equal"]`.
 The two calls end at 1 and 4. The first holds x and the second holds y. For
@@ -62,7 +65,8 @@ Return one of the following.
 - `.Lua { text, kind }` emits a Lua expression, or a whole statement for `.Set`. Put parentheses
   around an infix replacement: the writer drops them where nothing needs them.
   Use `.Unknown` unless the result has a guaranteed kind. `.Json` enables JSON indexing,
-  `.Optional` is a value or nothing, which `if` can test as it is.
+  `.Optional` is a table, or nil where JavaScript has `null`, and `.Maybe` a table, or nil for `undefined`.
+  `if` can test both as they are.
   The other kinds are `.Text`, `.Number`, `.BigInt`, `.Bool`, `.List`, `.Sparse`, `.Object`,
   `.Function`, `.Null`, `.Undefined` and `.Promise`. A terminal assertion must be a call.
   The path goes on behind an `.Object` or a `.Function`. Fields of any other kind are plain data.
@@ -70,7 +74,7 @@ Return one of the following.
 - `.Partial { kind, reason, root }` waits: the statement is an issue unless something behind it is known.
 - `.Held { text, kind, root, reason }` is a value whose parts have other names here. A name can keep it,
   `if` can test it and `await` passes it on. Any other use is an issue.
-- `.Issue { kind, reason }` rejects the enclosing statement. Do this only when no extension
+- `.Issue { kind, reason }` rejects the enclosing statement, also as an answer to `.Before`. Do this only when no extension
   of the path could be valid. The writer calls the rule on prefixes before the full path.
 - `.Arrange { args }` answers `.Before` with other arguments. `.Value` writes an expression of the
   script, `.Lua` a text, `.Table` a table without the fields that have no value. `.Function` says
@@ -104,14 +108,17 @@ No issues means the code compiled. Host functions and modules can still be unava
 
 - Lua locals retain ordinary names. Reserved names get a `_js_` prefix and non-ASCII
   characters get their scalar numbers. The 49th binding in a scope starts a locals table.
-- A literal numeric index on a JSON value means a list. Index 0 becomes 1, and a length
-  check on the same path can use `#`. This keeps common response scripts short.
-  Numeric string keys and dynamic keys use the runtime. Object key `"0"` needs quotes.
+- `x[0].id` on a JSON value means a list and becomes `x[1].id`, as does any index behind which the script
+  goes on as no character could. Then a length check on the same path uses `#`. Every other index is
+  `js.get(x, 0)`, which knows lists, texts and fields named `"0"`, and every other length `js.len(x)`.
+- A script that mentions `test`, `expect` or `assert` never uses `#` on such a guess: `#` is 0 for a table
+  that is no list, and a check of the length would pass.
 - Dense arrays and records use Lua tables. Empty lists, holes and explicit undefined entries
   need markers. The public boundary represents undefined by nil and null by the JSON singleton.
-- An error of Lua is a text. A handler that reads `message` or asks for the class of its error
-  starts with a line that makes a `js.Error` of such a text. After `throw` of anything but `new …`
-  in the tried body the line is left out, because a thrown text has to stay one.
+- An error of Lua is a text. `js.try` and promises hand it to a handler as a `js.Error`. A text that the
+  script threw itself stays a text.
+- A callback loses its `return` only where nobody can use the result: a statement `x.forEach(…)`, in a script
+  that makes no `forEach` of its own.
 - A function gets a receiver (`js.fn(function(__this) … end, true, …)`) only if its own body reads `this`.
 - A synchronous application call can lose its await. The runtime queues promise callbacks and
   timers. A direct delay with no earlier queue becomes `bru.sleep(ms)`.
