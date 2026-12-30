@@ -51,6 +51,14 @@ paths:
 - ฟังก์ชันที่รับ closure แล้วคืน struct ถูกมองว่ายืมจาก closure (`view_escapes`) → ใช้ `service`
 - เทสต์ที่แก้ตัวแปรของเครื่องหรือใช้ `FilesControl` ในฟังก์ชันช่วยต้องประกาศ `needs` ของมัน
 - struct ที่มี field `priv` สร้างจาก namespace อื่นไม่ได้ · เขียน field `priv` จาก namespace อื่นก็ไม่ได้ (รวมในเทสต์)
+- `let .Some(x) = … else { assert false; return }` ในลูปซ้อนอาจได้ `UseUninit` → แยกเป็นฟังก์ชัน
+- `str` ใช้ `.clone()` (ไม่มี `.to_owned()` ซึ่งมีเฉพาะ view) · ไม่มี `.as_bytes()` → `std.bytes.of_str(s)` · `text.chars()` ให้เลข แปลงกลับด้วย `std.text.from_scalar(c)`
+- รายการของข้อความจาก field ของ struct ที่ยืมมา (`[f.a, f.b]`) ได้ `view_escapes` → ต่อด้วย `"${f.a}\n${f.b}"` หรือ `.clone()` ทีละตัว
+- `Vec` ไม่มี `.first()` `.last()` · `Vec.get` กับ `Vec.remove` ล้มเหลวได้ · `Option` ไม่มี `.unwrap()` → `.get()?`
+- `catch { std.NotFound {} => .None }` คืน Option ไม่ได้ → `=> return` หรือ `=> continue`
+- pattern ซ้อนใน `match move msg` ทำให้ arm อื่นที่ move ค่าข้างในได้ `view_escapes` → ตรวจด้วย `if msg is …` ก่อน `match`
+- `std.sync.Mutex.new` ในตัวแปร local เป็น linear ต้องปิดหลัง `scope` ด้วย `std.sync.Mutex.into_inner(move x)`
+- อ่าน u64 จาก byte ใช้ `std.bytes.load_u64_le(slice, at)` · เปิดไฟล์พร้อมสิทธิ์ใช้ `std.sys.Fs.open_mode_os(std.path.OsPath.from_str(p), .ReadWriteCreateNew, 0o600)`
 
 ## UI
 - หน้าจอ = `draw(state, mut v)` วาดอย่างเดียว + `on(mut state, msg, cmds)` แก้ state อย่างเดียว
