@@ -66,13 +66,14 @@ namespace convert.openapi.write
 pub enum Version { V303, V310 }
 pub enum Format { Json, Yaml }
 pub struct Options { version: Version = .V303, format: Format = .Json }
-pub struct Written { text: str, notes: Vec<str> }
+pub struct Written { text: str, notes: Vec<Note> }
+pub struct Note { entry: u64, text: str }
 pub fn write(collection: convert.postman.Whole, environments: Vec<model.Environment>, options: Options) -> Written
 ```
 
 Pass the collection and entries from `read` in [Whole](../postman/API.md), plus the environments in display order.
 The default is compact OpenAPI 3.0.3 JSON. Select `.V310` for 3.1.0 or `.Yaml` for block YAML.
-Nothing is executed or read from disk. Show the notes alongside the result. Entry numbers start at 1 and count folders too.
+Nothing is executed or read from disk. Show the notes alongside the result. `entry` starts at 1 and counts folders too, 0 is the whole collection.
 
 - The first occurrence sets path and method order. Repeated operations stay in a flat `x-bruno-variants` list.
   Operation IDs use the folder and request names, with a numeric suffix for collisions. Folder names precede
@@ -86,7 +87,8 @@ Nothing is executed or read from disk. Show the notes alongside the result. Entr
   status and media type, with the first schema per media type and the first headers per status.
   The reader recreates example requests from the operation and adds a response for the default 200.
 - Secret variables stay as placeholders. User info, literal credentials in recognized fields and suspicious
-  text are suppressed. Review free text before sharing. Arbitrary unlabelled strings cannot be classified reliably.
+  text are suppressed. Documents and descriptions lose only the lines that may hold a credential, and keep a line such as
+  `Authorization: Bearer <token>`. Review free text before sharing. Arbitrary unlabelled strings cannot be classified reliably.
 
 Run `tools/blood.sh test pkg/convert/openapi` for both directions and
 `tools/queue.sh alone tools/blood.sh test pkg/convert/openapi/write --release --tag slow --show-output`
