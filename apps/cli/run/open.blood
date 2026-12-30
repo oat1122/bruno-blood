@@ -1,0 +1,114 @@
+namespace cli.run
+
+/// What to send, ready to go.
+priv struct Goal {
+    suite: runner.plan.Suite
+    layers: Vec<model.contract.VarLayer>
+    name: str
+    environment: str
+}
+
+priv fn open(o: Options, process: Vec<model.Variable>) -> Goal needs { std.sys.Fs, model.contract.Files, std.tasks.Tasks } fails { Refusal } {
+    let given: Vec<str> = if o.paths.is_empty() { ["."] } else { o.paths.clone() }
+    let paths: Vec<str> = []
+    for path in given { paths.push(existing(path)?) }
+    let root = root_of(paths[0]) ?? fail refusal(4, "ไม่พบ collection.api ใน ${paths[0]} หรือโฟลเดอร์ที่ครอบอยู่")
+    let inside: Vec<str> = []
+    for path in paths {
+        if path == root { inside.push("") }
+        else if path.starts_with("$root/") { inside.push(path[root.len() + 1..].clone()) }
+        else { fail refusal(10, "$path อยู่นอก $root") }
+    }
+    let ids = model.Ids.new()
+    let tree = collection.open.scan(root, mut collection.open.Index.empty(), [], mut ids) ?? fail refusal(4, "อ่าน $root ไม่ได้")
+    let .Some(.Collection(info)) = document("$root/collection.api", mut ids) else { fail refusal(4, "อ่าน $root/collection.api ไม่ได้") }
+    let environment = environment(o, tree, info.config.presets.environment, mut ids)?
+    for v in overrides(o)? { replace(mut environment, v) }
+    let filter = runner.plan.Selection {
+        recursive: o.recursive || o.paths.is_empty(), include: names(o.tags ?? ""), exclude: names(o.exclude_tags ?? "")
+    }
+    let chosen = try { runner.plan.at_paths(tree.items, inside, filter)? } catch { e => fail refusal(10, "${e.path} ไม่ใช่ request หรือโฟลเดอร์ของ collection นี้") }
+    let options = model.contract.WireOptions { verify_tls: !o.insecure, system_cas: !o.ignore_truststore }
+    if o.cacert is .Some(path) { options.ca_path = existing(path)? }
+    if o.client_cert_config is .Some(path) { info.config.certificates.append_move(certificates(path, mut ids)?) }
+    let label = environment.name.clone()
+    let context = request.prepare.Context { collection: info, environment, root: root.clone(), options }
+    // Without a choice `load` would take everything.
+    let suite = if chosen.requests.is_empty() { runner.plan.Suite { context } } else { runner.plan.load(tree.items, move context, chosen) }
+    if o.tests_only { suite.keep_tested() }
+    suite.send_cookies = !o.disable_cookies
+    suite.store_cookies = !o.disable_cookies
+    let local = collection.open.dotenv(std.text.from_utf8_lossy(model.contract.Files.read("$root/.env") ?? []))
+    Goal { suite, layers: [.{ level: .Process, variables: over(process, local) }, .{ level: .Runtime }], name: tree.name.clone(), environment: label }
+}
+
+priv fn existing(path: str) -> str needs { std.sys.Fs } fails { Refusal } {
+    let whole = std.sys.Fs.resolve(path) ?? fail refusal(5, "ไม่พบ $path")
+    if (try std.sys.Fs.stat(whole)) is .Err(_) { fail refusal(5, "ไม่พบ $path") }
+    whole
+}
+
+/// The collection that `path` is, or is in.
+priv fn root_of(path: str) -> Option<str> needs { model.contract.Files } {
+    let folder = path.clone()
+    loop {
+        if (try model.contract.Files.info(std.path.join(folder, "collection.api"))) is .Ok(.Some(found)) && found.kind is .File { return .Some(folder) }
+        let up = std.path.parent(folder) ?? { return .None }
+        if up == folder || up.is_empty() { return .None }
+        folder = up.clone()
+    }
+}
+
+priv fn document(path: str, mut ids: model.Ids) -> Option<collection.format.Document> needs { model.contract.Files } {
+    let reading = collection.open.load(path, mut ids) ?? { return .None }
+    if !reading.can_save() { return .None }
+    .Some(move reading.document)
+}
+
+/// The file of `--client-cert-config`. What it says about files is read from the collection's folder.
+priv fn certificates(path: str, mut ids: model.Ids) -> Vec<model.Certificate> needs { std.sys.Fs, model.contract.Files } fails { Refusal } {
+    let bytes = model.contract.Files.read(existing(path)?) ?? fail refusal(5, "อ่าน $path ไม่ได้")
+    let text = bytes.to_str() ?? fail refusal(10, "$path ไม่ใช่ข้อความ")
+    try { convert.bru.certificates(text, mut ids)? } catch { e => fail refusal(10, "$path: ${e.detail}") }
+}
+
+/// The variables of `--env-file` below those of the one that `--env` names, or else the one that
+/// the collection starts with.
+priv fn environment(o: Options, tree: collection.open.Tree, usual: str, mut ids: model.Ids) -> model.Environment needs { std.sys.Fs, model.contract.Files } fails { Refusal } {
+    let base = if o.env_file is .Some(path) { from_file(path, mut ids)? } else { model.Environment {} }
+    let name = if o.env_file.is_some() { o.env ?? "" } else { o.env ?? usual }
+    if name.is_empty() { return base }
+    let item = tree.environments.find({ e => e.name == name }) ?? {
+        let others = std.text.join([e.name.clone() for e in tree.environments], ", ")
+        fail refusal(6, if others.is_empty() { "ไม่พบชุดตัวแปร $name" } else { "ไม่พบชุดตัวแปร $name ที่มีคือ $others" })
+    }
+    let .Some(.Environment(found)) = document("${tree.folder}/${item.path}", mut ids) else { fail refusal(6, "อ่าน ${item.path} ไม่ได้") }
+    found.name = name.clone()
+    found.variables = over(base.variables, std.mem.take(mut found.variables))
+    found
+}
+
+priv fn from_file(path: str, mut ids: model.Ids) -> model.Environment needs { std.sys.Fs, model.contract.Files } fails { Refusal } {
+    let whole = std.sys.Fs.resolve(path) ?? fail refusal(6, "ไม่พบ $path")
+    if (try std.sys.Fs.stat(whole)) is .Err(_) { fail refusal(6, "ไม่พบ $path") }
+    let .Some(.Environment(found)) = document(whole, mut ids) else { fail refusal(10, "$path ไม่ใช่ไฟล์ชุดตัวแปรของแอปนี้") }
+    if found.name.is_empty() { found.name = std.path.file_name(whole) ?? "" }
+    found
+}
+
+/// Gives a variable another value for this run. One that is a secret stays one.
+priv fn replace(mut e: model.Environment, v: model.Variable) {
+    let hidden = e.variables.any { x => x.name == v.name && x.secret.is_some() }
+    e.variables.retain { x => x.name != v.name }
+    let new = v.clone()
+    if hidden { new.secret = .Some(.Unsaved(model.Secret.new(std.mem.take(mut new.value)))) }
+    e.variables.push(new)
+}
+
+/// `below` with what `above` says instead or besides.
+priv fn over(below: Vec<model.Variable>, move above: Vec<model.Variable>) -> Vec<model.Variable> {
+    let out: Vec<model.Variable> = []
+    for v in below { if !above.any({ x => x.name == v.name }) { out.push(v.clone()) } }
+    out.append_move(move above)
+    out
+}
