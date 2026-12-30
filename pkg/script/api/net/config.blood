@@ -1,0 +1,144 @@
+namespace script.api.net
+
+/// The most that a script may send at once, in its body.
+priv const MAX_SENT: u64 = 16_777_216
+
+/// The request that `script.send` put together.
+priv fn read(args: [lua.Value]) -> model.Request fails { script.engine.Failure } {
+    if args.len < 2 { fail script.engine.refusal("missing request") }
+    let c: view lua.Value = args[1]
+    let method = std.text.trim_view(said(c, "method")?).clone()
+    if !is_token(method) { fail amiss("invalid HTTP method") }
+    let out = model.Request { method: model.Method.from_text(method), url: address(said(c, "url")?, rows(c, "params")?) }
+    for row in move rows(c, "headers")? {
+        if !is_token(row.name) || broken(row.value) { fail amiss("invalid HTTP header '${row.name}'") }
+        // Of two with one name the later one counts.
+        if out.headers.find_index({ h => std.text.eq_ignore_ascii_case(h.name, row.name) }) is .Some(i) { out.headers[i].value = move row.value }
+        else { out.headers.push(.{ name: move row.name, value: move row.value }) }
+    }
+    out.body = body(c, mut out.headers)?
+    if c.get_view("user").is_some() {
+        out.headers.retain { h => !std.text.eq_ignore_ascii_case(h.name, "authorization") }
+        out.auth = .{ mode: .Basic, basic: .{ username: said(c, "user")?, password: .Unsaved(model.Secret.new(said(c, "pass")?)) } }
+    } else { out.auth = .{ mode: .None } }
+    // The address is encoded here, once.
+    out.settings.encode_url = false
+    if amount(c, "timeout") is .Some(ms) { out.settings.timeout = if ms == 0 { .Never } else { .Millis(ms) } }
+    if amount(c, "redirects") is .Some(n) {
+        out.settings.max_redirects = n.to_u32()
+        out.settings.follow_redirects = n > 0
+    }
+    out
+}
+
+priv fn amiss(why: str) -> script.engine.Failure { script.engine.refusal("bru.sendRequest: $why") }
+
+/// The text of a field, empty when there is none.
+priv fn said(c: lua.Value, key: str) -> str fails { script.engine.Failure } {
+    let .Some(value) = c.get_view(key) else { return "" }
+    value.to_str() ?? fail amiss("$key is not UTF-8 text")
+}
+
+priv fn amount(c: lua.Value, key: str) -> Option<u64> { c.get_view(key)?.as_i64().map { move n => std.num.max(n, 0).to_u64() } }
+
+priv struct Row { name: str, value: str, files: Vec<str> = [] }
+
+/// The values of a list, in its order.
+priv fn listed(v: lua.Value) -> Vec<lua.Value> {
+    let .Table(entries) = v else { return [] }
+    let order: Vec<(i64, u64)> = []
+    for i in 0..entries.len() { if entries[i].key.as_i64() is .Some(n) { order.push((n, i)) } }
+    order.sort_by_key({ pair => pair.0 })
+    [entries[pair.1].value.clone() for pair in order]
+}
+
+priv fn rows(c: lua.Value, key: str) -> Vec<Row> fails { script.engine.Failure } {
+    let out: Vec<Row> = []
+    let .Some(all) = c.get_view(key) else { return out }
+    for row in listed(all) {
+        let cells = listed(row)
+        if cells.len() < 2 { continue }
+        let name = cells[0].to_str() ?? fail amiss("a name in $key is not UTF-8 text")
+        let value = cells[1].to_str() ?? fail amiss("'$name' in $key is not UTF-8 text")
+        let files: Vec<str> = []
+        if cells.len() > 2 { for path in listed(cells[2]) { files.push(path.to_str() ?? fail amiss("'$name' names no file")) } }
+        out.push(.{ name, value, files })
+    }
+    out
+}
+
+priv fn body(c: lua.Value, mut headers: Vec<model.Pair>) -> model.Body fails { script.engine.Failure } {
+    let kind = said(c, "kind")?
+    if kind == "text" {
+        let text = said(c, "text")?
+        within_limit(text.len())?
+        return .{ mode: if text.is_empty() { .None } else { .Text }, text }
+    }
+    if kind == "form" {
+        let text = ""
+        for row in rows(c, "rows")? {
+            if !text.is_empty() { text.push("&") }
+            std.url.encode_form(mut text, row.name)
+            text.push("=")
+            std.url.encode_form(mut text, row.value)
+        }
+        within_limit(text.len())?
+        if !headers.any({ h => std.text.eq_ignore_ascii_case(h.name, "content-type") }) {
+            headers.push(.{ name: "Content-Type", value: "application/x-www-form-urlencoded" })
+        }
+        return .{ mode: if text.is_empty() { .None } else { .Text }, text }
+    }
+    if kind == "parts" {
+        let parts: Vec<model.Part> = []
+        let size = 0u64
+        for row in move rows(c, "rows")? {
+            if broken(row.name) { fail amiss("a part has a name that cannot be sent") }
+            size += row.name.len() + row.value.len()
+            within_limit(size)?
+            let value: model.PartValue = if row.files.is_empty() { .Text(move row.value) } else { .Files(move row.files) }
+            parts.push(.{ name: move row.name, value: move value })
+        }
+        return .{ mode: .Multipart, parts }
+    }
+    if kind == "file" { return .{ mode: .File, files: [.{ path: said(c, "path")?, selected: true }] } }
+    model.Body {}
+}
+
+priv fn within_limit(size: u64) fails { script.engine.Failure } {
+    if size > MAX_SENT { fail amiss("a body of ${size / 1_048_576} MB is more than the ${MAX_SENT / 1_048_576} MB that a script can send") }
+}
+
+priv fn broken(value: str) -> bool { value.contains("\r") || value.contains("\n") || value.contains("\u{0}") }
+
+priv fn is_token(name: str) -> bool {
+    let bytes: [u8] = name
+    for b in bytes { if !std.text.is_ascii_alnum(b) && std.bytes.find_byte("!#$$%&'*+-.^_`|~", 0, 15, b) == 15 { return false } }
+    !name.is_empty() && name.len() <= 1024
+}
+
+/// With `params` behind the query, and what an address cannot have encoded. What is encoded already stays so.
+priv fn address(url: str, params: Vec<Row>) -> str {
+    let text = std.text.trim_view(url).clone()
+    let scheme = std.bytes.find(text, 0, text.len(), "://")
+    let start = if scheme < text.len() { scheme + 3 } else { 0u64 }
+    let place = std.bytes.find_byte3(text, start, text.len(), '/', '?', '#')
+    let end = std.bytes.find_byte(text, place, text.len(), '#')
+    let out = text[..place].clone()
+    let rest: [u8] = text[place..end]
+    for b in rest {
+        if b > 32 && b < 127 && std.bytes.find_byte("\"<>\\^`{|}", 0, 9, b) == 9 { out.push_byte(b) }
+        else {
+            out.push("%")
+            std.text.push_hex_u64_upper(mut out, b.to_u64(), 2)
+        }
+    }
+    let first = std.bytes.find_byte(text, place, end, '?') == end
+    for row in params {
+        out.push(if first { "?" } else { "&" })
+        first = false
+        std.url.encode_form(mut out, row.name)
+        out.push("=")
+        std.url.encode_form(mut out, row.value)
+    }
+    out
+}

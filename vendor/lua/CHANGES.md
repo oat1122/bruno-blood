@@ -12,7 +12,7 @@ New files: `pool.blood`, what VMs share. `watch.blood`, how a VM takes part in t
 - **Shared limits.** `Pool.new(bytes)` is memory for all VMs that `watch` it. `Pool.tree(limits)`, given to `Vm.watch` as well, is for a script and all that run inside it: they take their steps, printed bytes and memory from it while they run. `Pool.end` ends them all.
 - **Memory that is there.** A watched VM counts the blocks that the allocator needs, each before it is allocated, besides what the original counts. A block that is given back stays counted and serves the next one of its size. One above 32 KB may serve any VM of the same pool, which then counts it as large as it is. Up to 2 MB it counts once more when it is first used again, because macOS may keep one for each cluster of cores, and an M4 has two. A VM that is not watched counts as the original does.
 - **Compiling.** `compile_named` takes `limits`, `stop`, and a `pool` for the memory that it needs until it is done. It looks at `stop` before it starts, every 64 KB of text and every 4,096 tokens.
-- **Smaller ones.** `Limits.max_output_bytes` for `print`: the bytes that the host gets, and one for the line break. `Vm.register_require` with `Host.module`. `Vm.size`.
+- **Smaller ones.** `Limits.max_host_depth`: calls from `gsub`, `sort`, `pcall` and the like back into Lua, up to the 64 of the original. `Limits.max_output_bytes` for `print`: the bytes that the host gets, and one for the line break. `Vm.register_require` with `Host.module`. `Vm.size`.
 
 ## Different from the original on purpose
 

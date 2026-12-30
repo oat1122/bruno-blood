@@ -68,7 +68,7 @@ The text format that carries these types is `docs/format.md`.
 | `failure` | `Failure`, `FailureKind`, `TlsReason` |
 | `wire` | `WireRequest`, `WireBody`, `WireContent`, `WirePart`, `WireOptions`, `Header` |
 | `response` | `Response`, `ResponseHead` (`header`), `Protocol` |
-| `timeline` | `Timeline`, `Exchange`, `SentRequest`, `Cause`, `LogLine`, `LogKind` |
+| `timeline` | `Timeline` (`answered()` is the place of the exchange that brought the answer, because those of scripts may follow it), `Exchange`, `SentRequest`, `Cause`, `LogLine`, `LogKind` |
 | `check` | `TestResult`, `AssertionResult`, `CheckStatus` = `Passed` `Failed` `Skipped` `NotRun` |
 | `result` | `SendResult` (`passed`), `Outcome` |
 | `load` | `LoadResult` (`rate`), `LoadSecond`, `Latency`, `StatusCount`, `FailureCount` |
