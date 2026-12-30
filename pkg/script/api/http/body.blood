@@ -1,0 +1,112 @@
+namespace script.api.http
+
+priv const REQUEST: str = r#"
+return function(h,safe,load,wrap)
+  local kind,get,next,put=safe[1],safe[2],safe[3],safe[11]
+  local api,body,headers,items,jsonMode={}
+  local parsed=wrap(h.getBody)
+  local function sync()
+    if headers then h.setHeaders(headers,true) end
+  end
+  local function refresh()
+    if not headers then return end
+    for k in next,headers do put(headers,k,nil) end
+    for k,v in next,h.getHeaders() do put(headers,k,v) end
+  end
+  local function flush()
+    if kind(body)=='table' then h.flush(body) end
+  end
+  local function update(fn,...)
+    sync()
+    local r=fn(...)
+    refresh()
+    return r
+  end
+  function api.getHeaders()
+    if not headers then headers=h.getHeaders() end
+    return headers
+  end
+  function api.getHeader(k) sync() return h.getHeader(k) end
+  function api.getAuthMode() sync() return h.getAuthMode() end
+  function api.setHeader(k,v) update(h.setHeader,k,v) end
+  function api.deleteHeader(k) update(h.deleteHeader,k) end
+  function api.deleteHeaders(t) update(h.deleteHeaders,t) end
+  function api.setHeaders(t) update(h.setHeaders,t) end
+  function api.list()
+    if not items then
+      items=load('script.headers')(safe,function() sync() return h.entries() end,
+        function(op,...) return update(h[op],...) end)
+    end
+    return items
+  end
+  local function raw(opts) return kind(opts)=='table' and get(opts,'raw')==true end
+  function api.getBody(opts)
+    sync()
+    if raw(opts) then flush() return h.getBody(true) end
+    local mode=h.isJson()
+    if mode~=jsonMode then flush() body=nil end
+    if body==nil then body=parsed(false) jsonMode=mode end
+    return body
+  end
+  function api.setBody(v,opts)
+    sync()
+    h.setBody(v,raw(opts))
+    body=nil
+    if kind(v)=='table' then body=v jsonMode=true end
+  end
+  return api,function() flush() sync() end
+end
+"#
+
+priv fn is_json(r: Request) -> bool {
+    for h in r.headers {
+        if h.enabled && std.text.eq_fold(h.name, "content-type") {
+            let end = std.bytes.find_byte(h.value, 0, h.value.len(), ';')
+            return std.text.lower(h.value[..end]).contains("json")
+        }
+    }
+    false
+}
+
+priv fn bytes_of(value: lua.Value) -> Vec<u8> fails { script.engine.Failure } {
+    if value is .Str(bytes) {
+        size_guard(bytes.len(), MAX_BODY)?
+        return bytes.clone()
+    }
+    let encoded = script.value.encode(value)?
+    size_guard(encoded.len(), MAX_BODY)?
+    std.bytes.of_str(encoded)
+}
+
+priv fn without_bom(bytes: [u8]) -> [u8] from { bytes } {
+    if bytes.len >= 3 && std.bytes.eq(bytes[..3], b"\xef\xbb\xbf") { bytes[3..] } else { bytes }
+}
+
+priv fn decoded(bytes: [u8], run: script.engine.Run) -> Vec<lua.Value> fails { script.engine.Failure } {
+    size_guard(bytes.len, MAX_BODY)?
+    if std.bytes.is_valid_utf8(bytes) {
+        if (try script.value.results(without_bom(bytes), .Some(run))) is .Ok(v) { return v }
+    }
+    [.Str(bytes.to_vec())]
+}
+
+priv fn body(mut r: Request, c: script.engine.Call, args: [lua.Value]) -> Vec<lua.Value> fails { script.engine.Failure } {
+    if c.function == "getBody" {
+        size_guard(r.body.len(), MAX_BODY)?
+        if args.len > 0 && args[0] is .Bool(true) || !is_json(r) { return [.Str(r.body.clone())] }
+        return decoded(r.body, c.run)?
+    }
+    if args.is_empty() { fail script.engine.refusal("expected a request body") }
+    let raw = args.len > 1 && args[1] is .Bool(true)
+    if c.function == "setBody" && !(args[0] is .Str(_)) && (raw || !is_json(r)) {
+        fail script.engine.refusal("a raw or non-JSON request body must be a string")
+    }
+    let bytes = bytes_of(args[0])?
+    // Merely reading a formatted body must not change the bytes that will be signed.
+    if c.function == "flush" {
+        if std.bytes.eq(bytes, r.body) { return [] }
+        if (try script.value.decode(without_bom(r.body))) is .Ok(original) && original == args[0] { return [] }
+    }
+    r.body = move bytes
+    []
+}

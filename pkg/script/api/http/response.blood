@@ -1,0 +1,124 @@
+namespace script.api.http
+
+priv fn response_module() -> script.engine.Module {
+    script.engine.Module {
+        name: "res",
+        functions: ["getStatus", "getStatusText", "getHeader", "getHeaders", "getBody", "getResponseTime",
+            "getUrl", "getSize", "getDataBuffer", "setBody", "entries", "query"],
+        lua: RESPONSE,
+    }
+}
+
+priv const RESPONSE: str = r#"
+local h,load,set,raise,none=...,require,setmetatable,error,null
+local safe={type,rawget,next,ipairs,string.lower,string.match,string.gmatch,table.concat,select,raise}
+local parsed,restore=json.wrap(h.getBody),json.wrap(function(...) return ... end)
+local body,items,query
+local function get()
+  if body==nil then body=parsed() end
+  return body
+end
+local function replace(v) h.setBody(v) body=nil end
+local read={status=h.getStatus,statusText=h.getStatusText,headers=h.getHeaders,
+ responseTime=h.getResponseTime,url=h.getUrl,body=get}
+local function select(_,path,...)
+  local v,parts,tail,prev=h.query(path)
+  if parts then v=restore(v,parts) end
+  if not tail then return v end
+  if not query then query=load('script.query')(safe,none) end
+  return query(v,tail,prev,...)
+end
+return set({getStatus=h.getStatus,getStatusText=h.getStatusText,getHeaders=h.getHeaders,
+  getHeader=h.getHeader,getBody=get,setBody=replace,getResponseTime=h.getResponseTime,
+  getUrl=h.getUrl,getSize=h.getSize,getDataBuffer=h.getDataBuffer},
+ {__metatable=false,__call=select,__index=function(_,k)
+   if read[k] then return read[k]() end
+   if k=='headerList' then
+     if not items then items=load('script.headers')(safe,h.entries) end
+     return items
+   end
+ end,__newindex=function() raise('response properties are read-only',0) end})
+"#
+
+priv fn sizes(a: model.contract.Response) -> lua.Value {
+    let header_size = if a.head.status == 0 { 0u64 } else { "HTTP/1.1 ${a.head.status} ${a.head.status_text}\r\n\r\n".len() }
+    for h in a.head.headers { header_size += h.name.len() + h.value.len() + 4 }
+    let body_size = a.body.len()
+    .Table([
+        field("header", .Num(header_size.to_f64())),
+        field("body", .Num(body_size.to_f64())),
+        field("total", .Num((body_size + header_size).to_f64())),
+    ])
+}
+
+priv fn response_headers(a: model.contract.Response, op: str, args: [lua.Value]) -> lua.Value {
+    let wanted = if op == "getHeader" { text(args, 0) ?? { return .Nil } } else { "" }
+    let seed = [0u8; 16]
+    std.bytes.store_u64_le_slice(mut seed, 0, std.perf.now_ns())
+    std.bytes.store_u64_le_slice(mut seed, 8, std.perf.now_ns())
+    let groups = std.SecureMap.with_key<str, Vec<str>>(std.crypto.SipKey.from_bytes(seed))
+    for h in a.head.headers {
+        if op == "getHeader" && !std.text.eq_fold(h.name, wanted) { continue }
+        let key = std.text.lower(h.name)
+        let i = groups.ensure_str(key, [])
+        groups.push_at(i, h.value.clone())
+    }
+    let out: Vec<lua.Entry> = []
+    for i in 0..groups.len() {
+        let key = groups.keys_view()[i]
+        let values = groups.values_view()[i]
+        let value = if key == "set-cookie" {
+            let cookies: Vec<lua.Entry> = []
+            for v in values { cookies.push(item(cookies.len(), lua.Value.from_str(v))) }
+            list(move cookies)
+        } else { lua.Value.from_str(std.text.join(values, ", ")) }
+        if op == "getHeader" { return value }
+        if op == "entries" { out.push(item(i, entry(key, move value))) }
+        else { out.push(field(key, move value)) }
+    }
+    if op == "getHeader" { return .Nil }
+    if op == "entries" { list(move out) } else { .Table(move out) }
+}
+
+priv fn replace_body(mut s: State, args: [lua.Value]) fails { script.engine.Failure } {
+    if s.response.is_none() { return }
+    let empty = args.is_empty() || args[0] is .Nil
+    let bytes = if empty { Vec.new<u8>() } else { bytes_of(args[0])? }
+    s.replacement = if empty || (!(args[0] is .Str(_)) && std.bytes.eq(bytes, "null")) {
+        bytes.clear()
+        .Null
+    } else if args[0] is .Str(_) { .Text } else { .Json }
+    if move std.mem.take(mut s.response) is .Some(a) {
+        a.body = move bytes
+        s.response = .Some(move a)
+    }
+}
+
+priv fn response(mut s: State, c: script.engine.Call, args: [lua.Value]) -> Vec<lua.Value> fails { script.engine.Failure } {
+    let op = c.function
+    if op == "setBody" { replace_body(mut s, args)?; return [] }
+    let .Some(a) = s.response else {
+        if op == "getSize" { return [sizes(.{ head: .{ status: 0 } })] }
+        if op == "entries" { return [list([])] }
+        return [.Nil]
+    }
+    let raw = s.replacement is .Text || s.replacement is .Original && s.request.disable_json
+    match op {
+        "getStatus" => [.Num(a.head.status.to_f64())]
+        "getStatusText" => [lua.Value.from_str(a.head.status_text)]
+        "getUrl" => [lua.Value.from_str(a.url)]
+        "getResponseTime" => [.Num((a.timing.total / 1_000_000).to_f64())]
+        "getHeader" | "getHeaders" | "entries" => [response_headers(a, op, args)]
+        "getSize" => [sizes(a)]
+        "getDataBuffer" => { size_guard(a.body.len(), MAX_BODY)?; [.Str(a.body.clone())] }
+        "getBody" => {
+            if s.replacement is .Null { return script.value.results("null")? }
+            if raw { size_guard(a.body.len(), MAX_BODY)?; return [.Str(a.body.clone())] }
+            decoded(a.body, c.run)?
+        }
+        _ => {
+            if raw || s.replacement is .Null { return [.Nil] }
+            query(a.body, text(args, 0)?, c.run)?
+        }
+    }
+}

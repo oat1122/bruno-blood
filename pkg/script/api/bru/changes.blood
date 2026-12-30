@@ -1,0 +1,88 @@
+namespace script.api.bru
+
+priv struct Target {
+    name: str
+    level: model.contract.VarLevel
+    where: Option<Location>
+}
+
+priv fn persistent(level: model.contract.VarLevel) -> bool {
+    level is .Collection | .Environment | .Global
+}
+
+priv fn reserve(mut s: script.api.http.State, count: u64, bytes: u64) fails { script.engine.Failure } {
+    if s.outcome.changes.len() + s.clears.len() + count > 8192 || s.change_bytes + bytes > TOTAL_LIMIT {
+        fail script.engine.refusal("too many variable changes")
+    }
+    s.change_bytes += bytes
+}
+
+priv fn assign(mut s: script.api.http.State, target: Target, value: lua.Value) fails { script.engine.Failure } {
+    let text = if value is .Str(_) { value.to_str() ?? { fail script.engine.refusal("value is not UTF-8") } }
+        else { script.value.encode(value, "variable")? }
+    if text.len() > VALUE_LIMIT { fail script.engine.refusal("variable exceeds 1 MiB") }
+    let data_type: model.DataType = match value {
+        .Str(_) => model.DataType.Text
+        .Bool(_) => .Bool
+        .Num(_) => .Number
+        _ => if text.starts_with("[") || text.starts_with("{") || text == "null" { .Object } else { .Number }
+    }
+    let hidden = false
+    if target.where is .Some(loc) {
+        let old = s.context.layers[loc.layer].variables[loc.row]
+        hidden = old.secret.is_some()
+        if !hidden && old.data_type == data_type && old.value == text { return }
+        if hidden && !s.context.trusted { fail script.engine.refusal("untrusted secret access") }
+    } else {
+        let count = 0u64
+        for layer in s.context.layers { count += layer.variables.len() }
+        if count >= ROW_LIMIT { fail script.engine.refusal("too many variables") }
+    }
+    reserve(mut s, 1, target.name.len() + text.len())?
+    let next: model.Sensitive = if hidden { model.Sensitive.Unsaved(model.Secret.new(move text)) } else { .Plain(move text) }
+    store(mut s.context.layers, target, .{ data_type, value: next.clone() })
+    s.outcome.changes.push(.{
+        level: target.level, name: target.name.clone(), value: .Some(move next), data_type, keep: persistent(target.level)
+    })
+}
+
+priv struct Written { value: model.Sensitive, data_type: model.DataType }
+
+priv fn store(mut layers: Vec<model.contract.VarLayer>, target: Target, move written: Written) {
+    let loc = target.where ?? {
+        let at = layers.len()
+        for i in 0..layers.len() { if layers[i].level == target.level { at = i } }
+        if at == layers.len() { layers.push(.{ level: target.level }) }
+        let row = layers[at].variables.len()
+        layers[at].variables.push(.{ name: target.name.clone() })
+        Location { layer: at, row }
+    }
+    layers[loc.layer].variables[loc.row].data_type = written.data_type
+    if written.value is .Plain(text) { layers[loc.layer].variables[loc.row].value = text.clone() }
+    else { layers[loc.layer].variables[loc.row].secret = .Some(move written.value) }
+}
+
+priv fn forget(mut s: script.api.http.State, level: model.contract.VarLevel, move name: str) fails { script.engine.Failure } {
+    reserve(mut s, 1, name.len())?
+    for layer in mut s.context.layers {
+        if layer.level == level { layer.variables.retain { row => !row.enabled || row.name != name } }
+    }
+    s.outcome.changes.push(.{ level, name, value: .None, keep: persistent(level) })
+}
+
+priv fn clear(mut s: script.api.http.State, level: model.contract.VarLevel) fails { script.engine.Failure } {
+    let rows = rows_at(s.context.layers, level)
+    let bytes = 0u64
+    for loc in rows { bytes += s.context.layers[loc.layer].variables[loc.row].name.len() }
+    reserve(mut s, rows.len() + 1, bytes)?
+    let start = s.outcome.changes.len()
+    let keep = persistent(level)
+    s.clears.push(.{ level, keep, start, count: rows.len() })
+    for loc in rows {
+        let name = s.context.layers[loc.layer].variables[loc.row].name.clone()
+        s.outcome.changes.push(.{ level, name, value: .None, keep })
+    }
+    for layer in mut s.context.layers {
+        if layer.level == level { layer.variables.retain { row => !row.enabled || marker(level, row.name) } }
+    }
+}

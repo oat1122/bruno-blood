@@ -128,3 +128,66 @@ Release measurements on Apple M4, 2026-12-30. Reproduce with `QUEUE_WAIT=600 too
 | `at` last count in 10,695,815 bytes | 5.789 ms | 5.735–7.378 ms |
 
 The module delta uses 21 alternating pairs of 500 fresh runs of `local x=1`. The other measurements cover the Blood functions over 11 runs with synthetic product records. They exclude VM handover and the Lua walkers.
+
+## script.api.http
+
+```blood
+fn modules() -> [script.engine.Module; 2]
+fn Libraries.new() -> Libraries fails { script.engine.Failure }
+fn State.new(move context: model.contract.ScriptContext, move request: Request = Request {}) -> State
+layer Http(state: view std.sync.Mutex<State>, lib: view Libraries): script.engine.Host needs { script.engine.Host }
+fn compile(name: str, source: str, how: script.engine.Run) -> script.engine.Script fails { script.engine.Failure }
+struct Invocation { how: view script.engine.Run, state: view std.sync.Mutex<State> }
+fn run(template: script.engine.Template, program: script.engine.Script, call: Invocation)
+    needs { script.engine.Host } fails { script.engine.Failure }
+```
+
+D11 builds the template and libraries once, compiles each text once, and gives each request its own mutex. `how` is a normal engine run. Supply `std.tasks.Tasks` and a local `renderer` of type `script.api.bru.Interpolation` as described below. Use the same mutex for every phase. Take its contents back only after the last script, including on failure.
+
+```blood
+let h = script.api.http.modules()
+let template = script.engine.Template.new([script.value.module(), h[0].clone(), h[1].clone(), script.api.bru.module()], seed)?
+let lib = script.api.http.Libraries.new()?
+let json = script.value.library()?
+let program = script.api.http.compile(name, source, how)?
+let state = std.sync.Mutex.new(script.api.http.State.new(move context, move request))
+let result = provide { script.engine.Host.Nothing, script.value.Json(json),
+    script.api.http.Http(state, lib), script.api.bru.Bru(state, renderer) } {
+    try script.api.http.run(template, program, .{ how, state }) }
+let after = std.sync.Mutex.into_inner(move state)
+```
+
+- `Request` carries `method` and `url` as text, `headers` and `path_params` as `Vec<model.Pair>`, `body` as `Vec<u8>`, `settings: model.Settings`, `auth: model.AuthMode`, `api_key_header` (empty for a query key) and `disable_json`. Pass the effective headers including disabled rows. Take the revised fields and `settings.omit_headers` before sending. The name, tags and execution mode come from `context`.
+- Before post-response scripts set `state.response` to `.Some(model.contract.Response)` under the lock. After `res.setBody`, the response holds the new bytes. `state.replacement` changes from `.Original` to `.Json`, `.Text` or `.Null`. Text stays text even when it looks like JSON. Null gives an empty buffer. Size uses the current buffer and an HTTP/1.1 rendering of the head.
+- Call with a dot. `req.url`, `method`, `timeout`, `headers` and `body` are writable. Request header methods match case exactly. `headerList` and response lookup ignore case. Repeated response headers are comma-joined except `set-cookie`, which is a list. Lists, `idx`, successful `indexOf` and callback indices start at 1. A callback's optional context is its final argument.
+- A request with a JSON media type has a parsed body when valid. Other bodies and raw writes use Lua byte strings. `req.setBody(t)` retains the table in this script. `req.getBody({raw=true})` flushes edits. The HTTP compile/run pair also flushes body and header tables on return or a catchable error, preserving unchanged JSON bytes. It wraps the source without adding a line before it and restores the caught locations. Allow 40 bytes within the engine's source limit. A forced stop or VM limit skips the Lua exit hook. Already completed host calls survive.
+- `res.body` and `res.getBody()` share one lazy value per VM until `res.setBody` replaces it. Only the setter replaces host bytes. `res("items[0].id")` uses zero-based source indices. It narrows indexed paths with validated cursors and calls `script.value.at` on the remaining path. Deep searches and projections pass only matches into Lua. A filter receives the selected input and can map it, keep it with `true`, or drop it with `false` or `nil`. Queries never populate the body cache.
+- Script writes allow 512 header rows and 512 omitted names, 1 MiB combined, 1,024 bytes per name and 64 KiB per value. Names must be HTTP tokens. CR, LF and NUL are refused. URL and method limits are 64 KiB and 256 bytes. Body transfers, replacements and query input are capped at 16 MiB per body. Paths allow 4,096 bytes and 512 direct steps. Ordinary table arguments have the engine's 512-level bridge limit.
+
+## script.api.bru
+
+```blood
+fn module() -> script.engine.Module
+enum Format { Text, Json }
+struct Filled { text: str, secrets: Vec<model.Secret> = [] }
+struct Interpolation { fill: fn(model.contract.ScriptContext, str, Format) -> Result<Filled, script.engine.Failure> }
+layer Bru(state: view std.sync.Mutex<script.api.http.State>, renderer: view Interpolation): script.engine.Host
+    needs { script.engine.Host, std.tasks.Tasks }
+```
+
+- D11 constructs `script.api.bru.Interpolation { fill: fill }` on the worker. The function gets the current context under the request lock. Build a `request.vars.Scope` from its layers and call its cycle-bounded `render` once in the corresponding mode. Return the expanded text and all secret values used, including nested and expanded values. Do not re-enter the mutex. Only trusted requests may resolve secrets. Resolve `.Stored` to `.Unsaved` before use and supply permitted process variables in a `.Process` layer. D7 never reads the OS environment.
+- `getVar` follows Global < Collection < Environment < Folder < Request < Oauth2 < Runtime < Prompt. A later peer wins. `hasVar`, `getAllVars` and the unqualified setters and deletions address Runtime. The four `getAll…Vars` return ordered, unexpanded copies. Process values are also literal. `bru.interpolate` accepts text or a JSON table. Numbers, null and empty lists use `script.value`. Names allow ASCII letters, digits, underscore, dot and hyphen. Empty sets fail.
+- Read `state.context.layers` for the current variables and hand `state.outcome.changes` directly to batch. Entries are ordered `model.contract.VarChange` values. Text is unquoted, other values are JSON, null is `.Object` with text `null`, and deletion has `value: .None`. Environment, Global and Collection changes have `keep` set. `state.clears` records each delete-all as `Clear { level, keep, start, count }` with its zero-based range of individual deletions, even when empty. Leave disabled rows alone when saving.
+- `outcome.next` is `.Following` until a script sets a name or explicitly supplies nil (`.Stop`). `skip` and `stop` are independent. Populate `outcome.tests` and `state.assertions` for the two result readers. Assertion `rhsExpr` and `rhsOperand` use the available `expected` text. Capture prints in a host layer and redact prints and failures with `state.secrets` before reporting. Direct secret reads, bulk reads and renderer disclosures accumulate there across failures.
+- New variables are limited to 4,096 rows across layers, 1,024 bytes per name, and 1 MiB per value. The journal holds at most 8,192 changes and clear markers and 8 MiB of names and values. Secret reads retain at most 4,096 distinct values totalling 8 MiB. Expanded text and bulk tables are limited to 8 MiB each. The pipeline owns the initial input and must bound expansion while producing it.
+- `isSafeMode()` always returns true. Both minifiers are available. XML minification handles element whitespace, comments, CDATA and quoted attributes without resolving entities. `sleep` checks cancellation every 10 ms. D8 and the OAuth credential functions can be attached by later modules extending `bru`. The remaining differences are listed in [differences.md](../../docs/differences.md).
+
+Release measurements on Apple M4, 2026-12-30. Run `QUEUE_WAIT=600 tools/queue.sh alone tools/blood.sh test --release --show-output --tag slow pkg/script/api/bru/speed_tests.blood`. Eleven samples after warmup, with fresh VMs and all four globals installed. The write measures 500 new requests per sample, including creation and release of the mutex. The reads use existing synthetic response bytes and verify the selected value. Compilation is outside the measurements.
+
+| Script | Median | Range |
+|---|---:|---:|
+| `bru.setVar("a", 1)` | 11.045 µs | 10.956–13.039 µs |
+| `res.body.id` in 100,818 bytes | 0.919 ms | 0.915–1.096 ms |
+| `res("items[0].id")` in 10,695,798 bytes | 14.519 ms | 14.356–16.377 ms |
+| `res.getStatus()` on the same large response | 11.417 µs | 10.959–15.083 µs |
+| Heap bytes allocated for the large path query | 70,160 | 70,160–70,160 |
