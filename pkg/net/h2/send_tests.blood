@@ -1,0 +1,136 @@
+namespace net.h2
+
+/// A server and a crew. Gives what the crew heard and what the server saw.
+priv fn play(manner: net.h2.peer.Manner, calls: Vec<Call>, workers: u64) -> (Vec<Paper>, Vec<str>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.tasks.Tasks, std.sys.Clock } fails { std.sys.IoError } {
+    let stand = net.h2.peer.Stand.open(manner)?
+    defer stand.release()
+    let papers: Vec<Paper> = []
+    scope {
+        let server = fork { let _ = try stand.serve() }
+        papers = provide { net.r#loop.Tcp } { crew(stand.port, calls, workers) }
+        stand.stop()
+        server.join_ok()
+    }
+    (papers, stand.seen())
+}
+
+priv fn count_of(seen: Vec<str>, what: str) -> u64 { seen.count({ x => x.contains(what) }) }
+
+test "one worker sends over and over on the same line, and is told so" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Dns.Live } {
+        let (papers, seen) = play(.{}, [.{ path: "/bytes/5" }, .{ path: "/size", method: "POST", body: std.bytes.of_str("1234567") }, .{ path: "/bytes/0" }], 1)?
+        assert papers.len() == 3
+        assert papers[0].ended == "done" && papers[0].body == "xxxxx" && papers[0].status == 200
+        assert papers[0].notes == ["riding 0 true", "sent"] && !papers[0].outcome.reused && papers[0].outcome.bytes == 5
+        assert papers[1].ended == "done" && papers[1].body == "7" && papers[1].notes == ["riding 1 false", "sent"] && papers[1].outcome.reused
+        assert papers[2].ended == "done" && papers[2].size == 0 && papers[2].fields == "x-line=1|content-length=0|"
+        assert seen[0..4].to_vec() == ["1 open", "1:1 GET /bytes/5", "1:3 POST /size", "1:5 GET /bytes/0"] && count_of(seen, " open") == 1
+    }
+}
+
+@timeout(ms: 60000)
+test "100 requests at once share one line and one dial, with bodies of 0 bytes to 5 MB both ways" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Dns.Live } {
+        let sizes: Vec<u64> = [0, 1, 2, 1000, 16_384, 16_385, 65_535, 65_536, 300_000, 5_000_000]
+        let calls: Vec<Call> = []
+        for i in 0u64..100 {
+            let n = sizes[i % 10]
+            calls.push(match i % 3 {
+                0 => .{ path: "/bytes/$n" }
+                1 => .{ path: "/echo", method: "POST", body: Vec.filled<u8>(n, 'e') }
+                _ => .{ path: "/size", method: "PUT", pieces: n / 16_384 + 1 }
+            })
+        }
+        let (papers, seen) = play(.{}, calls, 100)?
+        let wrong: Vec<str> = []
+        for i in 0u64..papers.len() {
+            let n = sizes[i % 10]
+            let fine = match i % 3 {
+                2 => papers[i].body == "${(n / 16_384 + 1) * 16_384}"
+                _ => papers[i].size == n && papers[i].outcome.bytes == n
+            }
+            if papers[i].ended != "done" || !fine { wrong.push("$i ${papers[i].ended} ${papers[i].size} ${papers[i].body}") }
+        }
+        assert papers.len() == 100 && std.text.join(wrong, "\n") == ""
+        assert count_of(seen, " open") == 1 && count_of(seen, "reset") == 0
+        assert papers.count({ p => p.notes[0].ends_with("true") }) == 1
+    }
+}
+
+@timeout(ms: 60000)
+test "a server that takes 2 at once gets more lines, and never more than 2 on one" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Dns.Live } {
+        let (papers, seen) = play(.{ streams: 2 }, [Call { path: "/wait/30/3" } for _ in 0u64..60], 10)?
+        assert papers.len() == 60 && papers.all({ p => p.ended == "done" && p.size == 3 && !p.outcome.retried })
+        let lines = count_of(seen, " open")
+        assert lines >= 5 && lines <= 10 && count_of(seen, "broke") == 0
+    }
+}
+
+/// GOAWAY that has handled nothing, with "bye".
+priv const GONE: str = "00000b0700000000000000000000000000627965"
+
+test "requests that a server has not handled go out again on a new line, also a POST" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Dns.Live } {
+        let post = Call { path: "/once/$GONE", method: "POST", body: std.bytes.of_str("abc") }
+        let (papers, seen) = play(.{}, [post.clone(), .{ path: "/bytes/4" }], 1)?
+        assert papers[0].ended == "done" && papers[0].body == "xx" && papers[0].outcome.retried
+        assert papers[0].notes == ["riding 0 true", "sent", "leaving 0 0 bye", "again", "riding 0 true", "sent"]
+        assert papers[1].notes == ["riding 1 false", "sent"]
+        assert count_of(seen, " open") == 2 && count_of(seen, "POST") == 2
+
+        // RST_STREAM with REFUSED_STREAM: the line is still good.
+        let refused = Call { path: "/once/0000040300ssssssss00000007", method: "POST", body: std.bytes.of_str("abc") }
+        let (again, saw) = play(.{}, [move refused], 1)?
+        assert again[0].ended == "done" && again[0].body == "xx" && again[0].notes == ["riding 0 true", "sent", "again", "riding 1 false", "sent"]
+        assert count_of(saw, " open") == 1
+
+        // One who always refuses is asked three times.
+        let (never, asked) = play(.{}, [.{ path: "/raw/0000040300ssssssss00000007" }], 1)?
+        assert never[0].ended == "Fault.Disconnected" && never[0].notes[never[0].notes.len() - 1] == "reset 7"
+        assert count_of(asked, "GET") == 3
+
+        // Pieces that were read are gone, so whoever sends them has to start over.
+        let pieces = Call { path: "/once/0000040300ssssssss00000007", method: "POST", pieces: 3 }
+        let (over, _) = play(.{}, [move pieces], 1)?
+        assert if over[0].given > 0 { over[0].ended == "again" } else { over[0].body == "xx" }
+    }
+}
+
+test "every other end is told as it came, and nothing is sent twice" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Dns.Live } {
+        let (papers, seen) = play(.{}, [
+            .{ path: "/raw/0000040300ssssssss00000002" }, .{ path: "/raw/0000040300ssssssssdeadbeef" }, .{ path: "/raw/0000040300ssssssss0000000d" }
+            // A head and 2 bytes, then an end without a mistake, as some servers do it.
+            .{ path: "/raw/0000010104ssssssss880000020000ssssssss6f6b0000040300ssssssss00000000" }
+            // The same, but the server gave up.
+            .{ path: "/raw/0000010104ssssssss880000020000ssssssss6f6b0000040300ssssssss00000002" }
+            .{ path: "/bytes/1" }
+        ], 1)?
+        assert papers[0].ended == "Fault.Disconnected" && papers[0].notes[2] == "reset 2"
+        assert papers[1].ended == "Fault.Disconnected" && papers[1].notes[2] == "reset 3735928559"
+        assert papers[2].ended == "Fault.Disconnected" && papers[2].notes[2] == "reset 13"
+        assert papers[3].ended == "done" && papers[3].body == "ok" && papers[3].notes[2] == "reset 0"
+        assert papers[4].ended == "Fault.Disconnected" && papers[4].body == "ok"
+        assert papers[5].ended == "done"
+        assert count_of(seen, "GET") == 6 && count_of(seen, " open") == 1
+    }
+}
+
+test "notes before the answer, trailers, and a server that is asked before the body" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Dns.Live } {
+        // 103 with a link, 200, "ok", and a trailer.
+        let early = "0000120104ssssssss080331303300046c696e6b063c2f613e3b61"
+        let rest = "0000010104ssssssss880000020000ssssssss6f6b0000080105ssssssss0001740474727565"
+        let asks: Vec<(str, str)> = [("Expect", "100-continue")]
+        let (papers, seen) = play(.{}, [
+            .{ path: "/raw/$early$rest" }
+            .{ path: "/size", method: "POST", body: std.bytes.of_str("12345"), headers: asks.clone() }
+            .{ path: "/size", method: "POST", pieces: 2, headers: asks.clone() }
+        ], 1)?
+        assert papers[0].ended == "done" && papers[0].status == 200 && papers[0].fields == "link=</a>;a|+t=true|" && papers[0].body == "ok"
+        assert papers[1].body == "5" && papers[2].body == "32768"
+        assert count_of(seen, "reset") == 0
+    }
+}

@@ -1,0 +1,119 @@
+/// A server that talks without end and never listens.
+namespace net.h2
+
+/// Takes one connection and reads what comes first. From then on it only sends `again`, over and over. Gives how much.
+priv fn babble(listener: std.os.Fd, first: [u8], again: [u8]) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    let until = std.perf.now_ns() + 5_000_000_000
+    while std.perf.now_ns() < until {
+        let .Ok(fd) = try std.sys.Net.accept_nonblocking(listener) else {
+            std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+            continue
+        }
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.set_nonblocking(fd, false) ?? ()
+        let rx = std.bytes.Bytes.new()
+        let _ = try std.sys.Net.recv_upto(fd, mut rx, 65536)
+        if (try std.sys.Net.send(fd, first)) is .Err { return 0 }
+        let sent: u64 = 0
+        while (try std.sys.Net.send(fd, again)) is .Ok(_) { sent += again.len }
+        return sent
+    }
+    0
+}
+
+/// One byte of an answer between 100 PINGs, again and again, so that no row of idle frames gets long.
+priv fn babbling() -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for _ in 0u64..30 {
+        put_frame(mut out, 0, 0, 1, "x")
+        for _ in 0u64..100 { put_frame(mut out, 6, 0, 0, b"12345678") }
+    }
+    out
+}
+
+@timeout(ms: 40000)
+test "a server that sends on and on but never reads loses the line, and the request says why" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Dns.Live } {
+        let first = std.bytes.Bytes.new()
+        put_frame(mut first, 4, 0, 0, b"")
+        put_frame(mut first, 4, 1, 0, b"")
+        put_frame(mut first, 1, 4, 1, [0x88u8])
+        let again = babbling()
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+        let papers: Vec<Paper> = []
+        let sent: u64 = 0
+        scope {
+            let server = fork { babble(listener, first.view_of(), again.view_of()) }
+            papers = provide { net.r#loop.Tcp } { crew(port, [.{}], 1) }
+            sent = server.join_ok()
+        }
+        assert "${papers[0].ended} ${std.text.join(papers[0].notes, ", ")}" == "Fault.Disconnected riding 0 true, sent, failed 11"
+        // Most of it lay in the buffers of the two sockets.
+        assert sent < 64_000_000
+    }
+}
+
+/// A connection that takes so many bytes at a time and always has something to say.
+priv layer Stubborn(takes: u64, says: [u8]): net.r#loop.Transport needs { net.r#loop.Transport } {
+    fn read(mut _io: net.r#loop.Connections, _id: std.sys.Token, mut dst: std.bytes.Bytes) -> net.r#loop.Flow {
+        dst.push_bytes(says)
+        .Bytes(says.len)
+    }
+    fn write(mut _io: net.r#loop.Connections, _id: std.sys.Token, src: [u8]) -> net.r#loop.Flow {
+        if takes == 0 { .Wait } else { .Bytes(std.num.min(takes, src.len)) }
+    }
+    ..
+}
+
+/// Goes on with the line until the server is found deaf, at most 60 times. Gives how often it read.
+priv fn endure(mut l: Line, mut io: net.r#loop.Connections) -> u64 needs { net.r#loop.Transport } {
+    let buf = std.bytes.Bytes.with_capacity(65536)
+    for round in 0u64..60 {
+        l.ready()
+        l.flush(mut io)
+        if l.fill(mut io, mut buf) == .Deaf { return round }
+        let at: u64 = 0
+        while l.session.next(buf.view_of(), mut at) is .Some(event) {
+            if event is .Body { start, stop, .. } { l.session.release(1, stop - start) }
+        }
+    }
+    60
+}
+
+test "only answers that a server does not read count against it, not the 3 MB of our own that wait too" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, net.r#loop.Tcp } {
+        let io = net.r#loop.Connections.open(std.sys.SocketAddr.localhost(1), 4)?
+        defer { let _ = try io.shutdown() }
+        let again = babbling()
+        for (takes, most) in [(0u64, 42u64), (1, 42), (1_000_000, 60)] {
+            let l = Line.open(std.sys.Token { raw: 1 })
+            for i in 0u64..30 {
+                let fields = asked("GET", "/")
+                // A letter that the compression makes no shorter.
+                fields.push(http.H2Field.new("x-large", "Z".repeat(100_000)))
+                let _ = l.session.start(i, move fields, true)?
+            }
+            let hello = std.bytes.Bytes.new()
+            put_frame(mut hello, 4, 0, 0, b"")
+            put_frame(mut hello, 1, 4, 1, [0x88u8])
+            assert heard_all(mut l.session, hello) == ["0 head 200 :status=200|"]
+            let ours = l.waiting()
+            let rounds = provide { Stubborn(takes, again.view_of()) } { endure(mut l, mut io) }
+            assert ours > 3_000_000 && rounds <= most && rounds > most - 5
+            assert l.waiting() < ours + 2_097_152 + 65_536
+        }
+    }
+}
+
+test "a server that says goodbye 1,000 times is heard 16 times" {
+    let s = ready(limits(), b"")
+    let _ = s.start(1, asked("GET", "/"), true)?
+    let peer = std.bytes.Bytes.new()
+    for _ in 0u64..1000 { put_goaway(mut peer, 1, 0, "bye") }
+    put_frame(mut peer, 1, 5, 1, [0x88u8])
+    let all = heard_all(mut s, peer)
+    assert all.len() == 17 && all[15] == "leaving 1 0" && all[16] == "1 head 200 :status=200| end"
+}

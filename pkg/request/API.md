@@ -66,12 +66,12 @@ pub fn request.send.collect(request: model.Id, id: model.contract.SendId) -> mod
 
 ```blood
 // main: made before `run`, freed after it.
-let hub = request.send.Hub.new(8)          // sends that may run at the same moment
+let hub = request.send.Hub.with_lines(8)   // sends that may run at the same moment, over HTTP/2 too
 defer hub.release()
 
 // run(hub: request.send.Hub), inside its `scope`. `hub` has to be a parameter: a layer cannot borrow a local.
 let names = fork { request.send.resolve(hub) }                 // host names, one or two of these
-let one = fork { sender(hub)? }                                // as many as Hub.new got
+let one = fork { sender(hub)? }                                // one more than with_lines got: it carries HTTP/2
 provide { request.send.Sends.Live(hub) } { try window(…) }
 hub.stop()                                                     // cancels what still runs and lets the forks return
 // join names and every sender
@@ -117,7 +117,12 @@ For ordinary sends, cookies that servers set stay visible in the window. What go
   - `ThisMac` reads `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` first, in small or capital letters, then the settings of macOS. `localhost`, `127.0.0.0/8` and `::1` go direct there. A raw exchange (`Exchanges`) treats `ThisMac` as direct.
   - Every proxy failure has the kind `Proxy`. The timeline names the proxy without its sign-in, which is hidden everywhere, and the target never gets it.
   - A PAC script is read for up to 5 s, kept for 5 minutes and asked once for each scheme, host and port until the network changes. One that names a kind macOS leaves out (`SOCKS5`, `SOCKS4`, `HTTPS`, `HTTP`), cannot be read or does not answer within 10 s ends the send. It never goes direct instead.
-- Refused with the number of their work item: HTTP/2 only B17, NTLM B14, gRPC B20, WebSocket B21.
+- Version of HTTP: `settings.http_version` of the request, then of the collection (`http_version`, for GraphQL `graphql_version`), then `context.options.version`. `Auto` offers `h2` and `http/1.1` to an `https` address and goes on with what the server chose, on the same connection; an `http` address gets HTTP/1.1. `Http2` takes nothing else, and speaks HTTP/2 at once to an `http` address. A token of OAuth 2.0 is never fetched with less than `Auto`.
+  - Sends to the same site share one connection. The timeline says so (`Connected { reused: true }`, a line "Used the open HTTP/2 connection to …"), and also names the headers that HTTP/2 does not carry, GOAWAY and RST_STREAM with their codes, and a request that went out again.
+  - A server that wants HTTP/1.1 for a request (code 13) gets it at once, and for the next 10 minutes. With `Http2` the send ends instead and says why.
+  - An `http` address behind a proxy that is not a tunnel gets HTTP/1.1. With `Http2` that send is refused.
+  - `Hub.new(n)` makes a hub without HTTP/2: `Auto` is HTTP/1.1 there, and `Http2` is refused.
+- Refused with the number of their work item: NTLM B14, gRPC B20, WebSocket B21.
 
 ## OAuth 2.0
 
@@ -148,7 +153,7 @@ Load tests take only a token that is in the Keychain already. They look for it w
 
 ## What TLS can say
 
-`mac.tls.Tls` makes its connections with Network.framework: TLS 1.2 and 1.3, `http/1.1` by ALPN. A refused certificate always ends the send, and `Failure.detail` is a sentence for the person.
+`mac.tls.Tls` makes its connections with Network.framework: TLS 1.2 and 1.3. By ALPN it offers `http/1.1`, `h2` before it when `WireOptions.offer_h2` is set, and only `h2` when `version` is `Http2`. A refused certificate always ends the send, and `Failure.detail` is a sentence for the person.
 
 | `Failure.kind` | When |
 |---|---|

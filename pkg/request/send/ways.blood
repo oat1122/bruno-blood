@@ -1,0 +1,100 @@
+/// Over which version of HTTP a request goes, and what is tried when the server wants another one.
+namespace request.send
+
+/// How often a request goes out when no server has handled it.
+priv const TRIES: u64 = 3
+
+@derive(Copy, Eq, Show)
+priv enum Way {
+    /// HTTP/1.1, over the connection of the worker.
+    Own
+    /// HTTP/2 when the server chooses it, over a line that all workers share. `only`: nothing else will do.
+    Shared { only: bool }
+}
+
+priv fn way_of(hub: Hub, options: model.contract.WireOptions, to: Address) -> Way fails { model.contract.Failure } {
+    let whole_address = to.via is .Some(v) && !v.tunnel
+    let speaks = hub.lines.seats() > 0
+    if options.version == .Http2 {
+        if !speaks { fail refuse("This sender speaks only HTTP/1.1.") }
+        if whole_address { fail refuse("Through a proxy an http address can only be reached over HTTP/1.1. Choose the automatic version, or use an https address.") }
+        return .Shared { only: true }
+    }
+    if speaks && options.version != .Http1 && !whole_address && to.key.scheme == .Https { .Shared { only: false } } else { .Own }
+}
+
+/// What goes out, and who hears the answer.
+@derive(Copy)
+priv struct Outgoing {
+    request: view net.h1.Request
+    body: view Load
+    step: view Step
+    heard: view std.sync.Mutex<Answer>
+    deadline: u64
+}
+
+/// Sends until a server has handled the request. The second value says why a file could not be read.
+priv fn carry_out(mut c: net.h1.Client, post: Post, x: Outgoing, options: model.contract.WireOptions, move way: Way)
+    -> (net.h1.Outcome, Option<model.contract.Failure>)
+    needs { net.r#loop.Transport, std.sys.Net, std.sys.Poll, std.sys.Fs, std.tasks.Tasks } {
+    let refused: u64 = 0
+    loop {
+        offer_versions(post, options, way)
+        let request = net.h1.Request { timeout_ns: x.deadline.saturating_sub(std.perf.now_ns()), ..x.request.to_owned() }
+        let (ended, unread) = one_round(mut c, post, Outgoing { request, ..x }, way)
+        match move ended {
+            .Done(outcome) => return (move outcome, move unread)
+            .Old => { way = .Own }
+            .Again => {
+                refused += 1
+                if refused == TRIES { break }
+            }
+        }
+        post.trace.with { mut t => anew(mut t) }
+    }
+    post.trace.with { mut t =>
+        // It says that the request goes out again, which it does not this time.
+        t.remarks.truncate(t.remarks.len().saturating_sub(1))
+        t.broke = broken_by(.Refused, t.phase)
+    }
+    (.{ fault: .Some(.Disconnected) }, .None)
+}
+
+/// Tells the TLS layer which versions the server may choose from.
+priv fn offer_versions(post: Post, options: model.contract.WireOptions, way: Way) {
+    let chosen = options.clone()
+    chosen.offer_h2 = way is .Shared(_)
+    chosen.version = match way {
+        .Own => .Http1
+        .Shared { only } => if only { .Http2 } else { .Auto }
+    }
+    post.link.options.with { mut o => o = move chosen }
+    while post.link.report.try_recv() is .Ok(_) {}
+}
+
+priv fn one_round(mut c: net.h1.Client, post: Post, x: Outgoing, way: Way) -> (net.h2.Ended, Option<model.contract.Failure>)
+    needs { net.r#loop.Transport, std.sys.Net, std.sys.Poll, std.sys.Fs, std.tasks.Tasks } {
+    if !x.body.from_disk { return (go(mut c, post, x, way, .None), .None) }
+    let pieces = std.sync.Channel.new<Vec<u8>>(4)
+    defer pieces.release()
+    let ended = net.h2.Ended.Again
+    let unread: Option<model.contract.Failure> = .None
+    scope {
+        let reader = fork { read_ahead(x.body, pieces) }
+        ended = go(mut c, post, x, way, .Some(pieces))
+        pieces.close()
+        unread = reader.join_ok()
+    }
+    (move ended, move unread)
+}
+
+priv fn go(mut c: net.h1.Client, post: Post, x: Outgoing, way: Way, pieces: Option<view std.sync.Channel<Vec<u8>>>) -> net.h2.Ended
+    needs { net.r#loop.Transport, std.sys.Net, std.sys.Poll } {
+    let ear = Ear { post, answer: x.heard, step: x.step, pieces, deadline: x.deadline }
+    provide { Tap(post) } {
+        match way {
+            .Own => .Done(c.send(x.request, mut ear))
+            .Shared { only } => net.h2.send(mut c, seat_of(post.hub, post.desk), x.request, only, mut ear)
+        }
+    }
+}

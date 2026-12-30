@@ -1,0 +1,192 @@
+/// Sends over HTTP/2 without TLS, which only a person can ask for, to the server of `net.h2.peer`.
+namespace request.send
+
+/// Runs `act` with `workers` workers that share their connections, beside that server. Gives what it saw.
+@inline
+priv fn sharing(workers: u64, act: |Stage| -> ()) -> Vec<str> needs {
+    std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.tasks.Tasks
+    model.contract.Secrets, request.cookie.Cookies
+} fails { std.sys.IoError } {
+    let stand = net.h2.peer.Stand.open(.{})?
+    defer stand.release()
+    let hub = Hub.with_lines(workers)
+    defer hub.release()
+    scope {
+        let behind = fork { let _ = try stand.serve() }
+        let names = fork { resolve(hub) }
+        let crew = [fork { staff(hub) } for _ in 0u64..workers + 1]
+        act(Stage { hub, port: stand.port })
+        hub.stop()
+        names.join_ok()
+        for one in move crew { one.join_ok() }
+        stand.stop()
+        behind.join_ok()
+    }
+    stand.seen()
+}
+
+priv fn forced(s: Stage, path: str) -> model.contract.WireRequest {
+    let out = get(s, path)
+    out.options.version = .Http2
+    out
+}
+
+/// A whole send of a request that has HTTP/2 in its own settings.
+priv fn forced_job(s: Stage, path: str) -> Job {
+    let request = asking(s, path)
+    request.settings.http_version = .Http2
+    Job { request }
+}
+
+/// An event in a word.
+priv fn word(e: model.contract.SendEvent) -> str {
+    match e {
+        .Started { .. } => "started"
+        .Connected { reused, .. } => if reused { "reused" } else { "connected" }
+        .RequestSent { .. } => "sent"
+        .Headers(h) => "${h.protocol} ${h.status} ${h.status_text}"
+        .Body(data) => "${data.len()}"
+        .Finished { .. } => "finished"
+        .Failed { failure, .. } => "${failure.kind} ${failure.phase} ${failure.detail}"
+        .Cancelled { .. } => "cancelled"
+        _ => "other"
+    }
+}
+
+priv fn words_of(events: Vec<model.contract.SendEvent>) -> str { std.text.join([word(e) for e in events], " ") }
+
+/// The network log of a whole send.
+priv fn log_of(r: model.contract.SendResult) -> str {
+    let out: Vec<str> = []
+    for x in r.timeline.exchanges { for line in x.log { out.push(line.text.clone()) } }
+    std.text.join(out, " | ")
+}
+
+test "two sends over one HTTP/2 connection: their events, headers, times and log" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let texts: Vec<str> = []
+        let headers = ""
+        let wait: u64 = 0
+        let seen = sharing(1, { s =>
+            for _ in 0..2 { texts.push(words_of(send(s, forced(s, "/wait/20/5")))) }
+            let job = forced_job(s, "/wait/20/5")
+            job.request.headers = [
+                .{ name: "X-Team", value: "blue" }, .{ name: "Upgrade", value: "h2c" }, .{ name: "Host", value: "shop.test" }, .{ name: "TE", value: "gzip" }
+            ]
+            let done = whole_send(s, move job)
+            texts.push(log_of(done))
+            headers = std.text.join(["${h.name}=${h.value}" for h in done.timeline.exchanges[0].sent.headers], "\n")
+            wait = answer_of(done).timing.wait
+            texts.push(log_of(whole_send(s, forced_job(s, "/bytes/1"))))
+        })?
+        assert texts[0] == "started connected sent Protocol.Http2 200 OK 5 finished"
+        assert texts[1] == "started reused sent Protocol.Http2 200 OK 5 finished"
+        assert texts[2].contains("which had carried 2 requests | Left out Upgrade, TE: HTTP/2 has no place for it")
+        assert headers.starts_with(":authority=shop.test\naccept=") && headers.contains("\nx-team=blue\n") && !headers.contains("onnection")
+        assert wait >= 15_000_000 && !texts[3].contains("Left out") && texts[3].contains("3 requests")
+        assert seen.count({ x => x.ends_with(" open") }) == 1
+    }
+}
+
+test "a file goes up in pieces, and once more from its start when the server had not handled it" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let dir = std.r#test.TempDir.new()?
+        defer { let _ = try dir.close() }
+        let path = "${dir.path()}/big"
+        std.sys.Fs.write(path, Vec.filled<u8>(3_000_000, 'f'))?
+        let texts: Vec<str> = []
+        let seen = sharing(1, { s =>
+            for place in ["/size", "/once/0000040300ssssssss00000007/size"] {
+                let r = forced(s, place)
+                r.method = .Post
+                r.body = .Whole(.File(path.clone()))
+                let events = send(s, move r)
+                texts.push("${body_of(events)} ${word(last(events))} ${endings(events)}")
+            }
+            let form = forced(s, "/size")
+            form.method = .Post
+            form.body = .Multipart { boundary: "XX", parts: [.{ headers: [], content: .File(path.clone()) }] }
+            texts.push(body_of(send(s, move form)))
+            let never = forced_job(s, "/raw/0000040300ssssssss00000007")
+            never.request.method = .Post
+            never.request.body = .{ mode: .File, files: [.{ path: path.clone(), selected: true }] }
+            let done = whole_send(s, move never)
+            texts.push("${done.outcome} ${log_of(done)}")
+        })?
+        assert texts[0] == "3000000 finished 1" && texts[1] == "3000000 finished 1"
+        assert texts[2] == "${3_000_000 + "--XX\r\n\r\n\r\n--XX--\r\n".len()}"
+        assert texts[3].contains("The server refused the request each time it was sent (REFUSED_STREAM).") && texts[3].split("sent again").len() == 3
+        assert seen.count({ x => x.contains(" POST /") }) == 7
+    }
+}
+
+test "every end of a request over HTTP/2 has its own words" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let texts: Vec<str> = []
+        let late: u64 = 0
+        let _ = sharing(1, { s =>
+            for path in [
+                "/raw/0000040300ssssssss0000000d", "/raw/0000040300ssssssss00000002", "/raw/0000040300ssssssss00000007"
+                "/raw/00000408000000000000000000", "/raw/0000010105ssssssss87", "/drop"
+            ] { texts.push(word(last(send(s, forced(s, path))))) }
+            let slow = forced(s, "/hang")
+            slow.options.timeout_ms = 60
+            texts.push(word(last(send(s, move slow))))
+            let (rest, took) = cancel_at(s, forced(s, "/hang"), { e => e is .RequestSent { .. } })
+            texts.push(words_of(rest))
+            late = took
+        })?
+        assert texts[0] == "FailureKind.Protocol Phase.Wait The server wants HTTP/1.1 for this request (HTTP_1_1_REQUIRED). Choose the automatic version or HTTP/1.1."
+        assert texts[1] == "FailureKind.Closed Phase.Wait The server ended the request (RST_STREAM, INTERNAL_ERROR)."
+        assert texts[2] == "FailureKind.Closed Phase.Wait The server refused the request each time it was sent (REFUSED_STREAM)."
+        assert texts[3] == "FailureKind.Protocol Phase.Wait The server broke a rule of HTTP/2 (PROTOCOL_ERROR), so the connection was closed."
+        assert texts[4].starts_with("FailureKind.Protocol Phase.Receive The answer")
+        assert texts[5] == "FailureKind.Closed Phase.Wait The connection was closed before the answer was complete."
+        assert texts[6] == "FailureKind.Timeout Phase.Wait The time limit of the request is over."
+        assert texts[7] == "cancelled" && late < 50_000_000
+    }
+}
+
+test "a redirect stays on the connection, and a farewell of the server is in the log" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let texts: Vec<str> = []
+        let seen = sharing(1, { s =>
+            let done = whole_send(s, forced_job(s, "/raw/0000100105ssssssss08033330320f1f082f62797465732f33"))
+            texts.push("${answer_of(done).head.status} ${answer_of(done).body.len()} ${done.timeline.exchanges.len()}")
+            texts.push(log_of(whole_send(s, forced_job(s, "/once/00000b0700000000000000000000000000627965"))))
+        })?
+        assert texts[0] == "200 3 2"
+        assert texts[1].contains("The server is closing the connection (GOAWAY, NO_ERROR, last request 0): bye | The server had not handled the request, so it was sent again")
+        assert seen.count({ x => x.ends_with(" open") }) == 2
+    }
+}
+
+test "the version decides over which connection a request goes" {
+    provide { std.sys.Host } {
+        let old = Hub.new(1)
+        defer old.release()
+        let both = Hub.with_lines(1)
+        defer both.release()
+        let wrong: Vec<str> = []
+        let cases: Vec<(str, model.HttpVersion, str, bool, str)> = [
+            ("https", .Auto, "", true, "Way.Shared { only: false }"), ("https", .Inherit, "", true, "Way.Shared { only: false }")
+            ("https", .Http2, "", true, "Way.Shared { only: true }"), ("https", .Http1, "", true, "Way.Own"), ("http", .Auto, "", true, "Way.Own")
+            ("http", .Http2, "", true, "Way.Shared { only: true }"), ("https", .Auto, "http", true, "Way.Shared { only: false }")
+            ("https", .Http2, "https", true, "Way.Shared { only: true }"), ("http", .Auto, "http", true, "Way.Own")
+            ("http", .Http2, "http", true, "Through a proxy"), ("http", .Http2, "socks5", true, "Way.Shared { only: true }")
+            ("https", .Auto, "", false, "Way.Own"), ("https", .Http2, "", false, "This sender speaks only HTTP/1.1.")
+        ]
+        for (scheme, version, proxy, lines, want) in cases {
+            let options = model.contract.WireOptions { version }
+            if !proxy.is_empty() { options.proxy = .Through("$proxy://proxy.test:1") }
+            let to = address("$scheme://shop.test/", options)?
+            let chosen = if lines { try way_of(both, options, to) } else { try way_of(old, options, to) }
+            let got = match chosen {
+                .Ok(way) => "$way"
+                .Err(f) => f.detail.clone()
+            }
+            if !got.starts_with(want) { wrong.push("$scheme $version $proxy $lines: $got") }
+        }
+        assert std.text.join(wrong, "\n") == ""
+    }
+}

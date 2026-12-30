@@ -1,0 +1,57 @@
+/// Which HTTP a run speaks. A server that offers both is asked once, before the clock of the run starts.
+namespace runner.load.engine
+
+/// `first` is the connection the server was asked on. The run goes on with it.
+@derive(Copy)
+priv struct Choice { h2: bool = false, first: Option<std.sys.Token> = .None, took: u64 = 0 }
+
+priv fn choose(mut io: net.r#loop.Connections, p: Prepared, g: Team, lane: Lane) -> Choice needs { net.r#loop.Transport } fails { std.sys.IoError } {
+    if p.options.version == .Http2 { return Choice { h2: true } }
+    let .Some(link) = lane.link else { return Choice {} }
+    if p.options.version == .Http1 || !(p.to.scheme is .Https) || p.method == "CONNECT" { return Choice {} }
+    let from = std.perf.now_ns()
+    link.options.with { mut o =>
+        o.version = .Auto
+        o.offer_h2 = true
+    }
+    let first = open_one(mut io, g, lane.stop)
+    // A failure of the server is found out again by the run itself, which counts it.
+    loop {
+        let (why, shortage) = net.pool.tls_failure(link.report)
+        if first is .None && shortage is .Some(e) { fail e.clone() }
+        if why is .None && shortage is .None { break }
+    }
+    let h2 = first is .Some(id) && net.r#loop.Transport.speaks_h2(mut io, id)
+    if !h2 { link.options.with { mut o => o.version = .Http1 } }
+    Choice { h2, first, took: std.perf.now_ns() - from }
+}
+
+/// Connects once, to the second address when the first one does not answer.
+priv fn open_one(mut io: net.r#loop.Connections, g: Team, stop: std.sync.Atomic<bool>) -> Option<std.sys.Token> needs { net.r#loop.Transport } {
+    let until = std.perf.now_ns().saturating_add(g.options.timeout_ns)
+    let found: Option<std.sys.Token> = .None
+    for i in 0u64..std.num.min(g.addresses.len(), 2) {
+        let id = std.sys.Token { raw: (i + 1) * 65536 }
+        io.target = g.addresses[i]
+        if !net.r#loop.Transport.start(mut io, id) { continue }
+        if opened(mut io, id, until, stop) {
+            found = .Some(id)
+            break
+        }
+        net.r#loop.Transport.close(mut io, id)
+    }
+    io.target = g.addresses[0]
+    found
+}
+
+priv fn opened(mut io: net.r#loop.Connections, id: std.sys.Token, until: u64, stop: std.sync.Atomic<bool>) -> bool needs { net.r#loop.Transport } {
+    let events: Vec<std.sys.PollEvent> = []
+    while !stopped(stop) && std.perf.now_ns() < until {
+        net.r#loop.Transport.poll(mut io, mut events, 10_000_000) ?? return false
+        for i in 0u64..events.len() {
+            let e: std.sys.PollEvent = events[i]
+            if e.token == id { return !e.error && !e.hangup && e.writable && net.r#loop.Transport.connected(mut io, id).is_some() }
+        }
+    }
+    false
+}

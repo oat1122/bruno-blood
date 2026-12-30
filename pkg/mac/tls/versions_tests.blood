@@ -1,0 +1,155 @@
+/// HTTP/2 and HTTP/1.1 over TLS, chosen by the server.
+namespace mac.tls
+
+priv fn trusting(dir: str, version: model.HttpVersion) -> model.contract.WireOptions {
+    model.contract.WireOptions { ca_path: "$dir/ca.pem", timeout_ms: 5000, version }
+}
+
+/// The texts that miss one of the two parts wanted for each.
+priv fn lacking(texts: Vec<str>, wanted: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for i in 0u64..texts.len() {
+        for k in 2 * i..2 * i + 2 { if !texts[i].contains(wanted[k]) { out.push("no `${wanted[k]}` in ${texts[i]}") } }
+    }
+    std.text.join(out, "\n")
+}
+
+/// The version, the status, the body and the network log of a whole send, or why it failed.
+priv fn summary(hub: request.send.Hub, url: str, options: model.contract.WireOptions) -> str {
+    let done = whole_send(hub, .{ request: .{ url: url.clone() }, context: .{ options: options.clone() } })
+    let log: Vec<str> = []
+    for x in done.timeline.exchanges { for line in x.log { log.push(line.text.clone()) } }
+    let said = match done.outcome {
+        .Answered(r) => "${r.head.protocol} ${r.head.status} ${std.text.from_utf8_lossy(r.body)}"
+        .Failed(f) => "${f.kind} ${f.detail}"
+        _ => "ended"
+    }
+    "$said | ${std.text.join(log, " | ")}"
+}
+
+@timeout(ms: 60000)
+test "the server chooses the version, and one connection carries on with either" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, std.Unsafe } {
+        provide { System } {
+            let dir = std.r#test.TempDir.new()?
+            defer { let _ = try dir.close() }
+            let d = dir.path()
+            authority(d, "ca")?
+            issue(d, Leaf { name: "server" })?
+            let texts: Vec<str> = []
+            let seen = fronted(d, "h2,http/1.1", 1, { hub, site =>
+                for path in ["/bytes/2", "/wait/5/3"] { texts.push(summary(hub, "$site$path", trusting(d, .Auto))) }
+                texts.push(summary(hub, "$site/bytes/2", trusting(d, .Http2)))
+                texts.push(summary(hub, "$site/bytes/2", trusting(d, .Http1)))
+            })?
+            assert lacking(texts, [
+                "Protocol.Http2 200 xx | Looked up the host | Connected to 127.0.0.1:", ", h2"
+                "Protocol.Http2 200 xxx | Used the open HTTP/2 connection to 127.0.0.1:", "carried 1 request"
+                "Protocol.Http2 200 xx | Used the open HTTP/2 connection to 127.0.0.1:", "carried 2 requests"
+                "Protocol.Http11 200 ok | Looked up the host | Connected to 127.0.0.1:", ", http/1.1"
+            ]) == ""
+            assert seen.count({ x => x.ends_with(" open") }) == 1 && seen.count({ x => x.contains(" GET /") }) == 3
+            texts.clear()
+            let none = fronted(d, "http/1.1", 1, { hub, site =>
+                for _ in 0..3 { texts.push(summary(hub, "$site/", trusting(d, .Auto))) }
+            })?
+            assert none.is_empty() && texts.all({ t => t.starts_with("Protocol.Http11 200 ok | ") })
+            // Nothing is dialled twice, and the connection is kept as ever.
+            assert texts[0].contains("Connected to") && texts[1].contains("Used the open connection") && texts[2].contains("Used the open connection")
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "a server that has none of the versions it may choose from is told so, however it says no" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, std.Unsafe } {
+        provide { System } {
+            let dir = std.r#test.TempDir.new()?
+            defer { let _ = try dir.close() }
+            let d = dir.path()
+            authority(d, "ca")?
+            issue(d, Leaf { name: "server" })?
+            let texts: Vec<str> = []
+            let _ = fronted(d, "http/1.1", 1, { hub, site => texts.push(summary(hub, "$site/", trusting(d, .Http2))) })?
+            // These end the handshake with an alert instead.
+            let cases: Vec<(str, model.HttpVersion)> = [("http/1.1", .Http2), ("h2", .Http1), ("spdy/1", .Auto)]
+            for (alpn, version) in cases {
+                let strict = serve(d, "server", "-alpn $alpn")?
+                sharing(1, { hub => texts.push(summary(hub, "https://127.0.0.1:${strict.port}/", trusting(d, version))) })
+                stop(move strict)
+            }
+            let reasons = ["${text.split(" | ")[0]}" for text in texts]
+            assert std.text.join(reasons, "\n") == std.text.join([
+                "FailureKind.Protocol The server does not support HTTP/2. Choose the automatic version or HTTP/1.1."
+                "FailureKind.Protocol The server does not support HTTP/2. Choose the automatic version or HTTP/1.1."
+                "FailureKind.Protocol The server does not support HTTP/1.1, and nothing else was offered."
+                "FailureKind.Protocol The server supports neither HTTP/2 nor HTTP/1.1."
+            ], "\n")
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "sends that start together share one dial, also through a proxy, and a cancel hurts nobody else" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, std.Unsafe } {
+        provide { System } {
+            let dir = std.r#test.TempDir.new()?
+            defer { let _ = try dir.close() }
+            let d = dir.path()
+            authority(d, "ca")?
+            issue(d, Leaf { name: "server" })?
+            for scheme in ["", "http", "socks5"] {
+                let bodies: Vec<u64> = []
+                let late: u64 = 0
+                let ended = false
+                let seen: Vec<str> = []
+                let asked = gated(.{}, { gate =>
+                    let run = try fronted(d, "h2,http/1.1", 9, { hub, site =>
+                        let options = trusting(d, .Auto)
+                        if !scheme.is_empty() { options.proxy = .Through("$scheme://127.0.0.1:$gate") }
+                        let hanging = begin(hub, get("$site/hang", options))
+                        let ids = [begin(hub, get("$site/bytes/${i * 40_000}", options)) for i in 1u64..9]
+                        for id in ids { bodies.push(body_of(follow(hub, id)).len()) }
+                        let from = std.perf.now_ns()
+                        cancel(hub, hanging)
+                        ended = last(follow(hub, hanging)) is .Cancelled { .. }
+                        late = std.perf.now_ns() - from
+                        bodies.push(body_of(send(hub, get("$site/bytes/7", options))).len())
+                    })
+                    if move run is .Ok(lines) { seen = move lines }
+                })?
+                assert "$scheme $bodies" == "$scheme [40000, 80000, 120000, 160000, 200000, 240000, 280000, 320000, 7]"
+                assert ended && late < 50_000_000 && seen.count({ x => x.ends_with(" open") }) == 1
+                assert asked.len() == (if scheme.is_empty() { 0 } else { 1 })
+            }
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "a client certificate goes with the connection of HTTP/2" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, std.Unsafe } {
+        provide { System } {
+            let dir = std.r#test.TempDir.new()?
+            defer { let _ = try dir.close() }
+            let d = dir.path()
+            material(d)?
+            let stand = net.h2.peer.Stand.open(.{})?
+            defer stand.release()
+            let server = choosing(d, "h2", stand.port, "ca.pem")?
+            defer stop(move server)
+            let text = ""
+            scope {
+                let behind = fork { let _ = try stand.serve() }
+                sharing(1, { hub =>
+                    let options = trusting(d, .Auto)
+                    options.certificate = .Some(.Pem { cert: "$d/me.pem", key: "$d/me.key" })
+                    text = summary(hub, "https://127.0.0.1:${server.port}/bytes/2", options)
+                })
+                stand.stop()
+                behind.join_ok()
+            }
+            assert text.starts_with("Protocol.Http2 200 xx") && heard(mut server, "alpn=h2 cert=Made-Up-me").contains("cert=Made-Up-me")
+        }
+    }
+}

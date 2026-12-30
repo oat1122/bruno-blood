@@ -1,0 +1,87 @@
+/// What the servers of a load run say.
+namespace net.h2.load
+
+/// Reads of one line before the others have their turn.
+priv const READS: u64 = 8
+
+/// Goes on with a line that the poller named.
+priv fn take_news(mut c: Crowd, mut io: net.r#loop.Connections, load: Load, e: std.sys.PollEvent, mut buf: std.bytes.Bytes) needs { net.r#loop.Transport } {
+    let k = net.r#loop.index(e.token)
+    if k >= c.lanes.len() || !c.lanes[k].open || c.lanes[k].line.id != e.token { return }
+    if !c.lanes[k].up && !meet(mut c, mut io, load, k, e) { return }
+    if e.writable { c.lanes[k].line.ready() }
+    if !(e.readable || e.hangup || e.error) { return }
+    for _ in 0u64..READS {
+        match c.lanes[k].line.fill(mut io, mut buf) {
+            .Wait => return
+            .Closed => return lose(mut c, mut io, load, k, .Closed)
+            .Deaf => return lose(mut c, mut io, load, k, .Protocol)
+            .Bytes => {}
+        }
+        c.lanes[k].heard += buf.len()
+        c.lanes[k].last = c.turn
+        let at: u64 = 0
+        while c.lanes[k].line.session.next(buf.view_of(), mut at) is .Some(event) {
+            if event is .Failed { .. } {
+                // The server is told why.
+                c.lanes[k].line.flush(mut io)
+                return lose(mut c, mut io, load, k, .Protocol)
+            }
+            hear_one(mut c, k, move event)
+        }
+        if buf.len() < buf.cap() { return }
+    }
+}
+
+/// The dial is over. False when it brought no line.
+priv fn meet(mut c: Crowd, mut io: net.r#loop.Connections, load: Load, k: u64, e: std.sys.PollEvent) -> bool needs { net.r#loop.Transport } {
+    if e.error || e.hangup || !e.writable || net.r#loop.Transport.connected(mut io, e.token) is .None {
+        if !other_door(mut c, mut io, load, k) { lose(mut c, mut io, load, k, .Refused) }
+        return false
+    }
+    if load.secure && !net.r#loop.Transport.speaks_h2(mut io, e.token) {
+        lose(mut c, mut io, load, k, .Protocol)
+        return false
+    }
+    c.lanes[k].up = true
+    c.starting -= 1
+    c.report.lines = std.num.max(c.report.lines, c.lanes.count({ l => l.open && l.up }))
+    true
+}
+
+priv fn hear_one(mut c: Crowd, k: u64, move event: net.h2.Event) {
+    match move event {
+        .Head { owner, status, end, .. } => {
+            c.shots[owner].status = status
+            if end { done(mut c, owner, .None, .Some(k)) }
+        }
+        .Body { owner, start, stop, end } => part(mut c, k, owner, stop - start, end)
+        .Piece { owner, bytes, end } => part(mut c, k, owner, bytes.len(), end)
+        .Trailers { owner, .. } => done(mut c, owner, .None, .Some(k))
+        .Over { owner, end } => fell(mut c, k, owner, end)
+        .Interim { .. } | .Leaving { .. } | .Failed { .. } => {}
+    }
+}
+
+/// Bytes of an answer. Nobody reads them, so the server gets room for more at once.
+priv fn part(mut c: Crowd, k: u64, i: u64, count: u64, end: bool) {
+    if end { return done(mut c, i, .None, .Some(k)) }
+    let stream = c.shots[i].stream
+    c.lanes[k].line.session.release(stream, count)
+}
+
+/// A request that ended early. One that no server has handled waits for the next line.
+priv fn fell(mut c: Crowd, k: u64, i: u64, end: net.h2.End) {
+    c.shots[i].tries += 1
+    // ENHANCE_YOUR_CALM. Some servers take nothing more on such a line.
+    if end is .Reset(11) { c.lanes[k].line.session.leaving = true }
+    match end {
+        .Refused if c.shots[i].status == 0 && c.shots[i].tries < TRIES => {
+            c.shots[i].line = 0
+            c.held.push_front(i)
+        }
+        .Reset(0) if c.shots[i].status >= 200 => done(mut c, i, .None, .Some(k))
+        .Refused | .Reset(_) | .Lost => done(mut c, i, .Some(.Closed), .Some(k))
+        _ => done(mut c, i, .Some(.Protocol), .Some(k))
+    }
+}
