@@ -1,0 +1,110 @@
+/// Sends through the proxies of `gated`. The names in the addresses exist nowhere, so only the proxy can know them.
+namespace mac.tls
+
+priv fn by(proxy: str, login: str, ca: str) -> model.contract.WireOptions {
+    model.contract.WireOptions { proxy: .Through(proxy.clone()), proxy_auth: model.Secret.new(login.clone()), ca_path: ca.clone(), timeout_ms: 5000 }
+}
+
+@timeout(ms: 60000)
+test "an https send passes every kind of proxy, and the proxy looks the name up" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, std.Unsafe } {
+        provide { System } {
+            let dir = std.r#test.TempDir.new()?
+            defer { let _ = try dir.close() }
+            let d = dir.path()
+            authority(d, "ca")?
+            issue(d, Leaf { name: "server", names: "DNS:shop.invalid" })?
+            std.sys.Fs.write("$d/ok", std.bytes.of_str(OK))?
+            let server = serve(d, "server", "-HTTP")?
+            defer stop(move server)
+            for login in ["", "ann:made-up"] {
+                for drip in [false, true] {
+                    for (scheme, said) in [
+                        ("http", "CONNECT shop.invalid:${server.port} HTTP/1.1"), ("socks4", "SOCKS4 shop.invalid:${server.port}")
+                        ("socks4a", "SOCKS4 shop.invalid:${server.port}"), ("socks5", "SOCKS5 shop.invalid:${server.port}")
+                    ] {
+                        let ended = ""
+                        let asked = gated(.{ login: login.clone(), drip }, { port => stage({ hub =>
+                            let events = send(hub, get("https://shop.invalid:${server.port}/ok", by("$scheme://127.0.0.1:$port", login, "$d/ca.pem")))
+                            ended = if last(events) is .Finished { .. } { body_of(events) } else { "${last(events)}" }
+                        }) })?
+                        assert "$scheme $ended" == "$scheme ok"
+                        assert asked.len() == 1 && asked[0].starts_with(said)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "a plain send through an http proxy carries the whole address and never opens a tunnel" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, std.Unsafe } {
+        provide { System } {
+            let text = ""
+            let asked = gated(.{ login: "ann:made-up" }, { port => stage({ hub =>
+                for path in ["one?x=1", "two"] {
+                    let events = send(hub, get("http://shop.invalid:8080/$path", by("http://127.0.0.1:$port", "ann:made-up", "")))
+                    text.push(body_of(events))
+                }
+            }) })?
+            assert text == "by gateby gate" && asked.len() == 2
+            assert asked[0].starts_with("GET http://shop.invalid:8080/one?x=1 HTTP/1.1\r\n")
+            assert asked[0].contains("Host: shop.invalid:8080") && asked[0].contains("Proxy-Authorization: Basic ")
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "a proxy that refuses is blamed itself, with its reason" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, std.Unsafe } {
+        provide { System } {
+            let seen: Vec<str> = []
+            let _ = gated(.{ login: "ann:made-up" }, { port => stage({ hub =>
+                for scheme in ["http", "socks5"] {
+                    for login in ["", "ann:wrong"] {
+                        for target in ["https", "http"] {
+                            let f = reason(send(hub, get("$target://shop.invalid:1/", by("$scheme://127.0.0.1:$port", login, ""))))
+                            seen.push(if f is .Some(x) { "$scheme $target ${login.len()} ${x.kind} ${x.detail}" } else { "no failure" })
+                        }
+                    }
+                }
+            }) })?
+            let _ = gated(.{}, { port => stage({ hub =>
+                for scheme in ["http", "socks4", "socks5"] {
+                    let f = reason(send(hub, get("https://shop.invalid:1/", by("$scheme://127.0.0.1:$port", "", ""))))
+                    seen.push(if f is .Some(x) { "$scheme nobody ${x.kind} ${x.detail}" } else { "no failure" })
+                }
+                let f = reason(send(hub, get("https://shop.invalid:1/", by("http://127.0.0.1:1", "", ""))))
+                seen.push(if f is .Some(x) { "absent ${x.kind} ${x.detail}" } else { "no failure" })
+            }) })?
+            assert seen.len() == 12 && seen.all({ line => line.contains("Proxy") && !line.contains("made-up") })
+            assert seen[0].contains("wants a user name and password") && seen[2].contains("did not accept")
+            assert seen[4].contains("wants a user name and password") && seen[6].contains("did not accept")
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "a proxy script decides for each host" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, std.Unsafe } {
+        provide { System } {
+            let dir = std.r#test.TempDir.new()?
+            defer { let _ = try dir.close() }
+            let d = dir.path()
+            let texts: Vec<str> = []
+            let asked = gated(.{}, { port =>
+                let script = "function FindProxyForURL(url, host) { return host == 'shop.invalid' ? 'PROXY 127.0.0.1:$port' : 'DIRECT'; }"
+                let _ = try std.sys.Fs.write("$d/office.pac", std.bytes.of_str(script))
+                let _ = try beside(OK, { near => stage({ hub =>
+                    let context = request.prepare.Context { options: .{ proxy: .Script("file://$d/office.pac"), timeout_ms: 5000 } }
+                    for url in ["http://shop.invalid/a", "http://shop.invalid/b", "http://127.0.0.1:$near/"] {
+                        texts.push("${whole_send(hub, .{ request: .{ url: url.clone() }, context: context.clone() }).outcome}")
+                    }
+                }) })
+            })?
+            assert asked.len() == 2 && asked[0].starts_with("GET http://shop.invalid/a ")
+            assert texts.all({ t => t.contains("200") })
+        }
+    }
+}

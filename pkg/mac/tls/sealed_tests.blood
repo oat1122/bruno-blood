@@ -1,0 +1,112 @@
+/// A proxy that itself speaks TLS: for https targets there is TLS inside TLS.
+namespace mac.tls
+
+/// Puts TLS in front of the port `to`, with the certificate `name`. It says `client=` and whether a certificate came.
+priv fn front(dir: str, name: str, to: u16) -> Server needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write("$dir/front.py", std.bytes.of_str(relay()))?
+    let command = std.sys.command("/bin/sh")
+    command.args = ["-c", GUARDED, "sh", "/usr/bin/python3", "-I", "front.py", "$name.pem", "$name.key", "ca.pem", "$to"]
+    command.cwd = dir.clone()
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions.piped())?
+    let said = std.bytes.Bytes.new()
+    match try port_of(mut child, mut said) {
+        .Ok(port) => Server { child, port }
+        .Err(e) => {
+            child.abort()
+            fail e
+        }
+    }
+}
+
+priv fn relay() -> str { std.text.join([
+    "import select, socket, ssl, sys, threading"
+    "ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)"
+    "ctx.load_cert_chain(sys.argv[1], sys.argv[2])"
+    "ctx.verify_mode = ssl.CERT_OPTIONAL"
+    "ctx.load_verify_locations(sys.argv[3])"
+    "srv = socket.socket(); srv.bind((\"127.0.0.1\", 0)); srv.listen(128)"
+    "def say(text): sys.stdout.write(text + \"\\n\"); sys.stdout.flush()"
+    "say(\"ACCEPT 127.0.0.1:%d\" % srv.getsockname()[1])"
+    "def serve(raw):"
+    "    try:"
+    "        raw.settimeout(10)"
+    "        near = ctx.wrap_socket(raw, server_side=True)"
+    "        say(\"client=%s\" % bool(near.getpeercert()))"
+    "        far = socket.create_connection((\"127.0.0.1\", int(sys.argv[4])))"
+    "        while True:"
+    "            ready = [near] if near.pending() else select.select([near, far], [], [], 10)[0]"
+    "            if not ready: return"
+    "            for one in ready:"
+    "                data = one.recv(65536)"
+    "                if not data: return"
+    "                (far if one is near else near).sendall(data)"
+    "    except Exception as e: say(\"failed=%s\" % type(e).__name__)"
+    "    finally: raw.close()"
+    "while True:"
+    "    c, _ = srv.accept()"
+    "    threading.Thread(target=serve, args=(c,), daemon=True).start()"
+], "\n") }
+
+@timeout(ms: 60000)
+test "an https proxy carries both kinds of targets, and never sees the certificate of the person" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, std.Unsafe } {
+        provide { System } {
+            let dir = std.r#test.TempDir.new()?
+            defer { let _ = try dir.close() }
+            let d = dir.path()
+            material(d)?
+            issue(d, Leaf { name: "shop", names: "DNS:shop.invalid" })?
+            std.sys.Fs.write("$d/ok", std.bytes.of_str(OK))?
+            let server = serve(d, "shop", "-HTTP")?
+            defer stop(move server)
+            let seen: Vec<str> = []
+            let clients = ""
+            let asked = gated(.{ login: "ann:made-up" }, { port =>
+                let sealed = front(d, "server", port) ?? { return }
+                defer stop(move sealed)
+                stage({ hub =>
+                    let options = by("https://127.0.0.1:${sealed.port}", "ann:made-up", "$d/ca.pem")
+                    options.certificate = .Some(.Pem { cert: "$d/me.pem", key: "$d/me.key" })
+                    for url in ["https://shop.invalid:${server.port}/ok", "http://shop.invalid:8080/x"] {
+                        let events = send(hub, get(url, options))
+                        seen.push(if last(events) is .Finished { .. } { body_of(events) } else { "${last(events)}" })
+                    }
+                })
+                clients = heard(mut sealed, "client=")
+            })?
+            assert seen == ["ok", "by gate"]
+            assert asked.len() == 2 && asked[0].starts_with("CONNECT shop.invalid:") && asked[1].starts_with("GET http://shop.invalid:8080/x ")
+            assert clients.contains("client=False") && !clients.contains("client=True")
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "an untrusted proxy and an untrusted target are told apart" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, std.Unsafe } {
+        provide { System } {
+            let dir = std.r#test.TempDir.new()?
+            defer { let _ = try dir.close() }
+            let d = dir.path()
+            authority(d, "ca")?
+            authority(d, "other")?
+            for (name, ca, names) in [("good", "ca", "IP:127.0.0.1"), ("bad", "other", "IP:127.0.0.1"), ("shop", "ca", "DNS:shop.invalid"), ("fake", "other", "DNS:shop.invalid")] {
+                issue(d, Leaf { name: name.clone(), ca: ca.clone(), names: names.clone() })?
+            }
+            let seen: Vec<str> = []
+            for (proxy, target) in [("bad", "shop"), ("good", "fake")] {
+                let server = serve(d, target, "-HTTP")?
+                defer stop(move server)
+                let _ = gated(.{}, { port =>
+                    let sealed = front(d, proxy, port) ?? { return }
+                    defer stop(move sealed)
+                    stage({ hub =>
+                        let f = reason(send(hub, get("https://shop.invalid:${server.port}/ok", by("https://127.0.0.1:${sealed.port}", "", "$d/ca.pem"))))
+                        seen.push(if f is .Some(x) { "${x.kind} ${x.phase} ${x.detail}" } else { "no failure" })
+                    })
+                })?
+            }
+            assert seen.len() == 2 && seen[0].contains("Proxy") && !seen[1].contains("Proxy")
+        }
+    }
+}
