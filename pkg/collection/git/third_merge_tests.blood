@@ -1,0 +1,150 @@
+namespace collection.git
+
+priv fn prepared_merge(dir: str) -> Repo needs { Git, std.sys.Fs, model.contract.Files } fails { Problem, std.sys.IoError, std.NotFound } {
+    let m = moment(dir, "resolve")?
+    resolve(m.repo, m.sides.get()?, "reviewed")?
+    m.repo
+}
+
+test "a merge cannot silently include an extra file staged by a pre-commit hook" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("third")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let installation = isolated(dir)?
+        provide { Mac(installation), Bin(dir), store.disk.Disk } {
+            let repo = prepared_merge(dir)?
+            script(git_path(repo.root, "hooks/pre-commit")?, "echo additional > extra.api\ngit add -- extra.api")?
+            let seal = programs(repo)?.seal
+            let was = ready(whole(repo)?)
+            let result = provide { Agreed(repo, .Some(seal)) } { try finish_merge(repo, "merged", was) }
+            assert !std.sys.Fs.exists("${repo.root}/.git/index.lock")?
+            assert !read(repo, ["ls-tree", "--name-only", "HEAD"])?.contains("extra.api")
+            assert result.is_ok() || status(repo)?.merging
+        }
+    }
+}
+
+test "a failed signature keeps the merge and releases both locks" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("third")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let installation = isolated(dir)?
+        provide { Mac(installation), Bin(dir), store.disk.Disk } {
+            let repo = prepared_merge(dir)?
+            script("$dir/signer", "echo attempted > '$dir/attempt'\nexit 1")?
+            change(repo.root, ["config", "gpg.program", "$dir/signer"])?
+            change(repo.root, ["config", "commit.gpgSign", "true"])?
+            let was = whole(repo)?
+            let seal = programs(repo)?.seal
+            let result = provide { Agreed(repo, .Some(seal)) } { try finish_merge(repo, "merged", ready(was)) }
+            assert result.is_err() && std.sys.Fs.exists("$dir/attempt")?
+            assert whole(repo)? == was
+            assert !std.sys.Fs.exists("${repo.root}/.git/index.lock")? && !std.sys.Fs.exists("${repo.root}/.git/index.lock.lock")?
+        }
+    }
+}
+
+test "a signing program whose literal path has spaces needs a new agreement after replacement" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("third")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let installation = isolated(dir)?
+        provide { Mac(installation), Bin(dir), store.disk.Disk } {
+            let repo = prepared_merge(dir)?
+            script("$dir/test signer", "exit 1")?
+            change(repo.root, ["config", "gpg.program", "$dir/test signer"])?
+            change(repo.root, ["config", "commit.gpgSign", "true"])?
+            let accepted = programs(repo)?
+            script("$dir/test signer", "echo requested > '$dir/attempt'\nexit 1")?
+            let was = ready(whole(repo)?)
+            let result = provide { Agreed(repo, .Some(accepted.seal.clone())) } { try finish_merge(repo, "merged", was) }
+            assert !std.sys.Fs.exists("$dir/attempt")?
+            assert result is .Err(e) && e.reason is .Changed && programs(repo)?.seal != accepted.seal
+        }
+    }
+}
+
+test "a hand written opening marker without a closing one is saved too" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("third")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let installation = isolated(dir)?
+        std.sys.Fs.create_dir("$dir/bin")?
+        provide { Mac(installation), Bin("$dir/bin"), store.disk.Disk } {
+            let m = moment(dir, "resolve")?
+            let words = "<<<<<<< my pending decision\nmine\n"
+            std.sys.write_text("${m.repo.root}/doc", words)?
+            resolve(m.repo, conflict(m.repo, "doc")?, "theirs")?
+            assert thrown("$dir/bin")? == [words]
+        }
+    }
+}
+
+test "snapshot at the commit to publish boundary with a plain merge" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("third")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let installation = isolated(dir)?
+        provide { Mac(installation), Bin(dir), store.disk.Disk } {
+            let repo = prepared_merge(dir)?
+            let was = whole(repo)?
+            let h = hold(repo)?
+            provide { OnCopy(h.copy) } { finish_as_reviewed(repo, "merged", ready(was))? }
+            let now = whole(repo)?
+            assert std.sys.Fs.exists(h.copy)? && now.oid != was.oid && !now.merging
+            assert read(repo, ["show", "HEAD:doc"])? == "reviewed" && read(repo, ["show", ":doc"])? == "reviewed"
+            assert now.files.is_empty()
+            publish(h)?
+            assert whole(repo)?.files.is_empty()
+        }
+    }
+}
+
+test "a different rename source with identical content changes what a merge will delete" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("third")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let installation = isolated(dir)?
+        provide { Mac(installation), Bin(dir), store.disk.Disk } {
+            let (a, b) = pair(dir)?
+            let _ = edit(a, "remote")?
+            push(a, Transfer {})?
+            play(b, "doc=mine first=same second=same")?
+            let _ = commit(b, "local", ["doc", "first", "second"])?
+            assert pull(b, .Merge, Transfer {})? is .Conflicted(_)
+            resolve(b, conflict(b, "doc")?, "reviewed")?
+            change(b.root, ["mv", "first", "new"])?
+            let seen = whole(b)?
+            assert seen.files.any({ f => f.previous == "first" && f.path == "new" })
+            change(b.root, ["mv", "new", "first"])?
+            change(b.root, ["mv", "second", "new"])?
+            assert whole(b)?.files.any({ f => f.previous == "second" && f.path == "new" })
+            let result = try finish_merge(b, "merged", ready(seen))
+            assert result is .Err(e) && e.reason is .Changed && status(b)?.merging
+        }
+    }
+}
+
+test "a single handwritten marker line without a trailing newline is kept" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("third")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let installation = isolated(dir)?
+        std.sys.Fs.create_dir("$dir/bin")?
+        provide { Mac(installation), Bin("$dir/bin"), store.disk.Disk } {
+            let m = moment(dir, "resolve")?
+            let words = "<<<<<<< my pending decision"
+            std.sys.write_text("${m.repo.root}/doc", words)?
+            resolve(m.repo, conflict(m.repo, "doc")?, "theirs")?
+            assert std.sys.Fs.read_text("${m.repo.root}/doc")? == "theirs"
+            assert thrown("$dir/bin")? == [words]
+        }
+    }
+}
