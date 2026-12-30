@@ -76,6 +76,11 @@ paths:
 - แก้ `p.x` ระหว่างวน `p.y` ไม่ได้ → เก็บรายการของ path หรือ id ออกมาก่อน
 - `provide { X.Live(s.hub) }` ใน closure ของเทสต์ถูกปฏิเสธ → แยกเป็นฟังก์ชัน
 
+- list comprehension มี `for` ได้ชั้นเดียว สองชั้นเป็น `syntax_error` · `syntax_error` หรือชื่อ field ซ้ำในไฟล์เดียวทำให้ทั้ง namespace ขึ้น `unbound_name` → หา `syntax_error` ก่อน
+- `std.path.parent(p)` กับ `file_name(p)` ล้มเหลวได้ ใช้ `?? …` · `Vec.find` คืนค่า ไม่ใช่ view → ฟังก์ชันที่คืน `Option<view T>` ต้องวน `for`
+- `std.mem.take` ใช้ได้เฉพาะชนิดที่มี `std.Default` · struct literal ที่มี `..base` ต้องเขียน `..base` ท้ายสุด
+- ในข้อความของเทสต์ `$` ต้องเขียน `$$` · ตัวแปรของ `for` เป็นการยืม → `.clone()` ก่อนเก็บ
+
 ## UI
 - หน้าจอ = `draw(state, mut v)` วาดอย่างเดียว + `on(mut state, msg, cmds)` แก้ state อย่างเดียว
 - `v.paint_text` กับ `v.paint_rect` วาดลง node ล่าสุด จึงต้องเรียกก่อนประกาศลูกตัวแรก ไม่งั้นไปโผล่ในลูกและถูกตัดหาย

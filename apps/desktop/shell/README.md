@@ -30,6 +30,8 @@
 | คำตอบที่มีค่าลับ กับสคริปต์ที่ยังไม่ได้เชื่อถือ | [blind.blood](../../../pkg/runner/pipeline/blind.blood) ใช้ร่วมกับการรันทั้งโฟลเดอร์และ CLI |
 | หน้าต่างรับหรือทิ้งผลของสคริปต์ | [checking.blood](checking.blood) |
 | ค่าที่สคริปต์ให้ environment กับ collection และค่าของใครชนะ | [ahead.blood](ahead.blood) |
+| environment ที่ใช้อยู่ ของ collection และของ workspace | [shelves.blood](shelves.blood), [environments.blood](environments.blood) |
+| สลับ collection โดยจำแท็บและ environment ที่ค้างไว้ | [collections.blood](collections.blood) |
 | ค้นหาทั้ง collection (⌘K) | [search.blood](search.blood), [../search/](../search/) |
 | วางคำสั่ง cURL ในช่อง URL | [pasting.blood](pasting.blood) |
 | ถามค่าก่อนส่ง (`{{?ชื่อ}}`) | [asking.blood](asking.blood) |
