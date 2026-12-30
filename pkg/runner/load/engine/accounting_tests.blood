@@ -1,0 +1,79 @@
+namespace runner.load.engine
+
+test "B17 a retried load POST counts once but both transmissions count as traffic" {
+    provide { Fixture } {
+        let (r, seen, opened, _) = shared(.{}, "/once/0000080700000000000000000000000000/size", "x".repeat(8192), .{ connections: 1, count: 1 })?
+        assert r.requests == 1 && r.failures == 0 && r.waiting == 0
+        assert seen == 2 && opened == 2
+        assert r.bytes_sent >= 16_384
+    }
+}
+
+test "B17 load does not count an incomplete declared response as a success" {
+    provide { Fixture } {
+        let frames = "0000050104ssssssss880f0d01350000020000ssssssss6f6b0000040300ssssssss00000000"
+        let (r, seen, _, _) = shared(.{}, "/raw/$frames", "", .{ connections: 1, count: 2 })?
+        assert seen == 2 && r.requests + r.failures + r.waiting == 2
+        assert r.failures == 2
+    }
+}
+
+test "B17 a load deadline counts started streams once even when the server is silent" {
+    provide { Fixture } {
+        let (r, seen, _, _) = shared(.{}, "/hang", "", .{ connections: 4, count: 8, duration_ns: 200_000_000 })?
+        assert seen == 4 && r.lines == 1
+        assert r.waiting == seen && r.requests == 0 && r.failures == 0
+    }
+}
+
+test "B17 a load with REFUSED_STREAM stops after three tries and counts each start once" {
+    provide { Fixture } {
+        let (r, seen, _, _) = shared(.{}, "/raw/0000040300ssssssss00000007", "abc", .{ connections: 2, count: 5 })?
+        assert seen == 15 && r.requests == 0 && r.failures == 5 && r.waiting == 0
+    }
+}
+
+priv fn observed_h2(p: Prepared, options: Options, stand: net.h2.peer.Stand) -> (model.contract.LoadResult, Vec<model.contract.LoadResult>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.tasks.Tasks } fails { Error } {
+    let consent = p.destination().consent("")?
+    let stop = std.sync.Atomic.new(false)
+    let live = std.sync.Channel.new<model.contract.LoadResult>(4)
+    defer live.release()
+    let final = scope {
+        let peer = fork { let _ = try stand.serve() }
+        let kick = fork { () }
+        let result = provide { net.r#loop.Tcp } { try run(p, consent, .{ options, stop, live: .Some(live) }) }
+        stand.stop()
+        kick.join_ok()
+        peer.join_ok()
+        result?
+    }
+    let snapshots: Vec<model.contract.LoadResult> = []
+    while live.try_recv() is .Ok(sample) { snapshots.push(move sample) }
+    (move final, move snapshots)
+}
+
+test "B17 live results identify the shared HTTP/2 connection before the run ends" {
+    provide { Fixture } {
+        let stand = net.h2.peer.Stand.open(.{})?
+        defer stand.release()
+        let p = fixed(.{ url: "http://127.0.0.1:${stand.port}/bytes/1", options: .{ version: .Http2 } })?
+        let (r, snapshots) = observed_h2(p, .{ connections: 2, count: 13, rate: 10.0 }, stand)?
+        assert r.requests == 13 && r.lines == 1 && snapshots.len() == 1 && snapshots[0].requests > 0
+        assert snapshots[0].lines == r.lines
+    }
+}
+
+test "B17 a load with Expect times out before sending data without 100 Continue" {
+    provide { Fixture } {
+        let stand = net.h2.peer.Stand.open(.{})?
+        defer stand.release()
+        let p = fixed(.{
+            url: "http://127.0.0.1:${stand.port}/hang", options: .{ version: .Http2 }, method: .Post
+            headers: [.{ name: "Expect", value: "100-continue" }], body: .Whole(.Bytes(Vec.filled<u8>(8192, 'x')))
+        })?
+        let (r, _) = observed_h2(p, .{ connections: 1, count: 1, timeout_ns: 250_000_000 }, stand)?
+        assert r.failures == 1 && r.failure_kinds[0].kind is .Timeout && stand.counts().0 == 1
+        assert r.bytes_sent < 8192
+    }
+}

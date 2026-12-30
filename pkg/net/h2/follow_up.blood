@@ -8,7 +8,7 @@ priv const EATEN: u64 = 1_048_576
 /// Bytes of an answer handed on at once, as many as in HTTP/1.1.
 priv const PORTION: u64 = 16_384
 /// How long a server that is asked before the body may take, in nanoseconds.
-priv const ASKED: u64 = 1_000_000_000
+pub const ASKED: u64 = 1_000_000_000
 
 /// Waits for what the carrier tells and hands it on, until the request has ended one way or the other.
 priv fn follow_up<S: net.h1.Stream + Follow>(mut c: net.h1.Client, x: Errand, mut t: Trip, mut stream: S) -> Fate
@@ -27,7 +27,7 @@ priv fn follow_up<S: net.h1.Stream + Follow>(mut c: net.h1.Client, x: Errand, mu
             }
             if hear_told(mut c, x, mut t, mut stream, move what)? is .Some(fate) { return fate }
         }
-        lay_out(x, mut t, mut stream)?
+        lay_out(c, x, mut t, mut stream)?
         if quiet { c.rest(if t.asks != 0 { std.num.min(t.asks, c.deadline) } else { c.deadline })? }
     }
 }
@@ -38,30 +38,26 @@ priv fn hear_told<S: net.h1.Stream + Follow>(mut c: net.h1.Client, x: Errand, mu
     match move what {
         .Dial => {
             if make(mut c, x, t, mut stream)? { return .None }
-            t.plain = true
             c.talk(x.request, mut stream)?
             return .Some(.Done)
         }
         .Old => return .Some(.Old)
         .Riding { place, before, made } => {
             t.on = true
-            t.out.reused = !made
+            c.set_out(!made)
             if x.head.expect && !t.whole { t.asks = std.perf.now_ns() + ASKED }
             Follow.note(mut stream, .Riding { place, before, made })
         }
-        .Sent { bytes } => {
-            t.out.accepted += bytes
-            Follow.note(mut stream, .Sent { bytes })
-        }
+        .Sent { bytes } => Follow.note(mut stream, .Sent { bytes })
         .Interim { status, fields } => {
             if status == 100 { t.asks = 0 }
-            first_byte(c, mut t)
+            c.hear()
             answer_head(mut stream, status, fields)?
         }
         .Head { status, fields } => {
             t.asks = 0
-            t.out.status = status
-            first_byte(c, mut t)
+            c.hear()
+            c.record({ mut o => o.status = status })
             t.began = std.perf.now_ns()
             answer_head(mut stream, status, fields)?
         }
@@ -69,46 +65,39 @@ priv fn hear_told<S: net.h1.Stream + Follow>(mut c: net.h1.Client, x: Errand, mu
         .Trailers { fields } => {
             for f in fields { if !net.h1.Stream.event(mut stream, .Trailer(pair(f))) { fail .Cancelled } }
         }
-        .Leaving { last, code, text } => {
-            t.unwanted = code == HTTP_1_1_REQUIRED
-            Follow.note(mut stream, .Leaving { last, code, text })
-        }
-        .Done => {
-            t.out.times.body = std.perf.now_ns() - t.began
-            return .Some(.Done)
-        }
-        .Over { end } => return .Some(after(end, x, mut t, mut stream)?)
+        .Leaving { last, code, text } => Follow.note(mut stream, .Leaving { last, code, text })
+        .Done => return .Some(complete(mut c, t))
+        .Over { end } => return .Some(after(mut c, end, x, t, mut stream)?)
     }
     .None
 }
 
+/// The answer is whole.
+priv fn complete(mut c: net.h1.Client, t: Trip) -> Fate {
+    let took = std.perf.now_ns() - t.began
+    c.record({ mut o => o.times.body = took })
+    .Done
+}
+
 /// Whether a request that ended early is sent again, and how.
-priv fn after<S: net.h1.Stream + Follow>(end: End, x: Errand, mut t: Trip, mut stream: S) -> Fate fails { net.h1.Fault } {
-    let unwanted = end is .Reset(code) && code == HTTP_1_1_REQUIRED || end is .Lost && t.unwanted
-    if unwanted && !x.only && !t.seen { return .Old }
-    // As in HTTP/1.1: only what can be asked twice, over a line that was there before, and once.
-    let stale = end is .Lost && t.out.reused && !t.out.retried && !t.seen && idempotent(x.request.method) && !(x.request.body is .Chunks)
-    // A server that has begun to answer cannot say that it never handled the request.
-    if stale || (end is .Refused && t.out.status == 0 && t.tries + 1 < TRIES) { return .Unhandled }
-    if end is .Refused { Follow.note(mut stream, .Over { end: .Reset(REFUSED) }) } else { Follow.note(mut stream, .Over { end }) }
+priv fn after<S: net.h1.Stream + Follow>(mut c: net.h1.Client, end: End, x: Errand, t: Trip, mut stream: S) -> Fate fails { net.h1.Fault } {
+    // The line ended before the request was on it. That counts too, or this could go on for ever.
+    if !t.on { c.set_out(false) }
+    let old = end.wants_old()
+    let loss: net.h1.Loss = if end.unhandled() { .Unhandled } else if end is .Lost && c.result.reused { .Stale } else { .Unknown }
+    if !(old && x.only) && c.again(x.request, loss) {
+        Follow.note(mut stream, .Again { end })
+        return if old { .Old } else { .Again }
+    }
+    Follow.note(mut stream, .Over { end })
     match end {
         // Some servers say that they need no more of the request, where they should have ended the answer.
-        .Reset(0) if t.out.status >= 200 => {
-            t.out.times.body = std.perf.now_ns() - t.began
-            return .Done
-        }
+        .Reset(0) if c.result.status >= 200 => return complete(mut c, t)
         .Broken(why) => fail why
         .Foreign => fail .Status
         .Heavy => fail .Request
         _ => fail .Disconnected
     }
-}
-
-priv fn idempotent(method: str) -> bool { ["GET", "HEAD", "PUT", "DELETE", "OPTIONS", "TRACE"].any { x => method == x } }
-
-priv fn first_byte(c: net.h1.Client, mut t: Trip) {
-    if !t.seen { t.out.times.first_byte = std.perf.now_ns() - c.start }
-    t.seen = true
 }
 
 priv fn pair(f: http.H2Field) -> net.h1.Header { .{ name: f.name.view_of(), value: f.value.view_of() } }
@@ -130,7 +119,7 @@ priv fn portion<S: net.h1.Stream + Follow>(mut c: net.h1.Client, x: Errand, mut 
         c.awake()?
         if !net.h1.Stream.event(mut stream, .Body(bytes[at..at + n])) { fail .Cancelled }
         at += n
-        t.out.bytes += n
+        c.record({ mut o => o.bytes += n })
         t.eaten += n
     }
     if t.eaten >= EATEN {
@@ -142,8 +131,8 @@ priv fn portion<S: net.h1.Stream + Follow>(mut c: net.h1.Client, x: Errand, mut 
 }
 
 /// Puts the next part of the body where the carrier takes it, when the last one is gone.
-priv fn lay_out<S: net.h1.Stream + Follow>(x: Errand, mut t: Trip, mut stream: S) fails { net.h1.Fault } {
-    if t.whole || !t.on || t.out.status >= 300 { return }
+priv fn lay_out<S: net.h1.Stream + Follow>(c: net.h1.Client, x: Errand, mut t: Trip, mut stream: S) fails { net.h1.Fault } {
+    if t.whole || !t.on || c.result.status >= 300 { return }
     if t.asks != 0 && std.perf.now_ns() < t.asks { return }
     t.asks = 0
     if !x.seat.lines.desks[x.seat.number].with({ mut d => d.up.is_empty() }) { return }

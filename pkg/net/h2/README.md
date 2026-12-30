@@ -20,23 +20,29 @@ Follow.place(s: Self) -> str
 
 - Fork `carry` once, under transport layers of its own. Each worker opens a client, takes `Seat { lines, number }` with a number of its own below `seats`, and calls `sit` with the waker of its client. Order at the end: every worker calls `rise` and closes its client, then `Lines.stop`, join the carrier, `Lines.release`. Requests still on their way when it stops end as if their connection had broken.
 - `r` is the [request](../h1/request.blood) of HTTP/1.1. `only`: nothing but HTTP/2 will do. That also means prior knowledge for a clear text address (`h2c`). Without it the TLS layer has to offer `h2` and `http/1.1` itself (`WireOptions.offer_h2` for `mac.tls`).
-- [Ended](send.blood). `Done(outcome)`: over, with an answer or with a fault. The server may have chosen HTTP/1.1; the same connection went on with it, nothing was dialled twice. `Old`: send it with `Client.send` and offer only `http/1.1`. No answer came yet. The server wants it so, which is remembered for 10 minutes, the client still holds a connection of HTTP/1.1 to it, or HTTP/2 cannot carry the request. `Again`: no server has handled it, but its body came from `upload` and has to be read from the start.
+- Start with `Client.begin`, which sets the time limit and the count of attempts for the whole send, however many calls that takes. [Ended](send.blood) says how it goes on. `Done(outcome)`: over, with an answer or with a fault. The server may have chosen HTTP/1.1; the same connection went on with it, nothing was dialled twice. `Old`: go on with `Client.go_on` and offer only `http/1.1`. No answer came yet. The server wants it so, which is remembered for 10 minutes, the client still holds a connection of HTTP/1.1 to it, or HTTP/2 cannot carry the request. `Again`: no server has handled it, but its body came from `upload` and has to be read from the start. Call `send` once more.
 - [Note](follow.blood) is what HTTP/1.1 has no word for: on which connection the request goes and how many went before it, when all of it was written, GOAWAY with its text, that it goes out again, and how it ended when that was not with an answer. `name_of(code)` is the name of an error code, `words_of(status)` the usual words of a status, which HTTP/2 does not send.
 - One connection carries what the server allows with `MAX_CONCURRENT_STREAMS`, at most 1000. One more is made only when all are full. Workers that start together for the same server, proxy and certificate wait for the dial of the first. If that fails, each finds out alone why.
-- A request that no server has handled (GOAWAY with a smaller number, REFUSED_STREAM) goes out again, whatever its method, and at most 3 times in all. When a connection breaks, the rule of HTTP/1.1 holds: once, only on a connection that was there before, and only for a method that can be repeated with a body in memory.
+- Both versions share one rule for sending a request once more, [net.h1.may_repeat](../h1/again.blood), and one count, `Outcome.tries`. It never goes out again after something of an answer has come, be it only a 103, and never more than 3 times in all, over whatever versions and connections.
+  - The server says that it did not handle the request: GOAWAY with a smaller number, REFUSED_STREAM, or a stream ended with HTTP_1_1_REQUIRED. Then it goes out again, whatever its method.
+  - Nobody knows, because the connection broke. A request that a GOAWAY counts in belongs here, whatever the code of that GOAWAY. Then it goes out again only once in a send, only when the connection was there before, and only for a method that does no harm twice, with a body in memory.
+- `Outcome.accepted` counts the bytes of every attempt that were written, also when the answer came first or somebody gave up.
 - The body goes out in pieces of 16 KiB, one request after the other, with at most 256 KiB waiting for the connection. Of an answer up to 4 MiB may lie here until its worker takes them, so a slow reader stops only its own answer, never the others on the connection.
-- A cancel is a RST_STREAM. The others on the connection go on. If the server has said nothing for a second when somebody gives up, it gets a PING, and nobody else gets on that connection before it answers: a connection that died without a word, as when this Mac slept, looks just like that. A connection without requests costs no turn of the poller. It gets a GOAWAY after 30 seconds and closes once that is written.
+- A cancel is a RST_STREAM. The others on the connection go on. If the server has said nothing for a second when somebody gives up, it gets a PING, and nobody else gets on that connection before it answers: a connection that died without a word, as when this Mac slept, looks just like that. A connection without requests costs no turn of the poller. It gets a GOAWAY after 30 seconds and closes once that is written. When the carrier stops, all connections together get 100 ms for that.
+- When a connection takes no more bytes, what its server had said is read, and then all requests on it end at once. No event has to come for that.
 
 ## What a server may do
 
 | The server | What happens |
 |---|---|
-| answers `204` with `content-length: 0` | taken as it is meant |
+| answers `204` with `content-length: 0` | taken as it is meant, also when it names the `204` by its number in the header table |
 | sends a bad header, more or less than it announced, or more than the window | that request ends with `Broken`, the others go on |
-| ends a stream with NO_ERROR after an answer has begun | the answer counts as complete |
-| refuses a stream after an answer has begun | that request ends, and is not sent again |
+| ends a stream with NO_ERROR after the headers of an answer | the answer counts as complete, and what is left of the request stays here. But a `content-length` is a promise: when bytes of it are missing, the request ends with `Broken(.Length)` |
+| refuses a stream after an answer has begun, be it only a 103 | that request ends, and is not sent again |
 | ends a stream with ENHANCE_YOUR_CALM | that request ends, and no other goes on this connection |
-| wants HTTP/1.1 (code 13, on a stream or in GOAWAY) | `Old` before an answer has begun, else a fault |
+| wants HTTP/1.1 for a request it did not handle (code 13 on a stream, or in a GOAWAY with a smaller number) | `Old`. A fault when nothing but HTTP/2 will do, after 3 attempts, or once an answer has begun |
+| wants HTTP/1.1 in a GOAWAY that counts the request in | the request goes on, and the next ones use HTTP/1.1. If the connection ends without an answer, that is a broken connection |
+| says goodbye more than once | each GOAWAY is told with its own number, code and text, up to 16 |
 | sends more than 64 KiB or 2000 fields of headers | that request ends |
 | sends more than 64 CONTINUATION frames, or 100,000 frames in a row that bring nothing forward | the connection ends |
 | answers in HTTP/1 where HTTP/2 was forced | `Foreign` |
@@ -70,6 +76,8 @@ Line.flush(mut l, mut io: net.r#loop.Connections)       needs { net.r#loop.Trans
 Line.fill(mut l, mut io, mut buf: std.bytes.Bytes) -> Fill    needs { net.r#loop.Transport }
 Line.ready(mut l)
 Line.waiting(l) -> u64
+Line.is_out(l, mut io) -> bool                          needs { net.r#loop.Transport }
+part(mut io, move lines: Vec<Line>)                     needs { net.r#loop.Transport }
 ```
 
 - `owner` is any number; events come back with it. After each read: `look` once, which `Line.fill` has already done, then `next` until it is `None`. `Body` points into the buffer that was handed in.
@@ -77,21 +85,26 @@ Line.waiting(l) -> u64
 - Call `release` for body bytes that were dealt with, or the server stops after 4 MiB.
 - `knock` sends a PING. The server's answer is no event, but `fill` gives `Bytes` for it.
 - `fill` gives `Deaf` when the server sends on and on but does not read what we answer. End the line then.
-- Before closing: `leave`, then `flush` until nothing is waiting and `Transport.flushed` says yes.
+- `text` has what the server wrote into the GOAWAY that the last `Leaving` told of.
+- End a line when `mute` is set: `fill` until it gives something else than `Bytes`, then close it. There may be no event for it.
+- Before closing: `leave`, then `flush` until `is_out`. `part` does that for many lines at once and closes them, for at most 100 ms.
 
 ## Load run
 
 `net.h2.load.drive` is the driver of `net.pool` over HTTP/2: the same plan, schedule, samples and report, one thread and one poller. `Plan.connections` is the number of requests at once here.
 
 ```blood
-Load { plan: view net.pool.Plan, secure: bool = false, streams: u64 = 0 }
+Load { plan: view net.pool.Plan, secure: bool = false, streams: u64 = 0, lines: Option<view std.sync.Atomic<u64>> = .None }
 drive(mut io: net.r#loop.Connections, load: Load, stop: std.sync.Atomic<bool>, observe: [net.pool.Sample] -> ()) -> net.pool.Report
     needs { net.r#loop.Transport } fails { std.sys.IoError }
 ```
 
 - `streams` is the number of requests at once on one connection, so there are `connections / streams` connections. 0 means as many as the server takes, at most 100: the driver starts with one connection and makes the others once the server has sent its SETTINGS. Each request goes to the connection with the fewest.
 - `secure`: the server has to choose HTTP/2 while the connection is made, else the requests fail with `Protocol`.
-- A request that no server has handled goes out at most 3 times and counts once. A time limit ends the request, not the connection. Only when the server has said nothing for half of that time do the next requests get a new one. `Report.lines` is the largest number of connections open at once.
+- A request that no server has handled goes out again by the rule of a send, and counts once, with the bytes of every attempt. A run stays with its version, so a server that wants HTTP/1.1 turns the request down (`Protocol`).
+- `Expect: 100-continue` holds a body back as in a send.
+- A time limit ends the request, not the connection. Only when the server has said nothing for half of that time do the next requests get a new one.
+- `Report.lines` is the largest number of connections open at once. `lines`, when given, goes up by as much while the run goes on, and several runs can share it.
 
 ## Numbers
 

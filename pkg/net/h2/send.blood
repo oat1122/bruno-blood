@@ -1,9 +1,6 @@
 /// The side of a worker: asks for a line, makes one when it is told to, and follows its request.
 namespace net.h2
 
-/// How often a request goes out that no server has handled.
-priv const TRIES: u64 = 3
-
 /// How a send went.
 pub enum Ended {
     /// With an answer or with a fault. The server may have chosen HTTP/1.1 on the way.
@@ -23,98 +20,80 @@ priv struct Errand {
     only: bool
 }
 
-/// How far it has come.
+/// How far one attempt has come.
 priv struct Trip {
     turn: u64 = 0
-    tries: u64 = 0
     /// Bytes of the body that were laid out for the carrier, and whether that is all of it.
     laid: u64 = 0
     whole: bool = false
     /// The server is asked first, until this moment. 0 when it need not be.
     asks: u64 = 0
     on: bool = false
-    seen: bool = false
-    /// The line said goodbye and wants HTTP/1.1.
-    unwanted: bool = false
     began: u64 = 0
     eaten: u64 = 0
-    plain: bool = false
-    out: net.h1.Outcome = net.h1.Outcome {}
 }
 
 @derive(Copy, Eq)
-priv enum Fate { Done, Old, Unhandled, Again }
+priv enum Fate { Done, Old, Again }
 
-/// Sends one request over a line that the workers of `seat.lines` share, and delivers the answer here. `c` makes the
-/// connection when there is none, so its proxies, limits and layers count.
+/// Sends one request over a line that the workers of `seat.lines` share, and delivers the answer here. `c` has begun the
+/// send. It makes the connection when there is none, so its proxies, limits and layers count.
 pub fn send<S: net.h1.Stream + Follow>(mut c: net.h1.Client, seat: Seat, r: net.h1.Request, only: bool, mut stream: S) -> Ended
     needs { net.r#loop.Transport, std.sys.Poll, std.sys.Net } {
-    c.begin(r.timeout_ns)
-    let t = Trip {}
-    let fate = try travel(mut c, seat, r, only, mut t, mut stream)
-    get_up(seat)
+    let fate = try travel(mut c, seat, r, only, mut stream)
+    get_up(mut c, seat)
     match fate {
-        .Ok(.Old) => return .Old
-        .Ok(.Again | .Unhandled) => return .Again
-        _ => {}
+        .Ok(.Old) => .Old
+        .Ok(.Again) => .Again
+        .Ok(.Done) => .Done(c.conclude(.None))
+        .Err(why) => .Done(c.conclude(.Some(why)))
     }
-    let out = if t.plain { c.result.clone() } else { t.out.clone() }
-    if fate is .Err(why) { out.fault = .Some(why) }
-    if !t.plain {
-        out.times.resolve = c.result.times.resolve
-        out.times.connect = c.result.times.connect
-        out.times.tls = c.result.times.tls
-    }
-    out.times.total = std.perf.now_ns() - c.start
-    .Done(move out)
 }
 
-priv fn travel<S: net.h1.Stream + Follow>(mut c: net.h1.Client, seat: Seat, r: net.h1.Request, only: bool, mut t: Trip, mut stream: S) -> Fate
+priv fn travel<S: net.h1.Stream + Follow>(mut c: net.h1.Client, seat: Seat, r: net.h1.Request, only: bool, mut stream: S) -> Fate
     needs { net.r#loop.Transport, std.sys.Poll, std.sys.Net } fails { net.h1.Fault } {
     let head = head(r)?
     if !can_carry(r) { if only { fail .Request } else { return .Old } }
     if !only && c.holds(r.key) { return .Old }
     let x = Errand { seat, request: r, head, only }
     loop {
+        let t = Trip {}
         // Without a carrier there is no line.
-        if !ask(x, mut t) { if only { fail .Disconnected } else { return .Old } }
+        if !ask(mut c, x, mut t) { if only { fail .Disconnected } else { return .Old } }
         let fate = follow_up(mut c, x, mut t, mut stream)?
-        if !(fate is .Unhandled) { return fate }
-        t.tries += 1
-        if t.tries >= TRIES { fail .Disconnected }
-        t.out.retried = true
-        Follow.note(mut stream, .Again)
-        if r.body is .Chunks && t.laid > 0 { return .Again }
+        if fate != .Again || (r.body is .Chunks && t.laid > 0) { return fate }
     }
 }
 
 /// Lays the request out for the carrier. False when there is none.
-priv fn ask(x: Errand, mut t: Trip) -> bool {
+priv fn ask(mut c: net.h1.Client, x: Errand, mut t: Trip) -> bool {
     let data: [u8] = if x.request.body is .Memory(bytes) { bytes } else { "" }
     let bare = data.len == 0 && !(x.request.body is .Chunks)
     let first = if x.head.expect { 0u64 } else { std.num.min(data.len, LAID) }
     t.laid = first
     t.whole = bare || (first == data.len && !(x.request.body is .Chunks))
-    t.on = false
-    t.asks = 0
     let (whole, fields) = (t.whole, x.head.fields.clone())
-    t.turn = x.seat.lines.desks[x.seat.number].with { mut d =>
-        clear(mut d)
+    let (turn, gone) = x.seat.lines.desks[x.seat.number].with { mut d =>
+        let gone = clear(mut d)
         d.ask = .Some(Ask { fields, bare })
         d.up.push_bytes(data[0..first])
         d.up_end = whole
-        d.turn
+        (d.turn, gone)
     }
+    t.turn = turn
+    c.record({ mut o => o.accepted += gone })
     post(x.seat.lines, .Open { waiter: waiter(x, t), key: x.request.key.clone() }) is .None
 }
 
 /// Ends whatever the worker had asked for. What the carrier still has to say about it is dropped.
-priv fn get_up(seat: Seat) {
-    seat.lines.desks[seat.number].with { mut d => clear(mut d) }
+priv fn get_up(mut c: net.h1.Client, seat: Seat) {
+    let gone = seat.lines.desks[seat.number].with { mut d => clear(mut d) }
+    c.record({ mut o => o.accepted += gone })
     let _ = post(seat.lines, .Nudge { seat: seat.number })
 }
 
-priv fn clear(mut d: Desk) {
+/// Empties a desk for the next request. Gives how many bytes of the last one have left.
+priv fn clear(mut d: Desk) -> u64 {
     d.turn += 1
     d.ask = .None
     d.told.clear()
@@ -123,6 +102,7 @@ priv fn clear(mut d: Desk) {
     d.eaten = 0
     // An answer can be large, and most are not.
     if d.down.cap() > LAID { d.down = std.bytes.Bytes.new() } else { d.down.clear() }
+    std.mem.replace(mut d.gone, 0)
 }
 
 priv fn waiter(x: Errand, t: Trip) -> Waiter { Waiter { seat: x.seat.number, turn: t.turn, only: x.only } }

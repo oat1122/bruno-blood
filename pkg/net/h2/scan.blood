@@ -4,7 +4,7 @@ namespace net.h2
 
 /// Where in the first field of a header block the next byte is.
 @derive(Copy, Eq)
-priv enum Place { Start, Resize, Name, Raw, Packed, Value, RawValue, PackedValue, Past }
+priv enum Place { Start, Resize, Far, Name, Raw, Packed, Value, RawValue, PackedValue, Past }
 
 /// `:status` in the Huffman code of RFC 7541.
 priv const STATUS_PACKED: [u8; 5] = [0xb8, 0x84, 0x8d, 0x36, 0xa3]
@@ -21,17 +21,25 @@ priv struct Walk {
     to: u64 = 0
     place: Place = .Past
     step: u64 = 0
+    /// The number of that field in the table, whether it is the whole field, and whether the table gets the field.
+    index: u64 = 0
+    whole: bool = false
+    kept: bool = false
+    table: Table = Table {}
     entry: [u8; 6] = [0; 6]
-    /// Whether the server has said how it wants to talk, and how many requests it takes at once.
+    /// Whether the server has said how it wants to talk, and how many requests it takes at once. `wanted` is from a frame
+    /// that is not complete yet.
     settled: bool = false
     streams: u32 = 0xffff_ffff
+    wanted: u32 = 0xffff_ffff
     /// Whether the first bytes are an answer in HTTP/1.
     old: bool = false
     begun: bool = false
     /// Streams whose `204` was changed into a `200`.
     lean: Vec<u32> = []
-    /// What the server wrote into its last GOAWAY.
+    /// What the server wrote into the GOAWAY that comes in, and into those that nobody has heard of yet.
     text: Vec<u8> = []
+    texts: std.VecDeque<Vec<u8>> = std.VecDeque.new()
 }
 
 priv fn number(b: [u8], at: u64) -> u32 { std.bytes.load_u32_be(b, at) }
@@ -48,11 +56,13 @@ priv fn pass(mut w: Walk, mut rx: [u8]) {
             continue
         }
         let n = std.num.min(w.left, rx.len - i)
+        // The first byte says how many at the end mean nothing.
+        if w.head[3] == 1 && w.past == 0 && w.head[4] & 8 != 0 { w.to = w.to.saturating_sub(rx[i].to_u64()) }
         match w.head[3] {
             1 | 9 => {
                 let k: u64 = 0
-                while k < n && w.place != .Past {
-                    if w.past + k >= w.from && w.past + k < w.to { rx[i + k] = first_field(mut w, rx[i + k]) }
+                while k < n && (w.place != .Past || !w.table.after.is_empty()) {
+                    if w.past + k >= w.from && w.past + k < w.to { rx[i + k] = of_block(mut w, rx[i + k]) }
                     k += 1
                 }
             }
@@ -60,11 +70,10 @@ priv fn pass(mut w: Walk, mut rx: [u8]) {
             7 => { for k in 0..n { if w.past + k >= 8 && w.text.len() < TEXT_LIMIT { w.text.push(rx[i + k]) } } }
             _ => {}
         }
-        if w.head[3] == 1 && w.past == 0 && w.head[4] & 8 != 0 { w.to = w.to.saturating_sub(rx[i].to_u64()) }
         w.past += n
         w.left -= n
         i += n
-        if w.left == 0 { w.have = 0 }
+        if w.left == 0 { leave(mut w) }
     }
 }
 
@@ -84,17 +93,36 @@ priv fn enter(mut w: Walk) {
             if flags & 8 != 0 { w.from += 1 }
             if flags & 32 != 0 { w.from += 5 }
             w.place = .Start
+            w.kept = false
         }
-        4 => { if flags & 1 == 0 { w.settled = true } }
-        7 => w.text.clear()
         _ => {}
     }
-    if w.left == 0 { w.have = 0 }
+    if w.left == 0 { leave(mut w) }
+}
+
+/// All of a frame has come in.
+priv fn leave(mut w: Walk) {
+    w.have = 0
+    match w.head[3] {
+        4 => {
+            if w.head[4] & 1 == 0 {
+                w.settled = true
+                w.streams = w.wanted
+            }
+        }
+        7 => w.texts.push_back(std.mem.take(mut w.text))
+        _ => {}
+    }
 }
 
 priv fn setting(mut w: Walk, at: u64, b: u8) {
     w.entry[at % 6] = b
-    if at % 6 == 5 && w.entry[0] == 0 && w.entry[1] == 3 { w.streams = number(w.entry[0..6], 2) }
+    if at % 6 == 5 && w.entry[0] == 0 && w.entry[1] == 3 { w.wanted = number(w.entry[0..6], 2) }
+}
+
+priv fn of_block(mut w: Walk, b: u8) -> u8 {
+    if !w.table.after.is_empty() { go_past(mut w.table, b) }
+    if w.place == .Past { b } else { first_field(mut w, b) }
 }
 
 /// Follows the first field of a block. Gives the byte to go on with: the end of `204` becomes the one of `200`.
@@ -104,11 +132,22 @@ priv fn first_field(mut w: Walk, b: u8) -> u8 {
         .Start => {
             if b == 0x89 { return thinned(mut w, 0x88) }
             if b & 0xe0 == 0x20 { next = if b == 0x3f { .Resize } else { .Start } }
-            // A literal that no side remembers. Its name is `:status` for the numbers 8 to 14 and spelled out for 0.
-            if b & 0xe0 == 0 && b & 15 == 0 { next = .Name }
-            if b & 0xe0 == 0 && b & 15 >= 8 && b & 15 < 15 { next = .Value }
+            else if b < 0x80 || !w.table.after.is_empty() {
+                // A number for the field or only for its name, which is spelled out for 0.
+                let mask: u8 = if b >= 0x80 { 0x7f } else if b >= 0x40 { 0x3f } else { 0x0f }
+                w.index = (b & mask).to_u64()
+                w.whole = b >= 0x80
+                w.kept = b >= 0x40 && !w.whole
+                if b & mask == 0 { next = .Name } else if b & mask == mask { next = .Far } else { return numbered(mut w, b) }
+            }
         }
         .Resize => { next = if b & 0x80 == 0 { .Start } else { .Resize } }
+        .Far => {
+            // The machine takes no longer numbers.
+            if w.step < 35 { w.index += (b & 0x7f).to_u64() << w.step }
+            w.step += 7
+            return if b & 0x80 == 0 { numbered(mut w, b) } else { b }
+        }
         .Name => { if b == 7 { next = .Raw } else if b == 0x85 { next = .Packed } }
         .Raw => return along(mut w, b, ":status", .Value)
         .Packed => return along(mut w, b, STATUS_PACKED[0..5], .Value)
@@ -128,6 +167,15 @@ priv fn first_field(mut w: Walk, b: u8) -> u8 {
     b
 }
 
+/// The number of the first field is complete. `:status` has the numbers 8 to 14.
+priv fn numbered(mut w: Walk, b: u8) -> u8 {
+    let changed = is_changed(w.table, w.index)
+    if w.whole && changed { return thinned(mut w, b) }
+    w.place = if !w.whole && (changed || (w.index >= 8 && w.index <= 14)) { .Value } else { .Past }
+    w.step = 0
+    b
+}
+
 /// One more byte of `want`, and `next` after its last one.
 priv fn along(mut w: Walk, b: u8, want: [u8], next: Place) -> u8 {
     if w.step >= want.len || want[w.step] != b { w.place = .Past } else {
@@ -140,8 +188,10 @@ priv fn along(mut w: Walk, b: u8, want: [u8], next: Place) -> u8 {
     b
 }
 
+/// The field says `204`, and the machine reads `200` with `b` in this place.
 priv fn thinned(mut w: Walk, b: u8) -> u8 {
     w.place = .Past
+    if w.kept { w.table.after.push(0) }
     if w.lean.len() < 1024 { w.lean.push(number(w.head[0..9], 5) & 0x7fff_ffff) }
     b
 }
