@@ -59,6 +59,10 @@ paths:
 - pattern ซ้อนใน `match move msg` ทำให้ arm อื่นที่ move ค่าข้างในได้ `view_escapes` → ตรวจด้วย `if msg is …` ก่อน `match`
 - `std.sync.Mutex.new` ในตัวแปร local เป็น linear ต้องปิดหลัง `scope` ด้วย `std.sync.Mutex.into_inner(move x)`
 - อ่าน u64 จาก byte ใช้ `std.bytes.load_u64_le(slice, at)` · เปิดไฟล์พร้อมสิทธิ์ใช้ `std.sys.Fs.open_mode_os(std.path.OsPath.from_str(p), .ReadWriteCreateNew, 0o600)`
+- `[T]` และ `[str; N]` ไม่มี `.contains` → `.any({ x => x == y })` · `str` ไม่มี `.any` · ไม่มี `.flatten()` · enum ที่เทียบ `==` ต้อง `@derive(Eq)`
+- pattern ใน `is .Some(x)` แก้ค่าข้างในไม่ได้ → `x = x.clone().map { move v => … }` แล้วใส่กลับ
+- `try` กับฟังก์ชันที่ล้มได้หลายแบบต้องระบุ `let n: Option<u64> = try f()` · `for (a, b) in move list` ถ้าจะเก็บ `b` ต่อ
+- fork หลายตัวใน scope เดียวพร้อม `needs` เยอะทำให้ build release ล้ม (`UseUninit`) แม้ `check` ผ่าน → แยก scope และ build release ทุกครั้งที่แก้ `main.blood`
 
 ## UI
 - หน้าจอ = `draw(state, mut v)` วาดอย่างเดียว + `on(mut state, msg, cmds)` แก้ state อย่างเดียว
