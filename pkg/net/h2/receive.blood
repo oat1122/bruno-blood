@@ -19,7 +19,7 @@ pub fn Session.next(mut s: Session, rx: [u8], mut at: u64) -> Option<Event> {
 @inline(always)
 priv fn read_on(mut s: Session, rx: [u8], mut at: u64) -> Option<Event> {
     loop {
-        if (try s.refused.pop()) is .Ok(owner) { return .Some(.Over { owner, end: .Refused }) }
+        if (try s.refused.pop()) is .Ok(owner) { return .Some(.Over { owner, end: .Unseen(s.farewell) }) }
         if s.failed { return .None }
         match try s.h2.try_receive_data_slice(rx, mut at, mut s.out) {
             .Ok(.DataSlice { stream, start, stop, end_stream }) => {
@@ -53,6 +53,7 @@ priv fn heard(mut s: Session, id: u32, count: u64, end: bool) -> Option<(u64, bo
         s.cancel(id, .Protocol)
         return .Some((owner, false))
     }
+    s.live[i].owed = s.live[i].owed.saturating_sub(count)
     if end { finish(mut s, i) }
     .Some((owner, true))
 }
@@ -60,7 +61,7 @@ priv fn heard(mut s: Session, id: u32, count: u64, end: bool) -> Option<(u64, bo
 /// The answer is complete. What is left of the request is not needed any more.
 priv fn finish(mut s: Session, i: u64) {
     s.h2.reset(s.live[i].id, .NoError, mut s.out)
-    let _ = s.live.try_remove(i)
+    strike(mut s, i)
 }
 
 priv fn told(mut s: Session, move event: http.H2StreamEvent) -> Option<Event> {
@@ -71,7 +72,7 @@ priv fn told(mut s: Session, move event: http.H2StreamEvent) -> Option<Event> {
             if s.live[i].lean { restore(mut headers) }
             let status = status_of(headers)
             s.live[i].headed = true
-            if end_stream { finish(mut s, i) }
+            if end_stream { finish(mut s, i) } else { s.live[i].owed = announced(headers, status, s.live[i].bare) }
             .Some(.Head { owner, status, fields: move headers, end: end_stream })
         }
         .Data { stream, bytes, end_stream } => {
@@ -98,27 +99,24 @@ priv fn told(mut s: Session, move event: http.H2StreamEvent) -> Option<Event> {
         }
         .Reset { stream, code } => {
             let i = place_of(s, stream)?
-            let owner = s.live[i].owner
-            let _ = s.live.try_remove(i)
-            .Some(.Over { owner, end: if code == REFUSED { .Refused } else { .Reset(code) } })
+            let was = s.live[i]
+            strike(mut s, i)
+            // NO_ERROR is about the rest of the request. The answer has to be whole all the same.
+            .Some(.Over { owner: was.owner, end: if code == 0 && was.owed > 0 { .Broken(.Length) } else { .Reset(code) } })
         }
         .GoAway { last, code } => {
             s.leaving = true
-            let i: u64 = 0
-            while i < s.live.len() {
-                if s.live[i].id > last {
-                    s.refused.push(s.live[i].owner)
-                    let _ = s.live.try_remove(i)
-                } else { i += 1 }
-            }
+            s.farewell = code
+            let i = s.first
+            while i < s.live.len() && s.live[i].id <= last { i += 1 }
+            for x in s.live.view_of()[i..] { s.refused.push(x.owner) }
+            s.live.truncate(i)
             s.byes += 1
+            s.said = s.walk.texts.pop_front() ?? []
             if s.byes > NOTES { .None } else { .Some(.Leaving { last, code }) }
         }
     }
 }
-
-/// REFUSED_STREAM of RFC 9113.
-priv const REFUSED: u32 = 7
 
 /// What a broken rule ends: one stream or the line.
 priv fn lost(mut s: Session, e: http.H2Error) -> Option<Event> {
@@ -129,7 +127,7 @@ priv fn lost(mut s: Session, e: http.H2Error) -> Option<Event> {
     }
     let i = place_of(s, e.stream)?
     let was = s.live[i]
-    let _ = s.live.try_remove(i)
+    strike(mut s, i)
     let fault: net.h1.Fault = if e.code is .EnhanceYourCalm { .HeadersTooLarge } else if !was.headed { .Header }
         else if e.code is .Protocol { .Length } else { .Framing }
     .Some(.Over { owner: was.owner, end: .Broken(fault) })
@@ -138,6 +136,13 @@ priv fn lost(mut s: Session, e: http.H2Error) -> Option<Event> {
 /// Puts back the `204` that `pass` changed.
 priv fn restore(mut fields: Vec<http.H2Field>) {
     for f in mut fields { if f.named(":status") { f.value = std.bytes.of_str("204") } }
+}
+
+/// The length of the body that has to follow these headers. The machine has seen that it is a number.
+priv fn announced(fields: Vec<http.H2Field>, status: u16, bare: bool) -> u64 {
+    if bare || status == 204 || status == 304 { return 0 }
+    for f in fields { if f.named("content-length") { return http.content_length(f.value.view_of(), 0, f.value.len()) ?? 0 } }
+    0
 }
 
 priv fn status_of(fields: Vec<http.H2Field>) -> u16 {
