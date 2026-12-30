@@ -268,3 +268,58 @@ Release measurements on Apple M4, 2026-12-30. Run `QUEUE_WAIT=600 tools/queue.sh
 | `res("items[0].id")` in 10,695,798 bytes | 14.519 ms | 14.356–16.377 ms |
 | `res.getStatus()` on the same large response | 11.417 µs | 10.959–15.083 µs |
 | Heap bytes allocated for the large path query | 70,160 | 70,160–70,160 |
+
+## script.ported
+
+The [JavaScript importer](../convert/js/lua/API.md) writes `local js = require("js")` only
+when needed. Use the ordinary template for scripts with `Port.uses_js == false`.
+Keep a second template for converted scripts that use the library. Include
+`script.value.module()` and the application's `bru` module before `script.ported.module()`.
+The order matters because setup captures `null`, `json`, the builtins and `bru.sleep`.
+A direct delay can use `bru.sleep` even in the ordinary template.
+
+```blood
+fn module() -> script.engine.Module
+fn library() -> Library fails { script.engine.Failure }
+struct Inputs { now: fn() -> f64, random: fn() -> f64 }
+layer Runtime(lib: view Library, inputs: view Inputs): script.engine.Host needs { script.engine.Host }
+```
+
+Compile both libraries once. Supply named functions returning UTC milliseconds since the
+Unix epoch and a random number in [0, 1). Tests can supply fixed values.
+
+```blood
+let lib = script.ported.library()?
+let json = script.value.library()?
+let inputs = script.ported.Inputs { now: clock_ms, random: fraction }
+provide { script.engine.Host.Nothing, script.value.Json(json), script.ported.Runtime(lib, inputs) } {
+    script.engine.run(template, program, how)?
+}
+```
+
+Include the other application layers in that same `provide`. The runtime handles `jsHost`
+and the module names `js` and `js.*` listed in `ported/module.blood`. All other calls and
+names go to the previous layer. The core operators and indexing are in the template.
+Additional methods load by group on first use. Each VM has its own metadata, globals,
+promise queue and timer list. The writer emits `js.flush()` when the queue needs draining.
+`js.missing(reason)` raises the same text recorded on the import issue.
+
+JSON conversion uses `script.value`. Native helpers handle number formatting and parsing,
+UTF-16, UTC dates, base64, large integers and regular expressions. Patterns use the Blood
+PCRE matcher with its search budget, a 4,096 byte pattern limit and 1 MiB of input.
+The match is synchronous. A stop cannot interrupt the matcher mid-call. See the
+[J2 differences](../../docs/differences.md) for language and representation limits.
+
+`ported/speed_tests.blood` compares 21 alternating rounds of 300 fresh VMs after warmup.
+Numbers are the additional time and heap per run over a JSON-only template with a plain
+local declaration. Compiling the templates and loading extra groups are separate costs.
+
+Release medians on 2026-12-30 using
+`tools/queue.sh alone tools/blood.sh test --release --show-output pkg/convert/js/lua/*_tests.blood pkg/script/ported/*_tests.blood`.
+
+| Additional work | Time | Heap |
+|---|---:|---:|
+| `require("js")` | 5.315 µs | 56,096 bytes |
+| Require and check `js.truth(0)` | 5.060 µs | 56,800 bytes |
+| Require and check `js.add(3,4)` | 5.869 µs | 57,352 bytes |
+| Require and check `js.get({x=1},"x")` | 5.844 µs | 58,208 bytes |

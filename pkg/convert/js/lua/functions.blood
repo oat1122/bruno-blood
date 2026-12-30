@@ -1,0 +1,111 @@
+namespace convert.js.lua
+
+priv fn function_code(p: script.js.Program, mut w: Writer, f: script.js.Function, name: str) -> Code from {} {
+    let raw = slice(w.source, f.place)
+    let receiver = !f.is_arrow && (raw.contains("this") || raw.contains("super"))
+    let varargs = !f.is_arrow && raw.contains("arguments") || f.params.len() > 45
+    let outer = std.mem.replace(mut w.flow, Flow {})
+    let frame = w.frame
+    w.frame = w.scopes.len()
+    w.scopes.push(new_scope())
+    let params: Vec<str> = []
+    let setup = ""
+    if receiver { params.push("__this") }
+    if varargs { line(mut setup, "local __arguments = js.array(...)") }
+    let d = Declaration { name: "", level: w.frame }
+    let arity = f.params.len()
+    for i in 0..f.params.len() {
+        let id = f.params[i]
+        register_pattern(p, mut w, id, d)
+        if p.pattern(id).kind is .Default { .. } && i < arity { arity = i }
+        if !varargs && p.pattern(id).kind is .Name { name: n } {
+            let key = n.clone()
+            params.push(set_binding(mut w, key, code("nil")).text.clone())
+        } else {
+            let param = if varargs { "js.get(__arguments, $i)" } else { "__arg${i+1}" }
+            if !varargs { params.push(param.clone()) }
+            line(mut setup, bind_pattern(p, mut w, id, code(param), .Parameter))
+        }
+    }
+    if varargs || f.rest.is_some() { params.push("...") }
+    if f.rest is .Some(rest) {
+        register_pattern(p, mut w, rest, d)
+        let list = if varargs { "js.slice(__arguments, ${f.params.len()})" } else { "js.array(...)" }
+        line(mut setup, bind_pattern(p, mut w, rest, code(list, .List), .Parameter))
+    }
+    let head = "function(${std.text.join(params, ", ")})"
+    let short = setup.is_empty()
+    match f.body {
+        .Value { value } => line(mut setup, "return ${expr(p, mut w, value).lua}")
+        .Block { body } => {
+            hoist(p, mut w, body)
+            let text = if f.is_generator { generator_body(p, mut w, body) }
+                else if f.is_async { async_body(p, mut w, body) } else { body_text(p, mut w, body) }
+            line(mut setup, text)
+            if !f.is_generator && (body.is_empty() || !(p.stmt(body[body.len()-1]).kind is .Return { .. } | .Throw { .. })) {
+                line(mut setup, "return nil")
+            }
+        }
+    }
+    let content = exit_scope(mut w, setup)
+    w.frame = frame
+    w.flow = move outer
+    let text = if short && !content.contains("\n") && !content.contains("--") && content.len() + head.len() < 76 {
+        "$head $content end"
+    } else { block(head, content) }
+    if receiver || !name.is_empty() && raw.contains("arguments") {
+        text = "js.fn($text, $receiver, ${quote(name)}, $arity)"
+    }
+    if f.is_async { text = "js.async($text)"; w.flush = true }
+    Code { lua: text, kind: .Function, arity: .Some(arity) }
+}
+
+priv fn sleep_arg(p: script.js.Program, w: Writer, id: script.js.ExprId) -> Option<script.js.ExprId> {
+    let .New { target, args } = p.expr(id).kind else { return .None }
+    let .Name { name } = p.expr(target).kind else { return .None }
+    if name != "Promise" || args.len() != 1 || locate(w, name).is_some() || locate(w, "setTimeout").is_some() { return .None }
+    let .Value { value } = args[0] else { return .None }
+    let .Function { function } = p.expr(value).kind else { return .None }
+    let f = function.view()
+    if f.params.len() != 1 { return .None }
+    let .Name { name: resolve } = p.pattern(f.params[0]).kind else { return .None }
+    let .Value { value: call } = f.body else { return .None }
+    let .Call { target: callee, args: params, .. } = p.expr(call).kind else { return .None }
+    let .Name { name: timer } = p.expr(callee).kind else { return .None }
+    if timer != "setTimeout" || params.len() != 2 { return .None }
+    let .Value { value: handler } = params[0] else { return .None }
+    let .Name { name: r } = p.expr(handler).kind else { return .None }
+    let .Value { value: ms } = params[1] else { return .None }
+    if r == resolve { .Some(ms) } else { .None }
+}
+
+priv fn await_code(p: script.js.Program, mut w: Writer, id: script.js.ExprId) -> Code from {} {
+    if !w.flush && sleep_arg(p, w, id) is .Some(ms) { return code("bru.sleep(${expr(p, mut w, ms).lua})", .Undefined) }
+    let v = expr(p, mut w, id)
+    if v.kind == .Promise || w.flush || v.kind == .Unknown && !v.direct { return code("js.await(${v.lua})") }
+    v
+}
+
+priv fn async_body(p: script.js.Program, mut w: Writer, body: [script.js.StmtId]) -> str {
+    let out = ""
+    let start = 0u64
+    let pending: Vec<str> = []
+    for i in 0..body.len {
+        let .Expr { value } = p.stmt(body[i]).kind else { continue }
+        let .Await { value: id } = p.expr(value).kind else { continue }
+        if pending.len() >= 48 { return unsupported(mut w, "too many async continuations", "depth") }
+        line(mut out, body_text(p, mut w, body[start..i]))
+        let x = expr(p, mut w, id)
+        line(mut out, "return js.after(${x.lua}, function()")
+        pending.push(move out)
+        out = ""
+        start = i + 1
+    }
+    line(mut out, body_text(p, mut w, body[start..body.len]))
+    while !pending.is_empty() {
+        let head = pending.pop() ?? ""
+        out = block(head, out, "end)")
+    }
+    if start > 0 { return block("do", out) }
+    out
+}
