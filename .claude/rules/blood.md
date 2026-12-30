@@ -44,6 +44,12 @@ paths:
 - closure ที่รับค่าแบบ move ต้องเขียน `{ move x => … }` · `match` แก้ค่าข้างในไม่ได้ ใช้ `std.mem.replace(mut x, .None)` แล้วใส่คืน
 - `Vec<u8>` จากข้อความใช้ `std.bytes.of_str(s)` หรือ `v.push_bytes(s)` · ย่อเลขใช้ `.to_u32()` · `region` เป็นคำสงวน
 - `x.split("\n").next()` กับค่าชั่วคราวใช้ไม่ได้ → `x[..std.bytes.find(x, 0, x.len(), "\n")]`
+- error ต้องเป็น struct หรือ enum (`fails { str }` ไม่ได้) · `const` ที่เป็น `str` ใช้เป็น pattern ไม่ได้ → `x if x == CONST`
+- option ของคำสั่งใช้ `@derive(cli.Command)` กับ `cli.parse_versioned<T>(ชื่อ, รุ่น, args)` (ไม่มี `std.` นำหน้า)
+- `layer` ที่รับ `Hub` หรือ `Channel` ต้องได้จากพารามิเตอร์ของฟังก์ชัน ตัวแปร local ได้ `layer_captures_borrow` → แยกฟังก์ชัน
+- ตัวแปร local ที่ชื่อเดียวกับฟังก์ชันบังฟังก์ชัน · struct ชื่อ `Show` หรือ `Eq` บัง `@derive`
+- ฟังก์ชันที่รับ closure แล้วคืน struct ถูกมองว่ายืมจาก closure (`view_escapes`) → ใช้ `service`
+- เทสต์ที่แก้ตัวแปรของเครื่องหรือใช้ `FilesControl` ในฟังก์ชันช่วยต้องประกาศ `needs` ของมัน
 - struct ที่มี field `priv` สร้างจาก namespace อื่นไม่ได้ · เขียน field `priv` จาก namespace อื่นก็ไม่ได้ (รวมในเทสต์)
 
 ## UI

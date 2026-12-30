@@ -1,0 +1,134 @@
+namespace convert.js.lua
+
+priv fn member(p: script.js.Program, mut w: Writer, id: script.js.ExprId, obj: Code, name: str) -> Code from {} {
+    let path = obj.path.clone()
+    if !path.is_empty() { path.push(name.clone()) }
+    let v = Code { lua: obj.lua.clone(), receiver: obj.lua.clone(), key: quote(name), method: name.clone(), path,
+        receiver_kind: obj.kind,
+        calls: obj.calls.clone(), direct: obj.direct && obj.calls.is_empty() }
+    let decision = apply_rule(p, w, v, id, .Member)
+    if !(decision is .Pass) { return mapped(mut w, move v, decision) }
+    let target = prefix(obj)
+    if name == "length" {
+        let is_list = obj.kind == .List || obj.kind == .Json && w.lists.contains(obj.lua)
+        if obj.kind == .Json { w.json_length = true }
+        if is_list || obj.kind is .Text | .Sparse | .Function { v.kind = .Number }
+        v.lua = if obj.arity is .Some(n) { "$n" } else if is_list { "#$target" } else { "js.len(${obj.lua})" }
+        if is_list { v.priority = 7 }
+    } else if name == "prototype" && obj.kind == .Function { v.lua = "js.prototype(${obj.lua})" }
+    else if name == "name" && obj.kind == .Function { v.lua = "js.name(${obj.lua})" }
+    else {
+        v.lua = if obj.kind is .Unknown | .Null | .Undefined && obj.path.is_empty() {
+            "js.get(${obj.lua}, ${quote(name)})"
+        } else { "$target${field(name)}" }
+        if obj.kind == .Json { v.kind = .Json }
+    }
+    v
+}
+
+priv fn index_code(obj: Code, key: Code) -> Code from {} {
+    let lua = if (obj.kind is .List | .Json) && key.kind == .Number {
+        let parsed: Option<u64> = try std.num.parse_u64(key.lua)
+        if obj.kind == .Json && parsed.is_none() {
+            return Code { lua: "js.get(${obj.lua}, ${key.lua})", kind: .Json, receiver: obj.lua.clone(), receiver_kind: obj.kind, key: key.lua.clone() }
+        }
+        let i = if parsed is .Some(n) && n < 4294967295 { "${n+1}" }
+            else { "${group(key,5)} + 1" }
+        "${prefix(obj)}[$i]"
+    } else if key.kind == .Text && obj.kind == .Object { "${prefix(obj)}[${key.lua}]" }
+    else { "js.get(${obj.lua}, ${key.lua})" }
+    Code { lua, receiver: obj.lua.clone(), receiver_kind: obj.kind, key: key.lua.clone(), kind: if obj.kind == .Json { .Json } else { .Unknown } }
+}
+
+priv fn arguments(p: script.js.Program, mut w: Writer, items: [script.js.Item]) -> Vec<Argument> from {} {
+    let args: Vec<Argument> = []
+    for item in items {
+        let id = match item { .Value { value } => value, .Spread { value } => value, .Hole => continue }
+        let x = expr(p, mut w, id)
+        args.push(Argument { id, lua: x.lua, kind: x.kind, spread: item is .Spread { .. } })
+    }
+    args
+}
+
+priv fn spread_args(args: [Argument]) -> Vec<str> from {} {
+    let parts: Vec<str> = []
+    let spread = false
+    for a in args {
+        if a.spread { spread = true; parts.push("js.spread(${a.lua})") } else { parts.push(a.lua.clone()) }
+    }
+    if spread { return [invoke("js.args", parts)] }
+    parts
+}
+
+priv fn call_code(p: script.js.Program, mut w: Writer, id: script.js.ExprId, target: Code, items: [script.js.Item], form: Form) -> Code from {} {
+    let args = arguments(p, mut w, items)
+    let parts = spread_args(args)
+    let v = Code { lua: target.lua.clone(), path: target.path.clone(), calls: target.calls.clone() }
+    if !v.path.is_empty() {
+        v.calls.push(Call { end: v.path.len(), args })
+        let decision = apply_rule(p, w, v, id, form)
+        if !(decision is .Pass) { return mapped(mut w, move v, decision) }
+    }
+    let name = target.lua.clone()
+    if target.kind is .Undefined | .Null {
+        let a: Vec<str> = [name.clone(), "nil"]
+        a.append_move(move parts)
+        return code(invoke("js.call",a))
+    }
+    if name == "eval" || name == "js.Function" {
+        return code(unsupported(mut w, "dynamic JavaScript cannot run", "dynamic"))
+    }
+    if w.base != "" && (name == w.base || target.receiver == w.base) {
+        let a: Vec<str> = [w.base.clone(), "__this", if name == w.base { "\"constructor\"" } else { target.key.clone() }]
+        a.append_move(move parts)
+        return code(invoke("js.super", a))
+    }
+    if form == .New && !target.direct {
+        let a: Vec<str> = [name]
+        a.append_move(move parts)
+        return code(invoke("js.new", a), .Object)
+    }
+    let known = target.receiver_kind is .Text | .Number | .Sparse | .List | .Promise
+    v.kind = result_kind(name, if known { target.method.clone() } else { "" })
+    if !target.receiver.is_empty() && !target.direct && (target.path.is_empty() || !target.calls.is_empty() || is_method(target.method)) {
+        if !known && !parts.is_empty() {
+            v.lua = invoke("js.bound(${target.receiver}, ${target.key})", parts)
+            return v
+        }
+        let a: Vec<str> = [target.receiver.clone(), target.key.clone()]
+        a.append_move(move parts)
+        v.lua = invoke("js.method", a)
+    } else {
+        v.lua = invoke(prefix(target), parts)
+    }
+    v
+}
+
+priv fn result_kind(name: str, method: str) -> Kind {
+    if name.starts_with("js.Math.") || name.starts_with("js.Date.") { return .Number }
+    match name {
+        "js.String" | "js.JSON.stringify" | "js.encodeURIComponent" | "js.decodeURIComponent" | "js.atob" | "js.btoa" => .Text
+        "js.BigInt" => .BigInt
+        "js.Number" | "js.parseInt" | "js.parseFloat" => .Number
+        "js.Boolean" | "js.isNaN" | "js.isFinite" | "js.Array.isArray" | "js.Number.isNaN" => .Bool
+        "js.JSON.parse" => .Json
+        "js.Array" | "js.Array.from" | "js.Array.of" | "js.Object.keys" | "js.Object.entries" | "js.Object.values" => .List
+        "js.Promise" | "js.Promise.resolve" | "js.Promise.reject" | "js.Promise.all" => .Promise
+        _ => match method {
+            "split" | "map" | "filter" | "flat" | "flatMap" | "sort" | "reverse" | "splice" => .List
+            "includes" | "some" | "every" | "startsWith" | "endsWith" | "hasOwnProperty" => .Bool
+            "join" | "toFixed" | "toString" | "toUpperCase" | "toLowerCase" | "trim" | "replace" | "substring" => .Text
+            "indexOf" | "lastIndexOf" | "findIndex" | "push" | "getTime" => .Number
+            "then" | "catch" | "finally" => .Promise
+            _ => .Unknown
+        }
+    }
+}
+
+priv fn is_method(name: str) -> bool {
+    match name {
+        "map" | "filter" | "join" | "sort" | "slice" | "toString" | "replace" | "split" | "includes" | "forEach" |
+        "toLowerCase" | "toUpperCase" | "then" | "catch" | "finally" | "push" | "pop" | "find" | "reduce" => true
+        _ => false
+    }
+}

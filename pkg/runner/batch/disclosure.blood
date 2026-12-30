@@ -4,7 +4,19 @@ priv fn shown(veil: Option<request.send.Veil>, text: str) -> str {
     if veil is .Some(v) { v.text(text) } else { text.clone() }
 }
 
-priv fn conceal(v: request.send.Veil, mut result: model.contract.SendResult) {
+priv fn preview(checking: Checking, text: str) -> str {
+    if text.is_empty() || text.len() >= 65_536 && checking.stop.requested() { return "" }
+    let .Some(veil) = checking.veil else { return text.clone() }
+    if text.len() < 65_536 { return veil.text(text) }
+    let display = model.contract.SendResult {
+        request: model.Id.none(), outcome: .Answered(.{ head: .{ status: 200 }, body: std.bytes.of_str(text) })
+    }
+    if hide_response(mut display, veil, checking.stop) { return "" }
+    let .Answered(a) = display.outcome else { return "" }
+    std.text.from_utf8_lossy(a.body)
+}
+
+priv fn conceal(v: request.send.Veil, mut result: model.contract.SendResult, access: runner.plan.Access) {
     for t in mut result.tests {
         t.name = v.text(t.name)
         t.expected = v.text(t.expected)
@@ -13,28 +25,79 @@ priv fn conceal(v: request.send.Veil, mut result: model.contract.SendResult) {
     }
     for a in mut result.assertions {
         a.expression = v.text(a.expression)
+        if access.checks_only { continue }
         a.expected = v.text(a.expected)
         a.actual = v.text(a.actual)
         a.message = v.text(a.message)
     }
 }
 
-// Captures stay typed and usable as ordinary runtime values, even when reused outside the cookie's path.
+priv fn keep_private(mut values: Vec<model.Secret>, veil: request.send.Veil, text: str) {
+    if text.is_empty() || veil.text(text) == text { return }
+    let secret = model.Secret.new(text.clone())
+    if !values.contains(secret) { values.push(move secret) }
+}
+
+priv fn fields(mut values: Vec<model.Secret>, veil: request.send.Veil, text: str) {
+    keep_private(mut values, veil, text)
+    if text.starts_with("Bearer ") { keep_private(mut values, veil, text[7..]) }
+    if !text.contains("=") { return }
+    let end = std.bytes.find_byte(text, 0, text.len(), '#')
+    let query = text[..end]
+    let mark = std.bytes.find_byte(query, 0, end, '?')
+    let at = if mark == end { 0u64 } else { mark + 1 }
+    while at < query.len() {
+        let pair = std.url.next_param(query, mut at) ?? { break }
+        keep_private(mut values, veil, pair.value)
+    }
+}
+
+priv fn members(mut values: Vec<model.Secret>, veil: request.send.Veil, value: std.json.Value) {
+    match value {
+        .List { items } => for i in 0..items.len() { members(mut values, veil, items.get(i)) }
+        .Object { values: items, .. } => for i in 0..items.len() { members(mut values, veil, items.get(i)) }
+        .Str { value: text } => fields(mut values, veil, text)
+        _ => keep_private(mut values, veil, value.encode())
+    }
+}
+
+// A later request may send just one field outside the path of the original cookie.
 priv fn protect(mut s: State, veil: request.send.Veil, changes: Vec<model.contract.VarChange>) {
     for change in changes {
         if !(change.level is .Runtime) { continue }
-        if change.value is .Some(.Plain(value)) && veil.text(value) != value {
-            s.private_values.insert(change.name.clone(), model.Secret.new(value.clone()))
-        }
+        let .Some(.Plain(value)) = change.value else { continue }
+        if veil.text(value) == value { continue }
+        let values: Vec<model.Secret> = [model.Secret.new(value.clone())]
+        if (try std.json.Value.parse(value)) is .Ok(json) { members(mut values, veil, json) }
+        else { fields(mut values, veil, value) }
+        s.private_values.insert(change.name.clone(), move values)
     }
 }
 
 priv fn inherit_mask(mut job: request.send.Job, s: State, needs: runner.plan.Needs) {
     if needs.access.opaque || needs.unknown {
-        job.private_values = s.private_values.values()
+        for values in s.private_values.values_view() { job.private_values.append_move(values.clone()) }
         return
     }
     for name in needs.access.reads {
-        if s.private_values.get_cloned(name) is .Some(value) { job.private_values.push(move value) }
+        if s.private_values.get_cloned(name) is .Some(values) { job.private_values.append_move(move values) }
     }
+}
+
+priv const OMITTED: str = "Body omitted because the run stopped during redaction."
+
+// A stop during masking can leave a prefix of unknown length. Never publish it as the answer.
+priv fn hide_response(mut result: model.contract.SendResult, veil: request.send.Veil, stop: Stop) -> bool {
+    let large = result.outcome is .Answered(reply) && reply.body.len() > 512
+    if large && stop.requested() { omit_body(mut result, "") }
+    veil.response(mut result, stop.raised)
+    if !large || !stop.requested() { return false }
+    omit_body(mut result, OMITTED)
+    true
+}
+
+priv fn omit_body(mut result: model.contract.SendResult, message: str) {
+    let .Answered(a) = std.mem.replace(mut result.outcome, .Skipped) else { return }
+    a.body = std.bytes.of_str(message)
+    result.outcome = .Answered(move a)
 }
