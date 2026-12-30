@@ -1,0 +1,148 @@
+namespace net.grpc.schema
+
+/// Link FileDescriptorSet bytes or consecutive named FileDescriptorProto messages.
+pub fn from_descriptors(bytes: [u8]) -> Book fails { model.Problem } {
+    if bytes.len() > MAX_BYTES || bytes.is_empty() { fail problem("invalid descriptor size") }
+    let draft = Draft {}
+    let seen = std.BTreeMap.new<str, (u64, u64)>()
+    let at = 0u64
+    let start = 0u64
+    let named = false
+    let first = take_tag(bytes, mut at)?
+    // A filename cannot contain the control byte of the required name tag in a nested file.
+    let set = first.number == 1 && first.wire == 2 && bytes[first.start..first.end].any({ c => c == 10 })
+    at = 0
+    while at < bytes.len() {
+        let pos = at
+        let t = take_tag(bytes, mut at)?
+        if set {
+            if t.number == 1 {
+                let _ = payload(bytes, t)?
+                load_descriptor(mut draft, mut seen, Part { bytes, start: t.start, end: t.end })?
+            }
+        } else if t.number == 1 {
+            if named {
+                load_descriptor(mut draft, mut seen, Part { bytes, start, end: pos })?
+                start = pos
+            }
+            named = true
+        }
+    }
+    if !set { load_descriptor(mut draft, mut seen, Part { bytes, start, end: at })? }
+    finish(move draft)?
+}
+
+@derive(Copy) priv struct Part { bytes: [u8], start: u64, end: u64 }
+
+priv fn load_descriptor(mut d: Draft, mut seen: std.BTreeMap<str, (u64,u64)>, part: Part) fails { model.Problem } {
+    let data = part.bytes[part.start..part.end]
+    let path = attribute(data, 1)?
+    if path.is_empty() || path.len() > 1024 { fail problem("missing or invalid descriptor filename") }
+    let raw: [u8] = path
+    for c in raw { if c < 32 { fail problem("invalid descriptor filename") } }
+    if seen.get_cloned(path) is .Some(old) {
+        if !std.bytes.eq(data, part.bytes[old.0..old.1]) { fail issue(path, 1, "conflicting descriptors") }
+        return
+    }
+    if d.units.len() >= 2048 { fail problem("too many descriptors") }
+    seen.insert(path.clone(), (part.start, part.end))
+    let scope = attribute(data, 2)?
+    let version = attribute(data, 12)?
+    if !scope.is_empty() {
+        if scope.len() > 512 { fail issue(path, 1, "package too long") }
+        for piece in scope.split(".") { if !identifier(piece) { fail issue(path, 1, "invalid package") } }
+    }
+    if version != "" && version != "proto2" && version != "proto3" && version != "editions" {
+        fail issue(path, 1, "unsupported syntax")
+    }
+    let unit = Unit { path, syntax: if version == "" { "proto2" } else { version.clone() }, explicit: version != "proto3" }
+    let site = Site { file: d.units.len() }
+    let at = 0u64
+    let comments = std.BTreeMap.new<str, str>()
+    while at < data.len() {
+        let t = take_tag(data, mut at)?
+        if t.number == 3 {
+            let dep = text_of(data, t)?
+            if dep.len() > 1024 || unit.imports.len() >= 2048 { fail problem("descriptor import limit") }
+            unit.imports.push((dep, 1))
+        }
+        if t.number == 9 { source_info(payload(data, t)?, mut comments)? }
+        if t.number == 8 && version == "editions" { unit.explicit = feature(payload(data, t)?, 50)? != 2 }
+    }
+    d.units.push(move unit)
+    let services = d.book.services.len()
+    let ctx = Context { site, scope, explicit: d.units[site.file].explicit }
+    at = 0
+    while at < data.len() {
+        let t = take_tag(data, mut at)?
+        match t.number {
+            4 => message_proto(mut d.book, payload(data, t)?, ctx)?,
+            5 => enum_proto(mut d.book, payload(data, t)?, ctx)?,
+            6 => service_proto(mut d.book, payload(data, t)?, ctx)?,
+            _ => ()
+        }
+        type_limit(d.book)?
+    }
+    for i in services..d.book.services.len() {
+        let index = i - services
+        d.book.services[i].comment = comments.remove("6.$index") ?? ""
+        for j in 0u64..d.book.services[i].methods.len() {
+            d.book.services[i].methods[j].comment = comments.remove("6.$index.2.$j") ?? ""
+        }
+    }
+}
+
+priv fn source_info(data: [u8], mut comments: std.BTreeMap<str,str>) fails { model.Problem } {
+    let at = 0u64
+    while at < data.len() {
+        let t = take_tag(data, mut at)?
+        if t.number != 1 { continue }
+        let loc = payload(data, t)?
+        let path: Vec<str> = []
+        let i = 0u64
+        while i < loc.len() && path.len() <= 4 {
+            let a = take_tag(loc, mut i)?
+            if a.number != 1 { continue }
+            if a.wire == 0 { path.push("${a.bits}") }
+            else {
+                let packed = payload(loc, a)?
+                let k = 0u64
+                while k < packed.len() && path.len() <= 4 { path.push("${varint(packed, mut k)?}") }
+            }
+        }
+        if (path.len() == 2 || path.len() == 4) && path[0] == "6" {
+            let tail = attribute(loc, 4)?
+            comments.insert(std.text.join(path, "."), if tail.is_empty() { attribute(loc, 3)?.trim() } else { tail.trim() })
+        }
+    }
+}
+
+priv fn attribute(data: [u8], n: u64) -> str fails { model.Problem } {
+    let at = 0u64
+    while at < data.len() {
+        let t = take_tag(data, mut at)?
+        if t.number == n { return text_of(data, t)? }
+    }
+    ""
+}
+
+priv fn option_bits(data: [u8], n: u64) -> Option<u64> fails { model.Problem } {
+    let at = 0u64
+    while at < data.len() {
+        let t = take_tag(data, mut at)?
+        if t.number == n {
+            if t.wire != 0 { fail problem("expected integer at tag $n") }
+            return .Some(t.bits)
+        }
+    }
+    .None
+}
+
+priv fn feature(data: [u8], n: u64) -> u64 fails { model.Problem } {
+    let at = 0u64
+    while at < data.len() {
+        let t = take_tag(data, mut at)?
+        if t.number == n { return option_bits(payload(data, t)?, 1)? ?? 0 }
+    }
+    0
+}

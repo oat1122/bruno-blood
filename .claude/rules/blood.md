@@ -68,6 +68,13 @@ paths:
 - ต่อเงื่อนไขกับ `if <try …> is .Ok(v) && v.f() is .Some(x)` ไม่ผูก `x` → แยกเป็นสองขั้น
 - `"${enum}"` ได้ชื่อเต็มพร้อมชนิด · `std.test.fail_msg(ข้อความ)` แทน `assert` ที่มีข้อความ
 - `service` เรียกเมธอดของตัวเองไม่ได้ → แยกงานเป็นฟังก์ชันธรรมดา
+- method ของ `priv struct` เรียกแบบ `x.f()` จากไฟล์อื่นใน namespace เดียวกันไม่ได้ (`no method`) → ฟังก์ชันธรรมดา `priv fn f(x: T)`
+- `guard` ในแขนของ `match` (`if x is .Some(e)`) ไม่ผูกชื่อ `e` · ค่าใน `Box` ดูด้วย `b.view()` เอาออกด้วย `b.take()`
+- enum ที่มีตัวเองอยู่ข้างในใช้ `Box<T>` · ฟังก์ชันที่รับ `mut s` แล้วเรียกตัวเองกับ state ที่ซ้อนอยู่ข้างใน คอมไพเลอร์ปฏิเสธ → แยกเป็นสองฟังก์ชัน (`on` กับ `act` ใน `request/http/update.blood`)
+- `f() catch { _ => … }` และ `f() ?? return x` ไม่ใส่ `try` ข้างหน้า · เทียบผลของ `try` ต้องมีวงเล็บ `(try f()) != .Ok(true)` · หลายคำสั่งใช้ `try { … }`
+- `let xs = [a]` ได้ array ขนาดคงที่ → `let xs: Vec<T> = [a]` · tuple เกิน 7 ช่องไม่มี `==`
+- แก้ `p.x` ระหว่างวน `p.y` ไม่ได้ → เก็บรายการของ path หรือ id ออกมาก่อน
+- `provide { X.Live(s.hub) }` ใน closure ของเทสต์ถูกปฏิเสธ → แยกเป็นฟังก์ชัน
 
 ## UI
 - หน้าจอ = `draw(state, mut v)` วาดอย่างเดียว + `on(mut state, msg, cmds)` แก้ state อย่างเดียว
@@ -76,6 +83,8 @@ paths:
 - `v.scope(...)` ไม่สร้าง node: `widget.form.holds` และ `scene.rect_of` ต้องใช้ id ของ row หรือ col จริง
 - ลำดับของปุ่ม: `v.on_key` ของช่องที่ถือโฟกัส → `v.on_input` → ช่องข้อความ → `v.key` ซึ่งไม่ทำงานเมื่อมี dialog บัง · ปุ่มคู่ ⌘ ผ่านแถบเมนูก่อนเสมอ
 - เทสต์ที่เรียก `on(...)` ตรง ๆ ต้อง `scene.invalidate()` ก่อนวาดใหม่
+- `ui.Window.headless(.Dark)` วัดความกว้างอักษรได้ 0 → เทสต์ที่ต้องวัดใช้ `ui.Window.open(...)`
+- Tab ข้ามของที่อยู่นอกกรอบมองเห็น → ฟอร์มยาวใช้ `widget.form.Stop.follow` ข้อความยาวใช้ `widget.form.reader`
 - ใช้ key เดิมทุกเฟรม ไม่งั้น focus และ animation หาย · `ui.StyleId` อยู่ได้เฟรมเดียว เก็บ `ui.Style` แทน
 - เทสต์หน้าจอไม่ต้องเปิดหน้าต่าง: `ui.Scene.open` + `ui.FakeShell {}` + `ui.OutlineText {}`
 

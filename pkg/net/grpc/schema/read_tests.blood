@@ -1,0 +1,104 @@
+namespace net.grpc.schema
+
+test "proto2 imports, names, comments and stream flags" {
+    let service = File { path: "a.proto", text: r#"syntax="proto2"; package p;
+        import public "lib/b.proto";
+        /* My service */
+        service Echo {
+          // Echo both ways
+          rpc Both(stream .p.Envelope.Note) returns (stream Envelope) {}
+        }"# }
+    let messages = File { path: "lib/b.proto", text: r#"package p;
+        message Envelope {
+            message Note { required string body=1; optional int32 count=2 [default=17]; }
+            optional Note note=1;
+        }"# }
+    let b = read([service, messages])?
+    assert b.services[0].comment == "My service"
+    let method = b.method("/p.Echo/Both") ?? fail problem("method")
+    assert method.comment == "Echo both ways"
+    assert method.input == "p.Envelope.Note" && method.output == "p.Envelope"
+    assert method.client_streaming && method.server_streaming
+    assert b.method("/prefix/p.Echo/Both").is_none()
+    assert (try encode(b, method.input, "{}")).is_err()
+    assert decode(b, method.input, b"\x0a\x01a")? == r#"{"body":"a","count":17}"#
+}
+
+test "edition presence and packed override" {
+    let b = source(r#"edition = "2023";
+        message Data {
+            int32 a=1;
+            int32 b=2 [features.field_presence=IMPLICIT];
+            repeated int32 c=3 [packed=false];
+        }"#)?
+    let wire = encode(b, "Data", r#"{"a":0,"b":0,"c":[0,2]}"#)?
+    assert std.bytes.eq(wire, [8u8,0,24,0,24,2])
+}
+
+test "missing import, cycles, duplicate fields and bad syntax have source locations" {
+    let a = File { path: "a", text: "import 'b';" }
+    let b = File { path: "b", text: "import 'a';" }
+    assert (try read([a.clone()])) is .Err(e) && e.detail.contains("a:1: missing import b")
+    assert (try read([a, b])) is .Err(e) && e.detail.contains("circular")
+    let broken = "message X {\noptional double d=1;\noptional string s=1; }"
+    assert (try source(broken)) is .Err(e) && e.line == 3 && e.detail.contains("test.proto:3: duplicate")
+    for text in ["message X {", "/*", "message X { optional int32 n=0; }", "syntax='proto3'; message M { X x=1; }", "é"] {
+        assert (try source(text)).is_err()
+    }
+}
+
+test "example covers nested maps, recursion, oneof, enum and JSON aliases" {
+    let b = source(r#"syntax="proto3"; message Node {
+        enum Status { NONE=0; OK=1; }
+        Status state=1;
+        repeated Node next=2;
+        map<string,Status> values=3;
+        oneof choice { string first_name=4 [json_name="custom"]; int32 id=5; }
+    }"#)?
+    let sample = example(b, "Node")
+    assert std.json.Value.parse(sample)?.len() == 5
+    let _ = encode(b, "Node", sample)?
+    let bytes = encode(b, "Node", r#"{"state":1,"values":{"k":"OK"},"custom":"Bob"}"#)?
+    assert decode(b, "Node", bytes)? == r#"{"state":"OK","next":[],"values":{"k":"OK"},"first_name":"Bob"}"#
+    assert (try encode(b, "Node", r#"{"firstName":"Bob","id":1}"#)) is .Err(e) && e.detail.contains("oneof")
+    assert (try encode(b, "Node", r#"{"next":[{"values":{"key":"bad"}}]}"#)) is .Err(e) && e.detail.contains(".next[0].values[key]")
+}
+
+test "limits reject deep schemas and oversized lengths before allocation" {
+    let deep = "syntax='proto3';"
+    for i in 0u64..64 { deep.push("message T$i {") }
+    assert (try source(deep)).is_err()
+    let b = source("syntax='proto3'; message M { M m=1; }")?
+    let big = [10u8,128,128,128,128,8]
+    assert (try decode(b, "M", big)).is_err()
+    assert (try from_descriptors(big)).is_err()
+    assert (try answer(big)).is_err()
+    let nested = std.bytes.Bytes.new()
+    for _ in 0u64..40 {
+        let parent = std.bytes.Bytes.new()
+        put_blob(mut parent, 1, nested)
+        nested = parent
+    }
+    assert (try decode(b, "M", nested)).is_err()
+}
+
+test "trailing RPC comments and escaped proto2 defaults" {
+    let b = source(r#"message Note {
+        optional string title=1 [default='one\ntwo'];
+        optional bytes bytes_field=2 [default='\001\xff'];
+    }
+    service Notes {
+        rpc Get(Note) returns (Note); // first
+        rpc Put(Note) returns (Note);
+    }"#)?
+    assert b.services[0].methods[0].comment == "first"
+    assert b.services[0].methods[1].comment.is_empty()
+    assert decode(b, "Note", b"")? == r#"{"title":"one\ntwo","bytes_field":"Af8="}"#
+}
+
+test "explicit presence survives absence on decode and reencode" {
+    let b = source(r#"syntax="proto3"; message M { optional int32 a=1; int32 b=2; }"#)?
+    let json = decode(b, "M", b"")?
+    assert encode(b, "M", json)?.is_empty()
+    assert std.bytes.eq(encode(b, "M", r#"{"a":0}"#)?, [8u8,0])
+}
