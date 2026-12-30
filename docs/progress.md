@@ -108,7 +108,7 @@ C1 กับ C2 ใช้ผู้เขียนคนเดียวแล้�
 | W7 ส่งออก OpenAPI + ปุ่มใน W10 | รอตรวจ | X astra high, ปุ่มโดยผู้ประสานงาน (C) | C, ปุ่มโดย X | feat/apiwrite, feat/exports | 2389d3d, e733d6e | 0 | ⌥⌘E · เทสต์ 967/967 ของส่วนที่แตะ |
 | B14 NTLM | รอตรวจ | X astra high | C | feat/ntlm | 4582b07 | 0 | เทสต์ 7/7 และ 264/264 ของการส่ง · ยังไม่ได้ลองกับ server อื่น · ยังไม่มี: ยิงโหลด, proxy, Kerberos |
 | B20 เรียก gRPC | กำลังตรวจ | C opus max | X astra high | feat/grpc | 838661a | 0 | เรียกทีละครั้ง 53,151 ครั้ง/วิ · stream 100,000 ข้อความ 27 ms · ยังไม่ได้ลองกับ server อื่น |
-| X18 แท็บ App และไฟล์ข้อความเดียว | รอตรวจ | ผู้ประสานงาน (C) | X | feat/app-tab | – | 0 | เปิดไฟล์ app และโมดูล Lua จากแถบข้างมาแก้ได้ · ภาพ `docs/design/screens/{app-code,module}.png` |
+| X18 แท็บ App และไฟล์ข้อความเดียว | รอตรวจ | ผู้ประสานงาน (C) | X | feat/app-tab | `e659cd8` | 0 | เปิดไฟล์ app และโมดูล Lua จากแถบข้างมาแก้ได้ · ภาพ `docs/design/screens/{app-code,module}.png` |
 
 ## ผลวัดของแอปล่าสุด
 
