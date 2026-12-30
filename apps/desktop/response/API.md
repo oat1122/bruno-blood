@@ -13,7 +13,7 @@ pub fn begin_token(mut s: State, tab: model.Id, aim: request.send.Aim, url: str,
 pub fn awaits(s: State, address: str) -> bool                                             // a send still waits for the browser there
 pub fn lost_token(timeline: model.contract.Timeline) -> bool                              // the Keychain did not take a new token
 pub fn expect_checks(mut s: State, tab: model.Id)                                         // scripts will look at the answer
-pub fn checks(mut s: State, tab: model.Id, move found: desktop.response.pane.Findings)     // tests, assertions, what was printed, problems
+pub fn checks(mut s: State, tab: model.Id, move found: desktop.response.pane.Findings)     // of the last send: tests, assertions, what was printed, problems
 pub fn hold(mut s: State, tab: model.Id, move why: Held)                                  // the request did not go out: Stopped, Skipped, Broken(why), Question(name)
 pub fn replace_body(mut s: State, tab: model.Id, move bytes: Vec<u8>)                     // what a script put in the place of the body
 pub fn forget(mut s: State, tab: model.Id)                                                // tab closed
@@ -58,6 +58,7 @@ if desktop.response.settle(mut s.replies, s.tabs.active, mut slot.sh, mut slot.s
 ```
 
 - `settle` must run every turn, also for a tab without an answer: it moves the clock and frees pictures.
+- While the tab shows an earlier answer from the timeline, `checks` and `replace_body` change nothing, because what they bring belongs to the last send.
 - `Cancel` also comes while scripts still look at an answer that is here. `Trust`: the person lets the scripts of this collection read secrets.
 - The results of the scripts are drawn by `pane.Results`, which cuts them into lines and draws only those in sight. The runner page uses it too: `pane.results(found)`, then `settle` once a turn and `draw`.
 - `Visit`: open the address in the browser, but look at `awaits` just before, because the tab may be closed by then. `Bring`: pass the address to `Sends.answer`. An empty one asks for the address to open while the port of the callback is taken.
