@@ -36,6 +36,7 @@ let summary = runner.batch.run(suite, options, stop)
 - ให้ layer ของ `runner.batch.Reports` รับ `emit(move event: runner.batch.Event)` แล้วส่งต่อทันที การรอใน layer นี้จะถ่วงการยกเลิก
 - `run(suite: runner.plan.Suite, options: Options, stop: Stop) -> Summary` เติมช่องว่างทันทีเมื่อมีงานที่พร้อม เก็บคำตอบที่รอรายงานได้ 96 ตัว เมื่อขนาด body ที่รอรวมกับค่าประมาณของตัวที่กำลังส่ง (ใช้ขนาดล่าสุด) ถึง 256 MB งดเริ่มงานเพิ่มจนกว่าจะรายงานได้
 - GET, HEAD และ OPTIONS ที่ส่งซ้อนกันแล้วไม่ผ่านจะลองเดี่ยวอีกครั้ง รวม 429 กับ 5xx ยกเว้นมีการตรวจและผ่านทุกข้อ
+- ผลที่ล้มเพราะ proxy (`FailureKind.Proxy`) ไม่ถูกส่งซ้ำเองไม่ว่าเพราะอะไร รวมกรณี cookie เปลี่ยน เพราะรหัส proxy ที่ผิดนับทุกครั้งและอาจทำให้บัญชีถูกล็อก
 - `State` บอกช่วงของการรัน `Waiting` บอกสาเหตุ `Running` แจ้งทุกครั้งที่ส่ง รวมครั้งที่ลองใหม่ `at` มี request id, round และ index เริ่มที่ 0
 - `Waiting { at: Place, why: Wait, variable: str, waits_for: Option<u64> }` มีชื่อใน `variable` เมื่อรอค่า และตำแหน่ง request ที่รอใน `waits_for` โดย `why` ยังใช้ `Variable(model.Id)` หรือ `Barrier` ได้เหมือนเดิม
 - `Result` มี `next_request_name: str` (ว่างเมื่อไม่ได้สั่งข้ามไปชื่ออื่น) กับ `should_stop_runner_execution: bool` และส่ง `model.contract.SendResult` ตามลำดับพร้อม `reason` เมื่อข้าม ผู้รับเป็นเจ้าของ body เลือกเก็บหรือทิ้งได้
