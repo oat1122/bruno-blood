@@ -63,6 +63,11 @@ paths:
 - pattern ใน `is .Some(x)` แก้ค่าข้างในไม่ได้ → `x = x.clone().map { move v => … }` แล้วใส่กลับ
 - `try` กับฟังก์ชันที่ล้มได้หลายแบบต้องระบุ `let n: Option<u64> = try f()` · `for (a, b) in move list` ถ้าจะเก็บ `b` ต่อ
 - fork หลายตัวใน scope เดียวพร้อม `needs` เยอะทำให้ build release ล้ม (`UseUninit`) แม้ `check` ผ่าน → แยก scope และ build release ทุกครั้งที่แก้ `main.blood`
+- worker ที่ `fork` อ่าน `std.sys.Env` ไม่ได้ตอน build release (`check` ผ่าน) → อ่านบน main thread แล้วส่งค่าไป
+- ค่าแทนใน `if … { x } else { .None }` ไม่มีชนิดคาดหวัง → `let a: Option<view T> = …` · ค่าเริ่มต้นของ field เป็น tuple ไม่ได้ ใช้ `[u64; 2]`
+- ต่อเงื่อนไขกับ `if <try …> is .Ok(v) && v.f() is .Some(x)` ไม่ผูก `x` → แยกเป็นสองขั้น
+- `"${enum}"` ได้ชื่อเต็มพร้อมชนิด · `std.test.fail_msg(ข้อความ)` แทน `assert` ที่มีข้อความ
+- `service` เรียกเมธอดของตัวเองไม่ได้ → แยกงานเป็นฟังก์ชันธรรมดา
 
 ## UI
 - หน้าจอ = `draw(state, mut v)` วาดอย่างเดียว + `on(mut state, msg, cmds)` แก้ state อย่างเดียว

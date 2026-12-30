@@ -89,7 +89,7 @@ C1 กับ C2 ใช้ผู้เขียนคนเดียวแล้�
 | W4 นำเข้า Insomnia | รอตรวจ | C opus high | X | feat/insomnia | ff3fa4a | 0 | v4 และ v5 · gRPC กับ WebSocket ยังนำเข้าไม่ได้ |
 | B21 WebSocket | แก้สองรอบแล้ว รอตรวจซ้ำครั้งสุดท้ายเฉพาะตอนปิดสาย | X astra high | C opus high | feat/websocket | d1750fd | 2 | เทสต์ 87/87 |
 | V11 หน้า WebSocket | รอตรวจ | ผู้ประสานงาน (C) | X | feat/socket-page | f098cf4 | 0 | เทสต์กับ server จริงบนเครื่อง: ต่อ ส่ง รับ ตัด และปิดแอป · ยังไม่มีหน้า gRPC · ภาพ `docs/design/screens/websocket.png` และ `response-socket*.png` |
-| B17 HTTP/2 | กำลังเขียน | C opus max | X | feat/h2 | – | 0 | – |
+| B17 HTTP/2 | รอตรวจ | C opus max | X astra max | feat/h2 | 924d001 | 0 | ใช้ได้ทั้งส่งทีละตัว รันชุด และยิงโหลด · 1,000 GET ที่เซิร์ฟเวอร์ใช้เวลา 20 ms: HTTP/1.1 16 การเชื่อมต่อ 1.67 วิ, HTTP/2 การเชื่อมต่อเดียว 0.25 วิ · ยิงโหลด HTTP/1.1 ต่างจากเดิมไม่เกิน 1% · ยังไม่ได้ลองกับเซิร์ฟเวอร์ในอินเทอร์เน็ต |
 | X7 หน้า Git | รอตรวจ | ผู้ประสานงาน (C) | X | feat/git-page | – | 0 | เทสต์กับ Git จริงในโฟลเดอร์ชั่วคราว: commit, branch, ส่ง, ดึง, ไฟล์ชนกัน · ยังไม่มี clone |
 
 ## ผลวัดของแอปล่าสุด
