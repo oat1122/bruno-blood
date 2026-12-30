@@ -1,0 +1,133 @@
+namespace runner.pipeline
+
+test "an already stopped request with only tests never reaches the server" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        town(1) { t =>
+            let stop = std.sync.Atomic.new(true)
+            let s = send_with(t, job(t, "function tests() print('late') end"), .{ path: "late.api", stop, time: now() })
+            assert heard(t).is_empty()
+            assert s.result.outcome is .Failed(f) && f.kind is .Cancelled
+        }?
+    }
+}
+
+priv fn stop_group(t: Town) -> u64 needs { std.tasks.Tasks, std.sys.Clock, std.r#test.Asserts } {
+    let stop = std.sync.Atomic.new(false)
+    let v = Visit { path: "wait.api", stop, time: now() }
+    let target: u64 = started_count(t.kit) + 10
+    let latest = 0u64
+    scope {
+        let calls = [fork {
+            let j = job(t, "function pre_request() bru.sleep(60000) end")
+            let p = before(t.kit, mut j, v)
+            (p.refused is .Some(.Failed(f)) && f.kind is .Cancelled, std.perf.now_ns())
+        } for _ in 0u64..10]
+        while started_count(t.kit) < target { std.sys.Clock.sleep(std.time.millis(1)) }
+        let start = std.perf.now_ns()
+        stop.store(true, .Release)
+        for call in move calls {
+            let (cancelled, end) = call.join_ok()
+            assert cancelled
+            latest = std.num.max(latest, end - start)
+        }
+    }
+    assert t.kit.memory.used() == 0
+    assert take_all(t.kit)
+    release_after(t.kit, 0)
+    latest
+}
+
+@tag("slow")
+@timeout(ms: 60000)
+test "one thousand stopped VMs release memory and permits" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let log = ""
+        town(1) { t =>
+            let worst = stop_group(t)
+            log.push("RSS bytes after warmup: ${std.perf.rss_bytes() ?? 0}")
+            for i in 1u64..101 {
+                worst = std.num.max(worst, stop_group(t))
+                if i % 25 == 0 { log.push(", ${i * 10}: ${std.perf.rss_bytes() ?? 0}") }
+            }
+            log.push("\nVM bytes: ${t.kit.memory.used()}, max stop: ${worst / 1000} us\n")
+            assert worst < 50_000_000
+            assert body(send(t, job(t, "function pre_request() print('new') end"))).contains("/echo")
+            assert heard(t).len() == 1
+        }?
+        std.sys.Stdio.write_out(log)?
+    }
+}
+
+@tag("slow")
+@timeout(ms: 30000)
+test "stop during first analysis of a large script" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let took = 0u64
+        town(1) { t =>
+            let code = "function pre_request()\n"
+            for i in 0u64..16000 { code.push("bru.getVar('item$i')\n") }
+            code.push("bru.sleep(60000) end")
+            let (s, ms) = halted_send(t, job(t, code), 5, .Single)
+            took = ms
+            assert s.result.outcome is .Failed(f) && f.kind is .Cancelled
+            assert heard(t).is_empty()
+        }?
+        std.sys.Stdio.write_out("cold stop $took ms\n")?
+        assert took < 50
+    }
+}
+
+priv fn started_count(kit: Kit) -> u64 { kit.runs.load(.Acquire) }
+
+@tag("slow")
+@timeout(ms: 30000)
+test "a single stop in each workload and phase reports cancellation or an earlier limit" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let log = ""
+        town(2) { t =>
+            for (what, code) in ENDLESS {
+                for phase in PHASES {
+                    let lua = "function ${phase.function()}() bru.setVar('go', 1) $code end"
+                    let (s, ms) = halted_send(t, job(t, lua), 60, .Single)
+                    let reason = if s.review.outcome.error is .Some(e) { e.message.split("\n")[0].clone() } else { "no error" }
+                    log.push("$what ${phase.function()} $ms ms $reason\n")
+                    assert ms < 50
+                    if phase is .PreRequest { assert heard(t).is_empty() }
+                    else { assert heard(t).len() == 1 }
+                    assert reason.contains("cancelled") || reason.contains("memory") || what == "a search"
+                }
+            }
+        }?
+        std.sys.Stdio.write_out(log)?
+    }
+}
+
+@timeout(ms: 10000)
+test "stop while a match is queued before or after the send" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let kit = Kit.new()?
+        defer kit.release()
+        for phase in PHASES {
+            let h = Halt { stop: std.sync.Atomic.new(false), raised_at: std.sync.Atomic.new(0u64) }
+            let v = Visit { path: "match.api", stop: h.stop, time: now(), mode: .Runner }
+            let j = priced_job(["function ${phase.function()}() expect('ok').to.match('ok') end"])
+            scope {
+                let timer = fork { raise_after(h, 20) }
+                let p = before(kit, mut j, v)
+                let r = ready_answer(j.request.id)
+                if phase is .PreRequest {
+                    assert p.refused is .Some(.Failed(f)) && f.kind is .Cancelled
+                } else {
+                    assert p.refused.is_none()
+                    let _ = after(kit, move p, mut r, v)
+                    assert r.outcome is .Failed(f) && f.kind is .Cancelled
+                }
+                let end = std.perf.now_ns()
+                timer.join_ok()
+                assert end - h.raised_at.load(.Acquire) < 50_000_000
+            }
+            assert kit.memory.used() == 0
+        }
+        kit.stop()
+    }
+}

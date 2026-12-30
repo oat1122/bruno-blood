@@ -9,9 +9,9 @@ trap 'rm -rf "$stage"' EXIT
 trap 'exit 1' INT TERM HUP
 
 mkdir -p "$stage/pkg/runner/batch"
-cp -R pkg/{request,model,net,store,convert,collection,script} vendor/{lua,yaml,brotli} "$src/verify" "$src/regex" "$stage/pkg/"
-sed -i '' 's/, source: .Blood//' "$stage/pkg/script/package.blood"
-printf 'Workspace { members: ["pkg/*"], toolchain: "0.0.26" }\n' > "$stage/workspace.blood"
+cp -R pkg/{request,model,net,store,convert,collection,script,mac} vendor/{lua,yaml,brotli} "$src"/{verify,regex,http,html,schedule,tls} "$stage/pkg/"
+sed -i '' 's/, source: .Blood//' "$stage"/pkg/*/package.blood
+sed 's/members: .*/members: ["pkg\/*", "pkg\/tls\/io"]/' workspace.blood > "$stage/workspace.blood"
 cp -R pkg/runner/plan pkg/runner/pipeline "$stage/pkg/runner/"
 cp "$base"/*.blood "$stage/pkg/runner/batch/"
 for file in "$base"/*.blood.in; do cp "$file" "$stage/pkg/runner/batch/$(basename "$file" .in)"; done

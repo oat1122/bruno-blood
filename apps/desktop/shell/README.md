@@ -27,7 +27,7 @@
 | ไฟล์ที่ถูกแก้จากนอกแอป | [outside.blood](outside.blood) |
 | ส่งและรับผล | [sender.blood](sender.blood), [route.blood](route.blood) |
 | รันสคริปต์ก่อนและหลังส่ง ตรวจ assertion และเก็บตัวแปรจากคำตอบ (บน worker) | [playing.blood](playing.blood) |
-| คำตอบที่มีค่าลับ กับสคริปต์ที่ยังไม่ได้เชื่อถือ | [echo.blood](echo.blood) |
+| คำตอบที่มีค่าลับ กับสคริปต์ที่ยังไม่ได้เชื่อถือ | [blind.blood](../../../pkg/runner/pipeline/blind.blood) ใช้ร่วมกับการรันทั้งโฟลเดอร์และ CLI |
 | หน้าต่างรับหรือทิ้งผลของสคริปต์ | [checking.blood](checking.blood) |
 | ค่าที่สคริปต์ให้ environment กับ collection และค่าของใครชนะ | [ahead.blood](ahead.blood) |
 | ค้นหาทั้ง collection (⌘K) | [search.blood](search.blood), [../search/](../search/) |

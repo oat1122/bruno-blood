@@ -1,0 +1,184 @@
+// A server that repeats the secret which it was sent, and what scripts see of it with and without trust.
+namespace runner.pipeline
+
+priv const YEK: str = "7wQ-terces-pu-edam-9kZ"
+
+/// What scripts write down of all that they can read of an answer, spelled backwards.
+priv const SPELL: str = """
+    for _, x in ipairs({ res.body.copy, res.body.coded, res.body.me.key, res.getHeader('X-Copy'), res.statusText, res.getDataBuffer(), json.encode(res.headers), res.url, json.encode(req.headers) }) do
+      print(x:reverse())
+    end
+    """
+
+priv fn mirror_job(t: Town, lua: str) -> request.send.Job {
+    let j = secret_job(t, lua, KEY)
+    j.request.url = "http://127.0.0.1:${t.port}/mirror"
+    j.request.headers = [.{ name: "X-Key", value: "{{key}}" }]
+    j
+}
+
+priv fn backwards(text: str) -> str {
+    let out: Vec<u8> = []
+    for i in 0..text.len() { out.push(text.byte(text.len() - 1 - i)) }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Whether a text tells the secret, in one of the ways in which `/mirror` and `SPELL` write it.
+priv fn tells(text: str) -> bool {
+    let coded = std.enc.base64_str("id:$KEY", .Standard)
+    text.contains(KEY) || text.contains(YEK) || text.contains(coded) || text.contains(backwards(coded))
+}
+
+priv fn change_of(s: Sent, name: str) -> str {
+    for c in s.review.outcome.changes {
+        if c.name != name { continue }
+        return match c.value { .Some(.Plain(text)) => text.clone(), .Some(.Unsaved(secret)) => "*${secret.open()}", .Some(.Stored(_)) => "stored", .None => "gone" }
+    }
+    "none"
+}
+
+@timeout(ms: 20000)
+test "a script gets an answer without the secrets of its request, unless the person trusts the collection" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        town(1) { t =>
+            for phase in ["post_response", "tests"] {
+                let lua = "function $phase() $SPELL print(res.body.id + 1, res.getHeader('Content-Length') == tostring(#res.getDataBuffer())) end"
+                let s = send(t, mirror_job(t, lua))
+                std.test.assert_eq_str("tests", tests_of(s), "")
+                let lines = printed(s).split("\n")
+                std.test.assert_eq_str("copy, id, header, status", std.text.join([lines[i].clone() for i in 0u64..5], " "), ">neddih< >neddih<6QWa >neddih< >neddih< >neddih< eniF")
+                assert !tells(shown_of(s)) && lines[lines.len() - 1] == "102\ttrue"
+                // The person sees it as it came.
+                assert body(s).contains(KEY) && s.result.outcome is .Answered(a) && a.head.header("X-Copy") == .Some(KEY)
+                let open = trusted_send(t, mirror_job(t, lua))
+                assert printed(open).contains(YEK) && !printed(open).contains(KEY)
+            }
+        }?
+    }
+}
+
+@timeout(ms: 20000)
+test "what a script without trust makes of a hidden part does not stand where a good value was" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        town(1) { t =>
+            let lua = "function post_response() bru.setVar('good', 'x' .. res.body.copy) bru.setVar('id', res.body.id) end
+function tests() bru.setEnvVar('whole', res.body) test('id', function() expect(bru.getVar('id')).to.equal(101) end) end"
+            let s = send(t, mirror_job(t, lua))
+            std.test.assert_eq_str("problems", std.text.join(s.review.problems, "\n"), "$BLIND จึงไม่ได้ตั้งค่า good, whole")
+            assert s.review.outcome.changes.len() == 1 && change_of(s, "id") == "101"
+            // Nor what it makes of a hidden part of the request, when the answer has none.
+            let silent = mirror_job(t, "function tests() bru.setVar('sent', req.getHeader('X-Key')) end")
+            silent.request.url = "http://127.0.0.1:${t.port}/item/1"
+            let quiet = send(t, move silent)
+            assert quiet.review.outcome.changes.is_empty() && quiet.review.problems.len() == 1 && quiet.review.problems[0].contains("sent")
+            let open = trusted_send(t, mirror_job(t, lua))
+            assert open.review.problems.is_empty() && change_of(open, "good") == "*x$KEY" && change_of(open, "whole").contains("*{") && change_of(open, "id") == "101"
+        }?
+    }
+}
+
+@timeout(ms: 20000)
+test "the lines of the person read the answer as it came, and scripts without trust learn nothing from them" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        town(1) { t =>
+            for trusted in [false, true] {
+                let j = mirror_job(t, """
+                    function tests()
+                      print(bru.getAssertionResults().summary.passed)
+                      print(bru.getVar('copy'):reverse(), bru.getVar('me').id, bru.getVar('id'))
+                    end
+                    """)
+                j.request.post_vars = [
+                    .{ name: "copy", value: "res.body.copy" }, .{ name: "me", value: "res.body.me" }, .{ name: "id", value: "res.body.id" }
+                    .{ name: "near", value: "res.headers['x-copy']", local: true }
+                ]
+                j.request.assertions = [
+                    .{ expression: "res.body.copy", operator: .StartsWith, value: "Zk" }, .{ expression: "res.body.copy", value: "{{copy}}" }
+                    .{ expression: "copy", value: KEY.clone() }, .{ expression: "res.body.me.key", value: "{{me.key}}" }, .{ expression: "near", value: "{{near}}" }
+                    .{ expression: "res.body.id", value: "101" }
+                ]
+                let s = if trusted { trusted_send(t, move j) } else { send(t, move j) }
+                for a in s.review.assertions { std.test.assert_eq_str("trusted $trusted, ${a.expression}", "${std.text.show(a.status)} ${a.message}", "CheckStatus.Passed ") }
+                assert change_of(s, "copy") == "*$KEY" && change_of(s, "me").starts_with("*{") && change_of(s, "id") == "101" && change_of(s, "near") == "none"
+                std.test.assert_eq_str("no piece of it", leak(shown_of(s), KEY), "")
+                let told = printed(s).split("\n")
+                assert told[1] == if trusted { "$YEK\t101\t101" } else { ">neddih<\t101\t101" }
+                // Two of them look into the secret itself: a script would learn from these how it begins.
+                assert told[0] == if trusted { "6" } else { "4" }
+            }
+        }?
+    }
+}
+
+@timeout(ms: 20000)
+test "a cookie is hidden in its header, and a short one takes no ordinary words out of the answer" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        town(1) { t =>
+            let j = job(t, "function tests() print(json.encode(res.getHeader('Set-Cookie'))) test('id', function() expect(res.body.id).to.equal(101) end) end")
+            j.request.url = "http://127.0.0.1:${t.port}/mirror"
+            let s = watched_send(t, j.clone(), false)
+            std.test.assert_eq_str("tests", tests_of(s), "CheckStatus.Passed id")
+            std.test.assert_eq_str("printed", printed(s), "[\"<hidden>\",\"<hidden>\"]")
+            assert s.review.problems.is_empty() && printed(watched_send(t, move j, true)).contains("n=1; Path=/")
+        }?
+    }
+}
+
+/// As the window does it, with the veil of the send.
+priv fn watched_send(t: Town, move j: request.send.Job, trusted: bool) -> Sent needs { std.tasks.Tasks, std.sys.Clock } {
+    let stop = std.sync.Atomic.new(false)
+    let v = Visit { path: "get.api", stop, time: now(), trusted }
+    let id = j.request.id
+    j.attended = true
+    let p = before(t.kit, mut j, v)
+    let sent = provide { request.send.Sends.Live(t.hub) } { request.send.Sends.send(move j) }
+    let result = provide { request.send.Sends.Live(t.hub) } { request.send.collect(id, sent) }
+    let veil = provide { request.send.Sends.Live(t.hub) } { request.send.Sends.veil(sent) }
+    let back = Visit { path: "get.api", stop, time: v.time, trusted }
+    if veil is .Some(known) { back.veil = .Some(known) }
+    let review = after(t.kit, move p, mut result, back)
+    Sent { review: move review, result: move result }
+}
+
+@timeout(ms: 60000)
+test "stopped while an answer is looked through, no script gets a part of it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        town(1) { t =>
+            let text = "ZkZk9-made-up-secret-Qw7".repeat(200_000)
+            let whole = "${200_000u64 * 10} ${text.len()}"
+            let cut = 0u64
+            for wait in [0i64, 1, 3, 10, 30, 100, 300, 1000] {
+                for mode in [model.contract.RunMode.Single, .Runner] {
+                    let h = Halt { stop: std.sync.Atomic.new(false), raised_at: std.sync.Atomic.new(0u64) }
+                    let j = mirror_job(t, "function tests() print(#res.getDataBuffer()) end")
+                    let v = Visit { path: "get.api", stop: h.stop, time: now(), mode }
+                    let p = before(t.kit, mut j, v)
+                    let result = model.contract.SendResult { request: j.request.id, outcome: .Answered(.{ head: .{ status: 200 }, body: std.bytes.of_str(text) }) }
+                    let ending = scope {
+                        let hand = fork { raise_after(h, wait) }
+                        let e = conclude(t.kit, move p, mut result, v)
+                        hand.join_ok()
+                        e
+                    }
+                    let lines = ending.review.outcome.printed
+                    assert lines.is_empty() || "${lines[0]} ${text.len()}" == whole
+                    if !lines.is_empty() { continue }
+                    cut += 1
+                    if mode is .Runner { assert result.outcome is .Failed(f) && f.kind is .Cancelled }
+                    else { assert result.outcome is .Answered(a) && a.body.len() == text.len() && ending.review.problems.len() == 1 }
+                }
+            }
+            assert cut > 0
+        }?
+    }
+}
+
+test "with OAuth 2.0 the short values that the computer has are ordinary words, unless somebody names them" {
+    let j = request.send.Job { request: .{ auth: .{ mode: .Oauth2 } } }
+    j.layers = [.{ level: .Process, variables: [
+        .{ name: "SHLVL", secret: .Some(.Unsaved(model.Secret.new("1"))) }, .{ name: "SHOP", secret: .Some(.Unsaved(model.Secret.new("made-up-long"))) }
+        .{ name: "LANG", secret: .Some(.Unsaved(model.Secret.new("ภาษา"))) }
+    ] }]
+    assert process_reads(j, runner.plan.Access {}) == ["SHOP"]
+    assert process_reads(j, runner.plan.Access { reads: ["SHLVL"] }).contains("SHLVL")
+}

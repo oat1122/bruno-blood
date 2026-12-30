@@ -1,0 +1,96 @@
+// The same server in a whole run, side by side and one at a time.
+namespace runner.pipeline
+
+/// `/mirror` with the secret, and requests behind it that use what was taken from its answer.
+priv fn mirror_suite(t: Town, lua: str) -> runner.plan.Suite {
+    let suite = sealed_suite(t, [
+        ("/mirror/1", lua.clone())
+        ("/echo/2?copy={{copy}}&id={{me.id}}", "function tests() print(res.body.path:reverse()) end")
+        ("/echo/3", "function tests() print(bru.getVar('copy')) end")
+        ("/echo/4", "function tests() bru.setVar('copy', 'x') end")
+        ("/echo/5?copy={{copy}}", "")
+        ("/echo/6", "function pre_request() req.setHeader('X-Copy', '{{copy}}') end")
+    ])
+    suite.entries[0].request.headers = [.{ name: "X-Key", value: "{{key}}" }]
+    suite.entries[0].request.post_vars = [.{ name: "copy", value: "res.body.copy" }, .{ name: "me", value: "res.body.me" }, .{ name: "id", value: "res.body.id" }]
+    suite.entries[4].request.assertions = [.{ expression: "copy", operator: .EndsWith, value: "Qw7" }, .{ expression: "me.key", value: "{{copy}}" }, .{ expression: "id", value: "101" }]
+    suite
+}
+
+/// The variables that a run gives back, with `*` before a secret.
+priv fn given_by(tale: Tale) -> str {
+    let rows: Vec<str> = []
+    for c in tale.summary.changes {
+        let text = match c.value { .Some(.Plain(text)) => text.clone(), .Some(.Unsaved(secret)) => "*${secret.open()}", .Some(.Stored(_)) => "stored", .None => "gone" }
+        rows.push("${std.text.show(c.level)} ${c.name}=$text")
+    }
+    rows.sort()
+    std.text.join(rows, "\n")
+}
+
+priv const TAKES: str = "bru.setEnvVar('echo', res.body.copy) bru.setEnvVar('next', res.body.id + 1)"
+
+@timeout(ms: 60000)
+test "scripts of a run without trust see no secret in an answer, and what the person takes from one is a secret" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        store_key(KEY)
+        town(4) { t =>
+            let seen: Vec<str> = []
+            for serial in [true, false] {
+                request.cookie.Cookies.clear("")
+                let tale = walk(t, mirror_suite(t, "function tests() $SPELL $TAKES end"), .{ serial })
+                let got = heard(t)
+                assert got.any({ x => x.contains("GET /echo/2?copy=$KEY&id=101 ") }) && got.any({ x => x.contains("GET /echo/5?copy=$KEY ") })
+                assert got.any({ x => x.contains("GET /echo/3 ") }) && !got.any({ x => x.contains("GET /echo/6") })
+                std.test.assert_eq_str("taken, serial $serial", given_by(tale), "VarLevel.Environment next=102\nVarLevel.Runtime copy=*$KEY\nVarLevel.Runtime id=101\nVarLevel.Runtime me=*{\"key\":\"$KEY\",\"id\":101}")
+                let all = all_of(tale)
+                let coded = std.enc.base64_str(KEY, .Standard)
+                std.test.assert_eq_str("no piece of it", leak(all.replace("untrusted secret", "").replace("a secret", ""), KEY), "")
+                std.test.assert_eq_str("in Base64", leak(all, coded), "")
+                std.test.assert_eq_str("backwards", leak(all, YEK), "")
+                std.test.assert_eq_str("Base64 backwards", leak(all, backwards(coded)), "")
+                assert all.contains("$BLIND จึงไม่ได้ตั้งค่า echo")
+                for i in [2u64, 3] { assert tale.lines[i].result.tests.any({ x => x.script_error && x.message.contains("untrusted secret access") }) }
+                assert tale.lines[4].result.assertions.all({ a => a.status is .Passed }) && tale.lines[4].result.assertions.len() == 3
+                assert tale.lines[5].result.outcome is .Failed(f) && f.detail.starts_with("untrusted secret access")
+                seen.push(move all)
+            }
+            std.test.assert_eq_str("side by side", seen[1], seen[0])
+        }?
+    }
+}
+
+@timeout(ms: 60000)
+test "with trust the scripts of a run get the answer as it came, and the report still hides the secret" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        store_key(KEY)
+        town(4) { t =>
+            let tale = trusted_walk(t, mirror_suite(t, "function tests() print(res.body.copy:reverse()) $TAKES end"))
+            assert tale.lines[0].printed == [YEK.clone()] && tale.summary.problems.is_empty()
+            assert heard(t).any({ x => x.contains("GET /echo/6") && x.contains("X-Copy: x\r\n") })
+            // The cookie `n=1` makes no secret of a number.
+            std.test.assert_eq_str("taken", given_by(tale), "VarLevel.Environment echo=*$KEY\nVarLevel.Environment next=102\nVarLevel.Runtime copy=*x\nVarLevel.Runtime id=101\nVarLevel.Runtime me=*{\"key\":\"$KEY\",\"id\":101}")
+            assert !all_of(tale).contains(KEY)
+        }?
+    }
+}
+
+@timeout(ms: 60000)
+test "what a request without scripts takes from an answer is a secret, too, also in Base64" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        store_key(KEY)
+        let coded = std.enc.base64_str("id:$KEY", .Standard)
+        town(4) { t =>
+            for trusted in [false, true] {
+                let suite = sealed_suite(t, [("/mirror/1", ""), ("/echo/2?copy={{coded}}&id={{id}}", "function tests() print(bru.getVar('id') == 101) end")])
+                suite.entries[0].request.headers = [.{ name: "X-Key", value: "{{key}}" }]
+                suite.entries[0].request.post_vars = [.{ name: "coded", value: "res.body.coded" }, .{ name: "id", value: "res.body.id" }]
+                let tale = if trusted { trusted_walk(t, suite) } else { walk(t, suite, .{}) }
+                std.test.assert_eq_str("trusted $trusted", given_by(tale), "VarLevel.Runtime coded=*$coded\nVarLevel.Runtime id=101")
+                std.test.assert_eq_str("printed", std.text.join(tale.lines[1].printed, " "), "true")
+                assert heard(t).any({ x => x.contains("GET /echo/2?copy=aWQ6") && x.contains("&id=101 ") })
+                std.test.assert_eq_str("no piece of it", leak(all_of(tale), coded), "")
+            }
+        }?
+    }
+}

@@ -1,20 +1,26 @@
 namespace request.send
 
-/// Hides secrets in what is kept outside the app, however they are spelled there: as they are, percent-encoded or
-/// escaped as in JSON.
+/// Hides secrets in what is kept outside the app, however they are spelled there: as they are, percent-encoded, escaped as in
+/// JSON or in Base64.
 pub struct Veil { priv mask: Mask }
+
+priv fn veil_of(move mask: Mask) -> Veil {
+    add_base64(mut mask)
+    Veil { mask }
+}
 
 /// A veil over these values and over every cookie.
 pub fn Veil.new(secrets: Vec<model.Secret>) -> Veil {
     let mask = Mask { headers: ["cookie", "set-cookie"] }
     for s in secrets { hide(mut mask, s.open().to_owned()) }
-    Veil { mask }
+    veil_of(move mask)
 }
 
 pub fn Veil.text(v: Veil, text: str) -> str { masked(v.mask, text) }
 
-pub fn Veil.bytes(v: Veil, data: [u8]) -> Vec<u8> {
-    if v.mask.secrets.nodes.is_empty() { data.to_vec() } else { masked_bytes(v.mask, data) }
+/// `kind` is the content type, because a text in another alphabet says a secret in other bytes. Such a text is UTF-8 afterwards.
+pub fn Veil.bytes(v: Veil, data: [u8], kind: str = UTF8) -> Vec<u8> {
+    if v.mask.secrets.nodes.is_empty() { data.to_vec() } else { masked_body(v.mask, kind, .{ data }) }
 }
 
 /// Like `bytes`, for the start of something longer: a secret that is cut at the end is hidden too.
@@ -26,7 +32,10 @@ pub fn Veil.start(v: Veil, data: [u8]) -> Vec<u8> {
 pub fn Veil.headers(v: Veil, headers: Vec<model.contract.Header>) -> Vec<model.contract.Header> { masked_headers(v.mask, headers) }
 
 /// Hides one more value.
-pub fn Veil.add(mut v: Veil, secret: model.Secret) { hide(mut v.mask, secret.open().to_owned()) }
+pub fn Veil.add(mut v: Veil, secret: model.Secret) {
+    hide(mut v.mask, secret.open().to_owned())
+    add_base64(mut v.mask)
+}
 
 /// As `text`, for a person who will not wait for the rest: once `stop` is raised, what was not looked through yet is left
 /// out. `cut` says that the text went on, so what may be the beginning of a secret at its end is hidden too.
@@ -35,11 +44,18 @@ pub fn Veil.shown(v: Veil, text: str, cut: bool, stop: std.sync.Atomic<bool>) ->
     std.text.from_utf8_lossy(masked_part(v.mask, .{ data: text, cut, stop: .Some(stop) }))
 }
 
-/// Hides also what a server makes of a secret in Base64, from those who could turn it back.
+/// For those who may not learn the secrets, in Base64 or otherwise: every cookie is hidden in its header, too. Elsewhere only one
+/// is that cannot be an ordinary word or number.
 pub fn Veil.with_base64(v: Veil) -> Veil {
-    let mask = v.mask.clone()
-    add_base64(mut mask)
-    Veil { mask }
+    let mask = without_cookies(v.mask)
+    for value in v.mask.cookies { hide_cookie(mut mask, value) }
+    hide_cookie_headers(mut mask)
+    veil_of(move mask)
+}
+
+/// Whether a text has a secret in it. A cookie is none, because nobody marked it as one.
+pub fn Veil.finds(v: Veil, text: str) -> bool {
+    masked(v.mask, text) != text && (v.mask.cookies.is_empty() || masked(without_cookies(v.mask), text) != text)
 }
 
 /// The answer for a program that may not learn the secrets: as `response` leaves it, but JSON is still JSON. None when there
@@ -47,45 +63,11 @@ pub fn Veil.with_base64(v: Veil) -> Veil {
 pub fn Veil.screened(v: Veil, a: model.contract.Response, stop: std.sync.Atomic<bool>) -> Option<model.contract.Response> {
     let m = v.mask
     let kind = a.head.header("content-type") ?? ""
-    let body = masked_part(m, .{ data: a.body, stop: .Some(stop) })
-    let mark: Vec<u8> = []
-    let text = net.decode.text(body, kind)
-    if !std.bytes.eq(text, body) {
-        let safe = masked_part(m, .{ data: text, stop: .Some(stop) })
-        // In another alphabet a secret has other bytes. The mark says that the text is UTF-8 now.
-        if !std.bytes.eq(safe, text) { body = move safe; mark = [239, 187, 191] }
-    }
-    let changed = body != a.body && !raised(stop)
-    if changed && (try std.json.Value.parse_bytes(body)).is_err() && (try std.json.Value.parse(net.decode.text(a.body, kind))).is_ok() { body = quoted(body) }
-    mark.append_move(move body)
+    let body: Option<Vec<u8>> = .None
+    if is_recoded(a.body, kind) && screened_body(m, net.decode.text(a.body, kind), stop) is .Some(safe) { body = .Some(marked_utf8(safe)) }
     let out = model.contract.Response {
         head: masked_head(m, a.head.clone()), url: masked(m, bare(a.url)), trailers: masked_headers(m, a.trailers)
-        body: move mark, wire_size: a.wire_size, timing: a.timing
+        body: move body ?? screened_body(m, a.body, stop) ?? a.body.clone(), wire_size: a.wire_size, timing: a.timing
     }
     if out == a { .None } else { .Some(move out) }
-}
-
-/// Makes a text of every word of JSON in which something was hidden, because a number or a name could not be read any more.
-priv fn quoted(data: [u8]) -> Vec<u8> {
-    let out: Vec<u8> = []
-    let at = 0u64
-    while at < data.len {
-        let start = at
-        if data[at] == 34 {
-            at += 1
-            while at < data.len && data[at] != 34 { at += if data[at] == 92 { 2 } else { 1 } }
-            at = std.num.min(at + 1, data.len)
-            out.push_bytes(data[start..at])
-            continue
-        }
-        while at < data.len && data[at] > 32 && !(data[at] is 34 | 44 | 58 | 91 | 93 | 123 | 125) { at += 1 }
-        let word = data[start..at]
-        if std.bytes.find(word, 0, word.len, HIDDEN) < word.len {
-            out.push(34)
-            out.push_bytes(word)
-            out.push(34)
-        } else { out.push_bytes(word) }
-        if at < data.len && data[at] != 34 { out.push(data[at]); at += 1 }
-    }
-    out
 }
