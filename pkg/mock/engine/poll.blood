@@ -1,0 +1,135 @@
+namespace mock.engine
+
+priv const ACCEPT: u64 = 300
+priv const TIMEOUT: u64 = 10_000_000_000
+
+@derive(Copy, Eq)
+priv enum Phase { Read, Write, Delay, Closed }
+
+priv struct Client {
+    raw: i32 = -1
+    phase: Phase = .Closed
+    deadline: u64 = 0
+    rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    input: Incoming = Incoming {}
+    close: bool = false
+    tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    sent: u64 = 0
+}
+
+priv fn accept(mut p: std.sys.Poller, mut clients: Vec<Client>, live: Live)
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    for _ in 0u64..32 {
+        let fd = std.sys.Net.accept_nonblocking(live.listener) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => return
+            std.sys.IoError { .. } => continue
+        }
+        let i = clients.find_index({ c => c.raw < 0 }) ?? clients.len()
+        if i >= 256 { std.sys.Net.close_quiet(move fd); continue }
+        if i == clients.len() { clients.push(Client {}) }
+        let raw = std.os.into_raw(move fd)
+        clients[i] = Client { raw, phase: .Read, deadline: std.perf.now_ns() + TIMEOUT }
+        std.sys.Poll.register(mut p, raw, std.sys.Token { raw: i }, std.sys.Interest.of(.Readable))?
+    }
+}
+
+priv fn drive(mut c: Client, live: Live) -> Phase needs { std.sys.Net } {
+    let fd = std.os.from_raw(c.raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    if c.phase is .Read {
+        let got = std.sys.Net.recv_upto(fd, mut c.rx, 32768) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => return .Read
+            std.sys.IoError { .. } => return .Closed
+        }
+        if got == 0 { return .Closed }
+        let next = prepare(mut c, live)
+        if !(next is .Write) { return next }
+    }
+    for _ in 0u64..16 {
+        let n = std.sys.Net.send_from(fd, c.tx, c.sent) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => return .Write
+            std.sys.IoError { .. } => return .Closed
+        }
+        if n == 0 { return .Closed }
+        c.sent += n
+        if c.sent < c.tx.len() { return .Write }
+        if c.close { return .Closed }
+        c.deadline = std.perf.now_ns() + TIMEOUT
+        if c.tx.len() > 65536 { c.tx = std.bytes.Bytes.new() } else { c.tx.clear() }
+        c.sent = 0
+        if c.rx.is_empty() { return .Read }
+        let next = prepare(mut c, live)
+        if !(next is .Write) { return next }
+    }
+    .Write
+}
+
+priv fn transition(mut p: std.sys.Poller, mut c: Client, step: (u64, Phase))
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let (i, next) = step
+    if c.phase == next { return }
+    if next is .Delay | .Closed {
+        if !(c.phase is .Delay) { std.sys.Poll.deregister(mut p, c.raw)? }
+        if next is .Closed {
+            std.sys.Net.close_quiet(move std.os.from_raw(c.raw))
+            c = Client {}
+            return
+        }
+    } else {
+        let token = std.sys.Token { raw: i }
+        let interest = if next is .Write { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+        if c.phase is .Delay {
+            c.deadline = std.perf.now_ns() + TIMEOUT
+            std.sys.Poll.register(mut p, c.raw, token, interest)?
+        } else { std.sys.Poll.modify(mut p, c.raw, token, interest)? }
+    }
+    c.phase = next
+}
+
+priv fn deadlines(mut p: std.sys.Poller, mut clients: Vec<Client>) -> Option<u64>
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let now = std.perf.now_ns()
+    let due = std.u64.MAX
+    for i in 0..clients.len() {
+        if clients[i].raw < 0 { continue }
+        if clients[i].deadline <= now {
+            let next = if clients[i].phase is .Delay { Phase.Write } else { Phase.Closed }
+            transition(mut p, mut clients[i], (i, next))?
+        }
+        if clients[i].raw >= 0 { due = std.num.min(due, clients[i].deadline) }
+    }
+    if due == std.u64.MAX { .None } else { .Some(due - now) }
+}
+
+priv fn close_all(move clients: Vec<Client>) needs { std.sys.Net } {
+    for c in clients { if c.raw >= 0 { std.sys.Net.close_quiet(move std.os.from_raw(c.raw)) } }
+}
+
+priv fn buffered(c: Client) -> u64 {
+    c.rx.len() + c.tx.len() + c.input.body.len()
+}
+
+priv fn dispatch(mut p: std.sys.Poller, live: Live) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let clients: Vec<Client> = []
+    defer close_all(move clients)
+    let events = Vec.with_capacity<std.sys.PollEvent>(std.sys.POLL_BATCH)
+    while !live.stopping.load(.Acquire) && !std.tasks.scope_cancelled() {
+        let timeout = deadlines(mut p, mut clients)?
+        let _ = std.sys.Poll.wait(mut p, mut events, timeout)?
+        let buffered_bytes = 0u64
+        for c in clients { buffered_bytes += buffered(c) }
+        for e in events {
+            if live.stopping.load(.Acquire) { return }
+            let i = e.token.raw
+            if i == ACCEPT { accept(mut p, mut clients, live)? }
+            else if i < clients.len() && clients[i].phase is .Read | .Write {
+                buffered_bytes -= buffered(clients[i])
+                let next = drive(mut clients[i], live)
+                let size = buffered(clients[i])
+                if size + buffered_bytes > 67108864 { next = .Closed }
+                if !(next is .Closed) { buffered_bytes += size }
+                transition(mut p, mut clients[i], (i, next))?
+            }
+        }
+    }
+}

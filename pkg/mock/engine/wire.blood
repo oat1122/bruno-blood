@@ -1,0 +1,93 @@
+namespace mock.engine
+
+priv enum Parsed { More, Interim, Bad(u16), Ready(Asked) }
+
+priv struct Incoming {
+    scan: u64 = 0
+    head: Option<http.RequestHead> = .None
+    asked: Asked = Asked {}
+    decoder: http.ChunkedDecoder = http.ChunkedDecoder.new()
+    body: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv fn fields(rx: [u8], head: http.RequestHead) -> Vec<model.contract.Header> {
+    let start = head.headers.off.to_u64()
+    let text = std.text.from_utf8_lossy(rx[start..start + head.headers.len.to_u64()])
+    let out: Vec<model.contract.Header> = []
+    for line in text.lines() {
+        let colon = line.find(":") ?? continue
+        out.push(.{ name: line[..colon].clone(), value: line[colon + 1..].trim() })
+    }
+    out
+}
+
+priv fn parse(mut c: Client) -> Parsed {
+    if c.input.head.is_none() {
+        match http.next_head(c.rx, mut c.input.scan, .{ max_head: 16384, max_headers: 128 }) {
+            .More => return .More
+            .Refused { status, .. } => return .Bad(status)
+            .Whole { head, end } => {
+                c.input.head = .Some(head)
+                c.input.asked = Asked { method: http.method_name(head.method), target: http.target(c.rx, head), headers: fields(c.rx, head) }
+                c.close = !head.keep_alive
+                c.rx.consume(end)
+                if head.content_length > LIMIT { return .Bad(413) }
+                if head.expect_continue && c.rx.is_empty() && (head.chunked || head.content_length > 0) { return .Interim }
+            }
+        }
+    }
+    let .Some(head) = c.input.head else { return .Bad(400) }
+    if head.chunked {
+        let used = c.input.decoder.feed_bounded(c.rx, mut c.input.body, LIMIT) catch {
+            http.BodyTooLarge { .. } => return .Bad(413)
+            http.BadReply { .. } => return .Bad(400)
+        }
+        c.rx.consume(used)
+        if !c.input.decoder.is_done() { return .More }
+        c.input.asked.body = c.input.body.to_str() ?? return .Bad(400)
+    } else {
+        if c.rx.len() < head.content_length { return .More }
+        c.input.asked.body = std.text.from_utf8_slice(c.rx.view_of()[..head.content_length]) ?? return .Bad(400)
+        c.rx.consume(head.content_length)
+        if head.content_length > 65536 && c.rx.is_empty() { c.rx = std.bytes.Bytes.new() }
+    }
+    let input = std.mem.replace(mut c.input, Incoming {})
+    .Ready(move input.asked)
+}
+
+priv fn encode(mut tx: std.bytes.Bytes, asked: Asked, reply: Chosen) {
+    let status = reply.status
+    tx.push_str("HTTP/1.1 $status ${http.reason(status)}\r\n")
+    for h in reply.headers { tx.push_str("${h.name}: ${h.value}\r\n") }
+    let bytes = if reply.binary { std.enc.base64_decode_vec(reply.body, .Standard) ?? [] } else { std.bytes.of_str(reply.body) }
+    if status != 204 && status != 304 { tx.push_str("Content-Length: ${bytes.len()}\r\n") }
+    tx.push_str("\r\n")
+    if asked.method != "HEAD" { tx.push_bytes(bytes) }
+}
+
+priv fn respond(mut c: Client, live: Live, asked: Asked) -> Phase {
+    let reply = live.server.with { mut s => choose(s, asked) }
+    record(live, asked, reply)
+    encode(mut c.tx, asked, reply)
+    if reply.delay_ms == 0 { return .Write }
+    c.deadline = std.perf.now_ns() + reply.delay_ms.to_u64() * 1000000
+    .Delay
+}
+
+priv fn prepare(mut c: Client, live: Live) -> Phase {
+    match parse(mut c) {
+        .More => .Read
+        .Interim => { c.tx.push_str("HTTP/1.1 100 Continue\r\n\r\n"); .Write }
+        .Bad(status) => {
+            c.close = true
+            let asked = c.input.asked
+            let r = invalid(status, if status == 413 { "Request body is too large" } else { "Request could not be read" })
+            r.redact_path = live.server.with { mut s => hidden_path(s, asked) }
+            cors(mut r, asked)
+            record(live, asked, r)
+            encode(mut c.tx, asked, r)
+            .Write
+        }
+        .Ready(asked) => respond(mut c, live, asked)
+    }
+}

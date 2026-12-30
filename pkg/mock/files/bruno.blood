@@ -1,0 +1,138 @@
+namespace mock.files
+
+/// A one-way import with the names of omitted fields and routes.
+pub struct Import {
+    file: File
+    dropped: Vec<str> = []
+}
+
+priv fn json(text: str) -> str fails { model.Problem } {
+    if text.len() > convert.source.MOST_TEXT { fail problem("document too large") }
+    if convert.source.is_json(text) { return convert.source.clean(text).to_owned() }
+    convert.source.json_of(text)?
+}
+
+priv fn field(n: std.json.DocNode, key: str) -> str { convert.source.text_at(n, key) }
+
+priv fn otherwise(s: str, fallback: str) -> str { if s.is_empty() { fallback.clone() } else { s.clone() } }
+
+priv fn omitted(mut out: Import, node: std.json.DocNode, known: [str]) {
+    let fields = node.fields()
+    while fields.next(node) is .Some(f) {
+        if !known.any({ key => f.key_eq(key) }) { out.dropped.push(f.key_str()) }
+    }
+}
+
+priv fn legacy(root: std.json.DocNode) -> bool {
+    if root.get("mockserver").is_some() { return false }
+    let old = root.get("mock").is_some()
+    for row in convert.source.elements(convert.source.list_in(root, "routes")) {
+        if row.get("info").is_some() || row.get("http").is_some() || row.get("graphql").is_some() { return false }
+        if row.get("name").is_some() || row.get("request").is_some() || row.get("response").is_some() || row.get("rules").is_some() { old = true }
+    }
+    old
+}
+
+/// Reads Bruno YAML v1/v2 without changing the original file.
+pub fn from_bruno(text: str) -> Import fails { model.Problem } {
+    let src = json(text)?
+    let d = convert.source.document(src)?
+    let root = d.root()
+    if !root.is_object() { fail problem("invalid mock server file") }
+    let v1 = legacy(root)
+    let version = otherwise(field(root, "mockserver"), "2.0.0").split(".")
+    let major = number(version[0], 4294967295)?
+    if major < 2 { fail problem("unsupported mock version") }
+    let newer = major > 2 || (version.len() > 1 && number(version[1], 4294967295)? > 0)
+    let name = otherwise(convert.source.text_in(root, "info", "name"), "Mock Server")
+    let out = Import { file: File { server: .{ name }, read_only: newer } }
+    omitted(mut out, root, ["mockserver","info","mock","config","routes"])
+    if root.get("info") is .Some(info) { omitted(mut out, info, ["name","type"]) }
+    let config = if v1 && root.get("mock").is_some() { "mock" } else { "config" }
+    if root.get(config) is .Some(c) {
+        omitted(mut out, c, ["port","delay"])
+        out.file.server.port = number(otherwise(field(c, "port"), "4000"), 65535)?.to_u16()
+        out.file.server.delay_ms = number(otherwise(field(c, "delay"), "0"), 4294967295)?.to_u32()
+    }
+    if root.get("routes") is .Some(rows) {
+        if !rows.is_array() { fail problem("expected a list of routes") }
+        let i = 0u64
+        for row in convert.source.elements(rows) {
+            i += 1
+            if !import_route(mut out, row, v1) { out.dropped.push("route $i") }
+        }
+    }
+    out
+}
+
+priv fn import_route(mut out: Import, row: std.json.DocNode, v1: bool) -> bool {
+    if !row.is_object() { return false }
+    let info = if v1 { row } else { row.get("info") ?? row }
+    let part = if v1 { row } else { row.get("http") ?? return false }
+    if !part.is_object() || (!v1 && otherwise(field(info, "type"), "http") != "http") { return false }
+    if v1 { omitted(mut out, row, ["name","description","request","response","rules"]) }
+    else {
+        omitted(mut out, row, ["info","http","match"])
+        if row.get("info").is_some() { omitted(mut out, info, ["name","type","description"]) }
+        omitted(mut out, part, ["request","response"])
+    }
+    let label = otherwise(field(info, "name"), "Untitled Mock Response")
+    let name = unique_name(out.file.server, label)
+    if name != label { out.dropped.push("renamed duplicate response $label") }
+    let a = mock.engine.Answer { name, description: field(info, "description") }
+    if part.get("response") is .Some(r) {
+        if !r.is_object() { return false }
+        let .Some(response) = read_response(mut out, r) else { return false }
+        a.response = response
+    }
+    if row.get(if v1 { "rules" } else { "match" }) is .Some(group) {
+        if !group.is_object() { return false }
+        omitted(mut out, group, ["operator","operation","conditions"])
+        if field(group, "operation") == "any" || field(group, "operator") == "OR" { a.operation = .Any }
+        if group.get("conditions") is .Some(rows) {
+            if !rows.is_array() { return false }
+            for c in convert.source.elements(rows) {
+                if !c.is_object() { return false }
+                omitted(mut out, c, ["source","target","key","operator","value"])
+                let op = otherwise(field(c, "operator"), "equals")
+                if v1 && op == "not_equals" { op = "notEquals" }
+                if v1 && op == "regex" { op = "matches" }
+                a.rules.push(.{ source: otherwise(field(c, "source"), field(c, "target")), key: field(c, "key"),
+                    operator: op, value: field(c, "value") })
+            }
+        }
+    }
+    if part.get("request") is .Some(req) {
+        if !req.is_object() { return false }
+        omitted(mut out, req, ["method","url"])
+    }
+    let verb = otherwise(convert.source.text_in(part, "request", "method"), "GET")
+    out.file.server.add(verb, convert.source.text_in(part, "request", "url"), move a)
+    true
+}
+
+priv fn read_response(mut out: Import, r: std.json.DocNode) -> Option<model.ExampleResponse> {
+    omitted(mut out, r, ["status","statusText","body","headers"])
+    let code = std.num.parse_u64(otherwise(field(r, "status"), "200")) ?? return .None
+    if code > 65535 { return .None }
+    let response = model.ExampleResponse { status: code.to_u16(), status_text: field(r, "statusText") }
+    if r.get("body") is .Some(body) {
+        if !body.is_object() { return .None }
+        omitted(mut out, body, ["type","data","content"])
+        response.body = if body.get("data").is_some() { field(body, "data") } else { field(body, "content") }
+        response.format = match field(body, "type") {
+            "" | "json" => .Json, "xml" => .Xml, "html" => .Html, "text" => .Text
+            _ => { out.dropped.push("body.type"); .Text }
+        }
+    }
+    if r.get("headers") is .Some(headers) {
+        if !headers.is_array() { return .None }
+        for h in convert.source.elements(headers) {
+            if !h.is_object() { return .None }
+            omitted(mut out, h, ["name","value","disabled","enabled","description"])
+            response.headers.push(.{ name: field(h,"name"), value: field(h,"value"), description: field(h,"description"),
+                enabled: !convert.source.is_on(h,"disabled") && field(h,"enabled") != "false" })
+        }
+    }
+    .Some(response)
+}

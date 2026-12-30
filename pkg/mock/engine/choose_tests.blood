@@ -1,0 +1,107 @@
+namespace mock.engine
+
+priv fn named(name: str, rules: Vec<Rule>) -> Answer {
+    Answer { name: name.clone(), response: .{ body: name.clone(), format: .Text }, rules: rules.clone() }
+}
+
+test "exact first, then earliest static, equal shapes compete with independent decoded names" {
+    let s = Server {}
+    s.add("GET", "/:resource/:id", named("general", []))
+    s.add("get", "/users/:id", named("fallback", []))
+    s.add("GET", "/users/:userId", named("specific", [.{ source: "path", key: "userId", value: "a/b" }]))
+    s.add("GET", "/users/:userId", named("later", [.{ source: "path", key: "userId", value: "a/b" }]))
+    s.add("GET", "/users/me", named("me", []))
+    assert s.routes.len() == 4
+    assert s.routes[2].answers.len() == 2
+    let r = choose(s, .{ target: "/users/a%2Fb/?t=3" })
+    assert r.body == "specific" && r.reason is .Specific
+    assert r.candidates.len() == 3 && r.candidates[1].selected && !r.candidates[2].selected
+    assert r.candidates[0].checks.is_empty() && r.candidates[2].matched
+    assert choose(s, .{ target: "/users/me" }).body == "me"
+    assert choose(s, .{ target: "/users/7" }).body == "fallback"
+    assert choose(s, .{ target: "/USERS/7" }).body == "general"
+    assert choose(s, .{ target: "/users" }).reason is .NoRoute
+    assert choose(s, .{ method: "POST", target: "/users/me" }).reason is .NoRoute
+    assert choose(s, .{ target: "/users/%zz" }).candidates[1].checks[0].actual == .Some("%zz")
+}
+
+test "AND OR trace, hidden fields and empty conditions" {
+    let s = Server {}
+    let a = named("ruled", [
+        .{ source: "header", key: "X-TEST", value: "one, two" },
+        .{ source: "header", key: "authorization", value: "made-up" },
+        .{ source: "query", key: "name", value: "a b" },
+        .{ source: "body", key: "$$.a.b[0]", operator: "eq", value: "false" },
+        .{ source: "path", key: "id", operator: "isNumber" }
+    ])
+    s.add("POST", "/:id", move a)
+    let q = Asked { method: "post", target: "/42?name=a+b", body: "{\"a\":{\"b\":[false]}}",
+        headers: [.{ name: "X-Test", value: "one" }, .{ name: "x-test", value: "two" }, .{ name: "Authorization", value: "made-up" }] }
+    let r = choose(s, q)
+    assert r.status == 200
+    assert r.candidates[0].checks.len() == 5
+    let check = r.candidates[0].checks[1]
+    assert check.actual == .Some("<redacted>") && check.expected == "<redacted>" && check.passed
+    q.headers.clear()
+    let miss = choose(s, q)
+    assert miss.status == 404 && miss.reason is .NoRuleMatch && miss.body.contains("No matching mock response")
+    assert !miss.candidates[0].checks[0].passed && miss.candidates[0].checks[2].passed
+    s.routes[0].answers[0].operation = .Any
+    assert choose(s, q).body == "ruled"
+    s.routes[0].answers[0].rules = [.{ source: "query", key: "absent", operator: "notIn", value: "red,blue" }]
+    s.add("POST", "/:id", named("default", [.{ source: " ", key: "x" }]))
+    assert choose(s, q).reason is .Fallback
+}
+
+test "route extraction and sorted miss limited to fifty" {
+    for (url, want) in [("{{baseUrl}}/products","/products"), ("{{baseUrl}}/breeds","/breeds"), ("/users/:userId","/users/:userId"),
+        ("localhost:8080/api","/api"), ("local.test/test","/test"), ("https://localhost/v1/users","/v1/users"),
+        ("127.0.0.1:4000//x/{{id}}/?q=1","/x/:id"), ("","/")] { assert route_path(url) == want }
+    let s = Server {}
+    for i in 0u64..51 { s.add("GET", "/$i", named("a", [])) }
+    let r = choose(s, .{ target: "/none" })
+    assert r.status == 404 && r.body.contains("No mock response found")
+    let miss = std.json.decode<Miss>(r.body)?
+    assert miss.availableRoutes.len() == 50 && miss.availableRoutes[0] == "GET /0"
+}
+
+test "automatic and explicit OPTIONS, CORS, filtered headers, verbatim body" {
+    let s = Server { delay_ms: 123 }
+    let q = Asked { method: "OPTIONS", headers: [.{ name: "Access-Control-Request-Method", value: "DELETE" }] }
+    assert choose(s, q).status == 204
+    let a = named("{{text}}", [.{ source: "query", key: "a", value: "1" }])
+    for name in ["transfer-encoding", "Content-Length", "Connection", "CONTENT-ENCODING"] {
+        a.response.headers.push(.{ name: name.clone(), value: "bad" })
+    }
+    a.response.headers.push(.{ name: "Blank", value: "" })
+    s.add("OPTIONS", "/", move a)
+    assert choose(s, q).status == 204
+    q.target = "/?a=1"
+    let r = choose(s, q)
+    assert r.status == 200 && r.body == "{{text}}" && r.delay_ms == 123
+    assert r.headers.len() == 3
+    assert header(r.headers, "Access-Control-Allow-Origin") == .Some("*")
+    assert header(r.headers, "Access-Control-Allow-Methods") == .Some("DELETE")
+    s.routes[0].answers[0].response.status = 204
+    assert choose(s, q).body.is_empty()
+    s.routes[0].answers[0].response.headers.push(.{ name: "X", value: "bad\r\nX: value" })
+    assert choose(s, q).status == 500
+}
+
+test "nested quantifier miss terminates and malformed negation fails closed" {
+    let s = ""
+    for _ in 0u64..5000 { s.push("a") }
+    s.push("!")
+    assert !compare(.Str(s), "matches", "^(a+)+$$")
+    assert !compare(.Str("abc"), "notMatches", "[")
+}
+
+test "multiple path captures keep their own names and only decode valid segments" {
+    let s = Server {}
+    s.add("GET", "/todos/:id/items/:itemId", named("item", [
+        .{ source: "path", key: "id", value: "a b" },
+        .{ source: "path", key: "itemId", value: "%E0%A4%A" }
+    ]))
+    assert choose(s, .{ target: "/todos/a%20b/items/%E0%A4%A" }).body == "item"
+    assert choose(s, .{ method: "DELETE", target: "/todos/1/items/2" }).reason is .NoRoute
+}
