@@ -29,6 +29,7 @@ pub struct request.send.Job {
     sealed: bool                            // false; true: what `secrets` lacks is missing, nothing is read from the store later
     send_cookies: bool                      // true
     store_cookies: bool                     // true
+    most_sent: u64                          // no limit; a longer body, files included, is refused
     attended: bool                          // false; somebody is there who can sign in with a browser
     aim: request.send.Aim                   // Send
 }

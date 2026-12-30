@@ -293,7 +293,7 @@ pub const script.api.net.UNTRUSTED: str                                // part o
 - A failure of the kind `Host` from `Errands` goes to the callback, or is raised. `Limit` and `Cancelled` end the script, also behind a callback.
 - `send` gets a complete `model.Request`: the address is encoded, the sign-in is Basic or none, and nothing in it is a template. An implementation must not fill in `{{`. An empty `url` for the cookies means the one of the script's own request.
 - `run` gets the `Run` of the caller. Start the scripts of the inner request with `how.inside()`, so that they share its limits.
-- A script reads at most 16 MiB of an answer and sends at most 16 MiB, because it has 128 MB for everything. An error says how large the answer was. JSON of more than 1 MiB is decoded when the script first reads `data`.
+- A script reads at most 16 MiB of an answer and sends at most 16 MiB (`MAX_SENT`), because it has 128 MB for everything. `read` counts what the script holds. Files are counted by whoever sends, with everything between the parts. An error says how large the answer was. JSON of more than 1 MiB is decoded when the script first reads `data`.
 - The two Lua libraries load when a script first uses them. A script that uses neither pays for one metatable.
 
 ## script.ported

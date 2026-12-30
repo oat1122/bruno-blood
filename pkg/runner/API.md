@@ -106,7 +106,7 @@ pub fn runner.plan.find(root: str, path: str) -> Option<Found> needs { model.con
 - `before`, `after`, `conclude` และ `runner.batch.run` ต้องมี `Outside` ใช้ `Outside.Live` ในแอปและ CLI ส่วน `Outside.Nothing` คือที่ที่สคริปต์ส่งอะไรไม่ได้และเวลาเป็น UTC
 - ใช้ได้เมื่อ `trusted: true` เท่านั้น ถ้าไม่เชื่อถือ ทุกคำสั่งเป็น error ที่มีคำว่า `script.api.net.UNTRUSTED` และบอกวิธีอนุญาต ไม่มีอะไรถูกส่ง
 - ทุกครั้งที่ส่งอยู่ใน `result.timeline` ด้วย `Cause.Script` ปิดค่าลับแบบเดียวกับการส่งอื่น ของ `pre_request` อยู่ก่อนของ request เอง ถ้า `before` ห้ามส่ง ใช้ `Passage.exchanges` กับ timeline ของตัวเอง หรือเรียก `after` ซึ่งใส่ให้ครบ
-- request หนึ่งรวมตัวที่มันเรียก ส่งได้ 100 ครั้ง รอเซิร์ฟเวอร์รวมได้ 10 นาที (`MOST` และ `PATIENCE` ใน `desk.blood`) อ่าน body ได้ครั้งละ 16 MB และซ้อนกันได้ `script.engine.MAX_INSIDE` ชั้น เวลาที่รอไม่นับเป็นขั้นตอนของสคริปต์
+- request หนึ่งรวมตัวที่มันเรียก ส่งได้ 100 ครั้ง รอเซิร์ฟเวอร์รวมได้ 10 นาที (`MOST` และ `PATIENCE` ใน `desk.blood`) อ่านและส่ง body ได้ครั้งละ 16 MB รวมไฟล์ทุกไฟล์ในนั้น และซ้อนกันได้ `script.engine.MAX_INSIDE` ชั้น เวลาที่รอไม่นับเป็นขั้นตอนของสคริปต์
 - `stop` หยุดได้ทั้งตอนรอชื่อ รอ handshake และรอ body
 - `runRequest` อ่านไฟล์ที่บันทึกแล้วใหม่ทุกครั้ง รันสคริปต์ของตัวนั้นทุกระดับด้วยกติกาเดียวกัน ตัวแปรระดับ Runtime, Environment, Global และ Collection ที่มันตั้งส่งต่อให้ตัวที่เรียก ส่วนของโฟลเดอร์และของ request ไม่ส่งต่อ
 - ชื่อเหล่านี้ทำให้ `access` ตอบ `opaque` ตัวรันจึงส่งตัวนั้นเดี่ยวและไม่ส่งซ้ำ
