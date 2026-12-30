@@ -1,0 +1,87 @@
+namespace desktop.catalog
+
+priv layer StopAfterOne: model.contract.Files needs { model.contract.Files } {
+    let writes: Shared<Mutex<u64>> = Shared.new_mutex(0u64)
+    fn replace(path: str, was: [u8], content: [u8]) fails { model.contract.FileError } {
+        if writes.with_mutex({ mut n => n += 1; n }) > 1 { fail model.contract.FileError { path: path.clone(), kind: .NoSpace } }
+        model.contract.Files.replace(path, was, content)?
+    }
+    ..
+}
+
+priv layer ThirdChanged: model.contract.Files needs { model.contract.Files } {
+    fn supersede(path: str, content: [u8]) fails { model.contract.FileError } {
+        if path == "$ROOT/three.api" { model.contract.Files.write(path, api("outside", 3))? }
+        model.contract.Files.supersede(path, content)?
+    }
+    ..
+}
+
+test "a conflict after replacing the second request cannot say that the whole set was untouched" {
+    provide { model.contract.Files.Fake, model.contract.Secrets.Fake, std.tasks.PoolTasks } {
+        shop()
+        model.contract.FilesControl.trash_to("/bin")
+        let changes = [collection.edit.Replacement {
+            path: "$ROOT/$name.api", was: api(name, n), text: api("updated $name", n)
+        } for (name, n) in [("one", 1u64), ("two", 2u64), ("three", 3u64)]]
+        let (done, failed) = provide { StopAfterOne } { collection.edit.replace(changes) }
+        assert done == 1 && failed.is_some()
+        let result = provide { ThirdChanged } { provide { Catalog.Disk("/cache") } { Catalog.load(ROOT, .Open, model.Ids.new()) } }
+        let .Ok(c) = result else { assert false; return }
+        assert model.contract.FilesControl.text_of("/bin/gone 1 two.api") == .Some(api("two", 2))
+        assert model.contract.FilesControl.text_of("$ROOT/three.api") == .Some(api("outside", 3))
+        let untouched = [note.place.clone() for note in c.notes if note.text.contains("ไม่แตะไฟล์ชุดนี้เลย")]
+        assert std.text.join(untouched, ",") == ""
+    }
+}
+
+priv layer StopDraft: model.contract.Files needs { model.contract.Files } {
+    fn move_to(_from: str, to: str) fails { model.contract.FileError } { fail model.contract.FileError { path: to.clone(), kind: .NoSpace } }
+    fn trash(path: str) fails { model.contract.FileError } { fail model.contract.FileError { path: path.clone(), kind: .Denied } }
+    ..
+}
+
+priv fn interrupted_import() -> str needs { model.contract.Files, model.contract.FilesControl, model.contract.Secrets, std.r#test.Asserts }
+    fails { model.contract.FileError } {
+    model.contract.FilesControl.trash_to("/bin")
+    model.contract.FilesControl.put("/old/bruno.json", r#"{"name":"Shop","version":"1"}"#)
+    model.contract.Files.make_folder("/new")?
+    assert (provide { StopDraft } { brought("/old", "/new", convert.openapi.Options {}, mut model.Ids.new()) }).is_err()
+    let entries = model.contract.Files.list("/new")?
+    assert entries.len() == 1 && entries[0].name.starts_with(".draft-")
+    entries[0].name.clone()
+}
+
+test "an import cannot ask the user to delete a foreign replacement of a draft" {
+    provide { model.contract.Files.Fake, model.contract.Secrets.Fake } {
+        let draft = interrupted_import()?
+        model.contract.Files.move_to("/new/$draft", "/new/kept")?
+        model.contract.FilesControl.put("/new/$draft/keep.api", "outside")
+        let .Ok(saved) = brought("/old", "/new", convert.openapi.Options {}, mut model.Ids.new()) else { assert false; return }
+        assert model.contract.FilesControl.text_of("/new/$draft/keep.api") == .Some("outside")
+        let messages = [note.text.clone() for note in saved.1 if note.place == draft]
+        assert !messages.is_empty()
+        assert std.text.join([s.clone() for s in messages if s.contains("ให้ลบเอง")], ",") == ""
+    }
+}
+
+priv layer DenyFirstTrash: model.contract.Files needs { model.contract.Files } {
+    let calls: Shared<Mutex<u64>> = Shared.new_mutex(0u64)
+    fn trash(path: str) fails { model.contract.FileError } {
+        if calls.with_mutex({ mut n => n += 1; n }) == 1 { fail model.contract.FileError { path: path.clone(), kind: .Denied } }
+        model.contract.Files.trash(path)?
+    }
+    ..
+}
+
+test "one denied trash call during import cannot leave a stale failure notice after a silent retry" {
+    provide { model.contract.Files.Fake, model.contract.Secrets.Fake } {
+        let draft = interrupted_import()?
+        let .Ok(saved) = provide { DenyFirstTrash } { brought("/old", "/new", convert.openapi.Options {}, mut model.Ids.new()) } else { assert false; return }
+        let trashed = model.contract.FilesControl.trashed().contains("/new/$draft")
+        let notices = [note.text.clone() for note in saved.1 if note.place == draft]
+        assert !notices.is_empty()
+        let reported = notices.any { text => text.contains("ถังขยะแล้ว") }
+        assert "trashed=$trashed reported=$reported" == "trashed=$trashed reported=$trashed"
+    }
+}
