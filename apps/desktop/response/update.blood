@@ -35,6 +35,7 @@ pub fn forget(mut s: State, tab: model.Id) {
 priv fn drop_reply(mut s: State, tab: model.Id) {
     let .Some(i) = s.find(tab) else { return }
     s.old.append_move(s.replies[i].body.take_pictures())
+    s.old.append_move(s.replies[i].flow.list.body.take_pictures())
     s.replies.retain { r => r.tab != tab }
 }
 
@@ -62,29 +63,44 @@ pub fn feed(mut s: State, tab: model.Id, move event: model.contract.SendEvent, n
             // The length is a claim of the server, so it only helps up to a limit.
             let hint = std.text.parse_u64(head.header("content-length") ?? "") ?? 0
             s.replies[i].arrived = std.bytes.Bytes.with_capacity(std.num.min(hint, LARGE))
+            let listed = is_event_stream(head)
             s.replies[i].last.head = .Some(move head)
+            if listed { begin_flow(mut s.replies[i], now) }
         }
         .Body(bytes) => {
             // Growing by doubling leaves freed blocks as large as the body behind. Pages nobody writes to cost nothing.
             if s.replies[i].arrived.len() < BIG && s.replies[i].arrived.len() + bytes.len() >= BIG { s.replies[i].arrived.reserve(LARGE) }
             s.replies[i].arrived.push_bytes(bytes)
             s.replies[i].last.body_size += bytes.len()
+            hear_events(mut s.replies[i], bytes, s.wall)
         }
         .Finished { timing, wire_size, .. } => {
             s.replies[i].last.timing = timing
             s.replies[i].wire = wire_size
+            end_flow(mut s.replies[i], s.wall, .None)
             finish_body(mut s, i)
         }
         .Failed { failure, timing } => {
             s.replies[i].last.timing = timing
+            if s.replies[i].flow.on {
+                // What came before is worth reading.
+                end_flow(mut s.replies[i], s.wall, .Some(failure.clone()))
+                s.replies[i].last.failure = .Some(move failure)
+                return finish_body(mut s, i)
+            }
             s.replies[i].last.failure = .Some(move failure)
             s.replies[i].stage = if s.replies[i].got { .Done } else { .Failed }
             s.replies[i].arrived = std.bytes.Bytes.new()
         }
         .Cancelled { timing } => {
             s.replies[i].last.timing = timing
-            s.replies[i].stage = .Cancelled
             s.replies[i].checking = false
+            if s.replies[i].flow.on {
+                // To stop is how events end that never end by themselves.
+                end_flow(mut s.replies[i], s.wall, .Some(model.contract.Failure { kind: .Cancelled }))
+                return finish_body(mut s, i)
+            }
+            s.replies[i].stage = .Cancelled
             s.replies[i].arrived = std.bytes.Bytes.new()
         }
     }
@@ -122,10 +138,14 @@ priv fn bring(mut s: State, tab: model.Id) {
     arrived.push_bytes(past.body)
     s.earlier.turn_to(tab, 0)
     // One that broke off is shown the way it was: what came of its answer is in the list.
-    let broken: Option<Stage> = if last.failure is .Some(f) { .Some(if f.kind is .Cancelled { .Cancelled } else { .Failed }) } else { .None }
+    let broken: Option<Stage> = if last.failure is .Some(f) && !came_as_events(last) { .Some(if f.kind is .Cancelled { .Cancelled } else { .Failed }) } else { .None }
     s.replies.push(Reply { tab, turn: s.turns, stage: broken ?? .Receiving, last, timeline: move past.timeline, arrived, number, when })
     let at = s.replies.len() - 1
-    if broken.is_some() { s.replies[at].arrived = std.bytes.Bytes.new() } else { finish_body(mut s, at) }
+    if broken.is_some() { s.replies[at].arrived = std.bytes.Bytes.new() }
+    else {
+        list_again(mut s.replies[at])
+        finish_body(mut s, at)
+    }
 }
 
 /// Whether a send still waits for the browser at this address. A tab that is closed and a send that ended do not.
@@ -165,6 +185,7 @@ pub fn replace_body(mut s: State, tab: model.Id, move bytes: Vec<u8>) {
     s.turns += 1
     s.replies[i].turn = s.turns
     s.old.append_move(s.replies[i].body.take_pictures())
+    s.replies[i].flow.on = false
     s.replies[i].last.body_size = bytes.len()
     s.replies[i].arrived = std.bytes.Bytes.with_capacity(bytes.len())
     s.replies[i].arrived.push_bytes(bytes)
@@ -174,7 +195,10 @@ pub fn replace_body(mut s: State, tab: model.Id, move bytes: Vec<u8>) {
 /// Applies one message of the pane that shows `tab`.
 pub fn on(mut s: State, tab: model.Id, move msg: Msg, mut c: ui.Cmds<Msg>) -> Action {
     match move msg {
-        .Stream(m) => { stream_event(mut s, tab, move m, mut c); .None }
+        .Stream(m) => {
+            if s.find(tab) is .Some(i) { flow_event(mut s, i, move m, mut c) } else { stream_event(mut s, tab, move m, mut c) }
+            .None
+        }
         other => answer_event(mut s, tab, move other, mut c)
     }
 }
@@ -201,6 +225,7 @@ priv fn answer_event(mut s: State, tab: model.Id, move msg: Msg, mut c: ui.Cmds<
             return .Tell(if s.replies[i].checking { "เก็บเป็นตัวอย่างได้หลังจากสคริปต์ทำงานเสร็จ" } else { "คำตอบนี้ไม่อยู่ในประวัติแล้ว ส่งใหม่ก่อนแล้วจึงเก็บเป็นตัวอย่าง" })
         }
         .Stream(_) => {}
+        .Raw => s.replies[i].flow.raw = !s.replies[i].flow.raw
         .Reveal => s.replies[i].open = !s.replies[i].open
         .Copy => if s.replies[i].last.head is .Some(head) {
             let text = desktop.response.pane.lines(head.headers, s.replies[i].open)

@@ -87,6 +87,15 @@ cut(mut s, tab, now)                            // the person does not wait for 
 - A new connection of the same tab goes on below the old one. The list keeps the newest `MOST` rows and `ROOM` bytes and says how many are gone.
 - The list draws the rows in sight and nothing while the connection is idle.
 
+## Answers that come as events
+
+A 2xx answer whose `Content-Type` is `text/event-stream` is listed event by event while the server still sends, with the list of `stream/`; `flow.blood` holds it. The bytes stay beside it and can be shown instead ("ดูแบบดิบ") once it is over.
+
+- `State.wall` is the time on the wall, in nanoseconds. Set it before `feed`: it is the time in front of each row.
+- `State.flows(tab)` is true from the head to the last event. The person ends such an answer: `Cancelled` then leaves it `Done`, with what came, and `Failed` does the same with the reason in the last row.
+- The last event counts without its empty line when the server ends the answer, not when it was cut off. An answer from the history shows its events without their times.
+- `replace_body` puts the body in the place of the list.
+
 ## Secrets
 
 `desktop.response.pane.safe_url(url)` masks `user:password@` and the values of parameters with a secret name in the query, the path and the fragment. `safe_text` does it for the addresses in any text, `value_of` for a header. `is_secret(name)` is the one list of names, for headers and parameters.

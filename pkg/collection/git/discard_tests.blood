@@ -1,0 +1,180 @@
+namespace collection.git
+
+/// Changes a repository whose last commit has `one` in the file `doc`. `new=text` writes a file, `-doc` takes one away, `doc>new`
+/// renames one, `doc@new` makes a link, `add` stages everything, and `note` tells Git only that there are new files.
+priv fn play(repo: Repo, steps: str) needs { Git, std.sys.Fs } fails { Problem, std.sys.IoError, std.NotFound } {
+    let at = repo.root
+    for step in steps.split(" ") {
+        if step == "add" { change(at, ["add", "-A"])? }
+        else if step == "note" { change(at, ["add", "-N", "--", "."])? }
+        else if step.starts_with("-") { std.sys.Fs.remove("$at/${step[1..]}")? }
+        else if step.contains(">") { let pair = step.split_once(">")?; std.sys.Fs.rename("$at/${pair.before}", "$at/${pair.after}")? }
+        else if step.contains("@") { let pair = step.split_once("@")?; std.sys.Fs.symlink(pair.after, "$at/${pair.before}")? }
+        else { let pair = step.split_once("=")?; std.sys.write_text("$at/${pair.before}", pair.after)? }
+    }
+}
+
+/// The files of the folder with what is in them.
+priv fn lies_in(repo: Repo) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out: Vec<str> = []
+    for entry in std.sys.Fs.list(repo.root)? {
+        if entry.name == ".git" { continue }
+        out.push("${entry.name}=${std.sys.Fs.read_text("${repo.root}/${entry.name}")?}")
+    }
+    out.sort()
+    std.text.join(out, " ")
+}
+
+priv fn codes(s: Status) -> str { std.text.join(["${f.staged}${f.unstaged}" for f in s.files], " ") }
+
+/// The changes as a person sees them.
+priv fn reviewed(repo: Repo) -> Vec<Change> needs { Git, std.sys.Fs } fails { Problem } {
+    [Change { print: fingerprint(repo, f.path), ..f.clone() } for f in status(repo)?.files]
+}
+
+priv fn started(dir: str, name: str) -> Repo needs { Git, std.sys.Fs } fails { Problem, std.sys.IoError } {
+    std.sys.Fs.create_dir("$dir/$name")?
+    let repo = init("$dir/$name")?
+    std.sys.write_text("$dir/$name/doc", "one")?
+    let _ = commit(repo, "base", ["doc"])?
+    repo
+}
+
+@timeout(ms: 60000)
+test "every kind of change can be taken back, and what only the file had is in the Trash" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("discard")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let installation = isolated(dir)?
+        let i = 0u64
+        // What happened, its rows, the rows and files afterwards, and what the Trash has.
+        for (steps, before, after, left, gone) in [
+            ("doc=two", ".M", "", "doc=one", "two"), ("doc=two add", "M.", "", "doc=one", "two"), ("doc=two add doc=three", "MM", "M.", "doc=two", "three")
+            ("-doc", ".D", "", "doc=one", ""), ("-doc add", "D.", "", "doc=one", ""), ("doc=two add -doc", "MD", "M.", "doc=two", "")
+            ("-doc add doc=other", "D. .?", "", "doc=one", "other")
+            ("new=a", ".?", "", "doc=one", "a"), ("new=a add", "A.", "", "doc=one", "a"), ("new=a add new=b", "AM", "A.", "doc=one new=a", "b")
+            ("new=a add -new", "AD", "A.", "doc=one new=a", ""), ("new=a note", ".A", "", "doc=one", "a")
+            ("doc>new add", "R.", "", "doc=one", "one"), ("doc>new add new=more", "RM", "R.", "new=one", "more")
+            ("-doc doc@gone", ".T", "", "doc=one", "link"), ("-doc doc@gone add", "T.", "", "doc=one", "link")
+            ("doc=two new=a add other=b", "M. A. .?", "", "doc=one", "a b two")
+        ] {
+            i += 1
+            std.sys.Fs.create_dir("$dir/bin$i")?
+            provide { Mac(installation), Bin("$dir/bin$i"), store.disk.Disk } {
+                let repo = started(dir, "$i")?
+                play(repo, steps)?
+                let all = reviewed(repo)?
+                assert codes(status(repo)?) == before
+                discard(repo, all)?
+                std.r#test.assert_eq_str(steps, "${codes(status(repo)?)}|${lies_in(repo)?}|${std.text.join(thrown("$dir/bin$i")?, " ")}", "$after|$left|$gone")
+            }
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "a change that is not as it was reviewed stays, whatever is different" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("discard")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let installation = isolated(dir)?
+        std.sys.Fs.create_dir("$dir/bin")?
+        provide { Mac(installation), Bin("$dir/bin"), store.disk.Disk } {
+            let i = 0u64
+            for (steps, later) in [
+                ("doc=two", "doc=owt"), ("doc=two", "doc=two"), ("doc=two", "add"), ("doc=two", "-doc"), ("doc=two add", "doc=owt"), ("doc=two add", "doc=owt add")
+                ("new=a", "new=b"), ("new=a", "-new"), ("new=a", "add"), ("-doc", "doc=back"), ("doc>new add", "new=more"), ("doc=two new=a", "new=b")
+            ] {
+                i += 1
+                let repo = started(dir, "$i")?
+                play(repo, steps)?
+                let all = reviewed(repo)?
+                play(repo, later)?
+                let (was, codes_then) = (lies_in(repo)?, codes(status(repo)?))
+                assert (try discard(repo, all)) is .Err(e) && e.reason is .Changed
+                assert lies_in(repo)? == was && codes(status(repo)?) == codes_then && thrown("$dir/bin")?.is_empty()
+            }
+            // Nobody has looked at the file itself, or it is not a file.
+            let repo = started(dir, "last")?
+            play(repo, "doc=two")?
+            assert (try discard(repo, status(repo)?.files)) is .Err(e) && e.reason is .Changed
+            std.sys.Fs.create_dir("${repo.root}/inner")?
+            let _ = init("${repo.root}/inner")?
+            assert (try discard(repo, [f.clone() for f in reviewed(repo)? if f.path == "inner/"])).is_err()
+            // A file that went, where a folder is now.
+            play(repo, "-doc")?
+            std.sys.Fs.create_dir("${repo.root}/doc")?
+            std.sys.write_text("${repo.root}/doc/in", "x")?
+            assert (try discard(repo, [f.clone() for f in reviewed(repo)? if f.path == "doc"])) is .Err(e) && e.message.contains("doc did not come back")
+            assert std.sys.Fs.read_text("${repo.root}/doc/in")? == "x" && thrown("$dir/bin")?.is_empty()
+        }
+    }
+}
+
+test "when the Trash takes nothing, everything stays where it is" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("discard")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let installation = isolated(dir)?
+        provide { Mac(installation), store.disk.Trash.Missing, store.disk.Disk } {
+            let repo = started(dir, "shop")?
+            play(repo, "doc=two new=a add other=b")?
+            assert (try discard(repo, reviewed(repo)?)) is .Err(e) && e.reason is .Io && e.message.contains("doc is still there")
+            assert lies_in(repo)? == "doc=two new=a other=b"
+        }
+    }
+}
+
+test "nothing is taken back while a merge is not finished" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("discard")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let installation = isolated(dir)?
+        std.sys.Fs.create_dir("$dir/bin")?
+        provide { Mac(installation), Bin("$dir/bin"), store.disk.Disk } {
+            let (a, b) = pair(dir)?
+            let _ = edit(a, "theirs")?
+            push(a, Transfer {})?
+            let _ = edit(b, "ours")?
+            assert pull(b, .Merge, Transfer {})? is .Conflicted(_)
+            std.sys.write_text("${b.root}/new", "a")?
+            assert (try discard(b, [f.clone() for f in reviewed(b)? if f.path == "new"])) is .Err(e) && e.reason is .Conflict
+            assert std.sys.Fs.read_text("${b.root}/new")? == "a"
+
+            // What somebody wrote into the file by hand goes to the Trash when neither side is taken as it was.
+            let marked = conflict(b, "doc")?.marked ?? ""
+            std.sys.write_text("${b.root}/doc", "by hand\n$marked")?
+            resolve(b, conflict(b, "doc")?, "theirs")?
+            assert thrown("$dir/bin")? == ["by hand\n$marked"] && std.sys.Fs.read_text("${b.root}/doc")? == "theirs"
+            assert !status(b)?.files.any({ f => f.conflict || f.path.contains("before merge") })
+        }
+    }
+}
+
+test "a file that a side deleted goes to the Trash with all that is in it" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("discard")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let installation = isolated(dir)?
+        std.sys.Fs.create_dir("$dir/bin")?
+        provide { Mac(installation), Bin("$dir/bin"), store.disk.Disk } {
+            let (a, b) = pair(dir)?
+            std.sys.Fs.remove("${a.root}/doc")?
+            let _ = commit(a, "away", ["doc"])?
+            push(a, Transfer {})?
+            let _ = edit(b, "ours")?
+            assert pull(b, .Merge, Transfer {})? is .Conflicted(_)
+            let sides = conflict(b, "doc")?
+            assert sides.theirs.is_none()
+            std.sys.write_text("${b.root}/doc", "ours and more")?
+            assert (try resolve_deleted(b, sides)) is .Err(e) && e.reason is .Dirty
+            resolve_deleted(b, conflict(b, "doc")?)?
+            assert !std.sys.Fs.exists("${b.root}/doc")? && thrown("$dir/bin")? == ["ours and more"] && status(b)?.files.len() == 1
+        }
+    }
+}
