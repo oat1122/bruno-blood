@@ -36,6 +36,8 @@ pub struct request.send.Inputs { host: str, uses: Vec<request.vars.Use>, lacking
 pub fn request.send.Job.inputs(job: Job) -> Inputs
 pub fn request.send.references(secret: model.Secret) -> Vec<str>
 pub fn request.send.Veil.response(v: Veil, mut result: model.contract.SendResult, stop: std.sync.Atomic<bool>)
+pub fn request.send.Veil.with_base64(v: Veil) -> Veil
+pub fn request.send.Veil.screened(v: Veil, a: model.contract.Response, stop: std.sync.Atomic<bool>) -> Option<model.contract.Response>
 pub fn request.send.levels(job: Job) -> Vec<model.contract.VarLayer>   // every level, the weakest first
 pub const request.send.UNSAVED: str                                    // see "OAuth 2.0"
 pub fn request.send.collect(request: model.Id, id: model.contract.SendId) -> model.contract.SendResult needs { Sends }
@@ -95,7 +97,7 @@ fn sender(hub: request.send.Hub) needs {
 
 The timeline and the detail of a failure show `<hidden>` in these places. Ordinary sends give the caller the original answer (`Headers`, `Body`).
 
-- Every secret this send knows, wherever it stands: `scope.secrets`, secret variables, sign-ins that are marked secret, and what they became once their own placeholders were filled in (`scope.filled`).
+- Every secret this send knows, wherever it stands: `scope.secrets`, secret variables, sign-ins that are marked secret, and what they became once their own placeholders were filled in (`scope.filled`). Of the variables of level `Process` that the request does not name, only values of 8 characters and more count, because `SHLVL=1` would hide every 1.
 - What a sign-in wrote, marked secret or not, by its place: the header of an API key whatever its name, the parameter of an API key in the query, `X-WSSE`, and `Authorization` after its first word. The same text elsewhere is hidden from 8 characters on, because a shorter one is also part of ordinary words and numbers.
 - A sign-in written into the address. It is sent as `Authorization` only when the request has none of its own.
 
@@ -104,6 +106,8 @@ A secret is found as it is, percent-encoded up to three times (also with `+` for
 Where a text is cut, because the timeline shows only the start of it or because the connection broke, everything goes that could be the beginning of a secret.
 
 For ordinary sends, cookies that servers set stay visible in the window. What goes to disk passes through `Keepsake.covered` first, which hides every cookie and also secrets that a server repeats in Base64. For a runner job with a snapshot, `next` and `collect` deliver timing, wire size, the masked timeline and the terminal outcome. The real response stays private. After `collect`, the runner must call `take_reply` once, including for a cancelled attempt. This moves the real response into the result for checks and captures, and returns a veil when redaction is needed. Before publishing, the runner uses `Veil.response` on the result and `Veil.text` on assertion, test and problem text. Discarded attempts release the private response without publishing it. OAuth 2 token exchanges do not use the jar.
+
+A program that may not learn the secrets, such as a script of a collection that nobody trusted, gets `veil.with_base64().screened(answer, stop)`: the answer with `<hidden>` in its body, headers, status, address and trailers, also where a secret stands in Base64 or in another alphabet. `None` says that there was nothing to hide. JSON stays JSON, because a number or a word in which something was hidden becomes a text. The person still sees the original answer.
 
 ## What decides what
 
