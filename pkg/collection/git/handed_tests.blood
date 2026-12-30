@@ -1,0 +1,164 @@
+// What the hooks, filters and merge drivers see that Git starts for us, against what they see when a person types the same.
+namespace collection.git
+
+/// The variables that a person has both in the app and in a terminal.
+priv fn person(dir: str) -> Vec<str> {
+    ["HOME=$dir", "XDG_CONFIG_HOME=$dir", "TMPDIR=/tmp", "USER=example", "LOGNAME=example", "SHELL=/bin/zsh", "LANG=en_US.UTF-8"
+        "GIT_CONFIG_GLOBAL=$dir/global", "GIT_CONFIG_SYSTEM=$dir/system", "GIT_CONFIG_NOSYSTEM=1"]
+}
+
+/// The same Git without anything of ours.
+priv fn typed(git: Installation, dir: str, at: str, words: Vec<str>) -> Output needs { std.sys.Process } fails { Problem } {
+    let env = person(dir)
+    for v in git.env { if v.starts_with("PATH=") { env.push(v.clone()) } }
+    let cmd = std.sys.command(git.program)
+    cmd.args = words.clone()
+    cmd.cwd = at.clone()
+    cmd.env = .Some(move env)
+    execute(cmd, Transfer {}, false)?
+}
+
+priv fn typed_all(git: Installation, dir: str, at: str, lines: str) needs { std.sys.Process, std.sys.Fs } fails { Problem, std.sys.IoError, std.NotFound } {
+    for line in lines.split("; ") {
+        // `doc=text` writes a file.
+        if !line.contains(" ") && line.contains("=") { let pair = line.split_once("=")?; std.sys.write_text("$at/${pair.before}", pair.after)?; continue }
+        let _ = checked(typed(git, dir, at, line.split(" "))?)?
+    }
+}
+
+/// A shop whose remote is ahead, with programs that write down what they see in the folder `seen` beside it.
+priv fn noted_shop(git: Installation, dir: str, who: str) -> str needs { std.sys.Process, std.sys.Fs } fails { Problem, std.sys.IoError, std.NotFound } {
+    let (top, at) = ("$dir/$who", "$dir/$who/shop")
+    for folder in [top.clone(), "$top/seen"] { std.sys.Fs.create_dir(folder)? }
+    typed_all(git, dir, top, "init -q --bare server.git; init -q shop")?
+    std.sys.write_text("$at/.gitattributes", "*.api filter=copy merge=join\n")?
+    typed_all(git, dir, at, "a.api=one; doc=one; add -A; commit -q -m base; remote add origin $top/server.git; push -q --set-upstream origin main; branch other; switch -q -c theirs; a.api=theirs; commit -q -a -m theirs; push -q origin theirs:main; switch -q -c clash other; doc=theirs; commit -q -a -m clash; switch -q main; doc=mine; commit -q -a -m doc")?
+    script("$top/note", "out=\"$top/seen/$$(cat '$top/step').$$1\"\nwhile [ -e \"$$out\" ]; do out=\"$$out+\"; done\n{ env; echo \"by pattern: $$(git ls-files -- '*.api' | tr '\\n' ' ')\"; echo \"letters: $$(locale charmap)\"; } > \"$$out\"")?
+    for (key, line) in [("filter.copy.clean", "'$top/note' clean; cat"), ("filter.copy.smudge", "'$top/note' smudge; cat"), ("merge.join.driver", "'$top/note' driver; echo joined > %A")] {
+        let _ = checked(typed(git, dir, at, ["config", key.clone(), line.clone()])?)?
+    }
+    for name in ["pre-commit", "prepare-commit-msg", "commit-msg", "post-commit", "pre-merge-commit", "post-merge", "post-checkout", "pre-push", "post-index-change"] {
+        script("$at/.git/hooks/$name", "'$top/note' $name")?
+    }
+    at
+}
+
+/// The step as the app does it, or as a person types it.
+priv fn take_step(step: str, repo: Repo, git: Installation, dir: str, by_hand: bool) needs { Git, std.sys.Process, std.sys.Fs, model.contract.Files } fails { Problem, std.sys.IoError, std.NotFound } {
+    let at = repo.root
+    let lines = match step {
+        "stage" => { std.sys.write_text("$at/c.api", "new")?; if !by_hand { stage(repo, ["c.api"])? }; "add -- c.api" }
+        "commit" => { std.sys.write_text("$at/a.api", "mine")?; if !by_hand { let _ = commit(repo, "mine", ["a.api", "c.api"])? }; "commit -q -m mine -- a.api c.api" }
+        "leave" => { if !by_hand { switch_branch(repo, "other")? }; "switch -q other" }
+        "return" => { if !by_hand { switch_branch(repo, "main")? }; "switch -q main" }
+        "discard" => { std.sys.write_text("$at/c.api", "lost")?; if !by_hand { discard(repo, reviewed(repo)?)? }; "checkout -q -- c.api" }
+        "merge" => { if !by_hand { let _ = pull(repo, .Merge, Transfer {})? }; "fetch -q origin main; merge -q --no-edit FETCH_HEAD" }
+        "push" => { if !by_hand { push(repo, Transfer {})? }; "push -q origin HEAD:refs/heads/main" }
+        _ => {
+            if !by_hand { resolve(repo, conflict(repo, "doc")?, "both")?; let _ = finish_merge(repo, "merged", ready(whole(repo)?))? }
+            "doc=both; add -- doc; commit -q -m merged"
+        }
+    }
+    if by_hand { typed_all(git, dir, at, lines)? }
+}
+
+/// A note without the folder of its shop and what is new every time.
+priv fn note_of(path: str, top: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out: Vec<str> = []
+    for line in std.sys.Fs.read_text(path)?.split("\n") {
+        let name = line[..std.bytes.find_byte(line, 0, line.len(), '=')]
+        let varies = name == "GIT_INDEX_FILE" || name == "GIT_AUTHOR_DATE" || name == "GIT_REFLOG_ACTION"
+        out.push(if varies { name.clone() } else if name.starts_with("GITHEAD_") { "GITHEAD" } else { line.replace(top, "") })
+    }
+    out
+}
+
+@timeout(ms: 60000)
+test "a hook, a filter and a merge driver see what they see from a terminal, and that nobody can answer" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("handed")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        std.sys.write_text("$dir/global", "[user]\n\tname = Example\n\temail = test@example.invalid\n[init]\n\tdefaultBranch = main\n")?
+        let git = locate("/usr/bin:/bin", person(dir))?
+        std.sys.Fs.create_dir("$dir/bin")?
+        provide { Mac(git), Bin("$dir/bin"), store.disk.Disk } {
+            for who in ["terminal", "app"] {
+                let repo = opened(noted_shop(git, dir, who)?)?
+                for step in ["stage", "commit", "leave", "return", "discard", "merge", "push", "finish"] {
+                    std.sys.write_text("$dir/$who/step", if step == "finish" { "clash" } else { step })?
+                    if step == "finish" { let _ = typed(git, dir, repo.root, ["merge", "-q", "clash"])?; std.sys.write_text("$dir/$who/step", step)? }
+                    take_step(step, repo, git, dir, who == "terminal")?
+                }
+            }
+        }
+        let quiet: Vec<str> = ["GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS=/usr/bin/false", "SSH_ASKPASS=/usr/bin/false", "GCM_INTERACTIVE=never", "GIT_EDITOR=:"
+            "GIT_SEQUENCE_EDITOR=:", "GIT_PAGER=cat", "LC_MESSAGES=C", "LC_CTYPE=en_US.UTF-8"]
+        let ours = "GIT_CONFIG_PARAMETERS='core.fsmonitor'='false' 'color.ui'='false'"
+        let (wrong, seen): (Vec<str>, Set<str>) = ([], Set.new())
+        for entry in std.sys.Fs.list("$dir/app/seen")? {
+            let name = entry.name.replace("+", "")
+            let of = name.split_once(".")?
+            let _ = seen.insert(name.clone())
+            // Only these two read the file for certain. Git also reads one again that is as new as the index, in `merge` or in the `stash create` that it starts.
+            if of.after == "clean" && of.before != "stage" && of.before != "commit" { continue }
+            let (here, there) = (note_of("$dir/app/seen/${entry.name}", "$dir/app")?, note_of("$dir/terminal/seen/$name", "$dir/terminal")?)
+            for line in here {
+                if there.contains(line) || quiet.contains(line) { continue }
+                let is_right = match of.before {
+                    // These two belong to the merge itself.
+                    "merge" => line == "$ours 'branch.main.mergeOptions'='' 'rerere.enabled'='false'"
+                    "push" => line == "$ours 'remote.origin.mirror'='false'" || line == "GIT_SSH_COMMAND=ssh -o BatchMode=yes"
+                    // The copy of the index that we work on.
+                    "discard" | "finish" => line == ours || line == "GIT_INDEX_FILE"
+                    _ => line == ours
+                }
+                if !is_right { wrong.push("$name: $line") }
+            }
+            for line in there { if !here.contains(line) { wrong.push("$name misses $line") } }
+        }
+        std.r#test.assert_eq_str("what is different", std.text.join(wrong, "\n"), "")
+        for name in ["stage.clean", "commit.clean", "commit.pre-commit", "commit.prepare-commit-msg", "commit.commit-msg", "commit.post-commit", "leave.post-checkout", "return.smudge"
+            "discard.smudge", "discard.post-index-change", "merge.driver", "merge.pre-merge-commit", "merge.post-merge", "push.pre-push", "finish.pre-commit", "finish.commit-msg"] {
+            assert seen.contains(name)
+        }
+        // Once before the commit and once with it.
+        assert std.sys.Fs.exists("$dir/app/seen/finish.pre-commit+")? && !std.sys.Fs.exists("$dir/terminal/seen/finish.pre-commit+")?
+    }
+}
+
+/// The variables of a terminal, some of which would lead Git to another repository.
+priv layer Shell: std.sys.Env needs { std.sys.Env } {
+    fn var(name: str) -> Option<str> {
+        match name {
+            "HOME" => .Some("/Users/example"), "USER" | "LOGNAME" => .Some("example"), "SHELL" => .Some("/bin/zsh"), "LANG" => .Some("th_TH.UTF-8")
+            "GIT_DIR" | "GIT_INDEX_FILE" | "GIT_WORK_TREE" | "GIT_LITERAL_PATHSPECS" | "LC_ALL" => .Some("/elsewhere"), _ => .None
+        }
+    }
+    ..
+}
+
+test "the variables of the person go along, and none that leads Git elsewhere" {
+    provide { std.sys.Host } {
+        let around = provide { Shell } { surroundings() }
+        assert around.env == ["HOME=/Users/example", "USER=example", "LOGNAME=example", "SHELL=/bin/zsh", "LANG=th_TH.UTF-8"]
+    }
+}
+
+test "a repository that keeps files at its remote can go to another branch, as in a terminal" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("handed")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let git = isolated(dir)?
+        provide { Mac(git) } {
+            std.sys.write_text("$dir/global", "[user]\n\tname = Example\n\temail = test@example.invalid\n[init]\n\tdefaultBranch = main\n")?
+            typed_all(git, dir, dir, "init -q shop")?
+            typed_all(git, dir, "$dir/shop", "config uploadpack.allowFilter true; doc=one; add -A; commit -q -m base; switch -q -c other; doc=two; commit -q -a -m two; switch -q main")?
+            typed_all(git, dir, dir, "clone -q --filter=blob:none file://$dir/shop part")?
+            let repo = opened("$dir/part")?
+            switch_branch(repo, "other")?
+            assert std.sys.Fs.read_text("$dir/part/doc")? == "two"
+        }
+    }
+}
