@@ -61,10 +61,10 @@ let review = runner.pipeline.after(kit, move p, mut result, v)    // ตัว�
 
 - `Kit.new() -> Kit needs { std.sys.Random } fails { script.engine.Failure }` ใช้พร้อมกันได้จากทุก thread ผ่าน view ปิดด้วย `stop()` รอ `serve` จบ แล้ว `release()`
 - `before(kit: Kit, mut job: request.send.Job, v: Visit) -> Passage` และ `after(kit: Kit, move p: Passage, mut result: model.contract.SendResult, v: Visit) -> runner.batch.Review` ใช้ `std.tasks.Tasks` รันบนงานเบื้องหลัง ถือ `Passage` ข้ามการส่งโดยไม่ต้องเปิดดู
-- `Visit` มี `path` ของไฟล์ `.api` นับจากโฟลเดอร์ collection, `stop: view std.sync.Atomic<bool>` ที่ยกจาก thread ไหนก็ได้ (สคริปต์จบใน 50 ms), `time` จาก `now()`, `mode`, `trusted`, `iteration`, `iterations` และ `veil` ที่ได้จาก `Sends.take_reply` ถ้ามี
+- `Visit` มี `path` ของไฟล์ `.api` นับจากโฟลเดอร์ collection, `stop: view std.sync.Atomic<bool>` ที่ยกจาก thread ไหนก็ได้ (สคริปต์จบใน 50 ms), `time` จาก `now()`, `mode`, `trusted`, `iteration`, `iterations` และ `veil` ซึ่งรู้ค่าลับที่ได้ระหว่างส่ง เช่น token ของ OAuth 2 การส่งทีละตัวขอจาก `Sends.veil(id)` แล้วใส่ก่อน `after` และใช้ตัวเดิมต่อกับ `Keepsake.covered` ได้
 - `Passage.refused: Option<model.contract.Outcome>` มีค่าเมื่อห้ามส่ง: `.Skipped` จาก `skipRequest` (หรือ `stopExecution` ในการรันทั้งชุด), `.Failed(.InvalidRequest)` เมื่อสคริปต์พังหรือตั้งค่าที่ส่งไม่ได้, `.Failed(.Cancelled)` เมื่อถูกหยุด เรียก `after` ต่อเสมอ ผลเทสต์กับข้อความที่ได้ก่อนนั้นจะอยู่ครบ
 - `Review.outcome.changes` คือตัวแปรที่คำตอบและสคริปต์เปลี่ยน ทุกระดับ ตามลำดับ ใส่ใน job ถัดไปด้วย `runner.batch.take_in(mut job, changes)` · `tests` รวมแถวของสคริปต์ที่พัง · `printed` และ `error` พร้อมแสดง · `next` กับ `stop` มีผลเฉพาะตอนรันทั้งชุด · `Review.problems` บอกสคริปต์ที่ไม่ได้รัน เช่น JavaScript ที่ยังไม่ได้แปลง
-- `res.setBody` เปลี่ยน body ใน `result` ให้แสดง body นั้นแทน
+- `res.setBody` เปลี่ยน body ใน `result` ให้แสดง body นั้นแทน โดยปิดค่าลับแล้ว ส่วนคำตอบที่สคริปต์ไม่ได้แก้คืนตามที่ได้มา
 - ข้อความจากสคริปต์ปิดค่าลับก่อนตัดเสมอ รวมค่าลับที่ขาดครึ่งหรืออยู่ใน JSON
 - `wanted(kit: Kit, job: request.send.Job, v: Visit) -> Vec<model.contract.SecretKey>` คือค่าลับที่สคริปต์อ่านแต่ job ยังไม่มี ให้เปิดใส่ `job.secrets` ก่อน `before` คืนว่างเมื่อไม่ได้เชื่อถือ collection
 - `access(kit: Kit, job: request.send.Job) -> runner.plan.Access` อ่านจากตัวสคริปต์ว่าแตะตัวแปรชื่อไหน ชื่อที่คำนวณ, `bru` ที่ถูกส่งต่อ, การควบคุมลำดับ และการเปลี่ยน method เป็นตัวที่ไม่ใช่ GET, HEAD, OPTIONS ได้ `opaque` เมื่อไม่แน่ใจก็ `opaque`
