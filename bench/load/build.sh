@@ -6,20 +6,25 @@ d=$root/bench/load/.blood
 mkdir -p "$d"
 stage=$(mktemp -d "$d/build.XXXXXX")
 mkdir "$stage"/{client,ramp,pkg}
-for name in model net request runner mac store collection convert; do
+for name in model net request runner mac store collection convert script; do
     cp -R "pkg/$name" "$stage/pkg/"
 done
-cp -R vendor/{brotli,yaml} "$stage/pkg/"
+cp -R vendor/{brotli,yaml,lua} "$stage/pkg/"
 cp bench/load/measure.blood.in "$stage/pkg/runner/load/engine/measure.blood"
 cp bench/load/client.blood.in "$stage/client/main.blood"
 cat > "$stage/client/package.blood" <<'MANIFEST'
 Package {
     name: "client"
     ffi: Ffi {}
-    deps: [Dep { name: "runner" }, Dep { name: "model" }, Dep { name: "net" }, Dep { name: "request" }, Dep { name: "mac", allow_ffi: true }]
+    deps: [
+        Dep { name: "runner", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }, Dep { name: "model" }
+        Dep { name: "net", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "request", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "mac", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+    ]
 }
 MANIFEST
-echo 'Workspace { members: ["client","ramp","pkg/*"], toolchain: "0.0.26" }' > "$stage/workspace.blood"
+sed 's|members: .*|members: ["client","ramp","pkg/*"]|' workspace.blood > "$stage/workspace.blood"
 git show feat/s7:spikes/engine/bench/ramp.blood.in | sed 's|spikes/engine/.blood/engine|bench/load/.blood/engine|' > "$stage/ramp/main.blood"
 echo 'Package { name: "ramp", ffi: Ffi { symbols: ["proc_pidinfo", "proc_pid_rusage", "wait4"] } }' > "$stage/ramp/package.blood"
 (cd "$stage" && "$root/tools/blood.sh" build client.main --opt 3 -o "$d/engine")
