@@ -6,20 +6,34 @@ pub struct Order {
     folder: str
     repo: Option<collection.git.Repo> = .None
     task: Task
+    shown: Shown = Shown {}
+    /// Which folder of the window asked, and which transfer this is.
+    turn: u64 = 0
+    number: u64 = 0
+}
+
+/// What the person had before them when they asked for a task that writes. The worker looks again right before it, and does
+/// nothing when that is different.
+pub struct Shown {
+    stand: str = ""
+    seal: Option<collection.git.Seal> = .None
+    to: Option<collection.git.Destination> = .None
 }
 
 pub enum Task {
+    /// Brings a repository into the new folder `to`.
+    Clone { address: str, to: str }
     /// Finds the repository around the folder, what changed in it, and which programs of its own it would run.
     Look
     /// What changed in a file, or both sides of one that two people changed.
     Read(collection.git.Change)
     /// The commits after the first `skip`.
     Past(u64)
-    /// The branches and the remotes.
+    /// The branches, the remotes and where a transfer goes.
     Places
     Start
     Commit { message: str, paths: Vec<str> }
-    Fetch(str)
+    Fetch
     Pull(collection.git.Policy)
     Push
     /// Makes a branch at the last commit and goes on in it.
@@ -27,36 +41,34 @@ pub enum Task {
     Switch(str)
     /// Decides a file that two people changed. Without a text the file goes.
     Settle { sides: collection.git.Sides, text: Option<str> }
-    Finish(str)
+    /// `takes` is what the person saw going into the commit, as `collection.git.ready` says it.
+    Finish { message: str, takes: Vec<str> }
     Abort(Option<collection.git.AbortProof>)
+    Discard(Vec<collection.git.Change>)
     AddRemote { name: str, url: str }
     MoveRemote { name: str, url: str }
-    DropRemote(str)
+    DropRemote(collection.git.Remote)
 }
 
 /// Whether Git may write to the files of the folder meanwhile, so nobody else should.
 pub fn Task.holds_files(task: Task) -> bool {
-    task is .Commit { .. } | .Pull(_) | .Branch(_) | .Switch(_) | .Settle { .. } | .Finish(_) | .Abort(_)
+    task is .Commit { .. } | .Pull(_) | .Branch(_) | .Switch(_) | .Settle { .. } | .Finish { .. } | .Abort(_) | .Discard(_)
 }
 
 /// Whether another computer has to answer.
-pub fn Task.travels(task: Task) -> bool { task is .Fetch(_) | .Pull(_) | .Push }
+pub fn Task.travels(task: Task) -> bool { task is .Clone { .. } | .Fetch | .Pull(_) | .Push }
 
 priv fn only_reads(task: Task) -> bool { task is .Look | .Read(_) | .Past(_) | .Places }
 
-/// How the repository was at one moment. There may be none.
-pub struct Seen {
-    repo: Option<collection.git.Repo> = .None
-    status: collection.git.Status = collection.git.Status {}
-    risks: Vec<collection.git.Risk> = []
-}
-
 pub enum Answer {
     Nothing
-    Changed(collection.git.Diff)
+    /// The collections in it.
+    Cloned(Vec<Found>)
+    /// `print` is from before the text was read. A file has two diffs when it was changed after a part was put aside for a commit.
+    Changed { print: Option<collection.git.Fingerprint>, staged: Option<collection.git.Diff>, working: Option<collection.git.Diff> }
     Sides(collection.git.Sides)
     Commits(collection.git.History)
-    Places { branches: Vec<collection.git.Branch>, remotes: Vec<collection.git.Remote> }
+    Places(Places)
     /// The merge stopped where two people changed the same lines. The proof allows to take it back.
     Stopped(collection.git.AbortProof)
 }
@@ -71,7 +83,8 @@ pub struct Done {
 priv const PAGE: u64 = 200
 
 /// Carries out orders until the channel closes. `transfer` stops the one under way and tells how far it is.
-pub fn work(around: collection.git.Surroundings, orders: std.sync.Channel<Order>, transfer: collection.git.Transfer, send: |move Done| -> ()) needs { std.sys.Process, std.sys.Fs } {
+pub fn work(around: collection.git.Surroundings, orders: std.sync.Channel<Order>, transfer: collection.git.Transfer, send: |move Done| -> ())
+    needs { std.sys.Process, std.sys.Fs, model.contract.Files } {
     let found: Option<collection.git.Installation> = .None
     while (try orders.recv()) is .Ok(order) {
         // Git may be installed while the app is open.
@@ -82,41 +95,62 @@ pub fn work(around: collection.git.Surroundings, orders: std.sync.Channel<Order>
             }
         }
         let .Some(installation) = found else { continue }
+        if order.task.travels() { transfer.begin(order.number) }
         provide { collection.git.Mac(installation) } { send(carry_out(move order, transfer)) }
     }
 }
 
-priv fn carry_out(move order: Order, transfer: collection.git.Transfer) -> Done needs { collection.git.Git, std.sys.Fs } {
-    let result = try answer(order, transfer)
+priv fn carry_out(move order: Order, transfer: collection.git.Transfer) -> Done needs { collection.git.Git, std.sys.Fs, model.contract.Files } {
+    if order.task is .Clone { address, to } {
+        let result = try { let _ = collection.git.clone(address, to, transfer)?; Answer.Cloned(collections_in(to)) }
+        return Done { order: move order, result: move result, seen: .None }
+    }
+    if !only_reads(order.task) {
+        let before = look(order.folder) catch { problem => return Done { order: move order, result: .Err(problem), seen: .None } }
+        let refusal: Option<collection.git.Problem> = match try is_as_shown(order, before) {
+            .Ok(same) => if same { .None } else { .Some(outdated()) }
+            .Err(problem) => .Some(problem)
+        }
+        if refusal is .Some(problem) { return Done { order: move order, result: .Err(problem), seen: .Some(move before) } }
+    }
+    let result = if order.repo is .Some(repo) { provide { collection.git.Agreed(repo, order.shown.seal) } { try answer(order, transfer) } } else { try answer(order, transfer) }
     let seen: Option<Seen> = .None
     if order.task is .Look || !only_reads(order.task) {
         // A task that failed may have changed something too.
         match try look(order.folder) {
             .Ok(now) => seen = .Some(move now)
-            .Err(problem) => if result is .Ok(_) { result = .Err(problem) }
+            // What was done is done, and the page looks again by itself.
+            .Err(problem) => if order.task is .Look { result = .Err(problem) }
         }
     }
     Done { order: move order, result: move result, seen: move seen }
 }
 
-priv fn look(folder: str) -> Seen needs { collection.git.Git, std.sys.Fs } fails { collection.git.Problem } {
-    let .Some(repo) = collection.git.find(folder)? else { return Seen {} }
-    Seen { status: collection.git.status(repo)?, risks: collection.git.risks(repo)?, repo: .Some(repo) }
+priv fn outdated() -> collection.git.Problem { collection.git.Problem { reason: .Changed, message: "The repository is not as it was when this was asked for." } }
+
+/// Whether the task would do now what the person meant, and run only programs that they accepted.
+priv fn is_as_shown(order: Order, now: Seen) -> bool needs { collection.git.Git } fails { collection.git.Problem } {
+    // Without its own repository a folder may be in the one around it.
+    if root_of(now.repo) != root_of(order.repo) { return false }
+    if !now.risks.is_empty() && now.seal != order.shown.seal { return false }
+    if order.task.travels() && now.repo is .Some(repo) && collection.git.destination(repo)? != order.shown.to { return false }
+    if order.task is .DropRemote(remote) && now.repo is .Some(repo) { return collection.git.remotes(repo)?.contains(remote) }
+    order.task is .Fetch | .AddRemote { .. } | .MoveRemote { .. } || stand(now) == order.shown.stand
 }
 
-priv fn answer(order: Order, transfer: collection.git.Transfer) -> Answer needs { collection.git.Git, std.sys.Fs } fails { collection.git.Problem } {
+priv fn answer(order: Order, transfer: collection.git.Transfer) -> Answer needs { collection.git.Git, std.sys.Fs, model.contract.Files } fails { collection.git.Problem } {
     if order.task is .Start { let _ = collection.git.init(order.folder)? }
     let .Some(repo) = order.repo else { return .Nothing }
     match order.task {
-        .Look | .Start => {}
-        .Read(change) => {
-            if change.conflict { return .Sides(collection.git.conflict(repo, change.path)?) }
-            return .Changed(collection.git.diff(repo, change.path, if change.unstaged == "." { .Staged } else { .Working })?)
-        }
+        .Clone { .. } | .Look | .Start => {}
+        .Read(f) => return changed(repo, f)?
         .Past(skip) => return .Commits(collection.git.log(repo, skip, PAGE)?)
-        .Places => return .Places { branches: collection.git.branches(repo)?, remotes: collection.git.remotes(repo)? }
+        .Places => return .Places(places(repo)?)
         .Commit { message, paths } => { let _ = collection.git.commit(repo, message, paths)? }
-        .Fetch(remote) => collection.git.fetch(repo, remote, transfer)?
+        .Fetch => {
+            let .Some(to) = order.shown.to else { fail collection.git.Problem { reason: .NoRemote, message: "Add a remote first." } }
+            collection.git.fetch(repo, to.remote, transfer)?
+        }
         .Pull(policy) => if collection.git.pull(repo, policy, transfer)? is .Conflicted(proof) { return .Stopped(proof) }
         .Push => collection.git.push(repo, transfer)?
         .Branch(name) => {
@@ -125,11 +159,12 @@ priv fn answer(order: Order, transfer: collection.git.Transfer) -> Answer needs 
         }
         .Switch(name) => collection.git.switch_branch(repo, name)?
         .Settle { sides, text } => if text is .Some(text) { collection.git.resolve(repo, sides, text)? } else { collection.git.resolve_deleted(repo, sides)? }
-        .Finish(message) => { let _ = collection.git.finish_merge(repo, message)? }
+        .Finish { message, takes } => { let _ = collection.git.finish_merge(repo, message, takes)? }
         .Abort(proof) => collection.git.abort_merge(repo, proof)?
+        .Discard(all) => collection.git.discard(repo, all)?
         .AddRemote { name, url } => { let _ = collection.git.add_remote(repo, name, url)? }
         .MoveRemote { name, url } => { let _ = collection.git.set_remote(repo, name, url)? }
-        .DropRemote(name) => collection.git.remove_remote(repo, name)?
+        .DropRemote(remote) => collection.git.remove_remote(repo, remote.name)?
     }
     .Nothing
 }

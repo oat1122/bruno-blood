@@ -1,0 +1,133 @@
+namespace desktop.ai
+
+/// Cancel a question and discard any late callbacks.
+pub fn stop(mut s: State) {
+    if s.phase is .Reading(id) { s.cancel = .Some(id) }
+    if !(s.phase is .Idle | .Diff(_)) { s.work.push(.Stop) }
+    s.serial += 1
+    s.phase = .Idle
+    s.inspect = false
+    s.ghost = ""
+    s.stream = ""
+    s.note = ""
+    s.mode = .Chat
+    s.paper = widget.editor.core.State.new("")
+    transcript(mut s)
+}
+
+/// Change the active request without carrying over drafts, approvals or completions.
+pub fn visit(mut s: State, move page: Option<Page>, options: desktop.settings.Assistant) {
+    if s.page == page && s.options == options { return }
+    stop(mut s)
+    s.sent = ""
+    s.options = options.clone()
+    s.page = move page
+    s.work.push(.Reset)
+    let .Some(p) = s.page else { s.open = false; return }
+    let at = s.threads.find_index({ t => t.folder == p.folder && t.path == p.path }) ?? s.threads.len()
+    if at == s.threads.len() { s.threads.push(.{ folder: p.folder.clone(), path: p.path.clone() }) }
+    s.at = at
+    s.prose = widget.prose.State.new()
+    s.back = 0
+    transcript(mut s)
+}
+
+/// Prepare a preview without asking the provider.
+pub fn prepare(mut s: State, move context: Context) {
+    let .Some(page) = s.page else { return }
+    if !s.options.on || !(s.phase is .Idle) { return }
+    if s.mode is .Complete && (!page.trusted || !s.options.completion || context.cursor.is_none()) {
+        s.note = "ต้องเปิดการเติมโค้ดและเชื่อถือ collection ก่อน"
+        return
+    }
+    let t = s.threads[s.at]
+    let plan = Plan { page: page.clone(), mode: s.mode, options: s.options.clone(), context, history: t.lines.clone(),
+        words: if s.mode is .Complete { "" } else { t.draft.value.trim().clone() } }
+    s.serial += 1
+    s.phase = .Preparing
+    s.note = ""
+    s.work.push(.Begin { serial: s.serial, plan: Box.new(move plan) })
+}
+
+/// Start only the exact reviewed question. No blocking reads here.
+pub fn dispatch(mut s: State, queue: std.sync.Channel<Work>, settings: desktop.settings.Values) needs { ai.provider.Assistant } {
+    if s.enabled && !settings.assistant.on {
+        ai.provider.Assistant.set(.{ on: false })
+        s.enabled = false
+    }
+    if s.cancel.take() is .Some(id) { ai.provider.Assistant.cancel(id) }
+    for job in move std.mem.take(mut s.work) { let _ = queue.send(move job) }
+    if !(s.phase is .Approved(_)) { return }
+    let .Approved(q) = move std.mem.replace(mut s.phase, .Idle) else { return }
+    if !settings.assistant.on || settings.assistant != s.options { return }
+    let setup = ai.provider.Setup { on: true }
+    desktop.settings.choose(settings, mut setup.route)
+    setup.route.ca_path = settings.ca_path.clone()
+    s.enabled = true
+    ai.provider.Assistant.set(move setup)
+    let id = ai.provider.Assistant.ask(move q)
+    s.phase = .Reading(id)
+    let _ = queue.send(.Read(id))
+}
+
+/// Route a panel event. Links in generated Markdown never open anything.
+pub fn on(mut s: State, move m: Msg, mut c: ui.Cmds<Msg>) -> Action {
+    if m is .Configure { return .Configure }
+    if m is .Toggle {
+        if !s.options.on { return .Configure }
+        s.open = !s.open
+        if !s.open { stop(mut s) }
+        return .None
+    }
+    if s.page.is_none() || !s.options.on { return .None }
+    match move m {
+        .Mode(mode) => {
+            stop(mut s)
+            s.open = true
+            s.mode = mode
+            if mode is .Complete { return .Prepare }
+        }
+        .Write(change) if s.phase is .Idle => { let _ = s.threads[s.at].draft.apply_change(change) }
+        .Inspect if !(s.phase is .Review(_)) && !s.sent.is_empty() => {
+            s.inspect = !s.inspect
+            if s.inspect { s.paper = paper(s.sent) }
+            else if s.phase is .Diff(e) { s.paper = paper(e.shown) }
+        }
+        .Preview if s.phase is .Idle => return .Prepare
+        .Send if s.phase is .Review(_) => {
+            let .Review(q) = move std.mem.replace(mut s.phase, .Idle) else { return .None }
+            if !(s.mode is .Complete) && s.threads[s.at].draft.value.trim().is_empty() && s.stream.is_empty() {
+                s.phase = .Review(move q)
+                s.note = "พิมพ์คำถามก่อนส่ง"
+                return .None
+            }
+            s.sent = s.paper.text()
+            s.phase = .Approved(move q)
+            s.note = ""
+            s.back = 0
+            s.follow = true
+            s.paper = widget.editor.core.State.new("")
+        }
+        .Accept if s.phase is .Diff(_) => {
+            let .Diff(e) = move std.mem.replace(mut s.phase, .Idle) else { return .None }
+            stop(mut s)
+            return .Apply(move e)
+        }
+        .Stop | .Reject => stop(mut s)
+        .Read(msg) => {
+            if msg is .Scroll(_) | .Key(_) { s.follow = msg is .Key(.End) }
+            let _ = widget.prose.on(mut s.prose, msg)
+        }
+        .Paper(msg) => {
+            let child = ui.Cmds.new<widget.editor.core.Msg>()
+            widget.editor.core.on(mut s.paper, msg.clone(), mut child)
+            child.drain { move e => c.push(e.map(paper_msg)) }
+        }
+        .Copy if s.copy < s.copies.len() => s.clipboard = .Some(s.copies[s.copy].clone())
+        .NextCode if !s.copies.is_empty() => s.copy = (s.copy + 1) % s.copies.len()
+        .Older => { s.back += 1; transcript(mut s) }
+        .Latest => { s.back = 0; transcript(mut s) }
+        _ => {}
+    }
+    .None
+}

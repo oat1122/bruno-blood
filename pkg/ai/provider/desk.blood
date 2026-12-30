@@ -1,0 +1,147 @@
+namespace ai.provider
+
+/// What the person has set. The default lets nothing out.
+@derive(Eq)
+pub struct Setup {
+    /// Whether the assistant is on at all.
+    on: bool = false
+    /// Proxy and authorities, as for every other request of the app. Certificates are always checked.
+    route: model.contract.WireOptions = model.contract.WireOptions {}
+    /// Longest time without a sign of life from the provider. Thinking can be silent.
+    silence_ms: u64 = 180_000
+}
+
+/// Names one question that is under way.
+@derive(Copy, Eq, Hash, Show)
+pub struct AskId { priv raw: u64 }
+
+/// Where questions wait and what is known about models. Make one per app and share it by view.
+pub struct Desk {
+    priv board: std.sync.Mutex<Board>
+    /// Rings for `watch` when there is something to time.
+    priv bell: std.sync.Channel<()>
+}
+
+priv struct Board {
+    asks: Vec<Ask> = []
+    last: u64 = 0
+    setup: Setup = Setup {}
+    lists: Vec<Listing> = []
+    closed: bool = false
+}
+
+/// The models of one provider, as it gave them last.
+priv struct Listing { of: str, models: Vec<Model> }
+
+/// What others than its reader may see of a question.
+priv struct Ask {
+    id: u64
+    /// Away while its reader works on it.
+    talk: Option<Talk>
+    limit_ns: u64
+    cancelled: bool = false
+    silent: bool = false
+    wire: Option<model.contract.SendId> = .None
+    /// Since when its reader waits for the network.
+    since: Option<u64> = .None
+}
+
+pub fn Desk.new() -> Desk { Desk { board: std.sync.Mutex.new(Board {}), bell: std.sync.Channel.new<()>(1) } }
+
+/// Ends every question and lets `watch` return. Call it before the hub is stopped.
+pub fn Desk.stop(desk: Desk) needs { model.contract.Transport } {
+    desk.board.with { mut b => b.closed = true }
+    cancel_all(desk)
+    desk.bell.close()
+}
+
+/// Frees the desk after `watch` and every reader have returned.
+pub fn Desk.release(move desk: Desk) {
+    let Desk { board, bell } = move desk
+    let _ = std.sync.Mutex.into_inner(move board)
+    bell.release()
+}
+
+/// Ends questions whose provider has gone silent. Fork it once beside the workers of the hub; it sleeps while nobody asks.
+pub fn watch(desk: Desk) needs { model.contract.Transport } {
+    loop {
+        let (late, sleep, closed) = desk.board.with { mut b =>
+            let (late, sleep) = overdue(mut b, std.perf.now_ns())
+            (move late, sleep, b.closed)
+        }
+        for wire in late { model.contract.Transport.cancel(wire) }
+        if closed { return }
+        match sleep {
+            .Some(ns) => { let _ = desk.bell.recv_timeout(ns) }
+            .None => if (try desk.bell.recv()) is .Err(_) { return }
+        }
+    }
+}
+
+/// The exchanges that were silent for too long, and how long to sleep until the next one can be. Not at all without questions.
+priv fn overdue(mut b: Board, now: u64) -> (Vec<model.contract.SendId>, Option<u64>) {
+    let late: Vec<model.contract.SendId> = []
+    let sleep: Option<u64> = .None
+    for ask in mut b.asks {
+        // One whose reader is busy elsewhere can be late after a whole limit at the earliest.
+        let left = ask.limit_ns
+        if ask.since is .Some(since) && !ask.silent {
+            let waited = std.num.max(now, since) - since
+            if waited >= ask.limit_ns {
+                ask.silent = true
+                if ask.wire is .Some(wire) { late.push(wire) }
+            } else { left = ask.limit_ns - waited }
+        }
+        sleep = .Some(std.num.min(sleep ?? left, left))
+    }
+    (move late, sleep)
+}
+
+/// A new question, or without a `Talk` a list that is asked for. One that comes after `stop` is cancelled from the start.
+priv fn enter(desk: Desk, talk: |Setup| -> Option<Talk>, limit_ms: Option<u64> = .None) -> u64 {
+    let id = desk.board.with { mut b =>
+        b.last += 1
+        let limit = std.num.min(limit_ms ?? b.setup.silence_ms, b.setup.silence_ms) * 1_000_000
+        let asked = talk(b.setup)
+        let cancelled = b.closed || (asked.is_none() && !b.setup.on)
+        b.asks.push(Ask { id: b.last, talk: move asked, limit_ns: limit, cancelled })
+        b.last
+    }
+    let _ = desk.bell.try_send(())
+    id
+}
+
+priv fn seat_of(b: Board, id: u64) -> Option<u64> { b.asks.find_index({ a => a.id == id }) }
+
+priv fn leave(desk: Desk, id: u64) {
+    desk.board.with { mut b => if seat_of(b, id) is .Some(i) { let _ = b.asks.try_remove(i) } }
+}
+
+priv fn take_talk(desk: Desk, id: u64) -> Option<Talk> {
+    desk.board.with { mut b =>
+        let .Some(i) = seat_of(b, id) else { return .None }
+        std.mem.replace(mut b.asks[i].talk, .None)
+    }
+}
+
+priv fn give_back(desk: Desk, id: u64, move talk: Talk) {
+    desk.board.with { mut b => if seat_of(b, id) is .Some(i) { b.asks[i].talk = .Some(move talk) } }
+}
+
+priv fn is_cancelled(desk: Desk, id: u64) -> bool {
+    desk.board.with { b => if seat_of(b, id) is .Some(i) { b.asks[i].cancelled } else { true } }
+}
+
+priv fn cancel_one(desk: Desk, id: u64) needs { model.contract.Transport } {
+    let wire = desk.board.with { mut b =>
+        let .Some(i) = seat_of(b, id) else { return Option<model.contract.SendId>.None }
+        b.asks[i].cancelled = true
+        b.asks[i].wire
+    }
+    if wire is .Some(w) { model.contract.Transport.cancel(w) }
+}
+
+priv fn cancel_all(desk: Desk) needs { model.contract.Transport } {
+    let ids = desk.board.with { b => [a.id for a in b.asks] }
+    for id in ids { cancel_one(desk, id) }
+}

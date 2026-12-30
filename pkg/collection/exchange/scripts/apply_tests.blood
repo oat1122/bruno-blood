@@ -1,0 +1,88 @@
+namespace collection.exchange.scripts
+
+priv fn pending() needs { model.contract.FilesControl } {
+    model.contract.FilesControl.put("/shop/a.js", "module.exports = 1;")
+    model.contract.FilesControl.put("/shop/b.js", "module.exports = 2;")
+}
+
+test "untracked even empty Lua and later edits need express approval" {
+    provide { model.contract.Files.Fake, std.tasks.PoolTasks } {
+        pending()
+        model.contract.FilesControl.put("/shop/a.lua", "")
+        let first = survey("/shop")?
+        assert first.rows.len() == 2 && first.rows[0].state == .Never && first.rows[0].protected
+        assert first.rows[0].action == .Keep && first.rows[1].action == .Turn
+        assert turn_all("/shop", move first)?.works == 1
+        assert text("/shop/a.lua") == "" && text("/shop/b.lua").contains("return 2")
+        model.contract.FilesControl.put("/shop/b.lua", "-- mine")
+        let second = survey("/shop")?
+        assert second.rows[1].state == .Edited && second.rows[1].protected
+        second.rows[1].action = .Turn
+        assert (try turn_all("/shop", move second)) is .Err(.Refused(_))
+        model.contract.FilesControl.put("/shop/b.js", "module.exports = 3;")
+        let third = survey("/shop")?
+        assert third.rows[1].state == .Outdated && third.rows[1].protected
+        assert text("/shop/b.lua") == "-- mine"
+        third.rows[1].action = .Replace
+        assert turn_all("/shop", move third)?.works == 1 && text("/shop/b.lua").contains("return 3")
+    }
+}
+
+test "stale JavaScript or a newly created Lua cancels the batch" {
+    for path in ["/shop/b.js", "/shop/b.lua"] {
+        provide { model.contract.Files.Fake, std.tasks.PoolTasks } {
+            pending()
+            let first = survey("/shop")?
+            model.contract.FilesControl.put(path, "")
+            assert (try turn_all("/shop", move first)) is .Err(.Changed(p)) && p == path
+            assert model.contract.Files.info("/shop/a.lua")?.is_none()
+        }
+    }
+}
+
+priv layer Interrupted: model.contract.Files needs { model.contract.Files } {
+    fn create(path: str, content: [u8]) fails { model.contract.FileError } {
+        if path == "/shop/b.lua" { fail model.contract.FileError { path: path.clone(), kind: .NoSpace } }
+        model.contract.Files.create(path, content)?
+    }
+    fn remove(path: str, _was: [u8]) fails { model.contract.FileError } { fail model.contract.FileError { path: path.clone(), kind: .Other } }
+    ..
+}
+
+test "a restart after an interrupted turn restores the whole collection" {
+    provide { model.contract.Files.Fake, std.tasks.PoolTasks } {
+        pending()
+        let first = survey("/shop")?
+        let result = provide { Interrupted } { try turn_all("/shop", move first) }
+        assert result.is_err()
+        assert model.contract.Files.unfinished()?.len() == 1
+        let opened = collection.edit.open("/shop", mut collection.open.Index.empty(), [], mut model.Ids.new())?
+        assert opened.problem.is_none() && model.contract.Files.unfinished()?.is_empty()
+        for path in ["a.lua", "b.lua", HISTORY] { assert model.contract.Files.info("/shop/$path")?.is_none() }
+    }
+}
+
+priv layer LostPower: model.contract.Files needs { model.contract.Files } {
+    fn replace(path: str, was: [u8], content: [u8]) fails { model.contract.FileError } {
+        if path == "/shop/b.lua" || std.bytes.eq(content, "-- mine") {
+            fail model.contract.FileError { path: path.clone(), kind: .Other }
+        }
+        model.contract.Files.replace(path, was, content)?
+    }
+    ..
+}
+
+test "a restart finishes approved replacements and history together" {
+    provide { model.contract.Files.Fake, std.tasks.PoolTasks } {
+        pending()
+        for file in ["a", "b"] { model.contract.FilesControl.put("/shop/$file.lua", "-- mine") }
+        let choices = survey("/shop")?
+        for row in mut choices.rows { row.action = .Replace }
+        let result = provide { LostPower } { try turn_all("/shop", move choices) }
+        assert result.is_err() && model.contract.Files.unfinished()?.len() == 1
+        let opened = collection.edit.open("/shop", mut collection.open.Index.empty(), [], mut model.Ids.new())?
+        assert opened.problem.is_none() && model.contract.Files.unfinished()?.is_empty()
+        assert text("/shop/a.lua").contains("return 1") && text("/shop/b.lua").contains("return 2")
+        assert survey("/shop")?.rows.all({ row => row.state == .Untouched })
+    }
+}

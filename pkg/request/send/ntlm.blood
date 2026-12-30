@@ -1,0 +1,128 @@
+namespace request.send
+
+priv enum Round { Plain, Probe, Negotiate(str), Authenticate(str) }
+
+@derive(Copy)
+priv enum NtlmPhase { Probe, Negotiate, Final, ReuseGet }
+
+priv struct NtlmLeg { identity: str, phase: NtlmPhase }
+
+priv fn ntlm_visit(mut c: net.h1.Client, mut trip: Trip, leg: Leg) -> Passage needs {
+    net.r#loop.Transport, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks
+    model.contract.Secrets, model.contract.Keys, request.cookie.Cookies
+} {
+    let round = Round.Probe
+    let scheme = request.auth.ntlm.Scheme.Ntlm
+    let restarted = false
+    loop {
+        let cause = if !(round is .Probe) { model.contract.Cause.SignIn }
+            else if trip.hops == 0 { model.contract.Cause.Request } else { model.contract.Cause.Redirect }
+        let started = std.time.wall_ns() / 1_000_000
+        let done = ask(mut c, mut trip, .{ leg, ntlm: .Some(round) })
+        conceal_challenge(mut trip.mask, done)
+        let retry = !restarted && done.failure is .Some(f) && f.kind is .Closed && (done.probe || done.unsent)
+        let next = Round.Plain
+        if retry {
+            next = .Probe
+            restarted = true
+        } else if done.challenged && done.failure.is_none() && done.head is .Some(head) {
+            if round is .Probe {
+                if request.auth.ntlm.offer(head) is .Some(s) {
+                    scheme = s
+                    next = .Negotiate(s.start())
+                } else { replay(leg.post, mut done) }
+            } else if trip.account is .Some(account) {
+                match try scheme.answer(head, account) {
+                    .Ok(value) => { next = .Authenticate(move value) }
+                    .Err(e) => { done.failure = .Some(unsigned(ntlm_reason(e))) }
+                }
+            }
+        }
+        note(mut trip, leg.post, done, .{ cause, started })
+        if next is .Plain {
+            if done.probe || done.failure.is_some() || done.head is .Some(h) && h.status is 401 | 407 {
+                if c.part_with() is .Some(parcel) { c.discard(parcel) }
+            }
+            return done
+        }
+        if next is .Negotiate(value) | .Authenticate(value) {
+            let start = std.bytes.find_byte(value, 0, value.len(), 32) + 1
+            hide(mut trip.mask, value[start..])
+        }
+        round = move next
+    }
+}
+
+priv fn ntlm_reason(e: request.auth.ntlm.Error) -> str {
+    match e {
+        .Legacy => "The server did not offer NTLMv2 with extended session security and target information. NTLMv1 and LM are refused."
+        .Mechanism => "The server did not continue NTLM negotiation."
+        .Malformed => "The NTLM challenge is malformed."
+        .TooLarge => "The NTLM message is too large."
+        .Entropy => "This Mac gave no random numbers for NTLM."
+    }
+}
+
+priv fn conceal_challenge(mut mask: Mask, done: Passage) {
+    let .Some(head) = done.head else { return }
+    for h in head.headers {
+        if !std.text.eq_ignore_ascii_case(h.name, "www-authenticate") { continue }
+        for word in std.text.split_whitespace(h.value.replace(",", " ")) { hide_long(mut mask, word) }
+    }
+}
+
+priv fn ntlm_key(mut key: net.pool.Key, identity: str) {
+    key.certificate = "NTLM $identity ${key.certificate}"
+}
+
+priv fn binding(account: request.auth.ntlm.Account, url: str, headers: Vec<model.contract.Header>) -> str {
+    let user = account.user
+    let domain = account.domain
+    let name = "${user.len()}:$user${domain.len()}:$domain"
+    let host = place_of(url)
+    for h in headers { if std.text.eq_ignore_ascii_case(h.name, "host") { host.push("\n${h.value}") } }
+    std.enc.hex_str(std.crypto.sha256("$name${host.len()}:$host${account.password.open()}"))
+}
+
+@derive(Copy)
+priv struct Handshake { step: view Step, round: view Round, account: view request.auth.ntlm.Account }
+
+priv fn ntlm_exchange(mut c: net.h1.Client, post: Post, handshake: Handshake) -> Passage
+    needs { net.r#loop.Transport, std.sys.Net, std.sys.Poll, std.sys.Fs, std.tasks.Tasks } {
+    let (step, round) = (handshake.step.to_owned(), handshake.round)
+    let auth = NtlmLeg { identity: binding(handshake.account, step.request.url, step.headers), phase: .Final }
+    let simple = step.request.method is .Get && step.request.body is .Empty
+    let headers = step.headers.to_owned()
+    if round is .Negotiate(value) | .Authenticate(value) { headers.push(.{ name: "Authorization", value: value.clone() }) }
+    if round is .Authenticate(_) { return exchange(mut c, post, Step { headers, ntlm: .Some(auth), ..step }) }
+    if round is .Probe {
+        let route = try address(step.request.url, step.request.options)
+        if move route is .Ok(to) {
+            ntlm_key(mut to.key, auth.identity)
+            if c.holds(to.key) {
+                if simple { auth.phase = .ReuseGet }
+                return exchange(mut c, post, Step { headers, ntlm: .Some(auth), ..step })
+            }
+        }
+    }
+    let probe = model.contract.WireRequest { url: step.request.url.clone(), options: step.request.options.clone() }
+    let clean = headers.filter { h =>
+        let name = std.text.ascii_lower_str(h.name)
+        !(name is "content-length" | "transfer-encoding" | "expect" | "connection" | "content-type" | "content-encoding")
+    }
+    auth.phase = if round is .Probe { .Probe } else { .Negotiate }
+    let separate = !simple || round is .Negotiate(_)
+    let done = exchange(mut c, post, Step { request: probe, headers: clean, ntlm: .Some(auth), lasting: !separate && step.lasting, ..step })
+    if separate && done.failure.is_none() && done.head is .Some(head) && head.status < 300 {
+        done.failure = .Some(unsigned("The server accepted a GET without an NTLM challenge. The requested operation was not sent."))
+    }
+    done.probe = true
+    done
+}
+
+priv fn pinned(mut c: net.h1.Client, request: net.h1.Request, mut ear: Ear) -> net.h1.Outcome needs { net.r#loop.Transport } {
+    if !c.holds(request.key) { return c.conclude(.Some(.Disconnected)) }
+    if (try c.talk(request, mut ear)) is .Err(fault) { return c.conclude(.Some(fault)) }
+    c.record { mut result => result.reused = true }
+    c.conclude(.None)
+}

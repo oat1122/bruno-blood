@@ -1,0 +1,126 @@
+/// One line for many calls, and readers that are slower than the server.
+namespace net.grpc.call
+
+/// Runs `steps` with a client that is connected to a server.
+priv fn beside(manner: peer.Manner, errand: Errand) -> (Vec<str>, Vec<str>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.tasks.Tasks, std.sys.Clock } fails { std.sys.IoError } {
+    let stand = peer.Stand.open(manner, peer.Known {})?
+    let names = net.r#loop.Resolver.new()
+    let out: Vec<str> = []
+    scope {
+        let resolver = fork { names.serve() }
+        let server = fork { let _ = try stand.serve() }
+        provide { net.r#loop.Tcp } { if (try run_errand(names, stand.port, errand)) is .Ok(told) { out = told.clone() } }
+        stand.stop()
+        names.stop()
+        server.join_ok()
+        resolver.join_ok()
+    }
+    let seen = stand.seen()
+    stand.release()
+    names.release()
+    (move out, move seen)
+}
+
+@derive(Copy, Eq)
+priv enum Errand { Rest(u64), Slow, Halt }
+
+priv fn run_errand(names: net.r#loop.Resolver, port: u16, errand: Errand) -> Vec<str>
+    needs { net.r#loop.Transport, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let stop = std.sync.Atomic.new(false)
+    let client = net.h1.Client.open(names, stop)?
+    let p = Post.open()?
+    let _ = try p.dial(mut client, request_to(port))
+    let out = match errand {
+        .Rest(ms) => rest_between(mut p, port, ms, stop)?
+        .Slow => leave_it(mut p, port)?
+        .Halt => halt(mut p, port)?
+    }
+    p.close()?
+    client.close()?
+    out
+}
+
+/// Three calls with a rest in between, on one line.
+priv fn rest_between(mut p: Post, port: u16, ms: u64, stop: std.sync.Atomic<bool>) -> Vec<str>
+    needs { net.r#loop.Transport, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    for _ in 0u64..3 {
+        let heard = hear_all(mut p, [Wish {}], port)?
+        out.push(ended(heard[0]))
+        let .Some(rested) = p.rest() else {
+            out.push("no rest")
+            return out
+        }
+        std.sys.Clock.sleep(.{ ns: (ms * 1_000_000).to_i64() })
+        out.push("${p.adopt(move rested, stop)}")
+    }
+    out
+}
+
+/// Asks for 40 MB and reads nothing for a while.
+priv fn leave_it(mut p: Post, port: u16) -> Vec<str> needs { net.r#loop.Transport } fails { std.sys.IoError } {
+    let c = Call.new(1, ask_of(Wish { path: "/t.S/Many", metadata: [("x-count", "400")] }, port))
+    c.put(std.text.repeat("x", 100_000))
+    c.finish()
+    p.road.start(move c)
+    let until = std.perf.now_ns() + 300_000_000
+    while std.perf.now_ns() < until { p.turn(until)? }
+    let kept = p.road.calls[0].pile.bytes.len()
+    let (count, bytes) = (0u64, 0u64)
+    let limit = std.perf.now_ns() + 15_000_000_000
+    let largest: u64 = 0
+    while p.road.active() > 0 && std.perf.now_ns() < limit {
+        while p.road.next(1) is .Some(news) { if news is .Message(m) { count += 1; bytes += m.bytes.len() } }
+        for c in p.road.calls { largest = std.num.max(largest, c.pile.bytes.cap()) }
+        if p.road.active() > 0 { p.turn(limit)? }
+    }
+    ["${if kept <= 16_777_216 && kept > 0 { "true" } else { "kept $kept" }}", "$count", "$bytes", "${if largest <= 33_554_432 { "true" } else { "largest $largest" }}"]
+}
+
+/// Cancels while the server floods, and says how long the last word took.
+priv fn halt(mut p: Post, port: u16) -> Vec<str> needs { net.r#loop.Transport } fails { std.sys.IoError } {
+    let c = Call.new(1, ask_of(Wish { path: "/t.S/Many", metadata: [("x-count", "4000000")] }, port))
+    c.put("0123456789")
+    c.finish()
+    p.road.start(move c)
+    let until = std.perf.now_ns() + 200_000_000
+    while std.perf.now_ns() < until {
+        p.turn(until)?
+        while p.road.next(1) is .Some(_) {}
+    }
+    let from = std.perf.now_ns()
+    p.road.cancel(1)
+    p.turn(from)?
+    let took = std.perf.now_ns() - from
+    let after = hear_all(mut p, [Wish {}], port)?
+    ["${took < 50_000_000}", ended(after[0])]
+}
+
+@timeout(ms: 20000)
+test "a line rests between calls and goes on, also after a while" {
+    let (told, seen) = provide { std.sys.Host, std.tasks.PoolTasks } { beside(peer.Manner {}, .Rest(5))? }
+    assert told == ["0 ", "true", "0 ", "true", "0 ", "true"] && seen.count({ l => l.ends_with(" open") }) == 1
+    let (later, one) = provide { std.sys.Host, std.tasks.PoolTasks } { beside(peer.Manner {}, .Rest(2100))? }
+    assert later == told && one.count({ l => l.ends_with(" open") }) == 1
+}
+
+@timeout(ms: 30000)
+test "a server that sends 40 MB waits for a slow reader, and all of it comes" {
+    let (told, _) = provide { std.sys.Host, std.tasks.PoolTasks } { beside(peer.Manner {}, .Slow)? }
+    if told != ["true", "400", "40000000", "true"] { std.test.fail_msg("$told") }
+}
+
+@timeout(ms: 20000)
+test "a cancel in the middle of a flood is told at once, and the line serves the next call" {
+    let (told, seen) = provide { std.sys.Host, std.tasks.PoolTasks } { beside(peer.Manner {}, .Halt)? }
+    assert told == ["true", "0 "] && seen.any({ l => l == "1:1 reset 8" })
+}
+
+@timeout(ms: 20000)
+test "a call of the client goes on while the server takes nothing, and its memory is what was put" {
+    let deaf = Wish { messages: [std.text.repeat("x", 1_000_000)], metadata: [("x-deaf", "1")], timeout_ms: 300 }
+    let (heard, seen) = provide { std.sys.Host, std.tasks.PoolTasks } { play([deaf, Wish {}])? }
+    assert ended(heard[0]) == "4 The time limit of the call is over." && !heard[0].news.contains("wrote 1")
+    assert ended(heard[1]) == "0 " && seen.any({ l => l == "1:1 reset 8" })
+}

@@ -1,0 +1,76 @@
+namespace desktop.shell
+
+priv fn token_echo(move auth: model.Auth, token: str) -> store.history.Past
+    needs { std.r#test.Asserts, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Dns, std.tasks.Tasks,
+        model.contract.Secrets, request.cookie.Cookies, store.history.History }
+    fails { std.sys.IoError, model.contract.SecretError, request.auth.oauth2.Refusal, std.NotFound } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let job = request.send.Job { request: .{ url: "http://127.0.0.1:$port/items", auth }, attended: true, context: .{ root: "/shop" } }
+    if job.request.auth.mode is .Oauth2 { store_for_load(job)? }
+    let hub = request.send.Hub.new(1)
+    defer hub.release()
+    let echo = AnswerCase { header: "X-Copy: $token\r\n", echo: "copy=$token" }
+    let past: Option<store.history.Past> = .None
+    let wire = ""
+    scope {
+        let server = fork { serve_history(listener, echo)? }
+        let worker = fork { courier(hub) }
+        let names = fork { request.send.resolve(hub) }
+        past = keep_history(hub, move job, echo)
+        hub.stop()
+        worker.join_ok()
+        names.join_ok()
+        wire = server.join()?
+    }
+    assert wire.contains(token)
+    past.get()?
+}
+
+@timeout(ms: 30000)
+test "localhost echoes of OAuth and API tokens stay out of saved example headers and content" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Files.Fake, model.contract.Secrets.Fake, request.cookie.Cookies.Memory,
+        desktop.catalog.Catalog.Disk("/cache"), Folders.Fake(.None), desktop.response.SavePanel.Fake(.None), desktop.response.body.Pictures.Fake,
+        store.history.History.Fake, Scripted, model.contract.Transport.Fake } {
+        let oauth = load_login("http://localhost/orders").request.auth.clone()
+        let key = model.Auth { mode: .ApiKey, api_key: .{ name: "X-Key", value: .Unsaved(model.Secret.new("made-up-8135")), place: .Header } }
+        let c = ui.Cmds.new<Msg>()
+        let s = opened_shop(mut c)
+        for (auth, token) in [(oauth, "made-up-saved"), (key, "made-up-8135")] {
+            let past = token_echo(auth.clone(), token)?
+            model.contract.TransportControl.reply("", model.contract.answer(200, "copy=$token"))
+            keep_answer(mut s, past, mut c)
+        }
+        assert examples_of(s).len() == 2
+        on(mut s, .Save, mut c)
+        settle(mut s, mut c)
+        let file = model.contract.FilesControl.text_of(PATH).get()?
+        assert !dirty(s) && file.split("[example]").len() == 3 && file.contains("copy=<hidden>")
+        assert !file.contains("made-up-saved") && !file.contains("made-up-8135")
+    }
+}
+
+test "try runs the collection script but neither captures nor checks nor runs the parent script" {
+    provide { model.contract.Files.Fake, model.contract.Secrets.Fake, std.tasks.PoolTasks, desktop.catalog.Catalog.Disk("/cache"), Folders.Fake(.None),
+        std.sys.Random.Fixed, std.sys.Clock.Fixed, model.contract.Transport.Fake, Written, desktop.response.SavePanel.Fake(.None), desktop.response.body.Pictures.Fake } {
+        let c = ui.Cmds.new<Msg>()
+        let s = opened_shop(mut c)
+        let id = s.tabs.active
+        let i = document(s, id).get()?
+        s.documents[i].editor.document.examples = [.{ id: s.ids.next(), name: "child", url: "http://localhost/child" }]
+        s.documents[i].editor.document.post_vars = [.{ name: "parent", value: "res.status" }]
+        s.documents[i].editor.document.assertions = [.{ expression: "res.status", value: "599" }]
+        write_script(mut s, "function pre_request() error('parent ran') end")
+        s.workspace.collection.defaults.script.lua = "function pre_request() req.setHeader('X-From', 'collection') end"
+        model.contract.TransportControl.reply("", model.contract.answer(200, "{}"))
+        on(mut s, .Http { id, msg: .Select(.Examples) }, mut c)
+        on(mut s, .Http { id, msg: .Sample(.Show(.Request)) }, mut c)
+        let before = examples_of(s)
+        on(mut s, .Try(id), mut c)
+        settle(mut s, mut c)
+        assert addresses() == ["http://localhost/child"] && answered(s, id) == 200
+        assert model.contract.TransportControl.requests()[0].headers.any({ h => h.name == "X-From" && h.value == "collection" })
+        assert verdicts(s, id).is_empty() && s.runtime.is_empty() && examples_of(s) == before
+    }
+}

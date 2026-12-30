@@ -1,5 +1,6 @@
-// Values that scripts gave to the environment, the collection and the global variables, ahead of the files. Those of an
-// environment go to its file as soon as nobody else is at it, and the others last until the folder is closed.
+// Values that scripts gave to the environments and the collection, ahead of the files. Those of an environment, also of the
+// one that the workspace shares, go to its file as soon as nobody else is at it, and the others last until the folder is closed. What was written
+// by hand after a script began counts more than what the script gives.
 namespace desktop.shell
 
 @derive(Copy, Eq)
@@ -11,50 +12,69 @@ priv enum Fate {
     Memory
 }
 
-/// A change that the file of `environment` does not have.
-priv struct Ahead { environment: str, change: model.contract.VarChange, fate: Fate }
+/// A change that the file of `environment` does not have. The id is none when the send went out without one.
+priv struct Ahead { environment: model.Id, change: model.contract.VarChange, fate: Fate }
 
-/// Takes the variables that a send or a run gave, which went out with this environment.
-priv fn take_changes(mut s: State, environment: str, changes: Vec<model.contract.VarChange>) {
+/// Takes the variables that a send or a run gave, which went out with these environments. `run` is its number: it knows
+/// nothing of what got a higher one.
+priv fn take_changes(mut s: State, own: model.Id, shared: model.Id, run: u64, changes: Vec<model.contract.VarChange>) {
     apply(mut s.runtime, changes, mut s.ids)
     for change in changes {
-        if change.level is .Environment {
-            s.ahead.retain { a => a.environment != environment || a.change.name != change.name }
-            s.ahead.push(.{ environment: environment.clone(), change: change.clone(), fate: if change.keep { .Due } else { .Memory } })
-        } else if change.level is .Collection | .Global {
-            s.changed.retain { old => old.level != change.level || old.name != change.name }
+        if change.level is .Environment | .Global {
+            let environment = if change.level is .Global { shared } else { own }
+            if environment.exists() && shelf_of(s, environment).is_none() || is_newer(s, environment, change.name, run) { continue }
+            s.ahead.retain { a => !(a.environment == environment && a.change.level == change.level && a.change.name == change.name) }
+            s.ahead.push(.{ environment, change: change.clone(), fate: if change.keep { .Due } else { .Memory } })
+        } else if change.level is .Collection {
+            if is_newer(s, s.workspace.collection.id, change.name, run) { continue }
+            s.changed.retain { old => old.name != change.name }
             s.changed.push(change.clone())
         }
     }
     desktop.variables.panel.stir(mut s.variables, s.now)
 }
 
-/// What scripts gave that counts for a request with this environment.
-priv fn changes_in(s: State, environment: str) -> Vec<model.contract.VarChange> {
+/// What scripts gave that counts for a request with these environments.
+priv fn changes_in(s: State, own: model.Id, shared: model.Id) -> Vec<model.contract.VarChange> {
     let out = s.changed.clone()
-    for a in s.ahead { if a.environment == environment { out.push(a.change.clone()) } }
+    for a in s.ahead { if a.environment == (if a.change.level is .Global { shared } else { own }) { out.push(a.change.clone()) } }
     out
 }
 
 /// Writes what is due, one environment at a time. A run under way needs its passwords to stay.
 priv fn pay(mut s: State) {
-    if is_writing(s) || s.changing || s.loading != 0 || !(s.runner.phase is .Idle) || s.environments.is_dirty() || s.environments.is_busy() { return }
+    if is_writing(s) || s.looking || s.changing || s.loading != 0 || !(s.runner.phase is .Idle) || s.environments.is_dirty() || s.environments.is_busy() { return }
     let .Some(first) = s.ahead.find_index({ a => a.fate is .Due }) else { return }
-    let name = s.ahead[first].environment.clone()
-    let .Some(at) = s.workspace.environments.find_index({ e => e.name == name }) else {
-        for a in mut s.ahead { if a.environment == name { a.fate = .Memory } }
+    let id = s.ahead[first].environment
+    let .Some(which) = shelf_of(s, id) else {
+        for a in mut s.ahead { if a.environment == id { a.fate = .Memory } }
         return
     }
-    let now = s.workspace.environments[at].clone()
+    let .Some(at) = s.workspace.shelves[which].list.find_index({ e => e.id == id }) else { return }
+    let before = s.workspace.shelves[which].list[at].clone()
+    let now = before.clone()
+    let parents = request.vars.inherited(s.workspace.shelves[which].list, before, .Environment).layers
     let ids = s.ids.split(s.ahead.len())
     for a in mut s.ahead {
-        if a.environment != name || !(a.fate is .Due) { continue }
+        if a.environment != id || !(a.fate is .Due) { continue }
         a.fate = .Paying
-        put(mut now.variables, a.change, mut ids)
+        if !is_inherited(before, parents, a.change) { put(mut now.variables, a.change, mut ids) }
     }
-    if now == s.workspace.environments[at] { paid(mut s, true); return }
+    if now == before { paid(mut s, true); return }
     s.paying = true
-    write_environments(mut s, [.Write { path: s.workspace.files[at].clone(), was: name, now: move now }])
+    let path = s.workspace.shelves[which].files[at].clone()
+    write_environments(mut s, which, [.Write { path, was: before.name.clone(), now: move now }])
+}
+
+/// Whether the environment has this value from one that it extends, so that its own file does not need it.
+priv fn is_inherited(e: model.Environment, parents: Vec<model.contract.VarLayer>, change: model.contract.VarChange) -> bool {
+    if e.variables.any({ row => row.enabled && row.name == change.name }) { return false }
+    let .Some(.Plain(text)) = change.value else { return false }
+    let found = false
+    for layer in parents {
+        for row in layer.variables { if row.enabled && row.name == change.name { found = row.secret.is_none() && row.value == text && row.data_type == change.data_type } }
+    }
+    found
 }
 
 /// Rows that are switched off stay as they are.
@@ -78,23 +98,41 @@ priv fn paid(mut s: State, done: bool) {
     for a in mut s.ahead { if a.fate is .Paying { a.fate = .Memory } }
 }
 
-/// What the person, or another program, writes to a variable counts more than what a script gave it before.
-priv fn overrule(mut s: State, name: str, now: model.Environment) {
-    let .Some(at) = s.workspace.environments.find_index({ e => e.name == name }) else { return }
-    let was = s.workspace.environments[at].variables.clone()
-    s.ahead.retain { a => a.fate is .Paying || a.environment != name || says_same(was, now.variables, a.change.name) }
+/// The person, or another program, wrote these variables of an environment or of the collection. That counts more than what a
+/// script that began before gave them, or gives them later.
+priv fn overrule(mut s: State, place: model.Id, names: Vec<str>) {
+    if names.is_empty() { return }
+    let now = s.ids.next().number()
+    for name in names { s.written.insert(mark(place, name), now) }
+    s.ahead.retain { a => a.environment != place || !names.contains(a.change.name) }
+    if place == s.workspace.collection.id { s.changed.retain { change => !(change.level is .Collection) || !names.contains(change.name) } }
 }
 
-/// As `overrule`, for the variables of the collection.
-priv fn overrule_collection(mut s: State, now: Vec<model.Variable>) {
-    let was = s.workspace.collection.defaults.pre_vars.clone()
-    s.changed.retain { change => !(change.level is .Collection) || says_same(was, now, change.name) }
-}
+priv fn is_newer(s: State, place: model.Id, name: str, run: u64) -> bool { (s.written.lookup(mark(place, name)) ?? 0) > run }
 
-priv fn says_same(was: Vec<model.Variable>, now: Vec<model.Variable>, name: str) -> bool {
-    match (was.find({ v => v.enabled && v.name == name }), now.find({ v => v.enabled && v.name == name })) {
-        (.None, .None) => true
-        (.Some(a), .Some(b)) => a.value == b.value && a.secret == b.secret && a.data_type == b.data_type
-        _ => false
+priv fn mark(place: model.Id, name: str) -> str { "${place.number()} $name" }
+
+/// The names of the variables that are not the same in both.
+priv fn differing(was: Vec<model.Variable>, now: Vec<model.Variable>) -> Vec<str> {
+    let (old, new) = (told_by(was), told_by(now))
+    let out = [name.clone() for name in old.keys_view() if !new.contains(name)]
+    for i in 0..new.len() {
+        let name = new.keys_view()[i]
+        if !(old.get_view(name) is .Some(before) && before == new.values_view()[i]) { out.push(name.clone()) }
     }
+    out
+}
+
+/// The rows as far as a file can tell: that there is a secret, but not which.
+priv fn on_file(rows: Vec<model.Variable>) -> Vec<model.Variable> {
+    let out = rows.clone()
+    for row in mut out { if row.secret.is_some() { row.secret = .Some(.Plain("")) } }
+    out
+}
+
+/// What the rows say of each variable. Those that are switched off say nothing.
+priv fn told_by(rows: Vec<model.Variable>) -> Map<str, Vec<(str, Option<model.Sensitive>, model.DataType)>> {
+    let out = Map.new<str, Vec<(str, Option<model.Sensitive>, model.DataType)>>()
+    for row in rows { if row.enabled { out.push_entry(row.name.clone(), (row.value.clone(), row.secret.clone(), row.data_type)) } }
+    out
 }

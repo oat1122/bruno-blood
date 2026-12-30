@@ -1,0 +1,107 @@
+/// What the servers of a load run say.
+namespace net.h2.load
+
+/// Reads of one line before the others have their turn, and of one that takes nothing any more.
+priv const READS: u64 = 8
+priv const LAST_READS: u64 = 1000
+
+/// Goes on with a line that the poller named.
+priv fn take_news(mut c: Crowd, mut io: net.r#loop.Connections, load: Load, e: std.sys.PollEvent, mut buf: std.bytes.Bytes) needs { net.r#loop.Transport } {
+    let k = net.r#loop.index(e.token)
+    if k >= c.lanes.len() || !c.lanes[k].open || c.lanes[k].line.id != e.token { return }
+    if !c.lanes[k].up && !meet(mut c, mut io, load, k, e) { return }
+    if e.writable { c.lanes[k].line.ready() }
+    if !(e.readable || e.hangup || e.error) { return }
+    for _ in 0u64..READS { if !read_once(mut c, mut io, load, k, mut buf) || buf.len() < buf.cap() { return } }
+}
+
+/// One read of a line and what it tells. False when it brought nothing or ended the line.
+priv fn read_once(mut c: Crowd, mut io: net.r#loop.Connections, load: Load, k: u64, mut buf: std.bytes.Bytes) -> bool needs { net.r#loop.Transport } {
+    let fill = c.lanes[k].line.fill(mut io, mut buf)
+    if fill == .Wait { return false }
+    if fill != .Bytes {
+        lose(mut c, mut io, load, k, if fill == .Closed { .Closed } else { .Protocol })
+        return false
+    }
+    c.received += buf.len()
+    c.lanes[k].last = c.turn
+    let at: u64 = 0
+    while c.lanes[k].line.session.next(buf.view_of(), mut at) is .Some(event) {
+        if event is .Failed { .. } {
+            // The server is told why.
+            c.lanes[k].line.flush(mut io)
+            lose(mut c, mut io, load, k, .Protocol)
+            return false
+        }
+        hear_one(mut c, k, move event)
+    }
+    true
+}
+
+/// Ends a line that takes nothing any more, once everything is read that its server had said.
+priv fn last_words(mut c: Crowd, mut io: net.r#loop.Connections, load: Load, k: u64, mut buf: std.bytes.Bytes) needs { net.r#loop.Transport } {
+    for _ in 0u64..LAST_READS { if !read_once(mut c, mut io, load, k, mut buf) { break } }
+    if c.lanes[k].open { lose(mut c, mut io, load, k, .Closed) }
+}
+
+/// The dial is over. False when it brought no line.
+priv fn meet(mut c: Crowd, mut io: net.r#loop.Connections, load: Load, k: u64, e: std.sys.PollEvent) -> bool needs { net.r#loop.Transport } {
+    if e.error || e.hangup || !e.writable || net.r#loop.Transport.connected(mut io, e.token) is .None {
+        if !other_door(mut c, mut io, load, k) { lose(mut c, mut io, load, k, .Refused) }
+        return false
+    }
+    if load.secure && !net.r#loop.Transport.speaks_h2(mut io, e.token) {
+        lose(mut c, mut io, load, k, .Protocol)
+        return false
+    }
+    c.lanes[k].up = true
+    c.starting -= 1
+    count_lines(mut c, load)
+    true
+}
+
+priv fn hear_one(mut c: Crowd, k: u64, move event: net.h2.Event) {
+    match move event {
+        .Interim { owner, status, .. } => {
+            c.shots[owner].status = status
+            if status == 100 { c.shots[owner].asks = 0 }
+        }
+        .Head { owner, status, end, .. } => {
+            c.shots[owner].status = status
+            c.shots[owner].asks = 0
+            // As in a send: whoever gets such an answer does not read the rest of the request.
+            if status >= 300 { c.shots[owner].at = c.shots[owner].to }
+            if end { done(mut c, owner, .None) }
+        }
+        .Body { owner, start, stop, end } => part(mut c, k, owner, stop - start, end)
+        .Piece { owner, bytes, end } => part(mut c, k, owner, bytes.len(), end)
+        .Trailers { owner, .. } => done(mut c, owner, .None)
+        .Over { owner, end } => fell(mut c, k, owner, end)
+        .Leaving { .. } | .Failed { .. } => {}
+    }
+}
+
+/// Bytes of an answer. Nobody reads them, so the server gets room for more at once.
+priv fn part(mut c: Crowd, k: u64, i: u64, count: u64, end: bool) {
+    if end { return done(mut c, i, .None) }
+    let stream = c.shots[i].stream
+    c.lanes[k].line.session.release(stream, count)
+}
+
+/// A request that ended early. One that no server has handled waits for the next line.
+priv fn fell(mut c: Crowd, k: u64, i: u64, end: net.h2.End) {
+    // ENHANCE_YOUR_CALM. Some servers take nothing more on such a line.
+    if end is .Reset(11) { c.lanes[k].line.session.leaving = true }
+    // A run stays with one version, so a server that wants the other one has turned the request down.
+    let old = end.wants_old()
+    if !old && end.unhandled() && net.h1.may_repeat(.Unhandled, c.shots[i].tries, c.shots[i].status != 0) {
+        c.shots[i].line = 0
+        c.held.push_front(i)
+        return
+    }
+    match end {
+        .Reset(0) if c.shots[i].status >= 200 => done(mut c, i, .None)
+        .Unseen(_) | .Reset(_) | .Lost if !old => done(mut c, i, .Some(.Closed))
+        _ => done(mut c, i, .Some(.Protocol))
+    }
+}

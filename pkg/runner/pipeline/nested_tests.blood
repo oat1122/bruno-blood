@@ -1,0 +1,110 @@
+// Requests that scripts run inside of their own.
+namespace runner.pipeline
+
+@timeout(ms: 30000)
+test "runRequest runs the saved request with its folders, scripts, variables and tests, and hands on what it changed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, model.contract.Files.Fake, request.cookie.Cookies.Memory } {
+        town(2) { t =>
+            place_request(t, "auth/login", "/login", "function pre_request() req.setHeader('X-From', bru.getVar('from') .. bru.getFolderVar('region')) end
+function post_response() bru.setVar('token', res.body.token) bru.setEnvVar('kept', 'yes') end
+function tests() test('good', function() end) test('bad', function() expect(1).to.equal(2) end) print('inside') end")
+            place_file("auth/folder.api", "folder 1\nname: auth\n[vars.pre]\nregion: -north\n")
+            let code = "function pre_request() bru.setVar('from', 'outer') local r = bru.runRequest('auth/login') print(r.status, r.data.n, bru.getVar('token'), bru.getEnvVar('kept')) req.setHeader('X-Token', '{{token}}') end"
+            let s = reach_out(t, job(t, code))
+            let lines = s.review.outcome.printed
+            std.test.assert_eq_str("printed", std.text.join(lines, "\n"), "inside\nauth/login.api: bad: expected 1 to equal 2\n200\t5\tmade-up-1\tyes")
+            assert s.review.outcome.error.is_none()
+            std.test.assert_eq_str("tests", tests_of(s), "")
+            std.test.assert_eq_str("sent", sent_of(s), "ScriptPhase.PreRequest GET /login 200\nGET /echo 200")
+            let rows = heard(t)
+            assert rows[0].contains("X-From: outer-north\r\n") && rows[1].contains("X-Token: made-up-1\r\n")
+            assert changes_of(s).contains("token=made-up-1") && changes_of(s).contains("kept=yes")
+        }?
+    }
+}
+
+@timeout(ms: 30000)
+test "what cannot be run is said, and a skipped one is an answer" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, model.contract.Files.Fake, request.cookie.Cookies.Memory } {
+        town(2) { t =>
+            place_request(t, "skips", "/skips", "function pre_request() bru.runner.skipRequest() end")
+            place_request(t, "breaks", "/breaks", "function pre_request() error('no way') end")
+            place_request(t, "bad", "/status/500")
+            place_file("away.api", "http 1\nurl: http://127.0.0.1:1/\n")
+            place_file("asks.api", "http 1\nurl: http://127.0.0.1:${t.port}/{{?Code}}\n")
+            for (path, want) in [
+                ("nothing", "false\tbru.runRequest: invalid request path - nothing"), ("../../etc/x", "false\tbru.runRequest: invalid request path - ../../etc/x")
+                ("asks", "false\tbru.runRequest: Missing prompt ?Code")
+            ] {
+                let s = reach_out(t, job(t, "function tests() print(pcall(bru.runRequest, '$path')) end"))
+                std.test.assert_eq_str(path, said_of(s), want)
+            }
+            for (path, want) in [("skips", "skipped"), ("bad", "500")] {
+                std.test.assert_eq_str(path, said_of(reach_out(t, job(t, "function tests() print(bru.runRequest('$path').status) end"))), want)
+            }
+            for (path, want) in [("breaks", "no way"), ("away", "away.api: ")] {
+                let said = said_of(reach_out(t, job(t, "function tests() print(pcall(bru.runRequest, '$path')) end")))
+                if !said.contains("false\t") || !said.contains(want) { std.test.assert_eq_str(path, said, want) }
+            }
+            assert !heard(t).any({ row => path_of(row) == "/skips" || path_of(row) == "/breaks" })
+        }?
+    }
+}
+
+@timeout(ms: 30000)
+test "a request that runs itself is an error that names the circle, and four may stand inside each other" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, model.contract.Files.Fake, request.cookie.Cookies.Memory } {
+        town(2) { t =>
+            place_request(t, "outer/inner/get", "/echo", "function tests() bru.runRequest('a') end")
+            place_request(t, "a", "/a", "function tests() bru.runRequest('b') end")
+            place_request(t, "b", "/b", "function tests() bru.runRequest('outer/inner/get') end")
+            let round = reach_out(t, job(t, "function tests() bru.runRequest('a') end"))
+            assert shown_of(round).contains("a request cannot run itself: outer/inner/get.api → a.api → b.api → outer/inner/get.api")
+            assert heard(t).len() == 3
+            for i in 1u64..6 { place_request(t, "d$i", "/d$i", "function tests() bru.runRequest('d${i + 1}') end") }
+            let deep = reach_out(t, job(t, "function tests() bru.runRequest('d1') end"))
+            assert shown_of(deep).contains("requests can run each other 4 deep") && heard(t).len() == 5
+        }?
+    }
+}
+
+/// Uses the native stack to the full before it runs the next one.
+priv fn downward(next: str) -> str {
+    "local ways = {
+  function(f) ('a'):gsub('a', f) end, function(f) table.sort({ 2, 1 }, f) end, function(f) pcall(f) end,
+  function(f) return setmetatable({}, { __index = f }).x end, function(f) tostring(setmetatable({}, { __tostring = f })) end,
+}
+local done = false
+local function down(n)
+  if done then return end
+  if n > 0 then return ways[n % #ways + 1](function() down(n - 1) return 'x' end) end
+  done = true
+  $next
+end
+function tests() down(NATIVE) end".replace("NATIVE", "${NESTED - 4}")
+}
+
+@timeout(ms: 60000)
+test "five requests inside each other may all use the native stack" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, model.contract.Files.Fake, request.cookie.Cookies.Memory } {
+        town(2) { t =>
+            for i in 1u64..5 { place_request(t, "s$i", "/s$i", downward(if i == 4 { "print('bottom')" } else { "bru.runRequest('s${i + 1}')" })) }
+            let s = reach_out(t, job(t, downward("bru.runRequest('s1')")))
+            std.test.assert_eq_str("said", said_of(s), "bottom")
+            assert heard(t).len() == 5
+            let over = reach_out(t, job(t, downward("bru.runRequest('s1')").replace("down(${NESTED - 4})", "down($NESTED)")))
+            assert shown_of(over).contains("maximum call depth")
+        }?
+    }
+}
+
+@timeout(ms: 30000)
+test "the limits of one script hold for all that it runs" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, model.contract.Files.Fake, request.cookie.Cookies.Memory } {
+        town(2) { t =>
+            place_request(t, "many", "/m", "function tests() for i = 1, 60 do bru.sendRequest('http://127.0.0.1:${t.port}/n') end end")
+            let s = reach_out(t, job(t, "function tests() bru.runRequest('many') bru.runRequest('many') end"))
+            assert shown_of(s).contains("can send 100 requests") && heard(t).len() == 101
+        }?
+    }
+}

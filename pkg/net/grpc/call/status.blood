@@ -1,0 +1,148 @@
+/// How a call ended: the status of the server, or what gRPC makes of an end without one.
+namespace net.grpc.call
+
+/// The end of a call. Every call has exactly one.
+pub struct Status {
+    pub code: u32
+    pub message: str
+    /// Each is a `google.protobuf.Any` as bytes. Empty when there are none or when they cannot be read.
+    pub details: Vec<Vec<u8>> = []
+    pub trailers: Vec<Pair> = []
+    /// Whether the server gave this status. Otherwise `code` is what gRPC makes of what happened, and `message` says what that was.
+    pub said: bool = false
+    /// The HTTP status of the answer, 0 for none, and the start of a body that is not gRPC.
+    pub http: u16 = 0
+    pub page: Vec<u8> = []
+}
+
+pub const OK: u32 = 0
+pub const CANCELLED: u32 = 1
+pub const UNKNOWN: u32 = 2
+pub const DEADLINE_EXCEEDED: u32 = 4
+pub const PERMISSION_DENIED: u32 = 7
+pub const RESOURCE_EXHAUSTED: u32 = 8
+pub const UNIMPLEMENTED: u32 = 12
+pub const INTERNAL: u32 = 13
+pub const UNAVAILABLE: u32 = 14
+pub const UNAUTHENTICATED: u32 = 16
+
+/// The name of a code as the documents of gRPC write it. Empty for a number that has none.
+pub fn code_name(code: u32) -> str {
+    match code {
+        0 => "OK", 1 => "CANCELLED", 2 => "UNKNOWN", 3 => "INVALID_ARGUMENT", 4 => "DEADLINE_EXCEEDED", 5 => "NOT_FOUND"
+        6 => "ALREADY_EXISTS", 7 => "PERMISSION_DENIED", 8 => "RESOURCE_EXHAUSTED", 9 => "FAILED_PRECONDITION", 10 => "ABORTED"
+        11 => "OUT_OF_RANGE", 12 => "UNIMPLEMENTED", 13 => "INTERNAL", 14 => "UNAVAILABLE", 15 => "DATA_LOSS", 16 => "UNAUTHENTICATED"
+        _ => ""
+    }
+}
+
+/// An end that no server put into words.
+priv fn made_up(code: u32, message: str) -> Status { Status { code, message: message.clone() } }
+
+/// Reads the status out of trailers, or out of headers that are all there is. `None`: there is no status in them.
+priv fn status_in(fields: [http.H2Field]) -> Option<Status> {
+    let number = value_of(fields, "grpc-status")?
+    let trailers = pairs_of(fields)
+    if trailers.count({ p => p.name == "grpc-status" }) > 1 {
+        return .Some(Status { code: INTERNAL, message: "The server sent more than one grpc-status.", trailers })
+    }
+    let number_given: Option<u64> = try std.num.parse_u64(number.trim())
+    let .Some(code) = number_given else {
+        return .Some(Status { code: UNKNOWN, message: "The server sent the status \"${number.trim()}\", which is not a number.", trailers, said: true })
+    }
+    let message = percent(value_of(fields, "grpc-message") ?? "")
+    let details = details_in(value_of(fields, "grpc-status-details-bin") ?? "")
+    .Some(Status { code: std.num.min(code, 0xffff_ffff).to_u32(), message, details, trailers, said: true })
+}
+
+/// `google.rpc.Status` as Base64. What it repeats of code and message is not looked at, so an odd one costs only itself.
+priv fn details_in(text: str) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let .Some(raw) = binary(text) else { return out }
+    let bytes = raw.view_of()
+    let at: u64 = 0
+    while at < bytes.len() {
+        let .Some(key) = number_at(bytes, mut at) else { return [] }
+        let size: u64 = match key & 7 {
+            0 => {
+                if number_at(bytes, mut at) is .None { return [] }
+                0
+            }
+            1 => 8
+            5 => 4
+            2 => number_at(bytes, mut at) ?? std.u64.MAX
+            _ => return []
+        }
+        if size > bytes.len() - at { return [] }
+        if key == 26 { out.push(bytes[at..at + size].to_vec()) }
+        at += size
+    }
+    out
+}
+
+priv fn number_at(data: [u8], mut at: u64) -> Option<u64> {
+    let .Ok { value, next } = bind.read_uleb128(data, at) else { return .None }
+    at = next
+    .Some(value)
+}
+
+/// Undoes the percent encoding of a message. What is not one stays as it is, and what is no UTF-8 becomes a replacement.
+priv fn percent(text: str) -> str {
+    let data: [u8] = text
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < data.len() {
+        if data[at] == '%' && at + 2 < data.len() && nibble(data[at + 1]) < 16 && nibble(data[at + 2]) < 16 {
+            out.push_byte(nibble(data[at + 1]) * 16 + nibble(data[at + 2]))
+            at += 3
+            continue
+        }
+        out.push_byte(data[at])
+        at += 1
+    }
+    out.into_str_lossy()
+}
+
+priv fn nibble(c: u8) -> u8 {
+    if c >= '0' && c <= '9' { return c - '0' }
+    if c >= 'a' && c <= 'f' { return c - 'a' + 10 }
+    if c >= 'A' && c <= 'F' { return c - 'A' + 10 }
+    255
+}
+
+/// The code that gRPC gives to an HTTP status without a status of its own.
+priv fn code_of_http(status: u16) -> u32 {
+    match status {
+        400 => INTERNAL
+        401 => UNAUTHENTICATED
+        403 => PERMISSION_DENIED
+        404 => UNIMPLEMENTED
+        429 | 502 | 503 | 504 => UNAVAILABLE
+        _ => UNKNOWN
+    }
+}
+
+/// What it means for a call that its stream or its line ended without a status.
+pub fn status_of(end: net.h2.End) -> Status {
+    match end {
+        .Unseen(code) => made_up(UNAVAILABLE, "The server closed the connection without taking the call (GOAWAY ${net.h2.name_of(code)}).")
+        .Reset(code) => {
+            let name = net.h2.name_of(code)
+            match name {
+                "REFUSED_STREAM" => made_up(UNAVAILABLE, "The server refused the call without looking at it (RST_STREAM REFUSED_STREAM).")
+                "CANCEL" => made_up(CANCELLED, "The server cancelled the call (RST_STREAM CANCEL).")
+                "ENHANCE_YOUR_CALM" => made_up(RESOURCE_EXHAUSTED, "The server wants fewer calls (RST_STREAM ENHANCE_YOUR_CALM).")
+                "INADEQUATE_SECURITY" => made_up(PERMISSION_DENIED, "The connection is not secure enough for the server (RST_STREAM INADEQUATE_SECURITY).")
+                "HTTP_1_1_REQUIRED" => made_up(INTERNAL, "The server wants HTTP/1.1, which cannot carry gRPC.")
+                _ => made_up(INTERNAL, "The server ended the call without a status (RST_STREAM $name).")
+            }
+        }
+        .Broken(.HeadersTooLarge) => made_up(INTERNAL, "The metadata of the answer is larger than 64 KiB.")
+        .Broken(.Length) => made_up(INTERNAL, "The answer is not as long as its content-length says.")
+        .Broken(_) => made_up(INTERNAL, "The server broke a rule of HTTP/2 in its answer.")
+        .Lost => made_up(UNAVAILABLE, "The connection ended before the call did.")
+        .Failed(code) => made_up(UNAVAILABLE, "The server broke a rule of HTTP/2 (${net.h2.name_of(code)}), so the connection was closed.")
+        .Foreign => made_up(UNAVAILABLE, "What answers at this address does not speak HTTP/2.")
+        .Heavy => made_up(RESOURCE_EXHAUSTED, "The metadata of the request is larger than the server takes. Nothing was sent.")
+    }
+}

@@ -3,7 +3,10 @@ namespace runner.load.engine
 /// Nanoseconds and requests per second. Zero count or duration disables that limit.
 @derive(Copy)
 pub struct Options {
+    /// Over HTTP/1.1 one request at a time on each. Over HTTP/2 it is the requests at once, on as few connections as go.
     connections: u32 = 50
+    /// HTTP/2: requests at once on one connection. 0: as many as the server takes, at most 100.
+    streams: u32 = 0
     count: u64 = 0
     duration_ns: u64 = 0
     rate: f64 = 0.0
@@ -24,6 +27,8 @@ pub struct Control {
 priv struct Team {
     board: std.sync.Mutex<Board>
     next: std.sync.Atomic<u64>
+    /// HTTP/2 connections that were open at the same moment, of all workers together.
+    lines: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
     live: Option<std.sync.Sink<model.contract.LoadResult>>
     source: std.sync.Channel<Vec<u8>>
     options: Options
@@ -40,14 +45,20 @@ priv fn release(move team: Team) {
 @derive(Copy)
 priv struct Window { start: u64, until: u64, deadline: u64, warm: bool, index: u64 = 0 }
 
+/// The same window, so many nanoseconds later.
+priv fn Window.later(w: Window, by: u64) -> Window {
+    Window { start: w.start + by, until: w.until.saturating_add(by), deadline: w.deadline.saturating_add(by), ..w }
+}
+
 @derive(Copy)
 priv struct Lane {
     stop: view std.sync.Atomic<bool>
     window: Window
-    tls: Option<view std.sync.Channel<model.contract.SendEvent>> = .None
+    link: Option<view request.send.Link> = .None
 }
 
-priv fn worker(p: Prepared, g: Team, lane: Lane)
+/// Gives the nanoseconds that passed before the clock of the run started.
+priv fn worker(p: Prepared, g: Team, lane: Lane) -> u64
     needs { net.r#loop.Transport, std.sys.Poll, std.sys.Net } fails { std.sys.IoError } {
     let w = lane.window
     let n = g.options.connections.to_u64()
@@ -57,30 +68,36 @@ priv fn worker(p: Prepared, g: Team, lane: Lane)
     defer io.shutdown()?
     io.route = .Some(road(p))
     io.via = p.via.clone()
+    let chosen = choose(mut io, p, g, lane)?
+    w = w.later(chosen.took)
     let exhausted = std.sync.Channel.new<std.sys.IoError>(1)
     defer exhausted.release()
     let schedule = net.pool.Schedule {
         start: w.start, next: g.next, count: if w.warm { 0 } else { g.options.count }, rate: g.options.rate
         source: if p.dynamic.is_some() { .Some(g.source) } else { .None }
-        tls: lane.tls, socket_errors: .Some(exhausted)
+        tls: if lane.link is .Some(link) { .Some(link.report) } else { .None }, socket_errors: .Some(exhausted)
     }
     let plan = net.pool.Plan {
         connections: size, batch: 96 / workers, until: w.until, deadline: w.deadline, timeout_ns: g.options.timeout_ns
         request: .{ wire: p.bytes, close: p.close, method: if p.method == "HEAD" { .Head } else { .Other }, status: 0, length: 0 }
         fallback: if g.addresses.len() > 1 { .Some(g.addresses[1]) } else { .None }
-        schedule: .Some(schedule)
+        schedule: .Some(schedule), first: chosen.first
     }
     let local = Local { tally: runner.load.stats.Tally.new() }
+    let load = net.h2.load.Load { plan, secure: p.to.scheme is .Https, streams: g.options.streams.to_u64(), lines: .Some(g.lines) }
     let report = provide { Dials(exhausted) } {
-        net.pool.drive(mut io, plan, lane.stop) { samples =>
-            if !w.warm {
-                let now = std.num.min(w.until, std.perf.now_ns())
-                tick(mut local, g, now - w.start)
-                count(mut local, samples)
-            }
-        }?
+        if chosen.h2 { net.h2.load.drive(mut io, load, lane.stop) { samples => add_up(mut local, g, w, samples) }? }
+        else { net.pool.drive(mut io, plan, lane.stop) { samples => add_up(mut local, g, w, samples) }? }
     }
     if !w.warm { finish(local, g, report) }
+    chosen.took
+}
+
+priv fn add_up(mut local: Local, g: Team, w: Window, samples: [net.pool.Sample]) {
+    if w.warm { return }
+    let now = std.num.min(w.until, std.perf.now_ns())
+    tick(mut local, g, now - w.start)
+    count(mut local, samples)
 }
 
 priv fn stopped(flag: std.sync.Atomic<bool>) -> bool { flag.load(.Acquire) || std.tasks.scope_cancelled() }
@@ -90,7 +107,7 @@ priv fn abort_team(stop: std.sync.Atomic<bool>) { stop.store(true, .Release) }
 priv fn plain(p: Prepared, g: Team, lane: Lane)
     needs { std.sys.Poll, std.sys.Net } fails { std.sys.IoError } {
     errdefer abort_team(lane.stop)
-    provide { net.r#loop.Tcp } { worker(p, g, lane)? }
+    provide { net.r#loop.Tcp } { let _ = worker(p, g, lane)? }
 }
 
 priv fn parallel(p: Prepared, g: Team, stop: std.sync.Atomic<bool>, w: Window)
@@ -113,18 +130,21 @@ priv fn phases(p: Prepared, ctl: Control, g: Team) -> model.contract.LoadResult
         if warm && duration == 0 { continue }
         if stopped(ctl.stop) { return .{ stopped: true, connections: g.options.connections } }
         g.next.store(0, .Relaxed)
+        g.lines.store(0, .Relaxed)
         let start = std.perf.now_ns()
         let until = if duration == 0 { std.u64.MAX } else { start.saturating_add(duration) }
         let window = Window { start, until, deadline: until, warm }
         if g.options.workers == 1 {
-            let lane = Lane { stop: ctl.stop, window, tls: if ctl.tls is .Some(link) { .Some(link.report) } else { .None } }
-            if (try worker(p, g, lane)) is .Err(e) { fail network(e) }
+            match try worker(p, g, Lane { stop: ctl.stop, window, link: ctl.tls }) {
+                .Ok(took) => { window = window.later(took) }
+                .Err(e) => { fail network(e) }
+            }
         } else { parallel(p, g, ctl.stop, window)? }
         if !warm {
-            let elapsed = std.num.min(std.perf.now_ns(), until) - start
             let cut = stopped(ctl.stop)
             return g.board.with { mut board =>
-                let result = board.run.result(elapsed, g.options.connections, cut)
+                let result = board.run.result(board.ended - window.start, g.options.connections, cut)
+                result.lines = g.lines.load(.Relaxed).to_u32()
                 if !board.waits.is_empty() {
                     result.waiting = board.waits.len()
                     result.with_waiting = board.run.latency_with(board.waits)

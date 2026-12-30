@@ -1,0 +1,116 @@
+namespace request.grpc
+
+/// Refuses the sign-ins that cannot sign a gRPC call at all.
+priv fn signs_calls(mode: model.AuthMode) fails { model.contract.Failure } {
+    match mode {
+        .Digest => { fail invalid("Digest cannot sign a gRPC call in: it answers a question that only HTTP servers ask.") }
+        .Ntlm => { fail invalid("NTLM cannot sign a gRPC call in: it signs in a connection of HTTP/1.1, and gRPC needs HTTP/2.") }
+        .EdgeGrid => { fail invalid("Akamai EdgeGrid cannot sign a gRPC call in: it signs requests over HTTP only.") }
+        _ => {}
+    }
+}
+
+/// Nothing goes out while the sign-in has a gap: an empty field that it needs, or a variable without a value.
+priv fn complete(job: request.send.Job, mut scope: request.vars.Scope) fails { model.contract.Failure } {
+    let auth = request.prepare.effective(job.request, job.context)
+    let probe = scope.clone()
+    let needed: Vec<(str, str)> = match auth.mode {
+        .Basic => [("user name", probe.render(auth.basic.username.clone(), .Text))]
+        .Wsse => [("user name", probe.render(auth.wsse.username.clone(), .Text))]
+        .Bearer => [("token", held(mut probe, auth.bearer)?)]
+        .ApiKey => [("name of the key", probe.render(auth.api_key.name.clone(), .Text)), ("value of the key", held(mut probe, auth.api_key.value)?)]
+        _ => []
+    }
+    for (what, value) in needed { if value.trim().is_empty() { fail invalid("The sign-in lacks its $what, so nothing was sent.") } }
+    let words = [n.1.clone() for n in needed]
+    match auth.mode {
+        .Basic => words.push(held(mut probe, auth.basic.password)?)
+        .Wsse => words.push(held(mut probe, auth.wsse.password)?)
+        _ => {}
+    }
+    for word in words {
+        let from = std.bytes.find(word, 0, word.len(), "{{")
+        let to = std.bytes.find(word, from, word.len(), "}}")
+        if to < word.len() { fail invalid("The sign-in uses ${word[from..to + 2]}, which has no value, so nothing was sent.") }
+    }
+}
+
+priv fn held(mut scope: request.vars.Scope, value: model.Sensitive) -> str fails { model.contract.Failure } {
+    scope.credential(value) ?? fail model.contract.Failure { kind: .MissingSecret, detail: "A secret of the sign-in has no value on this Mac." }
+}
+
+/// Adds the token of OAuth 2.0 and says which headers and parameters are private. The other sign-ins are in place already or
+/// sign each attempt anew.
+priv fn sign_in(mut w: model.contract.WireRequest, job: request.send.Job, mut scope: request.vars.Scope) -> request.redirect.Private
+    needs { model.contract.Secrets, std.sys.Clock } fails { model.contract.Failure } {
+    let auth = request.prepare.effective(job.request, job.context)
+    let own = request.redirect.Private { headers: scope.secret_headers.clone() }
+    let password: Option<model.Sensitive> = match auth.mode {
+        .Basic => .Some(auth.basic.password.clone())
+        .Wsse => .Some(auth.wsse.password.clone())
+        _ => Option<model.Sensitive>.None
+    }
+    if password is .Some(value) && scope.credential(value) is .Some(text) {
+        if value is .Plain(_) && !request.vars.is_long(text) { scope.filled.retain { s => s.open() != text } }
+        else { scope.filled.push(model.Secret.new(text.clone())) }
+    }
+    if auth.mode is .ApiKey {
+        let name = scope.render(auth.api_key.name.clone(), .Text)
+        let key = held(mut scope, auth.api_key.value)?
+        scope.filled.push(model.Secret.new(key.clone()))
+        if auth.api_key.place is .Header { own.headers.push(name) } else { own.param = name; own.value = key }
+    }
+    if auth.mode is .Oauth2 { token_in(mut w, job, mut scope, mut own)? }
+    own
+}
+
+priv fn token_in(mut w: model.contract.WireRequest, job: request.send.Job, mut scope: request.vars.Scope, mut own: request.redirect.Private)
+    needs { model.contract.Secrets, std.sys.Clock } fails { model.contract.Failure } {
+    let config = request.prepare.effective(job.request, job.context).oauth2.clone()
+    let p = request.auth.oauth2.plan(config, mut scope) ?? fail invalid("The settings of OAuth 2.0 are not complete, so nothing was sent.")
+    let needed = model.contract.Failure { kind: .SignIn, detail: "Sign in with OAuth 2.0 before this call." }
+    let kept = secret(job, request.auth.oauth2.slot(p, job.context.root)) ?? fail needed.clone()
+    let token = request.auth.oauth2.Token.unpack(kept) ?? fail needed.clone()
+    if !token.is_fresh(std.time.wall_ns() / 1000000) { fail needed.clone() }
+    if !(request.auth.oauth2.place(mut w, config, token, mut scope) ?? false) { fail needed.clone() }
+    scope.filled.append_move(token.secrets())
+    if config.token_place is .Query {
+        own.param = request.auth.oauth2.query_name(config, mut scope)
+        own.value = token.chosen(config.token_source)
+    }
+}
+
+/// Signs one attempt with AWS or OAuth 1. `first` is what goes out with the call, `whole` says that nothing follows.
+priv fn sign(p: Plan, w: model.contract.WireRequest, first: [u8], whole: bool) -> model.contract.WireRequest
+    needs { std.sys.Random, std.sys.Clock, model.contract.Keys } fails { model.contract.Failure } {
+    let .Some(s) = p.signer else { return w.clone() }
+    let kind = s.hash(w.headers)
+    if !whole && !(kind is .None) {
+        fail invalid(if s is .Aws(_) {
+            "AWS Signature signs all messages at once, which a call that streams them cannot offer. If the service allows it, add the metadata x-amz-content-sha256 with the value UNSIGNED-PAYLOAD."
+        } else { "OAuth 1 cannot sign the hash of messages that are still to come. Turn the body hash off for this call." })
+    }
+    let meter = request.auth.sign.Meter.new(kind)
+    meter.add(first)
+    let hash = meter.finish()
+    let signed = match try s.sign(.{ request: w, headers: w.headers, hash }) {
+        .Ok(signed) => signed.clone()
+        .Err(gap) => { fail invalid(gap_text(gap)) }
+    }
+    if signed.body.is_some() { fail invalid("OAuth 1 cannot put its parameters into the body of a gRPC call. Choose the header or the address.") }
+    let out = w.clone()
+    if signed.url is .Some(url) { out.url = url.clone() }
+    out.headers = [h.clone() for h in signed.headers if !std.text.eq_ignore_ascii_case(h.name, "host")]
+    out
+}
+
+priv fn gap_text(gap: request.auth.sign.Gap) -> str {
+    match gap {
+        .AwsKeys => "The AWS sign-in lacks its keys, so nothing was sent."
+        .AwsService => "The AWS sign-in lacks its service or region, so nothing was sent."
+        .Consumer => "The OAuth 1 sign-in lacks its consumer key, so nothing was sent."
+        .Key(why) => "The private key of OAuth 1 does not sign: $why"
+        .Entropy => "This Mac gave no random numbers."
+        _ => "This call cannot be signed, so nothing was sent."
+    }
+}

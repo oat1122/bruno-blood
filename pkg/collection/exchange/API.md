@@ -33,7 +33,7 @@ pub fn read(text: str, kind: convert.bru.Kind, mut ids: model.Ids) -> convert.br
 ```
 
 Pass a collection directory and the caller's id generator. Root failures stop the import.
-Read the report for skipped children, plain secrets requiring Keychain storage, unmapped fields
+Read the report for skipped children, unmapped fields
 and JavaScript awaiting translation. Treat JavaScript checks as `NotRun`.
 Entries are linked by `item.parent` (none at root), ordered within each parent, with new sequence
 numbers. `item.path` is a proposed relative destination, `source_path` identifies the input.
@@ -53,7 +53,7 @@ pub fn save(move from: collection.exchange.bruno.Import, parent: str) -> Saved
 pub struct Saved { folder: str, requests: u64, report: Vec<collection.exchange.bruno.Issue> }
 ```
 
-It takes what `bruno.read` and `postman.read` answer. The folder appears in `parent` when it is whole, and not at all when the
+It takes what the `read` of `bruno`, `bundle`, `postman`, `insomnia` and `openapi` answers. The folder appears in `parent` when it is whole, and not at all when the
 disk refuses. Then the secrets go to the Keychain, and the report has those it refused. Every environment keeps its name, unless
 another one has the same or it has none; its file gets a name that is free, and the report says so when that is not the name of
 the environment.
@@ -64,4 +64,17 @@ The Keychain may still have secrets of a collection that was in the same place. 
 - When the Keychain does not say what it has, the collection comes without passwords and secret variables, and so does one
   environment whose old secrets cannot be deleted. The report says so once.
 
-API READY
+# Bring a workspace of Bruno
+
+```blood
+namespace collection.exchange.workspace
+pub fn is_one(folder: str) -> bool needs { model.contract.Files }
+pub fn bring(path: str, parent: str, mut ids: model.Ids) -> collection.exchange.Saved
+    needs { model.contract.Files, model.contract.Secrets } fails { collection.edit.Error }
+```
+
+`bring` reads `workspace.yml` in `path` and writes `parent/<name>/` with `workspace.api`, the environments of `environments/*.yml` and one
+folder for each collection of the list, wherever that was. It fails only when the workspace itself cannot be read or written. A
+collection that cannot be brought is in the report and the others are there. One that is not on this Mac stays in the list when it has
+a Git address, so it can be cloned, and is left out when it has none. Bruno keeps secrets outside of these files, so their names come
+without values. `Saved.folder` is the workspace, not a collection.

@@ -21,7 +21,7 @@ provide { script.engine.Host.Nothing, Vars(state), Answer(response) } {
 - `run` drops what the script returns, `eval` gives its first value.
 - `Failure`: `kind` (`Syntax` `Runtime` `Host` `Limit` `Cancelled`), `message`, `at` (script and line), `calls` that led there, and `value`, what the script gave to `error`. The lines are those of the person's script, never of a module. A table given to `error` speaks through its `message`.
 - `stop.store(true, .Release)`, on any thread, ends a run as `Cancelled`, and so does cancelling the task that it runs in. The engine looks right before it calls the host, so no function, `print` or `require` reaches the host after that.
-- Other limits are the third argument: `Run.new(stop, memory, script.engine.Limits { steps: 1_000_000 })`. They hold for a script together with all that run inside it: 1,000,000,000 `steps`, which is 2 to 4 seconds of work, 128 MB of `memory` and 1 MB `printed`. Only the 10,000 `calls` inside calls are for each script.
+- Other limits are the third argument: `Run.new(stop, memory, script.engine.Limits { steps: 1_000_000 })`. They hold for a script together with all that run inside it: 1,000,000,000 `steps`, which is 2 to 4 seconds of work, 128 MB of `memory` and 1 MB `printed`. Only the 10,000 `calls` inside calls are for each script, and the 64 `native` ones of them that come out of `pcall`, `gsub`, `sort` and metamethods. Those take native stack, so a host that puts much between scripts inside each other lowers it.
 - A limit or a stop ends the script, the one that it runs inside, and all others of that run. No `pcall` catches it.
 - Running scripts hold at most 1.25 times the memory that is counted, alone or together. The worst that was measured, on an Apple M4, is 1.21 with 6 MB and 1.08 above 25 MB. What macOS may keep is counted too, so a script often holds much less than its limit. What macOS keeps of scripts that ended is not counted.
 - `compile` reads 1 MB of text at most, and uses up to 128 MB for that. It stops as a run does: `compile(name, text, .Some(stop), .Some(memory))`. Without them it has a memory of its own, and only cancelling its task stops it. What it returns belongs to the caller and is not counted.
@@ -270,8 +270,9 @@ layer Bru(state: view std.sync.Mutex<script.api.http.State>, renderer: view Inte
 - `getVar` follows Global < Collection < Environment < Folder < Request < Oauth2 < Runtime < Prompt. A later peer wins. `hasVar`, `getAllVars` and the unqualified setters and deletions address Runtime. The four `getAll…Vars` return ordered, unexpanded copies. Process values are also literal. `bru.interpolate` accepts text or a JSON table. Numbers, null and empty lists use `script.value`. Names allow ASCII letters, digits, underscore, dot and hyphen. Empty sets fail.
 - Read `state.context.layers` for the current variables and hand `state.outcome.changes` directly to batch. Entries are ordered `model.contract.VarChange` values. Text is unquoted, other values are JSON, null is `.Object` with text `null`, and deletion has `value: .None`. A setter that gets nil deletes. Environment, Global and Collection changes have `keep` set. `state.clears` records each delete-all as `Clear { level, keep, start, count }` with its zero-based range of individual deletions, even when empty. Leave disabled rows alone when saving.
 - `outcome.next` is `.Following` until a script sets a name or explicitly supplies nil (`.Stop`). `skip` and `stop` are independent. Populate `outcome.tests` and `state.assertions` for the two result readers. Assertion `rhsExpr` and `rhsOperand` use the available `expected` text. Capture prints in a host layer and redact prints and failures with `state.secrets` before reporting. Direct secret reads, bulk reads and renderer disclosures accumulate there across failures.
+- A new value that a script gives to a secret is an `.Unsaved` one in `outcome.changes`, hide it too. Redaction finds a secret where it stands whole, plain, percent-encoded, as JSON or in Base64. What a script makes out of one (reversed, cut in halves, hashed) cannot be recognised. Without trust `runner.pipeline` puts an answer into `state.response` in which the secrets are hidden already.
 - New variables are limited to 4,096 rows across layers, 1,024 bytes per name, and 1 MiB per value. The journal holds at most 8,192 changes and clear markers and 8 MiB of names and values. Secret reads retain at most 4,096 distinct values totalling 8 MiB. Expanded text and bulk tables are limited to 8 MiB each. The pipeline owns the initial input and must bound expansion while producing it.
-- `isSafeMode()` always returns true. Both minifiers are available. XML minification handles element whitespace, comments, CDATA and quoted attributes without resolving entities. `sleep` checks cancellation every 10 ms. D8 and the OAuth credential functions can be attached by later modules extending `bru`. The remaining differences are listed in [differences.md](../../docs/differences.md).
+- `isSafeMode()` always returns true. Both minifiers are available. XML minification handles element whitespace, comments, CDATA and quoted attributes without resolving entities. `sleep` checks cancellation every 10 ms. `script.api.net` adds requests and cookies, and the OAuth credential functions can be attached by a later module in the same way. The remaining differences are listed in [differences.md](../../docs/differences.md).
 
 Release measurements on Apple M4, 2026-12-30. Run `QUEUE_WAIT=600 tools/queue.sh alone tools/blood.sh test --release --show-output --tag slow pkg/script/api/bru/speed_tests.blood`. Eleven samples after warmup, with fresh VMs and all four globals installed. The write measures 500 new requests per sample, including creation and release of the mutex. The reads use existing synthetic response bytes and verify the selected value. Compilation is outside the measurements.
 
@@ -282,6 +283,28 @@ Release measurements on Apple M4, 2026-12-30. Run `QUEUE_WAIT=600 tools/queue.sh
 | `res("items[0].id")` in 10,695,798 bytes | 14.519 ms | 14.356–16.377 ms |
 | `res.getStatus()` on the same large response | 11.417 µs | 10.959–15.083 µs |
 | Heap bytes allocated for the large path query | 70,160 | 70,160–70,160 |
+
+## script.api.net
+
+`bru.sendRequest`, `bru.runRequest`, `bru.cookies` and `bru.cookies.jar()`. What scripts write and get is in section D8 of [LIBRARIES.md](../convert/js/api/LIBRARIES.md).
+
+```blood
+pub fn script.api.net.module() -> script.engine.Module                 // after script.value.module() and script.api.bru.module()
+pub fn script.api.net.library() -> Library fails { script.engine.Failure }   // once, beside the template
+pub layer script.api.net.Net(state: view std.sync.Mutex<script.api.http.State>, lib: view Library): script.engine.Host
+    needs { script.engine.Host, Errands }
+pub service script.api.net.Errands { send, run, cookies, set_cookie, delete_cookies, clear_cookies }
+pub enum script.api.net.Reply { Answered(model.contract.Response), Failed(model.contract.Failure), Skipped(str) }
+pub struct script.api.net.Cookie { name, value, domain, path, secure, http_only, expires, max_age, same_site }
+pub const script.api.net.UNTRUSTED: str                                // part of the error without trust
+```
+
+- Without `state.context.trusted` every call fails before `Errands` hears of it, and the message says how to allow it. This is the only place that checks.
+- A failure of the kind `Host` from `Errands` goes to the callback, or is raised. `Limit` and `Cancelled` end the script, also behind a callback.
+- `send` gets a complete `model.Request`: the address is encoded, the sign-in is Basic or none, and nothing in it is a template. An implementation must not fill in `{{`. An empty `url` for the cookies means the one of the script's own request.
+- `run` gets the `Run` of the caller. Start the scripts of the inner request with `how.inside()`, so that they share its limits.
+- A script reads at most 16 MiB of an answer and sends at most 16 MiB, because it has 128 MB for everything. An error says how large the answer was. JSON of more than 1 MiB is decoded when the script first reads `data`.
+- The two Lua libraries load when a script first uses them. A script that uses neither pays for one metatable.
 
 ## script.ported
 

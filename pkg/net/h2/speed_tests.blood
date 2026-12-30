@@ -1,0 +1,115 @@
+/// Numbers for the README. One at a time, with nothing else running:
+/// `tools/queue.sh alone tools/blood.sh test pkg/net/h2/speed_tests.blood --tag slow --release --show-output`
+namespace net.h2
+
+/// Answers one connection of HTTP/1.1 after another, 20 ms after each request.
+priv fn late_server(listener: std.os.Fd, over: std.sync.Atomic<bool>) needs { std.sys.Net, std.sys.Clock } {
+    while !over.load(.Acquire) {
+        let .Ok(fd) = try std.sys.Net.accept_nonblocking(listener) else {
+            std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+            continue
+        }
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.set_nonblocking(fd, false) ?? ()
+        let rx = std.bytes.Bytes.new()
+        while (try std.sys.Net.recv_upto(fd, mut rx, 65536)) is .Ok(n) && n > 0 {
+            if !std.bytes.ends_with(rx.view_of(), "\r\n\r\n") { continue }
+            rx.clear()
+            std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000 })
+            let _ = try std.sys.Net.send(fd, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nxx")
+        }
+    }
+}
+
+/// One worker with a connection of its own.
+priv fn old_hand(names: net.r#loop.Resolver, port: u16, next: std.sync.Atomic<u64>, count: u64) -> u64
+    needs { net.r#loop.Transport, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let stop = std.sync.Atomic.new(false)
+    let c = net.h1.Client.open(names, stop)?
+    let good: u64 = 0
+    let r = net.h1.Request { key: net.pool.Key { host: "127.0.0.1", port, scheme: .Http }, method: "GET", target: "/", headers: [], timeout_ns: 10_000_000_000 }
+    while next.fetch_add(1, .AcqRel) < count {
+        let s = Paper { call: Call {} }
+        let out = c.send(r, mut s)
+        if out.fault is .None && s.size == 2 { good += 1 }
+    }
+    c.close()?
+    good
+}
+
+priv fn over_old(workers: u64, count: u64) -> u64
+    needs { std.test.Asserts, std.sys.Net, std.sys.Poll, std.sys.Dns, std.tasks.Tasks, std.sys.Clock } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let port = std.sys.Net.local_port(listener)?
+    let (over, next, names) = (std.sync.Atomic.new(false), std.sync.Atomic.new(0u64), net.r#loop.Resolver.new())
+    let good: u64 = 0
+    let took: u64 = 0
+    scope {
+        let resolver = fork { names.serve() }
+        let servers = [fork { late_server(listener, over) } for _ in 0u64..workers]
+        let from = std.perf.now_ns()
+        let hands = [fork { provide { net.r#loop.Tcp } { try old_hand(names, port, next, count) } } for _ in 0u64..workers]
+        for h in move hands { if h.join_ok() is .Ok(n) { good += n } }
+        took = std.perf.now_ns() - from
+        over.store(true, .Release)
+        names.stop()
+        for s in move servers { s.join_ok() }
+        resolver.join_ok()
+    }
+    names.release()
+    assert good == count
+    took
+}
+
+priv fn milliseconds(ns: u64) -> str { "${ns / 1_000_000}.${ns / 100_000 % 10}" }
+
+@tag("slow")
+@timeout(ms: 120000)
+test "1,000 GETs to a server that takes 20 ms: one line against 16 connections of HTTP/1.1" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let calls: Vec<Call> = [Call { path: "/wait/20/2" } for _ in 0u64..1000]
+        for round in 1u64..6 {
+            let old = over_old(16, 1000)?
+            let row = "round $round: HTTP/1.1, 16 connections ${milliseconds(old)} ms"
+            for workers in [16u64, 100] {
+                let from = std.perf.now_ns()
+                let (papers, seen) = play(.{}, calls, workers)?
+                let took = std.perf.now_ns() - from
+                assert papers.count({ p => p.ended == "done" && p.size == 2 }) == 1000 && count_of(seen, " open") == 1
+                row.push("; HTTP/2, 1 connection, $workers at once ${milliseconds(took)} ms")
+            }
+            std.sys.Stdio.eprintln(row)
+        }
+    }
+}
+
+@tag("slow")
+@timeout(ms: 60000)
+test "what an idle line holds in memory" {
+    provide { std.sys.Host } {
+        // A server that says hello and then answers one request with 10 kB.
+        let hello = std.bytes.Bytes.new()
+        put_frame(mut hello, 4, 0, 0, hex("000300000064")?)
+        put_frame(mut hello, 4, 1, 0, b"")
+        put_frame(mut hello, 1, 4, 1, [0x88u8])
+        put_frame(mut hello, 0, 1, 1, Vec.filled<u8>(10_000, 'x'))
+        let lines: Vec<Line> = []
+        let from = std.perf.rss_bytes() ?? 0
+        for i in 0u64..5000 {
+            let l = Line.open(std.sys.Token { raw: i })
+            let _ = l.session.start(1, asked("GET", "/"), true)?
+            let rx = hello.view_of().to_vec()
+            l.session.look(mut rx)
+            let at: u64 = 0
+            while l.session.next(rx, mut at) is .Some(_) {}
+            l.session.out.consume(l.session.out.len())
+            assert l.session.active() == 0
+            lines.push(move l)
+        }
+        let bytes = ((std.perf.rss_bytes() ?? 0) - from) / lines.len()
+        std.sys.Stdio.eprintln("an idle line: $bytes bytes")
+        assert bytes < 65_536
+    }
+}

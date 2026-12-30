@@ -1,0 +1,129 @@
+namespace request.send
+
+test "B17 a forced h2 GOAWAY with HTTP_1_1_REQUIRED gives the version error once" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let result = ""
+        let seen = sharing(1, { s =>
+            let request = forced(s, "/raw/000008070000000000000000000000000d")
+            request.options.timeout_ms = 1500
+            result = word(last(send(s, move request)))
+        })?
+        let sent = seen.count({ x => x.contains(" GET ") })
+        assert "$sent $result" == "1 FailureKind.Protocol Phase.Wait The server wants HTTP/1.1 for this request (HTTP_1_1_REQUIRED). Choose the automatic version or HTTP/1.1."
+    }
+}
+
+test "B17 a successful retry still tells which RST_STREAM the server sent" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let log = ""
+        let seen = sharing(1, { s =>
+            let done = whole_send(s, forced_job(s, "/once/0000040300ssssssss00000007"))
+            log = log_of(done)
+        })?
+        assert seen.count({ x => x.contains(" GET ") }) == 2 && log.contains("sent again")
+        assert log.contains("RST_STREAM") && log.contains("REFUSED_STREAM")
+    }
+}
+
+test "B17 a typed Connection keep-alive is reported as omitted when forcing HTTP/2" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let log = ""
+        let _ = sharing(1, { s =>
+            let job = forced_job(s, "/bytes/1")
+            job.request.headers = [.{ name: "Connection", value: "keep-alive" }]
+            log = log_of(whole_send(s, move job))
+        })?
+        assert log.contains("Left out Connection")
+    }
+}
+
+test "B17 digest challenge on the same HTTP/2 line only shows the final answer" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let challenge = "Digest realm=\"r\", nonce=\"n\", qop=\"auth\""
+        let fields = std.bytes.Bytes.new()
+        fields.push_bytes(std.enc.hex_decode_vec("08033430310f2e")?)
+        fields.push_byte(challenge.len().to_u8())
+        fields.push_str(challenge)
+        let frame = std.bytes.Bytes.new()
+        frame.push_bytes([0u8, 0, fields.len().to_u8(), 1, 5])
+        let path = "/once/${std.enc.hex_str(frame.view_of())}ssssssss${std.enc.hex_str(fields.view_of())}"
+        let result = ""
+        let seen = sharing(1, { s =>
+            let r = digest_for(s, path)
+            r.settings.http_version = .Http2
+            let (events, timeline) = whole_events(s, Job { request: move r })
+            result = "${words_of(events)} ${timeline.exchanges.len()}"
+        })?
+        assert result == "started connected sent reused sent Protocol.Http2 200 OK 2 finished 2"
+        assert seen.count({ x => x.contains(" GET ") }) == 2 && seen.count({ x => x.ends_with(" open") }) == 1
+    }
+}
+
+test "B17 a compressed response retains the encoded size and a trailer over HTTP/2" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let message = "ทดสอบ".repeat(15)
+        let gzip = std.compress.gzip.compress(message)
+        let fields = "0000080104ssssssss880f0b04677a6970"
+        let n = std.enc.hex_str([gzip.len().to_u8()])
+        let data = "0000${n}0000ssssssss${std.enc.hex_str(gzip)}"
+        let trailers = "0000080105ssssssss0001740474727565"
+        let result = ""
+        let _ = sharing(1, { s =>
+            let done = whole_send(s, forced_job(s, "/raw/$fields$data$trailers"))
+            let r = answer_of(done)
+            result = "${r.head.protocol} ${r.wire_size} ${std.text.from_utf8_lossy(r.body)} ${r.trailers.len()}"
+        })?
+        assert result == "Protocol.Http2 ${gzip.len()} $message 1"
+    }
+}
+
+test "B17 stopping a hub settles all 100 active and queued sends exactly once" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let cancelled: u64 = 0
+        let seen = sharing(8, { s =>
+            let ids = [begin_on(s.hub, "", .Exchange(forced(s, "/hang"))) for _ in 0u64..100]
+            while next_on(s.hub, ids[0]) is .Some(event) { if event is .RequestSent { .. } { break } }
+            s.hub.stop()
+            for id in ids {
+                let events = follow(s.hub, id)
+                if endings(events) == 1 && last(events) is .Cancelled { .. } { cancelled += 1 }
+            }
+        })?
+        assert cancelled == 100
+        let requests = seen.count({ x => x.contains(" GET ") })
+        assert requests <= 8
+    }
+}
+
+test "B17 tunnel identities separate ports and proxy accounts and normalize missing paths" {
+    provide { std.sys.Host } {
+        let options = model.contract.WireOptions {
+            version: .Http2, proxy: .Through("http://127.0.0.1:8080"), proxy_auth: model.Secret.new("alice:made-up")
+        }
+        let origin = address("https://localhost", options)?
+        assert origin.target == "/" && origin.via is .Some(v) && v.tunnel
+        let query = address("https://localhost?q=test", options)?
+        assert query.target == "/?q=test" && query.key == origin.key
+        assert address("https://localhost:8443/", options)?.key != origin.key
+        options.proxy_auth = model.Secret.new("bob:made-up")
+        assert address("https://localhost/", options)?.key != origin.key
+        options.proxy_auth = model.Secret.new("alice:made-up")
+        options.proxy = .Through("http://127.0.0.1:8081")
+        assert address("https://localhost/", options)?.key != origin.key
+    }
+}
+
+test "B17 a final chunk crossing the shared response size cap stops the reader" {
+    let hub = Hub.with_lines(1)
+    defer hub.release()
+    let trace = std.sync.Mutex.new(Trace { id: 1, quiet: true, h2: true })
+    defer { let _ = std.sync.Mutex.into_inner(move trace) }
+    let link = Link.new()
+    defer link.release()
+    let post = Post { hub, desk: 0, trace, link }
+    let a = Answer { size: BODY_LIMIT - 1 }
+    assert hear_body(mut a, post, std.u64.MAX, "x")
+    assert a.size == BODY_LIMIT && a.failure.is_none()
+    assert !hear_body(mut a, post, std.u64.MAX, "y")
+    assert a.failure is .Some(f) && f.kind == .TooLarge && f.phase == .Receive
+}

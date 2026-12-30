@@ -20,7 +20,7 @@ priv fn look(mut s: State) {
         // A file that comes back is still the one in the tab.
         if s.tree.item(tab.id).is_none() {
             let path = if tab.settings { std.path.parent(tab.path) ?? "" } else { tab.path.clone() }
-            items.push(.{ id: tab.id, name: tab.name.clone(), kind: if tab.settings { .Folder } else { .Request(tab.kind) }, path })
+            items.push(.{ id: tab.id, name: tab.name.clone(), kind: kind_of(tab), path })
         }
     }
     s.pending.push(.Look { folder: s.workspace.folder.clone(), items, opened, ids: s.ids.split(10000000) })
@@ -41,8 +41,9 @@ priv fn seen(mut s: State, folder: str, move now: desktop.catalog.Seen, mut c: u
     if working(s) { s.stale = true; return }
     if !now.problem.is_empty() { c.send(.Notice(.Show(.Error(now.problem.clone())))); return }
     if now.info is .Some(info) && (info.source != s.workspace.collection.source || info.defaults.script.lua != s.workspace.collection.defaults.script.lua) {
-        overrule_collection(mut s, info.defaults.pre_vars)
-        s.workspace.collection = model.Collection { id: s.workspace.collection.id, ..info.clone() }
+        let (id, names) = (s.workspace.collection.id, differing(s.workspace.collection.defaults.pre_vars, info.defaults.pre_vars))
+        overrule(mut s, id, names)
+        s.workspace.collection = model.Collection { id, ..info.clone() }
         now.items[0].name = title_of(info, folder)
     }
     if s.tree.items != now.items {
@@ -50,8 +51,9 @@ priv fn seen(mut s: State, folder: str, move now: desktop.catalog.Seen, mut c: u
         desktop.runner.outdate(mut s.runner)
         if s.runner.wants_list() { list_requests(mut s) }
     }
-    environments_seen(mut s, now.environments)
-    s.workspace.local = now.local.clone()
+    environments_seen(mut s, OWN, now.environments)
+    s.workspace.shelves[OWN].local = now.local.clone()
+    workspace_seen(mut s, now.around)
     let stuck = s.documents.any({ doc => doc.outside.is_some() })
     for i in 0..s.documents.len() { s.documents[i].outside = .None }
     for there in now.outside { meet(mut s, there) }
@@ -70,21 +72,12 @@ priv fn meet(mut s: State, there: desktop.catalog.Outside) {
     else if s.tabs.opened[at].settings { shut(mut s, there.id) }
 }
 
-/// Reads the environments again, unless they are being edited. The one in use stays in use.
-priv fn environments_seen(mut s: State, now: desktop.catalog.Environments) {
-    let before = [e.source.clone() for e in s.workspace.environments]
-    if s.environments.is_dirty() || (now.paths == s.workspace.files && [e.source.clone() for e in now.list] == before) { return }
-    let used = ""
-    for env in s.workspace.environments { if env.id == s.workspace.environment { used = env.name.clone() } }
-    for env in now.list { overrule(mut s, env.name, env) }
-    s.workspace.environments = now.list.clone()
-    s.workspace.files = now.paths.clone()
-    s.workspace.environment = model.Id.none()
-    for env in now.list { if env.name == used { s.workspace.environment = env.id } }
-    if s.environments.open {
-        let ids = s.ids.split(1000000)
-        s.environments = desktop.environment.begin(s.workspace.environments, s.workspace.files, s.workspace.environment, move ids)
-    }
+/// Reads the environments again, unless they are being edited.
+priv fn environments_seen(mut s: State, which: u64, now: desktop.catalog.Environments) {
+    let before = [e.source.clone() for e in s.workspace.shelves[which].list]
+    if s.paged == which && s.environments.is_dirty() || (now.paths == s.workspace.shelves[which].files && [e.source.clone() for e in now.list] == before) { return }
+    let _ = take_environments(mut s, which, now.list, now.paths, [], false)
+    if s.environments.open && s.paged == which { lay_out(mut s) }
 }
 
 /// Brings the tabs in line with the tree. A tab whose file is gone closes, unless it holds edits that nobody gave up.
@@ -126,14 +119,17 @@ priv fn take_theirs(mut s: State, there: desktop.catalog.Outside) {
     let now = move request
     now.id = there.id
     now.seq = s.documents[i].editor.document.seq
+    // The file may be of another kind now, and so is its tab then.
+    if s.tree.item(there.id) is .Some(item) { s.tabs.opened[at].text_file = text_file_of(item.kind) }
     let section = s.documents[i].editor.tab
-    let editor = desktop.request.http.initial(move now, s.ids.split(10000000))
+    let editor = desktop.request.http.initial(move now, s.ids.split(ROOM))
     desktop.request.http.show(mut editor, section)
     s.documents[i].editor = move editor
     if s.tabs.opened[at].settings {
         attach_settings(mut s, there.id, there.extra.clone())
         desktop.request.http.show(mut s.documents[i].editor, section)
     }
+    else if !s.tabs.opened[at].is_request() { desktop.request.http.as_text_file(mut s.documents[i].editor, s.tabs.opened[at].text_file) }
     s.documents[i].api = there.api.clone()
     s.documents[i].lua = there.lua.clone()
     s.documents[i].outside = .None
@@ -162,11 +158,17 @@ priv fn side(mut s: State, id: model.Id, choice: Side) {
 
 priv const STRIP: f32 = 40.0
 
+/// Whether the file is of another kind than its tab, an app where a request was for example.
+priv fn is_turned(s: State, id: model.Id) -> bool {
+    s.tree.item(id) is .Some(item) && s.tabs.find(id) is .Some(at) && s.tabs.opened[at].text_file != text_file_of(item.kind)
+}
+
 /// Says over the request what happened to its file, and offers both ways out.
-priv fn strip(there: desktop.catalog.Outside, dirty: bool, mut v: ui.View<Msg>, t: widget.theme.Theme) {
+priv fn strip(s: State, there: desktop.catalog.Outside, dirty: bool, mut v: ui.View<Msg>, t: widget.theme.Theme) {
     let style = v.style(ui.Style { bg: .Some(t.clot), pad: ui.Insets.xy(t.md, 0.0) })
     v.row("outside", ui.Box { h: .Fixed(STRIP), gap: t.sm, align: .Center, style }) { mut v =>
         let text = if there.gone { "ไฟล์นี้ถูกลบไปแล้ว แต่ที่แก้ไว้ยังอยู่" }
+            else if is_turned(s, there.id) { "ไฟล์นี้ถูกเปลี่ยนเป็นไฟล์ชนิดอื่นจากนอกแอป" }
             else if there.request.is_none() { "ไฟล์นี้ถูกแก้จากนอกแอปและอ่านไม่ได้ · ${there.problem}" }
             else { "ไฟล์นี้ถูกแก้จากนอกแอปหลังจากที่เริ่มแก้ในนี้" }
         v.text("what", text, v.style(ui.Style { font: t.label(), color: .Some(t.bone) }))

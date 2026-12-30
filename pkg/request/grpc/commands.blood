@@ -1,0 +1,82 @@
+/// What the window asks of a call that is open or will be.
+namespace request.grpc
+
+priv enum Desk { No, Yes(Shared<net.grpc.schema.Book>, str) }
+
+priv fn takes_messages(x: Inbox) -> bool { !x.over && !x.finished && x.shape is .Some(s) && s.client }
+
+priv fn submit(hub: Hub, id: u64, move json: str) -> Result<(), Refusal> {
+    let found = hub.board.with { mut b =>
+        let .Some(i) = find(b, id) else { return Desk.No }
+        if !takes_messages(b.calls[i]) { return .No }
+        let .Some(shape) = b.calls[i].shape else { return .No }
+        let kind = shape.input.clone()
+        if b.calls[i].book is .Some(book) { return .Yes(book.share(), move kind) }
+        .No
+    }
+    // Outside of the lock, because a large message takes a while.
+    let made: Result<Vec<u8>, Refusal> = match move found {
+        .No => return .Err(.Closed)
+        .Yes(book, kind) => {
+            let bytes = book.with { schema => encoded(schema, kind, json) }
+            book.release()
+            move bytes
+        }
+    }
+    match move made {
+        .Err(why) => .Err(move why)
+        .Ok(bytes) => {
+            let result = hub.board.with { mut b => enqueue(mut b, id, Letter { json: move json, bytes: move bytes }) }
+            match move result {
+                .Ok(wake) => { ring(move wake); .Ok(()) }
+                .Err(why) => .Err(move why)
+            }
+        }
+    }
+}
+
+/// The bytes of a message, or why there are none.
+priv fn encoded(schema: net.grpc.schema.Book, kind: str, json: str) -> Result<Vec<u8>, Refusal> {
+    match try net.grpc.schema.encode(schema, kind, json) {
+        .Ok(bytes) => if bytes.len() > net.grpc.call.LARGEST { .Err(.TooLarge) } else { .Ok(bytes.view_of().to_vec()) }
+        .Err(p) => .Err(.Invalid(p.detail.clone()))
+    }
+}
+
+priv fn enqueue(mut b: Board, id: u64, move letter: Letter) -> Result<Option<std.sys.Waker>, Refusal> {
+    let .Some(i) = find(b, id) else { return .Err(.Closed) }
+    if !takes_messages(b.calls[i]) { return .Err(.Closed) }
+    let n = std.num.max(letter.json.len(), letter.bytes.len())
+    if b.calls[i].bytes + n > OUT_BYTES || b.calls[i].count >= OUT_COUNT { return .Err(.Full) }
+    b.calls[i].bytes += n
+    b.calls[i].count += 1
+    b.calls[i].out.push_back(move letter)
+    .Ok(wake_of(b.calls[i]))
+}
+
+priv fn finish_one(hub: Hub, id: u64) -> bool {
+    let wake = hub.board.with { mut b =>
+        let .Some(i) = find(b, id) else { return Option<Option<std.sys.Waker>>.None }
+        if !takes_messages(b.calls[i]) { return .None }
+        b.calls[i].finished = true
+        .Some(wake_of(b.calls[i]))
+    }
+    let .Some(w) = move wake else { return false }
+    ring(move w)
+    true
+}
+
+priv fn cancel_one(hub: Hub, id: u64) {
+    let (dial, wake) = hub.board.with { mut b =>
+        let i = find(b, id) ?? std.u64.MAX
+        if i == std.u64.MAX || b.calls[i].over { return (Option<std.sys.Waker>.None, Option<std.sys.Waker>.None) }
+        if b.calls[i].desk is .Some(d) { hub.flags[d].store(true, .Release) }
+        b.calls[i].head.clear()
+        b.calls[i].items.clear()
+        deliver(mut b.calls[i], .Cancelled)
+        let first = if b.calls[i].dial is .Some(w) { Option<std.sys.Waker>.Some(w.share()) } else { Option<std.sys.Waker>.None }
+        (move first, wake_of(b.calls[i]))
+    }
+    ring(move dial)
+    ring(move wake)
+}

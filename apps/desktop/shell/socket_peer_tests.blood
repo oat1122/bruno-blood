@@ -1,0 +1,158 @@
+namespace desktop.shell
+
+priv fn accept_review(listener: std.os.Fd) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.accept(listener)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    let rx = std.bytes.Bytes.new()
+    while std.bytes.find(rx.view_of(), 0, rx.len(), b"\r\n\r\n") == rx.len() {
+        if std.sys.Net.recv_upto(fd, mut rx, 4096)? == 0 { return move fd }
+    }
+    let head = std.text.from_utf8_lossy(rx.view_of())
+    let mark = "Sec-WebSocket-Key: "
+    let at = (head.find(mark) ?? 0) + mark.len()
+    let accept = std.enc.base64_str(std.crypto.sha1("${head[at..at + 24]}258EAFA5-E914-47DA-95CA-C5AB0DC85B11"), .Standard)
+    std.sys.Net.send(fd, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n")?
+    move fd
+}
+
+priv fn send_single(listener: std.os.Fd, bytes: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = accept_review(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, bytes)?
+    let _ = try std.sys.Net.recv_upto(fd, mut std.bytes.Bytes.new(), 128)
+}
+
+priv fn review_line(port: u16) -> Line needs { request.websocket.Sockets } {
+    let job = request.send.Job { request: .{ kind: .WebSocket, url: "ws://127.0.0.1:$port/" } }
+    job.context.options.proxy = .Direct
+    let ids = model.Ids.new()
+    Line { from: .{ tab: ids.next(), run: 1 }, id: request.websocket.Sockets.open(move job) }
+}
+
+priv fn blocked_reader(line: Line, waiting: std.sync.Atomic<bool>, drain: std.sync.Atomic<bool>)
+    needs { request.websocket.Sockets, std.sys.Clock } {
+    listen(line, { =>
+        waiting.store(true, .Release)
+        if drain.load(.Acquire) { 0u64 } else { 65u64 }
+    }) { move _event => () }
+}
+
+@timeout(ms: 15000)
+test "a stopped hub releases the listener even when the window no longer drains 65 replies" {
+    let hub = request.websocket.Hub.new(1)
+    defer hub.release()
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } { check_blocked(hub)? }
+}
+
+priv fn check_blocked(hub: request.websocket.Hub) needs {
+    std.r#test.Asserts, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, model.contract.Secrets, request.cookie.Cookies
+} fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+    defer std.sys.Net.close_quiet(move listener)
+    let waiting = std.sync.Atomic.new(false)
+    let drain = std.sync.Atomic.new(false)
+    let stopped = false
+    provide { request.websocket.Sockets.Live(hub) } {
+        let line = review_line(std.sys.Net.local_port(listener)?)
+        scope {
+            let worker = fork { telephone(hub) }
+            let reader = fork { blocked_reader(line, waiting, drain) }
+            let peer = fork { send_single(listener, b"\x81\x02hi")? }
+            for _ in 0..200 {
+                if waiting.load(.Acquire) { break }
+                std.sys.Clock.sleep(std.time.millis(10))
+            }
+            hub.stop()
+            worker.join_ok()
+            for _ in 0..50 {
+                if reader.is_finished() { break }
+                std.sys.Clock.sleep(std.time.millis(10))
+            }
+            stopped = reader.is_finished()
+            drain.store(true, .Release)
+            reader.join_ok()
+            peer.join()?
+        }
+    }
+    assert waiting.load(.Acquire)
+    assert stopped
+}
+
+@timeout(ms: 15000)
+test "a peer close reason is masked in the selected log row and Copy" {
+    let hub = request.websocket.Hub.new(1)
+    defer hub.release()
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } { check_close_text(hub)? }
+}
+
+priv fn check_close_text(hub: request.websocket.Hub) needs {
+    std.r#test.Asserts, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, model.contract.Secrets, request.cookie.Cookies
+} fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+    defer std.sys.Net.close_quiet(move listener)
+    let page = desktop.response.stream.initial()
+    desktop.response.stream.begin(mut page, "ws://127.0.0.1", 0)
+    provide { request.websocket.Sockets.Live(hub) } {
+        let line = review_line(std.sys.Net.local_port(listener)?)
+        scope {
+            let worker = fork { telephone(hub) }
+            let peer = fork { send_single(listener, b"\x88\x10\x03\xe8token=fakepass")? }
+            while request.websocket.Sockets.next(line.id) is .Some(event) {
+                desktop.response.stream.hear(mut page, move event, .{ wall: 1, ahead: 0 }, 1)
+            }
+            hub.stop()
+            worker.join_ok()
+            peer.join()?
+        }
+    }
+    assert page.code == 1000
+    let c = ui.Cmds.new<desktop.response.stream.Msg>()
+    let _ = desktop.response.stream.on(mut page, .List { event: .Key(.End), height: 300.0 }, 1, mut c)
+    let .Copy(text) = desktop.response.stream.on(mut page, .Body(.Copy), 2, mut c) else { assert false; return }
+    assert text.contains("1000")
+    assert !text.contains("fakepass")
+}
+
+priv fn deny_upgrade(listener: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    let rx = std.bytes.Bytes.new()
+    while std.bytes.find(rx.view_of(), 0, rx.len(), b"\r\n\r\n") == rx.len() {
+        if std.sys.Net.recv_upto(fd, mut rx, 4096)? == 0 { return }
+    }
+    std.sys.Net.send(fd, "HTTP/1.1 403 Forbidden\r\nContent-Length: 6\r\nConnection: close\r\n\r\ndenied")?
+}
+
+@timeout(ms: 15000)
+test "a refused upgrade shows its body but has zero WebSocket messages" {
+    let hub = request.websocket.Hub.new(1)
+    defer hub.release()
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } { check_denial(hub)? }
+}
+
+priv fn check_denial(hub: request.websocket.Hub) needs {
+    std.r#test.Asserts, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, model.contract.Secrets, request.cookie.Cookies
+} fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+    defer std.sys.Net.close_quiet(move listener)
+    let page = desktop.response.stream.initial()
+    desktop.response.stream.begin(mut page, "ws://127.0.0.1", 0)
+    let frames = 0u64
+    provide { request.websocket.Sockets.Live(hub) } {
+        let line = review_line(std.sys.Net.local_port(listener)?)
+        assert request.websocket.Sockets.say(line.id, .Text("queued"))
+        scope {
+            let peer = fork { deny_upgrade(listener)? }
+            let worker = fork { telephone(hub) }
+            frames = receive_burst(line, mut page)
+            hub.stop()
+            worker.join_ok()
+            peer.join()?
+        }
+    }
+    assert page.phase is .Ended && page.head is .Some(h) && h.status == 403
+    assert frames == 0
+    let _ = desktop.response.stream.on(mut page, .List { event: .Pick(1), height: 300.0 }, 1, mut ui.Cmds.new<desktop.response.stream.Msg>())
+    assert page.body.text() == "denied"
+    assert page.messages == frames
+}

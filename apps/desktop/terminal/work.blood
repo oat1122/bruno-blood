@@ -1,0 +1,140 @@
+namespace desktop.terminal
+
+/// Commands contain stable session IDs, independent of the order on screen.
+pub enum Order {
+    Start { id: u64, folder: str }
+    Write { id: u64, data: std.bytes.Bytes }
+    Size { id: u64, size: vt.GridSize }
+    Stop(u64)
+    /// Whether a program runs under the shell of this tab, or of any with 0.
+    Look(u64)
+    Next
+}
+
+/// A single output block stays in flight until the window returns Next.
+pub enum Event {
+    Bytes { id: u64, data: std.bytes.Bytes, secret: bool }
+    Failed(u64)
+    Full(u64)
+    ResizeFailed(u64)
+    End { id: u64, status: pty.ExitStatus }
+    /// The answer to `Look`. The window hands it to `on`.
+    Jobs { id: u64, busy: bool }
+}
+
+/// Wake the worker once after sending orders or closing the channel.
+pub fn wake(writer: std.os.Fd) needs { std.os.Libc } {
+    loop {
+        let _ = std.os.Libc.write(writer.borrow().raw_fd(), [1u8]) catch {
+            std.os.Errno { code } => if code == std.os.EINTR { continue } else { return }
+        }
+        return
+    }
+}
+
+priv struct Desk {
+    children: Vec<Child>
+    credit: bool = true
+    turn: u64 = 0
+}
+
+priv fn accept(mut d: Desk, user: Login, move order: Order) -> Option<Event> needs { pty.PtySys, std.os.Libc, Groups } {
+    if order is .Next { d.credit = true; return .None }
+    if order is .Look(id) {
+        let now = std.perf.now_ns()
+        return .Some(.Jobs { id, busy: d.children.any({ child => (id == 0 || child.id == id) && is_busy(child, now) }) })
+    }
+    if order is .Start { id, folder } {
+        if d.children.len() >= LIMIT { return .Some(.Failed(id)) }
+        let child = launch(user, id, folder) catch { std.sys.IoError { .. } => return .Some(.Failed(id)) }
+        d.children.push(move child)
+        return .None
+    }
+    for child in mut d.children {
+        if child.phase is .Hangup(_) | .Terminating(_) { continue }
+        match order {
+            .Stop(id) if id == child.id => stop(mut child)
+            .Size { id, size } if id == child.id => {
+                child.handle.resize(pty.WinSize.new(size.rows.to_u16(), size.cols.to_u16())) catch { std.sys.IoError { .. } => return .Some(.ResizeFailed(id)) }
+            }
+            .Write { id, data } if id == child.id => {
+                if data.len() == 1 && data.view_of()[0] == 3 { child.tx = ui.terminal.TxQueue.new() }
+                if !child.tx.enqueue(data.view_of()) { return .Some(.Full(id)) }
+                child.typed = std.perf.now_ns()
+                write_some(mut child)
+            }
+            _ => {}
+        }
+    }
+    .None
+}
+
+priv fn reap(mut d: Desk, send: |move Event| -> ()) -> i32 needs { pty.PtySys, std.os.Libc, Groups } {
+    let now = std.perf.now_ns()
+    let wait = std.u64.MAX
+    let i = d.children.len()
+    while i > 0 {
+        i -= 1
+        let left = advance_stop(mut d.children[i], now)
+        if left > 0 {
+            wait = std.num.min(wait, left)
+            continue
+        }
+        let child = d.children.swap_remove(i) catch { std.NotFound {} => continue }
+        let id = child.id
+        let forced = child.phase is .Terminating(_)
+        if forced { signal_jobs(child, 9) }
+        let status = if forced { child.handle.kill_and_close() } else { child.handle.close() }
+        send(.End { id, status })
+    }
+    if wait == std.u64.MAX { -1 } else { ((wait + 999999) / 1000000).to_i32() }
+}
+
+priv fn poll(mut d: Desk, reader: i32, timeout: i32) -> Option<Event> needs { std.os.Libc, pty.PtySys } {
+    let batch = std.os.poll_batch(reader, std.os.POLLIN)
+    let n = d.children.len()
+    for i in 0..n {
+        let child = d.children[i]
+        let flags = if d.credit { std.os.POLLIN } else { 0i16 }
+        if !child.tx.is_empty() { flags = flags | std.os.POLLOUT }
+        batch.items[i+1] = std.os.PollFd { fd: if flags == 0 || !(child.phase is .Live) { -1 } else { child.fd }, events: flags, revents: 0 }
+    }
+    let _ = std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(n+1), timeout) catch { std.os.Errno { .. } => return .None }
+    if batch.items[0].revents != 0 {
+        let drain = [0u8; 512]
+        let _ = std.os.Libc.read(reader, mut drain) catch { std.os.Errno { .. } => return .None }
+        return .None
+    }
+    for j in 0..n {
+        let i = (d.turn + j) % n
+        let ready = batch.items[i+1].revents
+        if ready == 0 { continue }
+        if (ready & std.os.POLLOUT) != 0 { write_some(mut d.children[i]) }
+        if d.credit && ready != std.os.POLLOUT {
+            d.turn = i + 1
+            if read_some(mut d.children[i]) is .Some(event) {
+                d.credit = false
+                return .Some(event)
+            }
+        }
+    }
+    .None
+}
+
+/// Serve the channel until authorized app shutdown, then finish all outstanding signals.
+pub fn work(user: Login, orders: std.sync.Channel<Order>, reader: std.os.Fd, send: |move Event| -> ())
+    needs { pty.PtySys, std.os.Libc, Groups } {
+    let d = Desk { children: [] }
+    loop {
+        while orders.try_recv() is .Ok(order) {
+            if accept(mut d, user, move order) is .Some(event) { send(move event) }
+        }
+        if orders.is_closed() {
+            for child in mut d.children { stop(mut child) }
+        }
+        let timeout = reap(mut d, send)
+        if orders.is_closed() && d.children.is_empty() { break }
+        if poll(mut d, reader.borrow().raw_fd(), timeout) is .Some(event) { send(move event) }
+    }
+    for child in move d.children { let _ = child.handle.kill_and_close() }
+}

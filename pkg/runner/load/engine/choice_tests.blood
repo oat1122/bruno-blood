@@ -1,0 +1,169 @@
+/// Load runs over HTTP/2, against the server of `net.h2.peer`.
+namespace runner.load.engine
+
+/// Plays the part of TLS: the server chose HTTP/2, or did not, on a connection that is not encrypted.
+priv layer Picked(h2: bool, dials: std.sync.Atomic<u64>): net.r#loop.Transport needs { net.r#loop.Transport } {
+    fn start(mut io: net.r#loop.Connections, id: std.sys.Token) -> bool {
+        let _ = dials.fetch_add(1, .AcqRel)
+        let route = io.route.clone()
+        io.route = route.clone().map { move k => net.pool.Key { scheme: .Http, ..k } }
+        let on = net.r#loop.Transport.start(mut io, id)
+        io.route = move route
+        on
+    }
+    fn speaks_h2(mut _io: net.r#loop.Connections, _id: std.sys.Token) -> bool { h2 }
+    ..
+}
+
+/// A run against a server of that manner. Gives also the requests and the connections the server counted, and what it saw.
+priv fn shared(manner: net.h2.peer.Manner, path: str, body: str, options: Options) -> (model.contract.LoadResult, u64, u64, Vec<str>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Dns, std.tasks.Tasks, model.contract.Secrets }
+    fails { Error, std.sys.IoError } {
+    let stand = net.h2.peer.Stand.open(manner)?
+    defer stand.release()
+    let job = request.send.Job { request: .{ url: "http://127.0.0.1:${stand.port}$path", settings: .{ http_version: .Http2 } } }
+    if !body.is_empty() {
+        job.request.method = .Post
+        job.request.body = model.Body { mode: .Text, text: body.clone() }
+    }
+    let p = prepare(job)?
+    let consent = p.destination().consent("")?
+    let stop = std.sync.Atomic.new(false)
+    let result = scope {
+        let server = fork { let _ = try stand.serve() }
+        let kick = fork { () }
+        let result = provide { net.r#loop.Tcp } { try run(p, consent, .{ options, stop }) }
+        // The last thing it hears is on its way.
+        nap(30)
+        stand.stop()
+        kick.join_ok()
+        server.join_ok()
+        result?
+    }
+    let (requests, connections) = stand.counts()
+    (move result, requests, connections, stand.seen())
+}
+
+@timeout(ms: 20000)
+test "requests at once share one connection of HTTP/2, or as many as the person or the server says" {
+    provide { Fixture } {
+        for (streams, limit, wanted) in [(0u32, 100u32, 1u32), (10, 100, 5), (0, 20, 3), (1, 100, 50), (50, 7, 8)] {
+            let (r, requests, connections, _) = shared(.{ streams: limit }, "/bytes/10", "", .{ connections: 50, count: 3000, streams })?
+            std.test.assert_eq("lines $streams $limit", r.lines, wanted)
+            assert r.requests == 3000 && r.failures == 0 && requests == 3000 && connections == wanted.to_u64()
+            assert r.connections == 50 && r.bytes_received > 30_000 && r.bytes_sent > 3000 && r.statuses[0].status == 200
+        }
+        let (r, requests, connections, _) = shared(.{}, "/bytes/10", "", .{ connections: 50, workers: 4, count: 3000 })?
+        assert r.requests == 3000 && requests == 3000 && connections == 4 && r.lines == 4
+    }
+}
+
+@timeout(ms: 20000)
+test "bodies, variables of each request, a farewell of the server and a time limit" {
+    provide { Fixture } {
+        let (r, _, _, _) = shared(.{ window: 65_535 }, "/size", "b".repeat(200_000), .{ connections: 20, count: 200 })?
+        assert r.requests == 200 && r.failures == 0 && r.bytes_sent > 40_000_000
+        let (r, _, _, seen) = shared(.{}, r#"/bytes/1?{{$randomUUID}}"#, "", .{ connections: 5, count: 300 })?
+        seen.sort()
+        seen.dedup()
+        assert r.requests == 300 && seen.count({ x => x.contains(" GET /bytes/1?") }) == 300
+        // GOAWAY for everything so far: all of it goes out again.
+        let (r, _, connections, _) = shared(.{}, "/once/0000080700000000000000000000000000", "", .{ connections: 30, count: 500 })?
+        assert r.requests == 500 && r.failures == 0 && connections == 2
+        let (r, _, _, seen) = shared(.{}, "/hang", "", .{ connections: 3, count: 6, timeout_ns: 60_000_000 })?
+        assert r.requests == 0 && r.failures == 6 && r.failure_kinds[0].kind is .Timeout && seen.count({ x => x.contains(" reset 8") }) == 6
+        let (r, _, _, _) = shared(.{}, "/wait/20/1", "", .{ connections: 40, duration_ns: 400_000_000, rate: 500.0 })?
+        assert r.requests > 150 && r.requests < 205 && r.failures == 0 && r.lines == 1
+    }
+}
+
+test "a server that wants HTTP/1.1 turns down the requests of a run that has begun, each of them once" {
+    provide { Fixture } {
+        // RST_STREAM, then GOAWAY for everything on the line.
+        for frames in ["0000040300ssssssss0000000d", "000008070000000000000000000000000d"] {
+            let (r, requests, _, _) = shared(.{}, "/raw/$frames", "", .{ connections: 1, count: 2 })?
+            assert r.requests == 0 && r.failures == 2 && requests == 2 && r.failure_kinds[0].kind is .Protocol
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "the server is asked once which version it speaks, and that connection goes on" {
+    provide { Fixture } {
+        let link = request.send.Link.new()
+        defer link.release()
+        let dials = std.sync.Atomic.new(0u64)
+        // One for the warm-up and one for the run.
+        let (lines, connections) = ask_new(dials, link)?
+        assert lines == 1 && connections == 2 && dials.load(.Acquire) == 2 && link.options.with({ mut o => o.offer_h2 })
+        dials.store(0, .Release)
+        let (r, heard) = ask_old(dials, link)?
+        assert r.requests == 40 && r.failures == 0 && r.lines == 0 && heard.connections == 1 && dials.load(.Acquire) == 1
+        assert link.options.with({ mut o => o.version }) == .Http1
+    }
+}
+
+priv fn ask_new(dials: std.sync.Atomic<u64>, link: request.send.Link) -> (u32, u64)
+    needs { std.test.Asserts, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Dns, std.tasks.Tasks }
+    fails { Error, std.sys.IoError } {
+    let stand = net.h2.peer.Stand.open(.{})?
+    defer stand.release()
+    let p = fixed(.{ url: "https://127.0.0.1:${stand.port}/bytes/3" })?
+    let consent = p.destination().consent("")?
+    let stop = std.sync.Atomic.new(false)
+    let options = Options { connections: 30, count: 600, warmup_ns: 30_000_000 }
+    let result = scope {
+        let server = fork { let _ = try stand.serve() }
+        let kick = fork { () }
+        let result = provide { net.r#loop.Tcp, Picked(true, dials) } { try run(p, consent, .{ options, stop, tls: .Some(link) }) }
+        stand.stop()
+        kick.join_ok()
+        server.join_ok()
+        result?
+    }
+    let (_, connections) = stand.counts()
+    assert result.requests == 600 && result.failures == 0
+    (result.lines, connections)
+}
+
+priv fn ask_old(dials: std.sync.Atomic<u64>, link: request.send.Link) -> (model.contract.LoadResult, Heard)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Dns, std.tasks.Tasks }
+    fails { Error, std.sys.IoError } {
+    let listener = door()?
+    defer std.sys.Net.close_quiet(move listener)
+    let p = fixed(.{ url: "https://127.0.0.1:${std.sys.Net.local_port(listener)?}/" })?
+    let few = Options { connections: 1, count: 40 }
+    provide { net.r#loop.Tcp, Picked(false, dials) } { play_tls(p, listener, few, link)? }
+}
+
+/// `play` for a run that needs the link of a TLS layer.
+priv fn play_tls(p: Prepared, listener: std.os.Fd, options: Options, link: request.send.Link) -> (model.contract.LoadResult, Heard)
+    needs { net.r#loop.Transport, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.tasks.Tasks } fails { Error } {
+    let consent = p.destination().consent("")?
+    let (stop, done) = (std.sync.Atomic.new(false), std.sync.Atomic.new(false))
+    scope {
+        let server = fork { scripted(listener, done, Script {}) }
+        let kick = fork { () }
+        let result = try run(p, consent, .{ options, stop, tls: .Some(link) })
+        done.store(true, .Release)
+        kick.join_ok()
+        let heard = server.join_ok()
+        (result?, heard)
+    }
+}
+
+@timeout(ms: 20000)
+test "nobody there and a server of the old kind are failures with their names" {
+    provide { Fixture, net.r#loop.Tcp } {
+        let stop = std.sync.Atomic.new(false)
+        let nobody = fixed(.{ url: "http://127.0.0.1:1/", options: .{ version: .Http2 } })?
+        let few = Options { connections: 5, count: 20 }
+        let r = run(nobody, nobody.destination().consent("")?, .{ options: few, stop })?
+        assert r.requests == 0 && r.failures == 20 && r.failure_kinds.len() == 1 && r.failure_kinds[0].kind is .Refused
+        let listener = door()?
+        defer std.sys.Net.close_quiet(move listener)
+        let old = fixed(.{ url: "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/", options: .{ version: .Http2 } })?
+        let (s, _) = play(old, listener, few, Script { first: "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n" })?
+        assert s.requests == 0 && s.failures == 20 && s.failure_kinds[0].kind is .Protocol
+    }
+}

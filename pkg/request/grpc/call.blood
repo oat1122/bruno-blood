@@ -1,0 +1,207 @@
+namespace request.grpc
+
+/// How often a call goes out in all while servers say that they did not look at it.
+priv const TRIES: u64 = 3
+/// Bytes of our messages that lie at the wire. The rest waits in the inbox.
+priv const AHEAD: u64 = 1_048_576
+
+@derive(Copy)
+priv struct Part { book: view Shared<net.grpc.schema.Book>, shape: view Option<Shape> }
+
+/// One call from its settings to its end.
+priv fn call(mut h: Hands, worker: Worker, move job: request.send.Job, part: Part) -> Ending needs {
+    net.r#loop.Transport, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Clock
+    model.contract.Secrets, model.contract.Keys
+} fails { model.contract.Failure } {
+    let path = job.request.grpc.method.clone()
+    if path.is_empty() { fail invalid("Choose a method to call.") }
+    let .Some(shape) = part.shape else { fail invalid("The schema has no method $path.") }
+    let plan = prepare(mut job, path, shape.client || shape.server)?
+    read_keys(mut plan, worker.hub.home, job.context.root)?
+    let first: Vec<Letter> = if shape.client { [] } else { [first_message(job, part.book, shape, mut plan)?] }
+    tell(worker, .Aimed { address: cover(plan, plan.wire, .None).text(plan.address), left_out: plan.left_out.clone() })
+    let framed = std.bytes.Bytes.new()
+    for l in first { net.grpc.call.wrap(mut framed, l.bytes) }
+    let w = dressed(job, mut plan, framed.view_of(), !shape.client)?
+    let via = via_for(mut h.client, worker, w)?
+    let veil = cover(plan, w, via)
+    let said = Tale { part, veil, single: !shape.server }
+    let c = net.grpc.call.Call.new(worker.id, ask_of(plan, w)?)
+    for l in first { c.put(l.bytes) }
+    if !shape.client { c.finish() }
+    for l in move first { said.sent.push_back(move l) }
+    match try carry(mut h, worker, .{ wire: w, via }, move c, mut said) {
+        .Ok(ended) => move ended
+        .Err(why) => { fail covered(said.veil, why) }
+    }
+}
+
+/// A proxy can put anything into its refusal, also what it was asked with.
+priv fn covered(veil: request.send.Veil, why: model.contract.Failure) -> model.contract.Failure {
+    let out = why.clone()
+    out.detail = veil.text(why.detail)
+    out
+}
+
+priv fn dressed(job: request.send.Job, mut plan: Plan, first: [u8], whole: bool) -> model.contract.WireRequest
+    needs { model.contract.Secrets, std.sys.Random, std.sys.Clock, model.contract.Keys } fails { model.contract.Failure } {
+    let w = plan.wire.clone()
+    dress(mut w, job, mut plan)?
+    sign(plan, w, first, whole)?
+}
+
+/// The message that goes out with a call that has only one. It is judged before anything goes out.
+priv fn first_message(job: request.send.Job, book: Shared<net.grpc.schema.Book>, shape: Shape, mut plan: Plan) -> Letter fails { model.contract.Failure } {
+    let all = job.request.messages
+    let i = all.find_index({ m => m.selected }) ?? 0
+    let json = if all.is_empty() { "{}" } else { fill(all[i], mut plan.scope) }
+    if json.trim().is_empty() { json = "{}" }
+    if !plan.scope.lacking.is_empty() { fail failure(.MissingSecret, .Prepare, "A secret of the message has no value on this Mac.") }
+    match book.with({ schema => encoded(schema, shape.input, json) }) {
+        .Ok(bytes) => Letter { json, bytes }
+        .Err(.Invalid(why)) => { fail invalid("The message does not fit ${shape.input}: ${cover(plan, plan.wire, .None).text(why)}") }
+        .Err(_) => { fail invalid("The message is larger than 64 MiB.") }
+    }
+}
+
+/// What the call says first, out of the finished address and headers.
+priv fn ask_of(p: Plan, w: model.contract.WireRequest) -> net.grpc.call.Ask fails { model.contract.Failure } {
+    let url = std.url.parse(w.url) ?? fail invalid("The address cannot be read.")
+    let origin = url.origin()
+    let path = url.path.clone()
+    if url.query is .Some(q) && !q.is_empty() { path.push("?$q") }
+    net.grpc.call.Ask {
+        secure: url.scheme == "https", authority: origin[std.bytes.find(origin, 0, origin.len(), "://") + 3..].clone(), path
+        metadata: [net.grpc.call.Pair { name: x.name.clone(), value: x.value.clone() } for x in w.headers], agent: request.AGENT.clone()
+        timeout_ns: p.limit_ms.saturating_mul(1_000_000)
+    }
+}
+
+@derive(Copy)
+priv struct Way { wire: view model.contract.WireRequest, via: view Option<net.proxy.Via> }
+
+/// Carries a call over as many connections as it takes until a server has looked at it.
+priv fn carry(mut h: Hands, worker: Worker, way: Way, move c: net.grpc.call.Call, mut t: Tale) -> Ending
+    needs { net.r#loop.Transport, std.sys.Net, std.sys.Poll, std.sys.Fs } fails { model.contract.Failure } {
+    let tries: u64 = 1
+    let began = std.perf.now_ns()
+    loop {
+        if halted(worker) { fail failure(.Cancelled, .Connect, "") }
+        let route = reach(mut h, worker, way.wire, way.via)?
+        h.line.road.start(move c)
+        let ended = follow(mut h, worker, mut t)
+        if move ended is .Some(ending) {
+            ending.timing = route.timing
+            ending.timing.wait = t.first.saturating_sub(began + route.timing.resolve + route.timing.connect + route.timing.tls)
+            ending.timing.total = std.perf.now_ns() - began
+            leave_line(mut h, worker, move route)
+            if !ending.said && ending.http == 0 && complaint(worker) is .Some(why) { fail why }
+            return move ending
+        }
+        let .Some(back) = h.line.road.lift(worker.id) else {
+            leave_line(mut h, worker, move route)
+            fail failure(.Cancelled, .Wait, "")
+        }
+        let why = t.refused
+        if tries >= TRIES {
+            h.line.hang_up()
+            return ending(t, net.grpc.call.status_of(why))
+        }
+        tries += 1
+        c = move back
+        leave_line(mut h, worker, move route)
+    }
+}
+
+/// Goes along with a call to its end. `None`: it was cancelled, or a server refused it and it can go out again.
+priv fn follow(mut h: Hands, worker: Worker, mut t: Tale) -> Option<Ending> needs { net.r#loop.Transport } {
+    let id = worker.id
+    let buffered = false
+    loop {
+        if halted(worker) {
+            h.line.road.cancel(id)
+            return .None
+        }
+        feed(mut h.line, worker, mut t)
+        if !buffered && (try h.line.turn(std.u64.MAX)) is .Err(_) {
+            h.line.hang_up()
+        }
+        let items: Vec<Item> = []
+        let size: u64 = 0
+        let ended: Option<Ending> = .None
+        let refused = false
+        let room = has_room(worker)
+        while room && !halted(worker) && size < IN_BYTES && items.len() < IN_COUNT {
+            let .Some(news) = h.line.road.next(id) else { break }
+            match move news {
+                .Head(head) => {
+                    publish(worker, std.mem.take(mut items))
+                    t.first = std.perf.now_ns()
+                    tell(worker, .Answered { status: head.status, metadata: t.veil.headers(headers_of(head.metadata)) })
+                }
+                .Written(n) => note_written(mut t, n, mut items)
+                .Message(m) => {
+                    let item = heard(t, m)
+                    size += retained(item)
+                    t.count += 1
+                    items.push(move item)
+                }
+                .Refused(end) => {
+                    t.refused = end
+                    refused = true
+                    break
+                }
+                .Over(status) => {
+                    if t.first == 0 { t.first = std.perf.now_ns() }
+                    ended = .Some(ending(t, status))
+                    break
+                }
+            }
+        }
+        // Trailers may be in the same read as the last full batch.
+        buffered = size >= IN_BYTES || items.len() >= IN_COUNT
+        publish(worker, move items)
+        if ended.is_some() { return move ended }
+        if refused { return .None }
+    }
+}
+
+/// Moves messages from the inbox to the wire, as many as it can use soon.
+priv fn feed(mut line: net.grpc.call.Post, worker: Worker, mut t: Tale) {
+    loop {
+        let waiting: u64 = 0
+        let _ = line.road.with(worker.id, { mut c => waiting = c.waiting() })
+        if waiting >= AHEAD { return }
+        let (letter, last) = worker.hub.board.with { mut b =>
+            let .Some(i) = find(b, worker.id) else { return (Option<Letter>.None, false) }
+            let next = b.calls[i].out.pop_front()
+            (move next, b.calls[i].finished && b.calls[i].out.is_empty())
+        }
+        if letter is .Some(l) { let _ = line.road.with(worker.id, { mut c => c.put(l.bytes) }) }
+        if last { let _ = line.road.with(worker.id, { mut c => c.finish() }) }
+        let .Some(l) = move letter else { return }
+        t.sent.push_back(move l)
+    }
+}
+
+priv fn has_room(worker: Worker) -> bool {
+    worker.hub.board.with { mut b =>
+        let .Some(i) = find(b, worker.id) else { return false }
+        !full(b.calls[i])
+    }
+}
+
+priv fn publish(worker: Worker, move items: Vec<Item>) {
+    if items.is_empty() { return }
+    let id = worker.id
+    worker.hub.board.with { mut b =>
+        let .Some(i) = find(b, id) else { return }
+        if b.calls[i].over { return }
+        let empty = b.calls[i].items.is_empty()
+        for item in items {
+            b.calls[i].size += retained(item)
+        }
+        b.calls[i].items.append_move(move items)
+        if empty { let _ = b.calls[i].bell.try_send(()) }
+    }
+}

@@ -1,0 +1,177 @@
+/// One HTTP/2 connection as bytes in and bytes out: no socket, no clock. The machine of Blood does the frames and the
+/// compression. This keeps to whom each stream belongs, so that a broken one ends alone.
+namespace net.h2
+
+/// Bytes of one answer that may wait here before the server has to pause.
+priv const WINDOW: u32 = 4_194_304
+/// The same on the way for all of a line. The machine gives it back as soon as bytes arrive.
+priv const LINE_WINDOW: u32 = 16_777_216
+/// Requests on one line, whatever the server allows.
+priv const MOST: u64 = 1000
+/// Frames in a row that bring no request forward. The machine closes the line after this many.
+priv const IDLE_FRAMES: u64 = 100_000
+priv const HEADERS: u64 = 2000
+/// As many bytes as the headers of an HTTP/1.1 answer may have.
+priv const HEADER_BYTES: u64 = 65_536
+/// Notes before one answer, and goodbyes of one server, that reach the person.
+priv const NOTES: u64 = 16
+
+/// Why a stream ended before its answer was complete.
+@derive(Copy, Eq, Show)
+pub enum End {
+    /// The server says goodbye with this code, and that it did not handle the request.
+    Unseen(u32)
+    /// The server ended the stream with this code.
+    Reset(u32)
+    /// The server broke a rule, so the stream was ended here.
+    Broken(net.h1.Fault)
+    /// The line is gone.
+    Lost
+    /// The server broke a rule of the line itself, so all of it was ended here with this code.
+    Failed(u32)
+    /// What answers does not speak HTTP/2.
+    Foreign
+    /// The headers of the request are larger than the server takes. Nothing was sent.
+    Heavy
+}
+
+/// Whether the server says that it did not handle the request, so that it can be sent again, whatever it asks for.
+pub fn End.unhandled(e: End) -> bool { e is .Unseen(_) || e == .Reset(REFUSED) || e.wants_old() }
+
+/// Whether the server wants the request over HTTP/1.1.
+pub fn End.wants_old(e: End) -> bool { e == .Unseen(HTTP_1_1_REQUIRED) || e == .Reset(HTTP_1_1_REQUIRED) }
+
+/// What a line has to tell, in the order it came. `owner` is the number given to `start`.
+pub enum Event {
+    Interim { owner: u64, status: u16, fields: Vec<http.H2Field> }
+    Head { owner: u64, status: u16, fields: Vec<http.H2Field>, end: bool }
+    /// A part of the buffer that was handed in.
+    Body { owner: u64, start: u64, stop: u64, end: bool }
+    /// The same, when it arrived in more than one buffer.
+    Piece { owner: u64, bytes: Vec<u8>, end: bool }
+    /// The answer is complete with them.
+    Trailers { owner: u64, fields: Vec<http.H2Field> }
+    Over { owner: u64, end: End }
+    /// GOAWAY: no request goes on this line any more. `text()` has what the server wrote.
+    Leaving { last: u32, code: u32 }
+    /// The server broke a rule of the line itself. Nothing follows.
+    Failed { code: u32 }
+}
+
+pub struct Session {
+    priv h2: http.H2Conn
+    priv walk: Walk = Walk {}
+    /// Bytes for the server.
+    pub out: std.bytes.Bytes
+    /// How many of them, ever, only answered what the server sent.
+    priv answers: u64 = 0
+    /// The requests on the line, in the order they began. Those before `first` are over.
+    priv live: Vec<Live> = []
+    priv first: u64 = 0
+    /// Owners whose requests the server let go with its last goodbye, and the code of that.
+    priv refused: Vec<u64> = []
+    priv farewell: u32 = 0
+    pub leaving: bool = false
+    /// How often the server said goodbye, and what it wrote the last time.
+    priv byes: u64 = 0
+    priv said: Vec<u8> = []
+    priv failed: bool = false
+}
+
+priv fn limits() -> http.H2Config {
+    http.H2Config {
+        max_streams: MOST.to_u32(), max_header_list: HEADER_BYTES, max_header_fields: HEADERS
+        max_send_header_list: 1_048_576, max_send_header_fields: HEADERS
+        // Every reset answers a request of ours, so a server cannot wear us out with them.
+        max_idle_frames: IDLE_FRAMES, max_resets: 0xffff_ffff_ffff
+        // `credit` limits what goes out.
+        max_send_body: 0x7fff_ffff, max_send_buffered: 0x7fff_ffff
+        initial_stream_window: WINDOW, connection_window: LINE_WINDOW, ..http.H2Config.streaming()
+    }
+}
+
+/// Starts a connection. What it says first is in `out`.
+pub fn Session.open() -> Session { opened(limits()) }
+
+priv fn opened(config: http.H2Config) -> Session {
+    let out = std.bytes.Bytes.new()
+    let h2 = http.H2Conn.open(.Client, config, mut out)
+    Session { h2, out }
+}
+
+/// Whether the server has said how many requests it takes at once.
+pub fn Session.settled(s: Session) -> bool { s.walk.settled }
+
+/// How many requests the line takes at once. One until the server has said so.
+pub fn Session.most(s: Session) -> u64 { if s.walk.settled { std.num.min(s.walk.streams.to_u64(), MOST) } else { 1 } }
+
+/// How many more requests can start now.
+pub fn Session.room(s: Session) -> u64 {
+    if s.leaving || s.h2.draining() { return 0 }
+    s.most().saturating_sub(s.active())
+}
+
+/// Requests on the line now.
+pub fn Session.active(s: Session) -> u64 { s.live.len() - s.first }
+
+/// What the server wrote into the GOAWAY that `next` told of last, as far as it is text.
+pub fn Session.text(s: Session) -> str {
+    let out = ""
+    for b in s.said { if b >= 32 && b < 127 { out.push_byte(b) } }
+    out
+}
+
+/// Whether what answers speaks HTTP/1.
+pub fn Session.is_old(s: Session) -> bool { s.walk.old }
+
+/// Starts a request and gives its stream. `end` when it has no body. `HeadersTooLarge`: more than the server takes.
+pub fn Session.start(mut s: Session, owner: u64, move fields: Vec<http.H2Field>, end: bool) -> u32 fails { net.h1.Fault } {
+    let bare = fields.len() > 0 && fields[0].named(":method") && std.bytes.eq(fields[0].value.view_of(), "HEAD")
+    match try s.h2.open_stream(move fields, end, mut s.out) {
+        .Ok(id) => {
+            s.live.push(Live { id, owner, bare })
+            id
+        }
+        .Err(e) => {
+            let why: net.h1.Fault = if e.code is .EnhanceYourCalm { .HeadersTooLarge } else if e.stream == 0 { .Disconnected } else { .Request }
+            fail why
+        }
+    }
+}
+
+/// Bytes of a body the server takes now on this stream.
+pub fn Session.credit(s: Session, id: u32) -> u64 { std.num.max(s.h2.send_credit(id), 0).to_u64() }
+
+/// Sends a piece of a body, at most `credit` bytes. False when it does not fit the length that was announced.
+pub fn Session.push(mut s: Session, id: u32, bytes: [u8], end: bool) -> bool {
+    (try s.h2.send_data(id, bytes, end, mut s.out)) is .Ok(_)
+}
+
+/// Lets the server send as many bytes more on this stream as have been dealt with.
+pub fn Session.release(mut s: Session, id: u32, bytes: u64) {
+    if bytes > 0 { s.h2.release_stream_capacity_lazy(id, bytes, mut s.out) ?? () }
+}
+
+/// Ends a request on both sides, and tells nobody about it here.
+pub fn Session.cancel(mut s: Session, id: u32, code: http.H2Code) {
+    s.h2.reset(id, code, mut s.out)
+    if place_of(s, id) is .Some(i) { strike(mut s, i) }
+}
+
+/// Asks the server for a sign of life. The answer is no event, but something to read.
+pub fn Session.knock(mut s: Session) { s.out.push_bytes([0u8, 0, 8, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) }
+
+/// Says goodbye. Only right once nothing is on the line.
+pub fn Session.leave(mut s: Session) {
+    s.leaving = true
+    s.h2.drain(mut s.out)
+}
+
+/// Takes the owners of everything that is still open, when the line has ended.
+pub fn Session.abandon(mut s: Session) -> Vec<u64> {
+    let out = std.mem.take(mut s.refused)
+    for x in s.live.view_of()[s.first..] { out.push(x.owner) }
+    s.live.clear()
+    s.first = 0
+    out
+}

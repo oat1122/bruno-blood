@@ -1,0 +1,157 @@
+namespace request.grpc
+
+priv fn head_of(fd: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let data = std.bytes.Bytes.new()
+    while data.len() < 65536 {
+        if std.sys.Net.recv_upto(fd, mut data, 1)? == 0 { break }
+        if std.bytes.ends_with(data.view_of(), "\r\n\r\n") { break }
+    }
+    std.text.from_utf8_lossy(data.view_of())
+}
+
+priv fn demand(fd: std.os.Fd, expected: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    let rx = std.bytes.Bytes.new()
+    while rx.len() < expected.len {
+        if std.sys.Net.recv_upto(fd, mut rx, expected.len - rx.len())? == 0 { break }
+    }
+    if !std.bytes.eq(rx.view_of(), expected) { fail std.sys.IoError { kind: .Invalid, path: "proxy" } }
+}
+
+/// Copies until one side ends.
+priv fn copy(from: std.os.Fd, to: std.os.Fd) needs { std.sys.Net } {
+    let rx = std.bytes.Bytes.new()
+    while (try std.sys.Net.recv_upto(from, mut rx, 65536)) is .Ok(n) && n > 0 {
+        if (try std.sys.Net.send(to, rx.view_of())) is .Err(_) { break }
+        rx.clear()
+    }
+    let _ = try std.sys.Net.shutdown_write(to)
+}
+
+/// A proxy for one tunnel. When it is `closed` it wants a name and a password.
+priv fn gate(listener: std.os.Fd, scheme: str, target: u16, closed: bool) needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    let fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    if scheme == "http" {
+        let head = head_of(fd)?
+        let good = head.starts_with("CONNECT 127.0.0.1:$target HTTP/1.1")
+            && (!closed || head.contains("Proxy-Authorization: Basic ${std.enc.base64_str("u:fake", .Standard)}"))
+        std.sys.Net.send(fd, if good { "HTTP/1.1 200 Connection established\r\n\r\n" } else { "HTTP/1.1 407 No\r\nContent-Length: ${head.len()}\r\n\r\n$head" })?
+        if !good { return }
+    } else {
+        demand(fd, [5u8, 2, 0, 2])?
+        std.sys.Net.send(fd, [5u8, 2])?
+        demand(fd, [1u8, 1, 117, 4, 102, 97, 107, 101])?
+        std.sys.Net.send(fd, [1u8, 0])?
+        demand(fd, [5u8, 1, 0, 1, 127, 0, 0, 1, (target >> 8).to_u8(), target.to_u8()])?
+        std.sys.Net.send(fd, [5u8, 0, 0, 1, 127, 0, 0, 1, (target >> 8).to_u8(), target.to_u8()])?
+    }
+    let server = std.sys.Net.connect(std.sys.SocketAddr.localhost(target), .None)?
+    defer std.sys.Net.close_quiet(move server)
+    scope {
+        let up = fork { copy(fd, server) }
+        copy(server, fd)
+        up.join_ok()
+    }
+}
+
+priv fn through(hub: Hub, scheme: str, password: str) -> (Vec<str>, Log) needs {
+    mac.tls.System, std.sys.Clock, std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Random, std.tasks.Tasks, model.contract.Secrets
+} fails { std.sys.IoError, model.Problem } {
+    let stand = net.grpc.call.peer.Stand.open(.{}, .{})?
+    defer stand.release()
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let schema = Shared.new(notes()?)
+    defer schema.release()
+    let job = call_job("One")
+    job.request.url = "127.0.0.1:${stand.port}"
+    job.context.options.proxy = .Through("$scheme://127.0.0.1:$port")
+    job.context.options.proxy_auth = model.Secret.new("u:$password")
+    job.context.options.timeout_ms = 3000
+    let (worked, logs) = scope {
+        let peer = fork { let _ = try stand.serve() }
+        let relay = fork { let _ = try gate(listener, scheme, stand.port, true) }
+        let worker = fork { secure_worker(hub)? }
+        let logs = talk_all(hub, [Act { job: move job }], schema)
+        hub.stop()
+        let worked = worker.join()
+        // Ends the wait of a proxy that nobody asked.
+        if (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)) is .Ok(fd) { std.sys.Net.close_quiet(move fd) }
+        relay.join_ok()
+        stand.stop()
+        peer.join_ok()
+        (move worked, move logs)
+    }
+    worked?
+    (stand.seen(), logs[0].clone())
+}
+
+@timeout(ms: 30000)
+test "a call goes through CONNECT and SOCKS5, and only the proxy sees its password" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, std.Unsafe } { provide { mac.tls.System } {
+        for scheme in ["http", "socks5"] {
+            let hub = Hub.new(1)
+            defer hub.release()
+            let (seen, log) = through(hub, scheme, "fake")?
+            if log.names != ["started", "aimed", "connected", "answered 200", "ended 0 "] { std.test.fail_msg("$scheme: ${log.names}") }
+            assert log.heard.len() == 1
+            assert calls_in(seen).len() == 1 && !calls_in(seen)[0].contains("proxy")
+        }
+        let hub = Hub.new(1)
+        defer hub.release()
+        let (seen, log) = through(hub, "http", "made-up-wrong")?
+        let said = log.names[log.names.len() - 1].clone()
+        if !said.starts_with("failed Proxy") { std.test.fail_msg(said) }
+        assert calls_in(seen).is_empty()
+        assert !"${log.events}".contains("made-up-wrong") && !"${log.events}".contains(std.enc.base64_str("u:made-up-wrong", .Standard))
+    } }
+}
+
+/// Lets a proxy script send the call to a proxy without a password.
+priv fn scripted(hub: Hub, dir: str) -> (Vec<str>, Log) needs {
+    mac.tls.System, std.sys.Clock, std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Random, std.tasks.Tasks, model.contract.Secrets
+} fails { std.sys.IoError, model.Problem } {
+    let stand = net.grpc.call.peer.Stand.open(.{}, .{})?
+    defer stand.release()
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    std.sys.write_text("$dir/p.pac", "function FindProxyForURL(url, host) { return \"PROXY 127.0.0.1:$port\" }")?
+    let schema = Shared.new(notes()?)
+    defer schema.release()
+    let job = call_job("One")
+    job.request.url = "127.0.0.1:${stand.port}"
+    job.context.options.proxy = .Script("file://$dir/p.pac")
+    job.context.options.timeout_ms = 3000
+    let (worked, logs) = scope {
+        let peer = fork { let _ = try stand.serve() }
+        let relay = fork { let _ = try gate(listener, "http", stand.port, false) }
+        let worker = fork { secure_worker(hub)? }
+        let logs = talk_all(hub, [Act { job: move job }], schema)
+        hub.stop()
+        let worked = worker.join()
+        if (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)) is .Ok(fd) { std.sys.Net.close_quiet(move fd) }
+        relay.join_ok()
+        stand.stop()
+        peer.join_ok()
+        (move worked, move logs)
+    }
+    worked?
+    (stand.seen(), logs[0].clone())
+}
+
+@timeout(ms: 30000)
+test "a proxy script says which proxy a call takes" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, std.Unsafe } {
+        provide { mac.tls.System } {
+            let dir = std.r#test.TempDir.new()?
+            defer { let _ = try dir.close() }
+            let hub = Hub.new(1)
+            defer hub.release()
+            let (seen, log) = scripted(hub, dir.path())?
+            if log.names != ["started", "aimed", "connected", "answered 200", "ended 0 "] { std.test.fail_msg("${log.names}") }
+            assert calls_in(seen).len() == 1
+        }
+    }
+}

@@ -10,22 +10,36 @@ priv struct Act {
     flow: model.ScriptFlow
     shade: view Shade
     time: Time
+    /// Without them no script starts a second time.
+    notes: Option<view Notes> = .None
+    desk: Option<Desk> = .None
 }
+
+/// What is told of a phase while it runs.
+priv struct Notes {
+    /// The megabytes that it has.
+    held: std.sync.Atomic<u64>
+    /// Raised when a script writes the body of its request.
+    wrote: std.sync.Atomic<bool>
+}
+
+priv fn notes_with(share: u64) -> Notes { Notes { held: std.sync.Atomic.new(share), wrote: std.sync.Atomic.new(false) } }
 
 /// Runs the function of the phase in every file that has it, on an outcome of its own. When one breaks, the ones after it do
 /// not run, and what was done until then stays.
-priv fn perform(mut s: script.api.http.State, act: Act) -> Option<script.engine.Kind> needs { std.tasks.Tasks } {
+priv fn perform(mut s: script.api.http.State, act: Act) -> Option<script.engine.Kind> needs { Outside, std.tasks.Tasks } {
     s.outcome = model.contract.ScriptOutcome {}
     s.clears = []
+    act.shade.cover.with { mut c => c.written = 0 }
     if !act.levels.any({ l => l.facts.has[act.phase] }) { return .None }
     s.context.phase = PHASES[act.phase]
     let broken = in_order(mut s, act)
-    learn(act.shade, s.secrets)
+    learn(act.shade, s)
     if s.context.trusted { close(mut s.outcome.changes, act.shade) }
     broken
 }
 
-priv fn in_order(mut s: script.api.http.State, act: Act) -> Option<script.engine.Kind> needs { std.tasks.Tasks } {
+priv fn in_order(mut s: script.api.http.State, act: Act) -> Option<script.engine.Kind> needs { Outside, std.tasks.Tasks } {
     let count = act.levels.len()
     for i in 0..count {
         // The request comes last before it is sent, and first with its answer.
@@ -38,27 +52,39 @@ priv fn in_order(mut s: script.api.http.State, act: Act) -> Option<script.engine
     .None
 }
 
-priv fn play(mut s: script.api.http.State, act: Act, level: Level) -> Option<script.engine.Kind> needs { std.tasks.Tasks } {
+priv fn play(mut s: script.api.http.State, act: Act, level: Level) -> Option<script.engine.Kind> needs { Outside, std.tasks.Tasks } {
     let clock = clock_of(act.kit, act.time)
     set_clock(mut s.context, clock)
     let state = std.sync.Mutex.new(std.mem.replace(mut s, script.api.http.State.new(.{ phase: .PreRequest })))
     let rows = std.sync.Mutex.new(Vec.new<model.contract.TestResult>())
-    let begun = std.sync.Atomic.new(false)
-    let ended = try start(level, .{ kit: act.kit, phase: act.phase, state, rows, begun, shade: act.shade, clock })
+    let deeds = Deeds { begun: std.sync.Atomic.new(false), done: std.sync.Atomic.new(false), wrote: std.sync.Atomic.new(false) }
+    let scene = Scene { kit: act.kit, phase: act.phase, state, rows, deeds, shade: act.shade, clock, desk: act.desk }
+    let ended = try start(level, scene)
+    let crowded = ended is .Err(f) && f.kind is .Limit && f.message == lua.shared_memory_text()
+    if crowded && !raised(deeds.done) && act.notes is .Some(n) && can_grow(n.held) {
+        deeds.begun.store(false, .Release)
+        ended = if alone(act, n.held) { try start(level, scene) } else { .Err(halted()) }
+    }
+    if raised(deeds.wrote) && act.notes is .Some(n) { raise(n.wrote) }
     s = std.sync.Mutex.into_inner(move state)
     s.outcome.tests.append_move(std.sync.Mutex.into_inner(move rows))
     let .Err(failure) = move ended else { return .None }
     let kind = failure.kind
-    learn(act.shade, s.secrets)
-    s.outcome.error = .Some(explained(move failure, level, begun.load(.Acquire), act.shade))
+    learn(act.shade, s)
+    s.outcome.error = .Some(explained(move failure, level, raised(deeds.begun), act.shade))
     .Some(kind)
 }
 
+/// Five scripts inside each other, with what this app needs between them, have to fit into the 8 MB of a thread.
+priv const NESTED: u64 = 40
+
 priv fn never() -> f64 { 0.0 }
 
-priv fn start(level: Level, scene: Scene) needs { std.tasks.Tasks } fails { script.engine.Failure } {
+priv fn start(level: Level, scene: Scene) needs { Outside, std.tasks.Tasks } fails { script.engine.Failure } {
     let kit = scene.kit
-    let how = script.engine.Run.new(scene.shade.stop, kit.memory)
+    let limits: script.engine.Limits = if scene.desk.is_some() { .{ native: NESTED } } else { .{} }
+    let own = script.engine.Run.new(scene.shade.stop, kit.memory, limits)
+    let how = if scene.desk is .Some(d) { d.nest.how ?? own } else { own }
     let program = program_in(kit.shelf, level.text, how)?
     defer program.release()
     let filler = script.api.bru.Interpolation { fill: fill }
@@ -68,7 +94,7 @@ priv fn start(level: Level, scene: Scene) needs { std.tasks.Tasks } fails { scri
     provide {
         script.engine.Host.Nothing, script.value.Json(kit.json), script.api.http.Http(scene.state, kit.http)
         script.api.bru.Bru(scene.state, filler), script.expect.Tests(kit.expect, scene.rows, PHASES[scene.phase])
-        script.ported.Runtime(kit.js, inputs), Stage(scene)
+        script.ported.Runtime(kit.js, inputs), Errand(scene), script.api.net.Net(scene.state, kit.net), Stage(scene)
     } {
         let ended = program.with { ready => try script.api.http.run(template, ready, .{ how, state: scene.state }) }
         ended?

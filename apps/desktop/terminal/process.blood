@@ -1,0 +1,66 @@
+namespace desktop.terminal
+
+/// Login settings captured once on the window thread.
+pub struct Login {
+    priv shell: str
+    priv env: Vec<(str, str)>
+}
+
+/// Carries only shell settings across the app's secret boundary.
+pub fn login() -> Login needs { std.sys.Env } {
+    let shell = std.sys.Env.var_non_empty("SHELL") ?? "/bin/zsh"
+    let env: Vec<(str, str)> = [("TERM", "xterm-256color"), ("COLORTERM", "truecolor"), ("SHELL", shell.clone())]
+    for name in ["HOME", "USER", "LOGNAME", "PATH", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "LC_MESSAGES", "TZ", "SSH_AUTH_SOCK", "XDG_CONFIG_HOME"] {
+        if std.sys.Env.var(name) is .Some(value) { env.push((name.clone(), value)) }
+    }
+    Login { shell, env: move env }
+}
+
+@derive(Copy)
+priv enum Phase { Live, Eof, Hangup(u64), Terminating(u64) }
+
+priv struct Child {
+    id: u64
+    handle: pty.Pty
+    fd: i32
+    tx: ui.terminal.TxQueue = ui.terminal.TxQueue.new()
+    phase: Phase = .Live
+    typed: u64 = 0
+}
+
+priv fn launch(user: Login, id: u64, folder: str) -> Child needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    if !folder.starts_with("/") || !user.shell.starts_with("/") { fail std.sys.io(.Invalid, "") }
+    let handle = pty.Pty.spawn(user.shell, ["-l"], .{ cwd: folder.clone(), env: .Clear(user.env.clone()) })?
+    let fd = handle.wait_handle().as_raw_fd() ?? -1
+    if fd < 0 || (try std.os.fcntl_nonblocking(fd, true)) is .Err(_) {
+        let _ = handle.kill_and_close()
+        fail std.sys.io(.Other { code: std.os.EIO }, "")
+    }
+    Child { id, fd, handle: move handle }
+}
+
+priv fn write_some(mut child: Child) needs { pty.PtySys, std.os.Libc } {
+    if child.tx.is_empty() { return }
+    let sent = child.handle.write_some(child.tx.pending_view()) catch {
+        std.sys.IoError { kind, .. } => {
+            if !(kind is .WouldBlock) { child.tx = ui.terminal.TxQueue.new() }
+            return
+        }
+    }
+    child.tx.consume(sent)
+}
+
+priv fn read_some(mut child: Child) -> Option<Event> needs { std.os.Libc, pty.PtySys } {
+    let data = std.bytes.Bytes.new()
+    let buffer = [0u8; 8192]
+    while data.len() < buffer.len() {
+        let limit = buffer.len() - data.len()
+        let n = std.os.Libc.read(child.fd, mut buffer[0..limit]) catch {
+            std.os.Errno { code } => if code == std.os.EAGAIN || code == std.os.EINTR { break } else { 0i64 }
+        }
+        if n == 0 { child.phase = .Eof; break }
+        data.push_bytes(buffer[0..n.to_u64()])
+    }
+    if data.is_empty() { return .None }
+    .Some(.Bytes { id: child.id, data: move data, secret: child.handle.line_mode().is_password_prompt() })
+}

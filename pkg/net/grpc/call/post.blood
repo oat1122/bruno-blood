@@ -1,0 +1,167 @@
+/// A worker's place at the wire: one poller and one road, with waits that cost nothing.
+namespace net.grpc.call
+
+/// Nanoseconds that the last words of a line may take, and those after which a line at rest has to show that it lives.
+priv const LAST_WORDS: u64 = 30_000_000
+priv const RESTED: u64 = 2_000_000_000
+priv const SIGN_OF_LIFE: u64 = 1_000_000_000
+/// Reads of a line that takes nothing any more, in case its server goes on and on.
+priv const LAST_READS: u64 = 1000
+
+pub struct Post {
+    priv io: net.r#loop.Connections
+    priv events: Vec<std.sys.PollEvent> = []
+    priv buf: std.bytes.Bytes
+    priv generation: u64 = 0
+    priv live: bool = false
+    pub road: Road
+}
+
+/// A line without calls on its way to the next one who needs it. Whoever holds it has to `adopt` it, if only to close it.
+pub struct Rested { priv parcel: net.r#loop.Parcel, priv line: net.h2.Line, pub since: u64 }
+
+pub fn Post.open() -> Post needs { std.sys.Poll } fails { std.sys.IoError } {
+    Post {
+        io: net.r#loop.Connections.open(std.sys.SocketAddr.localhost(0), 4)?, buf: std.bytes.Bytes.with_capacity(65_536)
+        road: Road.open(std.sys.Token { raw: 0 })
+    }
+}
+
+/// Ends a wait of `turn` from anywhere.
+pub fn Post.waker(mut p: Post) -> std.sys.Waker fails { std.sys.IoError } { p.io.queue.waker(std.sys.WAKE_TOKEN)? }
+
+/// Closes the line and the poller.
+pub fn Post.close(move p: Post) needs { net.r#loop.Transport, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    p.hang_up()
+    p.io.shutdown()?
+}
+
+/// Goes on with a connection that was just made. False when it is closed already.
+pub fn Post.carry(mut p: Post, parcel: net.r#loop.Parcel) -> bool needs { net.r#loop.Transport, std.sys.Net, std.sys.Poll } {
+    p.hang_up()
+    p.generation += 65536
+    let id = std.sys.Token { raw: p.generation }
+    p.live = net.r#loop.take(mut p.io, id, parcel)
+    p.road = Road.open(id)
+    p.live
+}
+
+/// Whether there is a line that takes another call.
+pub fn Post.is_ready(p: Post) -> bool { p.live && p.road.is_open() }
+
+/// Goes on with a line that rested. False when it did not live through that, and then it is closed.
+pub fn Post.adopt(mut p: Post, move rested: Rested, stop: std.sync.Atomic<bool>) -> bool needs { net.r#loop.Transport, std.sys.Net, std.sys.Poll } {
+    let since = rested.since
+    if !p.take_over(move rested) { return false }
+    // What the server said meanwhile. The end of the line would be there.
+    let now = std.perf.now_ns()
+    let ask = now - since >= RESTED
+    if ask { p.road.line.session.knock() }
+    while listen(mut p) == .Bytes { ask = false }
+    p.flush()
+    while ask && p.is_ready() && !stop.load(.Acquire) && std.perf.now_ns() < now + SIGN_OF_LIFE {
+        if (try p.wait(now + SIGN_OF_LIFE)) is .Err(_) { break }
+        if listen(mut p) == .Bytes { ask = false }
+    }
+    if ask || !p.is_ready() {
+        p.hang_up()
+        return false
+    }
+    true
+}
+
+priv fn Post.take_over(mut p: Post, move rested: Rested) -> bool needs { net.r#loop.Transport, std.sys.Net, std.sys.Poll } {
+    let Rested { parcel, line, .. } = move rested
+    if !p.carry(parcel) { return false }
+    line.id = p.road.line.id
+    line.ready()
+    p.road = Road { line: move line }
+    true
+}
+
+/// Closes a line that rested, when nobody needs it.
+pub fn Post.discard(mut p: Post, move rested: Rested) needs { net.r#loop.Transport, std.sys.Net, std.sys.Poll } {
+    if p.take_over(move rested) { p.hang_up() }
+}
+
+/// Gives a line without calls away. `None` when it is not good for another call; then it is closed.
+pub fn Post.rest(mut p: Post) -> Option<Rested> needs { net.r#loop.Transport, std.sys.Poll } {
+    if !p.is_ready() || p.road.active() > 0 || p.road.line.session.active() > 0 || !p.say_last() {
+        p.hang_up()
+        return .None
+    }
+    let parcel = net.r#loop.give(mut p.io, p.road.line.id)
+    p.live = false
+    let road = std.mem.replace(mut p.road, Road.open(std.sys.Token { raw: 0 }))
+    let Road { line, .. } = move road
+    move parcel.map { move parcel => Rested { parcel, line: move line, since: std.perf.now_ns() } }
+}
+
+/// Writes what still waits, for a moment. False when it did not all go out.
+priv fn Post.say_last(mut p: Post) -> bool needs { net.r#loop.Transport } {
+    let until = std.perf.now_ns() + LAST_WORDS
+    loop {
+        p.flush()
+        if p.road.line.is_out(mut p.io) { return !p.road.line.mute }
+        if std.perf.now_ns() >= until || (try p.wait(until)) is .Err(_) { return false }
+    }
+}
+
+/// Says goodbye and closes the line.
+pub fn Post.hang_up(mut p: Post) needs { net.r#loop.Transport } {
+    if !p.live { return }
+    p.road.line.session.leave()
+    let _ = p.say_last()
+    net.r#loop.Transport.close(mut p.io, p.road.line.id)
+    p.live = false
+    p.road.fall()
+}
+
+/// Moves what can be moved, then sleeps until something happens on the line, a `waker` rings or `until` comes.
+pub fn Post.turn(mut p: Post, until: u64) needs { net.r#loop.Transport } fails { std.sys.IoError } {
+    let before = told(p.road)
+    p.road.pump()
+    p.flush()
+    if p.live && p.road.line.mute { drop_line(mut p) }
+    // What there is to tell already must not wait for a word from the server.
+    p.wait(if told(p.road) != before { 0 } else { std.num.min(until, p.road.due()) })?
+    let read = false
+    for i in 0u64..p.events.len() {
+        let e: std.sys.PollEvent = p.events[i]
+        if e.token != p.road.line.id || !p.live { continue }
+        if e.writable { p.road.line.ready() }
+        if e.readable || e.hangup || e.error { read = true }
+    }
+    if read && listen(mut p) is .Closed | .Deaf { drop_line(mut p) }
+    p.road.expire(std.perf.now_ns())
+    p.road.pump()
+    p.flush()
+}
+
+priv fn Post.flush(mut p: Post) needs { net.r#loop.Transport } {
+    if !p.live { return }
+    p.road.line.flush(mut p.io)
+    p.road.note_written()
+}
+
+priv fn Post.wait(mut p: Post, until: u64) needs { net.r#loop.Transport } fails { std.sys.IoError } {
+    let now = std.perf.now_ns()
+    net.r#loop.Transport.poll(mut p.io, mut p.events, if until > now { until - now } else { 0 })?
+    for e in p.events { if e.token == p.road.line.id && e.writable { p.road.line.ready() } }
+}
+
+/// Reads once.
+priv fn listen(mut p: Post) -> net.h2.Fill needs { net.r#loop.Transport } {
+    if !p.live { return .Closed }
+    let fill = p.road.line.fill(mut p.io, mut p.buf)
+    if fill == .Bytes { p.road.hear(p.buf.view_of()) }
+    fill
+}
+
+/// Hears the last words of a line that is gone, and closes it.
+priv fn drop_line(mut p: Post) needs { net.r#loop.Transport } {
+    for _ in 0u64..LAST_READS { if listen(mut p) != .Bytes { break } }
+    net.r#loop.Transport.close(mut p.io, p.road.line.id)
+    p.live = false
+    p.road.fall()
+}

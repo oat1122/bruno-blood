@@ -2,7 +2,11 @@ namespace desktop.request.http
 
 /// The sections of one request.
 @derive(Copy, Eq, Show)
-pub enum Tab { Params, Headers, Auth, Body, Vars, Script, Tests, Assert, Docs, Settings, Messages }
+pub enum Tab { Params, Headers, Auth, Body, Vars, Script, Tests, Assert, Docs, Examples, Settings, Messages, App }
+
+/// A file of the collection that is one text and no request: the page of an app, or a module that scripts call.
+@derive(Copy, Eq, Show)
+pub enum TextFile { None, App, Module }
 
 /// Events sent back to the frame without carrying any document contents.
 @derive(Eq)
@@ -10,6 +14,8 @@ pub enum Action {
     None, Changed, Send, Cancel
     /// Sends the chosen message of a WebSocket.
     Say
+    /// Sends what `State.tried` gives.
+    Try
     /// The person opened an address of the docs.
     Visit(str)
     /// Gets or forgets the token of the sign-in, without sending.
@@ -18,16 +24,21 @@ pub enum Action {
 
 /// A picker retains its source for focus restoration.
 @derive(Copy, Eq)
-pub enum Picker { Method, Body, Sections, Auth, Operator(u64), Data(u64), Message, Format }
+pub enum Picker { Method, Body, Sections, Auth, Operator(u64), Data(u64), Message, Format, Example, Shape }
 
 @derive(Copy)
-priv enum Target { Section(Tab), Body(model.BodyMode), Variables(bool), Path(bool), Post(bool), Extras(Extra), Auth(model.AuthMode), Message(u64), Format(model.MessageFormat) }
+priv enum Target { Section(Tab), Body(model.BodyMode), Variables(bool), Path(bool), Post(bool), Extras(Extra), Auth(model.AuthMode), Message(u64), Format(model.MessageFormat), Example(u64), Half(Half), Shape(model.ExampleFormat) }
 
 /// One editor per open request. Supply variable names, never their values.
 pub struct State {
     document: model.Request
+    rpc: Vec<desktop.request.grpc.State> = []
     /// Settings of a collection, which has nothing above it to inherit from.
     root: bool = false
+    /// The document is no request but one text, in `app.code` or `script.lua`.
+    text_file: TextFile = .None
+    /// The request of an example, in the page of its owner.
+    priv inner: bool = false
     /// What the collection and the folders above give to this request.
     inherited: Vec<model.Pair> = []
     inherited_auth: model.AuthMode = .Inherit
@@ -40,7 +51,18 @@ pub struct State {
     priv verb: ui.TextField = ui.TextField {}
     /// Which saved message is shown and sent, and its name.
     priv message: u64 = 0
+    /// The editors of the other messages, because each has its own edits to undo.
+    priv others: Vec<(model.Id, widget.editor.core.State)> = []
+    /// The message whose text the editor has.
+    priv writes: model.Id = model.Id.none()
     priv name: ui.TextField = ui.TextField {}
+    priv sample: Sample = Sample {}
+    /// One editor for the request of every example that was looked at.
+    priv asked: Vec<State> = []
+    /// Counts the times the request was saved.
+    priv saves: u64 = 0
+    /// The focus is in the request of the example on screen.
+    trying: bool = false
     priv menu: widget.overlay.Menu = widget.overlay.Menu.new()
     priv picker: Picker = .Method
     priv origin: ui.Id = ui.Id.none()
@@ -55,8 +77,24 @@ pub struct State {
     priv editor: widget.editor.core.State = widget.editor.core.State.new("")
     priv pending: bool = false
     priv fault: Fault = .None
+    /// The commands of JavaScript in this script that have no counterpart in Lua.
+    priv unturned: Vec<convert.js.report.Mark> = []
     /// What the Lua compiler says about it.
     priv reason: str = ""
+    /// The panel with the schema of a GraphQL request.
+    graph: desktop.request.graphql.State = desktop.request.graphql.initial()
+    /// Everything that is wrong in the query, and which of it the strip tells.
+    priv faults: Vec<request.graphql.Fault> = []
+    priv at_fault: u64 = 0
+    /// Counts the times the text was looked at, with the one that a schema was compared with.
+    priv looks: u64 = 0
+    priv judged: [u64; 2] = [0, 0]
+    /// Changes that the panel made to the query and its variables together.
+    priv twins: Vec<Twin> = []
+    /// The last key takes a change back, or makes it again.
+    priv unwinds: bool = false
+    /// Where the caret was in the query when its variables came on screen.
+    priv query_at: u64 = 0
     priv search: Search = Search {}
     /// Counts the keys, so that only the last one of a row has the text looked at.
     priv keys: u64 = 0
@@ -87,6 +125,7 @@ pub enum Msg {
     AddMessage(ui.Id)
     DropMessage
     Say
+    Sample(Sampling)
     Path(bool)
     Post(bool)
     Variables(bool)
@@ -104,6 +143,10 @@ pub enum Msg {
     Tidy
     /// To the place that cannot be read.
     Fault
+    NextFault
+    /// For the window, which has the schemas.
+    Graph(desktop.request.graphql.Msg)
+    Rpc(desktop.request.grpc.Msg)
     Find(Finding)
     Reading(Reading)
     Page(widget.prose.Msg)
@@ -114,14 +157,16 @@ pub enum Msg {
 /// Start with a document and a disjoint range from the frame's Ids.split.
 pub fn initial(move document: model.Request, move ids: model.Ids) -> State {
     let url = address_of(document, mut ids)
-    agree(mut document.query_params, url)
+    if !(document.kind is .Grpc) { agree(mut document.query_params, url) }
     let custom = document.method is .Custom(_)
     let verb = ui.TextField { value: document.method.text().to_owned() }
     // A request with a body is mostly opened to look at that body.
-    let tab: Tab = if document.kind is .WebSocket { .Messages } else if document.body.mode is .None { .Params } else { .Body }
+    let tab: Tab = if document.kind is .WebSocket | .Grpc { .Messages } else if document.body.mode is .None { .Params } else { .Body }
     let message = document.messages.find_index({ m => m.selected }) ?? 0
     let s = State { document, ids, url, custom, verb, tab, message }
+    if s.document.kind is .Grpc { s.rpc.push(desktop.request.grpc.initial()) }
     load_name(mut s)
+    load_sample(mut s)
     reset_grid(mut s)
     load_code(mut s)
     s
@@ -133,8 +178,10 @@ pub struct Layout {
     size: ui.Size
     /// The page around it has its own row of sections.
     embedded: bool = false
-    /// A WebSocket is open, so a message can go out.
+    /// The request is on its way, or a WebSocket is open.
     live: bool = false
+    /// What is known of the server of a GraphQL request.
+    known: Option<view desktop.request.graphql.Known> = .None
 }
 
 /// Notify the frame about deferred editor writes and unfinished layout separately.

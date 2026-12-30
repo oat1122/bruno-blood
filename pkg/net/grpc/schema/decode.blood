@@ -1,0 +1,166 @@
+namespace net.grpc.schema
+
+/// Decode one unframed answer, listing unknown tag numbers under @unknown.
+pub fn decode(book: Book, message: str, bytes: [u8]) -> str fails { model.Problem } {
+    if bytes.len() > MAX_PAYLOAD { fail problem("message too large") }
+    let .Some(.Msg(i)) = book.types.get_cloned(message) else { fail problem("unknown message $message") }
+    let out = std.bytes.Bytes.with_capacity(bytes.len() + 64)
+    show_message(Reader { book }, mut out, i, bytes)?
+    out.into_str() catch { _ => fail problem("invalid UTF-8") }
+}
+
+@derive(Copy) priv struct Reader { book: view Book, depth: u64 = 0 }
+
+/// Writes a message, whose number is its place in the book, as JSON.
+priv fn show_message(r: Reader, mut out: std.bytes.Bytes, i: u64, bytes: [u8]) fails { model.Problem } {
+    if r.depth >= MAX_NESTED { fail problem("message too deep") }
+    let m = r.book.messages[i]
+    let next = Reader { book: r.book, depth: r.depth + 1 }
+    if m.special != .Plain { return show_special(next, mut out, m, bytes)? }
+    out.push_byte('{')
+    show_fields(next, mut out, m, bytes)?
+    out.push_byte('}')
+}
+
+/// Everything between the braces.
+priv fn show_fields(r: Reader, mut out: std.bytes.Bytes, m: Message, bytes: [u8]) fails { model.Problem } {
+    let s = survey(m, bytes)?
+    for j in 0u64..m.fields.len() {
+        let f = m.fields[j]
+        if s.heads[j] == NOWHERE {
+            if f.required { fail problem("missing required field ${f.name}") }
+            if f.rest.is_empty() { continue }
+            comma(mut out)
+            out.push_str(f.label)
+            out.push_str(f.rest)
+            continue
+        }
+        comma(mut out)
+        out.push_str(f.label)
+        show_field(r, mut out, f, Trail { bytes, runs: s.runs.view_of(), run: s.heads[j] }) catch { e => fail problem("${f.name}: ${e.detail}") }
+    }
+    if out.len() > MAX_JSON { fail problem("the message is too large to be shown") }
+    if s.strangers.is_empty() { return }
+    comma(mut out)
+    out.push_str("\"@unknown\":[")
+    for n in s.strangers {
+        comma(mut out)
+        out.push_u64(n)
+    }
+    out.push_byte(']')
+}
+
+/// Before anything that is not the first behind an opening bracket.
+priv fn comma(mut out: std.bytes.Bytes) {
+    let last = out.byte(out.len() - 1)
+    if last != '{' && last != '[' { out.push_byte(',') }
+}
+
+priv fn show_field(r: Reader, mut out: std.bytes.Bytes, f: Field, trail: Trail) fails { model.Problem } {
+    let walk = trail
+    if !f.map_key.is_empty() { return show_map(r, mut out, f, walk)? }
+    if f.repeated {
+        out.push_byte('[')
+        while onward(mut walk)? is .Some(t) {
+            if t.wire == 2 && packs(f.form) { show_packed(r.book, mut out, f.form, trail.bytes[t.start..t.end])? }
+            else {
+                comma(mut out)
+                show_element(r, mut out, f.form, trail.bytes, t)?
+            }
+            if out.len() > MAX_JSON { fail problem("too large to be shown") }
+        }
+        out.push_byte(']')
+        return
+    }
+    let last = Tag { number: 0, wire: 0 }
+    let parts = std.bytes.Bytes.new()
+    let count: u64 = 0
+    while onward(mut walk)? is .Some(t) {
+        // A message that comes in parts is the sum of them.
+        if f.form is .Msg(_) && count > 0 {
+            if count == 1 { parts.push_bytes(trail.bytes[last.start..last.end]) }
+            parts.push_bytes(trail.bytes[t.start..t.end])
+        }
+        last = t
+        count += 1
+    }
+    if count > 1 && f.form is .Msg(i) { return show_message(r, mut out, i, parts.view_of())? }
+    show_element(r, mut out, f.form, trail.bytes, last)?
+}
+
+priv fn show_packed(b: Book, mut out: std.bytes.Bytes, form: Form, bytes: [u8]) fails { model.Problem } {
+    let at: u64 = 0
+    let wire = wire_of(form)
+    while at < bytes.len() {
+        comma(mut out)
+        put_number(mut out, b.enums.view_of(), form, numeric(bytes, mut at, wire)?)
+    }
+}
+
+priv fn show_element(r: Reader, mut out: std.bytes.Bytes, form: Form, data: [u8], t: Tag) fails { model.Problem } {
+    match form {
+        .Text => put_text(mut out, data[t.start..t.end])
+        .Blob => put_base64(mut out, data[t.start..t.end])
+        .Msg(i) => show_message(r, mut out, i, data[t.start..t.end])?
+        _ => put_number(mut out, r.book.enums.view_of(), form, t.bits)
+    }
+}
+
+/// What is no UTF-8 becomes a replacement character, as in the original. The bytes themselves are never shown as text.
+priv fn put_text(mut out: std.bytes.Bytes, bytes: [u8]) {
+    if std.bytes.is_valid_utf8(bytes) { std.json.push_str_bytes(mut out, bytes) }
+    else { std.json.push_str(mut out, std.text.from_utf8_lossy(bytes)) }
+}
+
+priv fn put_base64(mut out: std.bytes.Bytes, bytes: [u8]) {
+    out.push_byte(34)
+    out.push_str(std.enc.base64_str(bytes, .Standard))
+    out.push_byte(34)
+}
+
+/// One entry of a map, whose key is already text.
+priv struct Entry { key: str, value: Option<Tag> = .None }
+
+priv fn show_map(r: Reader, mut out: std.bytes.Bytes, f: Field, trail: Trail) fails { model.Problem } {
+    let entries: Vec<Entry> = []
+    let places = std.BTreeMap.new<str, u64>()
+    let walk = trail
+    while onward(mut walk)? is .Some(t) {
+        let entry = read_entry(r.book, f, trail.bytes, t)?
+        if places.get_cloned(entry.key) is .Some(i) { entries[i] = move entry }
+        else {
+            places.insert(entry.key.clone(), entries.len())
+            entries.push(move entry)
+        }
+    }
+    out.push_byte('{')
+    for entry in entries {
+        comma(mut out)
+        std.json.push_str(mut out, entry.key)
+        out.push_byte(':')
+        if entry.value is .Some(t) { show_element(r, mut out, f.form, trail.bytes, t) catch { e => fail problem("[${entry.key}] ${e.detail}") } }
+        else if f.form is .Msg(i) { show_message(r, mut out, i, [])? }
+        else { out.push_str(zero(f.form, r.book.enums.view_of())) }
+        if out.len() > MAX_JSON { fail problem("too large to be shown") }
+    }
+    out.push_byte('}')
+}
+
+priv fn read_entry(b: Book, f: Field, data: [u8], whole: Tag) -> Entry fails { model.Problem } {
+    let entry = Entry { key: if f.key_form == .Text { "" } else if f.key_form == .Flag { "false" } else { "0" } }
+    let at = whole.start
+    let part = data[..whole.end]
+    while at < whole.end {
+        let t = take_tag(part, mut at)?
+        if t.number == 1 && t.wire == wire_of(f.key_form) {
+            if f.key_form == .Text { entry.key = std.text.from_utf8_lossy(data[t.start..t.end]) }
+            else {
+                let text = std.bytes.Bytes.new()
+                put_number(mut text, b.enums.view_of(), f.key_form, t.bits)
+                entry.key = (text.to_str() ?? "").replace("\"", "")
+            }
+        }
+        if t.number == 2 && t.wire == wire_of(f.form) { entry.value = .Some(t) }
+    }
+    entry
+}

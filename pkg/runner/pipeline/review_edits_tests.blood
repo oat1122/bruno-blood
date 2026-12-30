@@ -1,0 +1,104 @@
+namespace runner.pipeline
+
+test "editing the first query row and appending preserves the untouched middle value" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, Outside.Nothing } {
+        town(1) { t =>
+            let j = job(t, "function pre_request() req.setUrl(req.url:gsub('page=1','page=2') .. '&added=2') end")
+            j.request.query_params = [.{ name: "page", value: "1" }, .{ name: "filter", value: "A&B=1" }]
+            j.request.settings.encode_url = true
+            let s = trusted_send(t, move j)
+            assert s.result.outcome is .Answered(_) && s.review.outcome.error.is_none()
+            let wires = heard(t)
+            assert wires.len() == 1
+            std.test.assert_eq_str("path", path_of(wires[0]), "/echo?page=2&filter=A%26B%3D1&added=2")
+        }?
+    }
+}
+
+test "a tests table declared with another local runs the file once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, Outside.Nothing } {
+        town(1) { t =>
+            let s = trusted_send(t, job(t, """
+                local tests, count = {}, 1
+                print('loaded')
+                function pre_request() tests[count] = 'ok' end
+                """))
+            assert s.result.outcome is .Answered(_) && s.review.outcome.error.is_none()
+            std.test.assert_eq_str("loads", printed(s), "loaded")
+        }?
+    }
+}
+
+test "a computed placeholder waits for a writer and the server gets just the fresh header" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, Outside.Nothing } {
+        town(4) { t =>
+            let suite = suite_of(t, [
+                ("/slow/20", "function tests() bru.setVar('X','new') end")
+                ("/read", "function pre_request() print('first') req.setHeader('X-Read', ('{{x}}'):upper()) end")
+                ("/also", "function pre_request() print('second') req.setHeader('X-Read', string['char'](123,123)..'X}}') end")
+            ])
+            suite.context.environment.variables.push(.{ name: "X", value: "old" })
+            let tale = walk(t, suite, .{})
+            let wires = heard(t)
+            assert wires.len() == 3 && tale.summary.passed == 3
+            for path in ["/read", "/also"] {
+                let seen = [line_after(w, "x-read:") for w in wires if path_of(w) == path]
+                std.test.assert_eq_str(path, std.text.join(seen, ","), "new")
+            }
+            std.test.assert_eq_str("published", story(tale), "200\n200 | first\n200 | second")
+        }?
+    }
+}
+
+test "a trusted response edit and a subsequent variable write survive both script phases" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, Outside.Nothing } {
+        town(1) { t =>
+            let j = mirror_job(t, """
+                function post_response()
+                  assert(res.getHeader('X-Copy') == bru.getEnvVar('key'))
+                  assert(res.body.me.key == bru.getEnvVar('key'))
+                  res.setBody({ id = res.body.me.id + 1 })
+                  bru.setVar('label', 'ready')
+                end
+                function tests()
+                  test('updated', function() expect(res.body.id).to.equal(102) end)
+                  bru.setEnvVar('saved', bru.getVar('label') .. '-' .. res.body.id)
+                end
+                """)
+            j.request.assertions = [.{ expression: "res.body.id", value: "102" }]
+            let s = trusted_send(t, move j)
+            std.test.assert_eq_str("tests", tests_of(s), "CheckStatus.Passed updated")
+            assert s.review.replaced && s.review.assertions[0].status is .Passed
+            std.test.assert_eq_str("body", body(s), "{\"id\":102}")
+            std.test.assert_eq_str("changes", changes_of(s), "label=ready saved=ready-102")
+        }?
+    }
+}
+
+test "a retried GET publishes just the second script output and changes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, Outside.Nothing } {
+        town(4) { t =>
+            let suite = suite_of(t, [
+                ("/slow/40", "")
+                ("/login", """
+                    function post_response()
+                      print(res.body.token)
+                      bru.setVar('chosen', res.body.token)
+                    end
+                    function tests()
+                      test('latest', function() expect(res.body.token).to.equal('made-up-2') end)
+                    end
+                    """)
+                ("/read", "function pre_request() req.setHeader('X-Chosen',bru.getVar('chosen')) end")
+            ])
+            let tale = walk(t, suite, .{})
+            let got = heard(t)
+            assert got.count({ row => path_of(row) == "/login" }) == 2
+            assert tale.summary.retried == 1 && tale.summary.passed == 3
+            assert tale.summary.tests == 1 && tale.summary.changes.len() == 1
+            std.test.assert_eq_str("result", story(tale), "200\n200 | +latest | made-up-2\n200")
+            let values = [line_after(row, "x-chosen:") for row in got if path_of(row) == "/read"]
+            std.test.assert_eq_str("next request", std.text.join(values, ","), "made-up-2")
+        }?
+    }
+}

@@ -39,7 +39,7 @@ The text format that carries these types is `docs/format.md`.
 | `operator` | `Operator` (`text` `from_text` `is_unary`), `OPERATORS` |
 | `assertion` | `Assertion` |
 | `script` | `Script`, `ScriptPhase` (`function`), `JavaScript`, `ScriptFile` |
-| `settings` | `Settings`, `Timeout`, `HttpVersion` |
+| `settings` | `Settings` (`http_version`: `Inherit` = of the collection, then of the app), `Timeout`, `HttpVersion` |
 | `message` | `Message`, `MessageFormat`, `GrpcKind` |
 | `example` | `Example`, `ExampleResponse`, `ExampleFormat` |
 | `request` | `Request`, `RequestKind`, `Grpc` |
@@ -68,7 +68,7 @@ The text format that carries these types is `docs/format.md`.
 | `failure` | `Failure`, `FailureKind`, `TlsReason` |
 | `wire` | `WireRequest`, `WireBody`, `WireContent`, `WirePart`, `WireOptions`, `Header` |
 | `response` | `Response`, `ResponseHead` (`header`), `Protocol` |
-| `timeline` | `Timeline`, `Exchange`, `SentRequest`, `Cause`, `LogLine`, `LogKind` |
+| `timeline` | `Timeline` (`answered()` is the place of the exchange that brought the answer, because those of scripts may follow it), `Exchange`, `SentRequest`, `Cause`, `LogLine`, `LogKind` |
 | `check` | `TestResult`, `AssertionResult`, `CheckStatus` = `Passed` `Failed` `Skipped` `NotRun` |
 | `result` | `SendResult` (`passed`), `Outcome` |
 | `load` | `LoadResult` (`rate`), `LoadSecond`, `Latency`, `StatusCount`, `FailureCount` |

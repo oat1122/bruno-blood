@@ -1,0 +1,191 @@
+namespace request.grpc
+
+/// What the rest of the app adds by itself to a request over HTTP. None of it belongs in a call.
+priv const USUAL: [str; 5] = ["Accept", "Content-Type", "User-Agent", "Accept-Encoding", "Connection"]
+
+/// Expand one message at send time, escaping inside JSON strings only.
+pub fn fill(message: model.Message, mut scope: request.vars.Scope) -> str { scope.render(message.content.clone(), .Json) }
+
+priv fn invalid(detail: str) -> model.contract.Failure { .{ kind: .InvalidRequest, detail: detail.clone() } }
+
+/// Everything a call needs before there is a connection.
+priv struct Plan {
+    wire: model.contract.WireRequest
+    scope: request.vars.Scope
+    /// For people: nothing in it is encoded.
+    address: str
+    left_out: Vec<str> = []
+    signer: Option<request.auth.sign.Signer>
+    /// Headers that hold a secret.
+    own: request.redirect.Private
+    /// Milliseconds the whole call may take, 0 for as long as it likes.
+    limit_ms: u64 = 0
+}
+
+/// `grpc` and `grpcs` are `http` and `https`. Without a scheme only this Mac is asked without TLS.
+priv fn normalize(address: str) -> str fails { model.contract.Failure } {
+    let text = address.trim().clone()
+    if text.is_empty() { fail invalid("The address is empty.") }
+    let low = std.text.ascii_lower_str(text)
+    if low.starts_with("unix:") || low.starts_with("unix-abstract:") { fail invalid("Unix sockets cannot be called yet. Give an address with a host.") }
+    let at = std.bytes.find(text, 0, text.len(), "://")
+    if at < std.bytes.find_byte3(text, 0, text.len(), 47, 63, 35) {
+        return match low[..at].clone() {
+            "grpc" | "http" => "http${text[at..]}"
+            "grpcs" | "https" => "https${text[at..]}"
+            _ => { fail invalid("Only grpc, grpcs, http and https addresses can be called.") }
+        }
+    }
+    let url = std.url.parse("http://$text") ?? fail invalid("The address cannot be read.")
+    if is_here(url.host) { "http://$text" } else { "https://$text" }
+}
+
+priv fn local_name(host: str) -> bool {
+    let name = std.text.ascii_lower_str(host)
+    name == "localhost" || name.ends_with(".localhost")
+}
+
+priv fn is_here(host: str) -> bool { local_name(host) || host == "127.0.0.1" || host == "[::1]" || host == "::1" }
+
+/// The address as it was before anything was encoded.
+priv fn shown(r: model.Request, mut scope: request.vars.Scope) -> str {
+    let plain = model.Request { url: r.url.clone(), path_params: r.path_params.clone(), query_params: r.query_params.clone(), settings: r.settings.clone() }
+    plain.settings.encode_url = false
+    let full = request.prepare.address(plain, mut scope) ?? return r.url.clone()
+    if full.starts_with("http") { "grpc${full[4..]}" } else { full }
+}
+
+priv fn reveal(value: model.Sensitive) -> Option<str> {
+    if value is .Unsaved(s) { return .Some(s.open().to_owned()) }
+    .None
+}
+
+priv fn secret(job: request.send.Job, key: model.contract.SecretKey) -> Option<model.Secret> needs { model.contract.Secrets } {
+    for (k, value) in job.secrets { if k == key { return .Some(value.clone()) } }
+    if job.sealed { return .None }
+    model.contract.Secrets.get(key) ?? .None
+}
+
+/// The secret values that these variables hold themselves.
+priv fn secrets_in(layers: Vec<model.contract.VarLayer>) -> Vec<model.Secret> {
+    let out: Vec<model.Secret> = []
+    for layer in layers {
+        for row in layer.variables {
+            if row.secret is .Some(.Plain(value)) { out.push(model.Secret.new(value.clone())) }
+            if row.secret is .Some(.Unsaved(value)) { out.push(value.clone()) }
+        }
+    }
+    out
+}
+
+priv fn scope_for(job: request.send.Job) -> request.vars.Scope {
+    request.vars.Scope {
+        layers: request.send.levels(job), folder: job.context.root.clone(), workspace: job.workspace.clone()
+        secrets: job.secrets.clone(), sealed: job.sealed, unlock: reveal
+    }
+}
+
+/// Fills in what is the same for every attempt. `path` is that of the method.
+priv fn prepare(mut job: request.send.Job, path: str, streams: bool) -> Plan needs { model.contract.Secrets, std.sys.Random, std.sys.Clock }
+    fails { model.contract.Failure } {
+    find_secrets(mut job)?
+    signs_calls(request.prepare.effective(job.request, job.context).mode)?
+    let limit = limit_of(job, streams)
+    let left_out = keep_out(mut job)?
+    job.request.kind = .Http
+    job.request.method = .Post
+    job.request.body = model.Body {}
+    job.request.settings.http_version = .Http2
+    job.request.settings.omit_headers = [n.clone() for n in USUAL]
+    let scope = scope_for(job)
+    request.prepare.wind(mut scope) ?? fail invalid("This Mac gave no random numbers.")
+    job.request.url = normalize(scope.render(job.request.url.clone(), .Text))?
+    let before = scope.clone()
+    complete(job, mut scope)?
+    scope.layers = job.layers.clone()
+    let made = try request.prepare.wire(job.request, job.context, mut scope)
+    let w = match move made {
+        .Ok(w) => move w
+        .Err(why) => { fail unready(why) }
+    }
+    if !scope.lacking.is_empty() { fail model.contract.Failure { kind: .MissingSecret, detail: "A secret of this request has no value on this Mac." } }
+    scope.layers = request.send.levels(job)
+    before.unix_ms = scope.unix_ms
+    let address = shown(job.request, mut before)
+    if path.len() > 0 { w.url = with_method(w.url, path); address = with_method(address, path) }
+    let own = sign_in(mut w, job, mut scope)?
+    scope.filled.append_move(job.private_values.clone())
+    scope.filled.append_move(secrets_in(scope.layers))
+    for h in w.headers {
+        let why = net.grpc.call.objection(h.name, h.value)
+        if !why.is_empty() {
+            let values = scope.filled.clone()
+            for pair in scope.secrets { values.push(pair.1.clone()) }
+            fail invalid(request.send.Veil.new(values).text(why))
+        }
+    }
+    let signer = request.auth.sign.plan(request.prepare.effective(job.request, job.context), mut scope)
+    for h in w.headers { if request.send.written_out(scope, h.value) { own.headers.push(h.name.clone()) } }
+    Plan { wire: move w, address, left_out, scope: move scope, signer, own: move own, limit_ms: limit }
+}
+
+/// Puts what the request and its messages need of the store into the job.
+priv fn find_secrets(mut job: request.send.Job) needs { model.contract.Secrets } fails { model.contract.Failure } {
+    loop {
+        let missing = plain(job).inputs().lacking
+        if missing.is_empty() { return }
+        for key in missing {
+            let value = secret(job, key) ?? fail model.contract.Failure { kind: .MissingSecret, detail: "The secret \"${key.name}\" has no value on this Mac." }
+            job.secrets.push((key.clone(), move value))
+        }
+    }
+}
+
+/// The limit of the request itself, or the one of the app when the server answers only once.
+priv fn limit_of(job: request.send.Job, streams: bool) -> u64 {
+    match job.request.settings.timeout {
+        .Never => 0
+        .Millis(ms) => ms
+        .Inherit => if streams { 0 } else { job.context.options.timeout_ms }
+    }
+}
+
+/// Takes inherited rows with the names of gRPC out, because a collection may hold headers for HTTP too. The request itself may
+/// not have one.
+priv fn keep_out(mut job: request.send.Job) -> Vec<str> fails { model.contract.Failure } {
+    for row in job.request.headers {
+        if !row.enabled || row.name.contains("{{") || row.name.trim().is_empty() { continue }
+        let why = net.grpc.call.objection(row.name.trim(), "")
+        if !why.is_empty() { fail invalid(why) }
+    }
+    let out: Vec<str> = []
+    drop_kept(mut job.context.collection.defaults.headers, mut out)
+    for f in mut job.context.folders { drop_kept(mut f.defaults.headers, mut out) }
+    out
+}
+
+priv fn drop_kept(mut rows: Vec<model.Pair>, mut out: Vec<str>) {
+    for row in rows { if row.enabled && net.grpc.call.belongs_to_grpc(row.name.trim()) && !out.contains(row.name) { out.push(row.name.clone()) } }
+    rows.retain { row => !net.grpc.call.belongs_to_grpc(row.name.trim()) }
+}
+
+/// The method goes behind the path of the address and before its query.
+priv fn with_method(url: str, path: str) -> str {
+    let start = std.bytes.find(url, 0, url.len(), "://")
+    let from = std.num.min(start + 3, url.len())
+    let end = std.bytes.find_byte2(url, from, url.len(), 63, 35)
+    let front = url[..end].clone()
+    while front.len() > from && front.ends_with("/") { front = front[..front.len() - 1].clone() }
+    let fragment = std.bytes.find_byte(url, end, url.len(), 35)
+    "$front${if path.starts_with("/") { "" } else { "/" }}$path${url[end..fragment]}"
+}
+
+priv fn unready(e: request.prepare.Error) -> model.contract.Failure {
+    match e {
+        .Address => invalid("The address is empty or cannot be read.")
+        .Header => invalid("The metadata has a name or a value that cannot be sent.")
+        .Auth => invalid("The sign-in is not filled in, so nothing was sent.")
+        .Entropy => invalid("This Mac gave no random numbers.")
+        _ => invalid("This request cannot be sent as a gRPC call.")
+    }
+}

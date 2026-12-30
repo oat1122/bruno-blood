@@ -1,0 +1,166 @@
+/// A load run over HTTP/2: so many requests at once, on as few lines as the server allows. One thread and one poller, with
+/// the schedule and the samples of the driver of HTTP/1.1.
+namespace net.h2.load
+
+/// Requests at once on one line when nobody says how many.
+priv const SHARED: u64 = 100
+
+/// What a run sends. `plan` is read as for HTTP/1.1, but its `connections` are the requests at once, and it needs a
+/// schedule.
+@derive(Copy)
+pub struct Load {
+    pub plan: view net.pool.Plan
+    /// Whether the server has to choose HTTP/2 while a line is made.
+    pub secure: bool = false
+    /// Requests at once on one line. 0: as many as the server takes, at most 100.
+    pub streams: u64 = 0
+    /// Goes up while the run makes more lines than it ever had open.
+    pub lines: Option<view std.sync.Atomic<u64>> = .None
+}
+
+/// One of the requests at once.
+priv struct Shot {
+    busy: bool = false
+    due: u64 = 0
+    started: u64 = 0
+    /// The token of its line, 0 while it waits for one.
+    line: u64 = 0
+    stream: u32 = 0
+    /// Of the last answer, be it only one before the final one.
+    status: u16 = 0
+    /// How often it went out.
+    tries: u64 = 0
+    /// Until then its body waits for the server to ask for it.
+    asks: u64 = 0
+    /// Its bytes, when it has some of its own, and what is left of its body.
+    own: Vec<u8> = []
+    at: u64 = 0
+    to: u64 = 0
+}
+
+priv struct Crowd {
+    shots: Vec<Shot>
+    free: Vec<u64>
+    /// Who waits for a line.
+    held: std.VecDeque<u64>
+    lanes: Vec<Lane> = []
+    /// Bytes that went over all lines and are in no sample yet.
+    sent: u64 = 0
+    received: u64 = 0
+    samples: Vec<net.pool.Sample> = []
+    report: net.pool.Report
+    /// The request of all, when they have none of their own.
+    order: Order
+    generation: u64 = 0
+    /// When this turn began.
+    turn: u64 = 0
+    /// Lines that are being made.
+    starting: u64 = 0
+    resume: u64 = 0
+    exhausted: bool = false
+    /// This Mac has run out of something, which ends the run.
+    fatal: Option<std.sys.IoError> = .None
+}
+
+priv fn crowd(load: Load) -> Crowd fails { std.sys.IoError } {
+    let most = load.plan.connections
+    let order = read_back(load.plan.request.wire, load.secure) ?? fail std.sys.IoError { kind: .Invalid, path: "" }
+    let c = Crowd {
+        shots: [Shot {} for _ in 0u64..most], free: [most - 1 - i for i in 0u64..most], held: std.VecDeque.with_capacity<u64>(most)
+        report: net.pool.Report.new(), order: move order
+    }
+    if load.plan.first is .Some(id) {
+        c.generation = id.raw - net.r#loop.index(id)
+        c.lanes.push(Lane { line: net.h2.Line.open(id), open: true, up: true })
+        c.report.dials = 1
+        count_lines(mut c, load)
+    }
+    c
+}
+
+/// Runs until the schedule, the flag or the deadline ends it. Every request counts once, whatever became of it.
+pub fn drive(mut io: net.r#loop.Connections, load: Load, stop: std.sync.Atomic<bool>, observe: [net.pool.Sample] -> ()) -> net.pool.Report
+    needs { net.r#loop.Transport } fails { std.sys.IoError }
+    requires load.plan.connections > 0 && load.plan.batch > 0 && load.plan.timeout_ns > 0 && load.plan.schedule.is_some()
+{
+    let c = crowd(load)?
+    defer close_all(mut c, mut io)
+    let events = Vec.with_capacity<std.sys.PollEvent>(std.sys.POLL_BATCH)
+    let buf = std.bytes.Bytes.with_capacity(65536)
+    let scan: u64 = 0
+    while !stop.load(.Acquire) && !std.tasks.scope_cancelled() {
+        let now = std.perf.now_ns()
+        if now >= load.plan.deadline { break }
+        c.turn = now
+        if now >= scan {
+            expire(mut c, mut io, load, now)
+            scan = now + std.num.min(load.plan.timeout_ns, 10_000_000)
+        }
+        if now < load.plan.until { fetch(mut c, load, now) }
+        place(mut c, mut io, load, now)
+        if c.fatal is .Some(e) { fail e.clone() }
+        if (c.exhausted || now >= load.plan.until) && c.free.len() == c.shots.len() { break }
+        for k in 0u64..c.lanes.len() { write_out(mut c, mut io, load, k, mut buf) }
+        observe(c.samples)
+        c.samples.clear()
+        let wait = std.num.min(scan - now, load.plan.deadline - now)
+        if c.resume > now { wait = std.num.min(wait, c.resume - now) }
+        net.r#loop.Transport.poll(mut io, mut events, wait)?
+        if load.plan.deadline != std.u64.MAX && std.perf.now_ns() >= load.plan.deadline { break }
+        for i in 0u64..events.len() { take_news(mut c, mut io, load, events[i], mut buf) }
+    }
+    observe(c.samples)
+    let end = std.num.min(load.plan.deadline, std.perf.now_ns())
+    for s in c.shots { if s.busy { c.report.waits.push(end.saturating_sub(s.due)) } }
+    c.report.cancelled = c.report.waits.len()
+    c.report.ended = end
+    std.mem.replace(mut c.report, net.pool.Report.new())
+}
+
+/// Takes the requests that are due, as far as fewer than allowed are on their way.
+priv fn fetch(mut c: Crowd, load: Load, now: u64) {
+    let .Some(schedule) = load.plan.schedule else { return }
+    while !c.free.is_empty() && !c.exhausted && now >= c.resume {
+        let (due, own) = schedule.reserve(now)
+        if due > now {
+            if due == std.u64.MAX { c.exhausted = true } else { c.resume = due }
+            return
+        }
+        let i = c.free.pop() ?? return
+        c.shots[i] = Shot { busy: true, due, started: now, own: move own }
+        c.held.push_back(i)
+    }
+}
+
+/// Ends the requests that took too long. The others on their lines go on.
+priv fn expire(mut c: Crowd, mut io: net.r#loop.Connections, load: Load, now: u64) needs { net.r#loop.Transport } {
+    let waited = false
+    for i in 0u64..c.shots.len() {
+        if !c.shots[i].busy || now - c.shots[i].started < load.plan.timeout_ns { continue }
+        waited = waited || c.shots[i].line == 0
+        if c.lanes.find_index({ l => l.open && l.line.id.raw == c.shots[i].line }) is .Some(lane) {
+            c.lanes[lane].line.session.cancel(c.shots[i].stream, .Cancel)
+            // The connection may have died without a word. The next requests get a new one, as over HTTP/1.1.
+            if now - c.lanes[lane].last >= load.plan.timeout_ns / 2 { c.lanes[lane].line.session.leaving = true }
+        }
+        done(mut c, i, .Some(.Timeout))
+    }
+    if waited {
+        for _ in 0u64..c.held.len() {
+            let i = c.held.pop_front() ?? break
+            if c.shots[i].busy { c.held.push_back(i) }
+        }
+    }
+    for k in 0u64..c.lanes.len() {
+        if c.lanes[k].open && !c.lanes[k].up && now - c.lanes[k].began >= load.plan.timeout_ns { lose(mut c, mut io, load, k, .Timeout) }
+    }
+}
+
+/// Counts a request that is over. What went over the lines since the last one counts as its bytes.
+priv fn done(mut c: Crowd, i: u64, failure: Option<model.contract.FailureKind>) {
+    let (sent, received) = (std.mem.replace(mut c.sent, 0), std.mem.replace(mut c.received, 0))
+    c.samples.push(.{ status: c.shots[i].status, failure, elapsed: std.perf.now_ns() - c.shots[i].due, sent, received })
+    if failure is .None { c.report.success += 1 } else { c.report.errors += 1 }
+    c.shots[i] = Shot {}
+    c.free.push(i)
+}

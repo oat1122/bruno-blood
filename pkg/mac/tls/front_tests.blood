@@ -1,0 +1,125 @@
+/// TLS in front of the HTTP/2 server of `net.h2.peer`, for the tests of this folder: `openssl` serves one connection
+/// after another and speaks no HTTP/2.
+namespace mac.tls
+
+/// Speaks TLS with the certificate `server` and takes the versions in `alpn`. A connection that chose `h2` goes on to the
+/// port `back`, any other is answered `ok` over HTTP/1.1. With an authority it wants a client certificate from it. It says
+/// one line for every connection: `conn=1 alpn=h2 cert=none`.
+priv fn choosing(dir: str, alpn: str, back: u16, ca: str) -> Server needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    python(dir, passing(), "server.pem server.key $back $alpn $ca")?
+}
+
+priv fn passing() -> str { std.text.join([
+    "import select, socket, ssl, sys, threading"
+    "cert, key, back, alpn = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]"
+    "ca = sys.argv[5] if len(sys.argv) > 5 else None"
+    "ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)"
+    "ctx.load_cert_chain(cert, key)"
+    "ctx.set_alpn_protocols(alpn.split(\",\"))"
+    "if ca:"
+    "    ctx.verify_mode = ssl.CERT_REQUIRED"
+    "    ctx.load_verify_locations(ca)"
+    "srv = socket.socket(); srv.bind((\"127.0.0.1\", 0)); srv.listen(128)"
+    "lock = threading.Lock(); number = 0"
+    "later = (ssl.SSLWantReadError, ssl.SSLWantWriteError, BlockingIOError)"
+    "def say(text):"
+    "    with lock: sys.stdout.write(text + \"\\n\"); sys.stdout.flush()"
+    "say(\"ACCEPT 127.0.0.1:%d\" % srv.getsockname()[1])"
+    "def old(s):"
+    "    buf = b\"\""
+    "    while True:"
+    "        while b\"\\r\\n\\r\\n\" not in buf:"
+    "            d = s.recv(65536)"
+    "            if not d: return"
+    "            buf += d"
+    "        buf = buf.split(b\"\\r\\n\\r\\n\", 1)[1]"
+    "        s.sendall(b\"HTTP/1.1 200 OK\\r\\nContent-Length: 2\\r\\n\\r\\nok\")"
+    "def carry(s, far):"
+    "    s.setblocking(False); far.setblocking(False)"
+    "    up, down, ended, room = b\"\", b\"\", False, 1 << 20"
+    "    while down or not ended:"
+    "        reads = ([s] if len(up) < room else []) + ([far] if len(down) < room and not ended else [])"
+    "        writes = ([s] if down else []) + ([far] if up else [])"
+    "        if not s.pending(): select.select(reads, writes, [], 20)"
+    "        try:"
+    "            if len(up) < room:"
+    "                d = s.recv(65536)"
+    "                if not d: return"
+    "                up += d"
+    "        except later: pass"
+    "        try:"
+    "            if up: up = up[far.send(up):]"
+    "        except later: pass"
+    "        try:"
+    "            if len(down) < room and not ended:"
+    "                d = far.recv(65536)"
+    "                ended = not d"
+    "                down += d"
+    "        except later: pass"
+    "        try:"
+    "            if down: down = down[s.send(down):]"
+    "        except later: pass"
+    "def serve(raw, n):"
+    "    s = raw"
+    "    try:"
+    "        raw.settimeout(20)"
+    "        s = ctx.wrap_socket(raw, server_side=True)"
+    "        who = s.getpeercert() if ca else None"
+    "        name = dict(x[0] for x in who[\"subject\"])[\"commonName\"] if who else \"none\""
+    "        say(\"conn=%d alpn=%s cert=%s\" % (n, s.selected_alpn_protocol(), name))"
+    "        if s.selected_alpn_protocol() == \"h2\":"
+    "            with socket.create_connection((\"127.0.0.1\", back)) as far: carry(s, far)"
+    "        else: old(s)"
+    "    except Exception as e: say(\"conn=%d failed=%s\" % (n, type(e).__name__))"
+    "    finally: s.close()"
+    "while True:"
+    "    c, _ = srv.accept(); number += 1"
+    "    threading.Thread(target=serve, args=(c, number), daemon=True).start()"
+], "\n") }
+
+/// Runs `act` with `workers` workers that share their HTTP/2 connections.
+@inline
+priv fn sharing(workers: u64, act: |request.send.Hub| -> ()) needs {
+    System, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.tasks.Tasks
+    model.contract.Secrets, request.cookie.Cookies
+} {
+    let hub = request.send.Hub.with_lines(workers)
+    defer hub.release()
+    scope {
+        let names = fork { request.send.resolve(hub) }
+        let crew = [fork { sender(hub) } for _ in 0u64..workers + 1]
+        act(hub)
+        hub.stop()
+        names.join_ok()
+        for worker in move crew { worker.join_ok() }
+    }
+}
+
+/// Runs `act` with the address of a TLS server that takes the versions in `alpn`, in a folder with its material. Gives
+/// what the server for HTTP/2 behind it saw.
+@inline
+priv fn fronted(dir: str, alpn: str, workers: u64, act: |request.send.Hub, str| -> ()) -> Vec<str> needs {
+    System, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.Process, std.tasks.Tasks
+    model.contract.Secrets, request.cookie.Cookies
+} fails { std.sys.IoError } {
+    let stand = net.h2.peer.Stand.open(.{})?
+    let started = try choosing(dir, alpn, stand.port, "")
+    match move started {
+        .Ok(server) => {
+            scope {
+                let behind = fork { let _ = try stand.serve() }
+                sharing(workers, { hub => act(hub, "https://127.0.0.1:${server.port}") })
+                stand.stop()
+                behind.join_ok()
+            }
+            stop(move server)
+            let seen = stand.seen()
+            stand.release()
+            seen
+        }
+        .Err(e) => {
+            stand.release()
+            fail e
+        }
+    }
+}

@@ -8,11 +8,26 @@ priv struct Scene {
     phase: u64
     state: view std.sync.Mutex<script.api.http.State>
     rows: view std.sync.Mutex<Vec<model.contract.TestResult>>
-    /// Whether its function was called.
-    begun: view std.sync.Atomic<bool>
+    deeds: view Deeds
     shade: view Shade
     clock: view Clock
+    desk: Option<Desk> = .None
 }
+
+/// What a script did so far. Each is raised once.
+priv struct Deeds {
+    /// It called its function.
+    begun: std.sync.Atomic<bool>
+    /// It did something that is seen outside of its VM, so it cannot start again.
+    done: std.sync.Atomic<bool>
+    /// It wrote the body of its request.
+    wrote: std.sync.Atomic<bool>
+}
+
+/// What else changes nothing, beside `get` and `has`.
+priv const HARMLESS: [str; 10] = [
+    "interpolate", "minifyJson", "minifyXml", "isSafeMode", "cwd", "sleep", "entries", "query", "isJson", "caught"
+]
 
 /// The time to count on from, and a number that no other script has.
 @derive(Copy)
@@ -39,21 +54,23 @@ priv fn shaded_value(s: Shade, value: lua.Value, whole: u64) -> lua.Value {
 }
 
 /// Goes on top of the other layers.
-priv layer Stage(scene: Scene): script.engine.Host needs { script.engine.Host } {
+priv layer Stage(scene: Scene): script.engine.Host needs { script.engine.Host, Outside } {
     let rng: std.sync.Mutex<std.rand.Rng> = dice(scene)
 
     fn print(line: str, _at: script.engine.Place) {
+        raise(scene.deeds.done)
         relearn(scene)
         let told = shaded(scene.shade, line, false)
         scene.state.with { mut s => s.outcome.printed.push(told.clone()) }
     }
     fn module(name: str, at: script.engine.Place) -> Option<script.engine.Script> fails { script.engine.Failure } {
         if name != "runner.phase" { return script.engine.Host.module(name, at)? }
-        raise(scene.begun)
+        raise(scene.deeds.begun)
         .Some(scene.kit.phases[scene.phase].clone())
     }
     fn call(c: script.engine.Call, args: [lua.Value]) -> Vec<lua.Value> fails { script.engine.Failure } {
         let op = if args.len > 0 && args[0] is .Str(_) { args[0].to_str() ?? "" } else { "" }
+        if !harmless(c, op) { raise(scene.deeds.done) }
         match c.module {
             "expect" => {
                 if op == "match" || op == "length" { return script.engine.Host.call(c, args)? }
@@ -63,6 +80,12 @@ priv layer Stage(scene: Scene): script.engine.Host needs { script.engine.Host } 
                 let told = [if i == 0 { args[i].clone() } else { shaded_value(scene.shade, args[i], whole) } for i in 0..args.len]
                 script.engine.Host.call(c, told)?
             }
+            "bru" if c.function.starts_with("set") && args.len > 1 && plants(scene, args[1]) => { fail script.engine.refusal(UNTRUSTED) }
+            "req" if c.function == "setBody" => {
+                let out = script.engine.Host.call(c, args)?
+                raise(scene.deeds.wrote)
+                out
+            }
             "bru" if c.function == "getTestResults" => {
                 // Those of this script join the others when it ends.
                 let mine = scene.rows.with { r => r.clone() }
@@ -71,14 +94,37 @@ priv layer Stage(scene: Scene): script.engine.Host needs { script.engine.Host } 
                 script.engine.Host.call(c, args)?
             }
             "jsHost" if op == "now" => [.Num(now_ms(scene.clock).to_f64())]
+            "jsHost" if op == "zone" && args.len > 1 => [.Num(Outside.zone(args[1].as_num() ?? 0.0))]
             "jsHost" if op == "random" => [.Num(rng.with { mut r => r.unit() })]
             _ => script.engine.Host.call(c, args)?
         }
     }
 }
 
+priv fn harmless(c: script.engine.Call, op: str) -> bool {
+    match c.module {
+        "bru" | "req" | "res" => c.function.starts_with("get") || c.function.starts_with("has") || among(HARMLESS[..], c.function)
+        // Without a word in front it is the result of a test.
+        "expect" => !op.is_empty()
+        "__net" => op == "cookies"
+        _ => true
+    }
+}
+
+/// Whether a script without trust makes a variable lead to a secret. The variable outlives the request, so it must not, even
+/// when the request has that secret.
+priv fn plants(scene: Scene, value: lua.Value) -> bool {
+    if scene.state.with({ s => s.context.trusted }) { return false }
+    let text = match value {
+        .Str(_) => value.to_str() ?? ""
+        .Table(_) => script.value.encode(value) ?? ""
+        _ => ""
+    }
+    text.contains("{{") && scene.state.with { s => leads(s.context.layers, text) }
+}
+
 priv fn raise(flag: std.sync.Atomic<bool>) { flag.store(true, .Release) }
 
 priv fn dice(scene: Scene) -> std.sync.Mutex<std.rand.Rng> { std.sync.Mutex.new(std.rand.seeded(scene.clock.seed)) }
 
-priv fn relearn(scene: Scene) { scene.state.with { s => learn(scene.shade, s.secrets) } }
+priv fn relearn(scene: Scene) { scene.state.with { s => learn(scene.shade, s) } }

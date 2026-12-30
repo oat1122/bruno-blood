@@ -1,0 +1,66 @@
+namespace desktop.terminal
+
+/// Darwin session operations for jobs which outlive their login shell.
+pub shareable extern service Groups {
+    priv fn list(kind: u32, info: u32, @ptr mut ids: [i32], size: i32) -> i32 = "proc_listpids"
+    priv fn session(pid: i32) -> i32 = "getsid"
+    priv fn group(pid: i32) -> i32 = "getpgid"
+    priv fn signal(pid: i32, sig: i32) -> i32 = "kill"
+}
+
+/// Everything in the session of a shell, without the shell.
+priv fn jobs(sid: i32) -> Vec<i32> needs { Groups } {
+    let ids = std.buf.filled<i32>(65536, 0)
+    let bytes = Groups.list(1, 0, mut std.buf.slice_mut<i32>(mut ids, 0, 65536), 262144)
+    let found: Vec<i32> = []
+    for i in 0..std.num.min(ids.len(), std.num.max(0i32, bytes).to_u64() / 4) {
+        if ids[i] > 1 && ids[i] != sid && Groups.session(ids[i]) == sid { found.push(ids[i]) }
+    }
+    found
+}
+
+priv const STARTING: u64 = 500_000_000
+
+/// Also true right after typing: the shell may not have started yet what was typed.
+priv fn is_busy(child: Child, now: u64) -> bool needs { Groups } {
+    if !(child.phase is .Live) { return false }
+    child.typed != 0 && now < child.typed + STARTING || !child.tx.is_empty() || !jobs(child.handle.process_id().raw().to_i32()).is_empty()
+}
+
+// Pty.signal reaps an exited leader. Keep its PID reserved until the last pass instead.
+priv fn signal_jobs(child: Child, sig: i32) needs { Groups } {
+    let sid = child.handle.process_id().raw().to_i32()
+    if sid <= 1 { return }
+    let seen = Set.new<i32>()
+    for pid in jobs(sid) {
+        let pg = Groups.group(pid)
+        if pg <= 1 || pg == sid || seen.contains(pg) || Groups.session(pid) != sid || Groups.group(pid) != pg { continue }
+        let _ = Groups.signal(-pg, sig)
+        let _ = seen.insert(pg)
+    }
+    let _ = Groups.signal(-sid, sig)
+}
+
+priv fn stop(mut child: Child) needs { Groups } {
+    if child.phase is .Hangup(_) | .Terminating(_) { return }
+    child.phase = .Hangup(std.perf.now_ns())
+    signal_jobs(child, 1)
+}
+
+priv const GRACE: u64 = 2_000_000_000
+priv const TERM_AT: u64 = 150_000_000
+
+priv fn advance_stop(mut child: Child, now: u64) -> u64 needs { Groups, pty.PtySys } {
+    match child.phase {
+        .Live => std.u64.MAX
+        // Closing the slave descriptors is not consent to terminate a running program.
+        .Eof => if child.handle.try_wait().is_some() { 0 } else { 100_000_000 }
+        .Hangup(at) => {
+            if now < at + TERM_AT { return at + TERM_AT - now }
+            signal_jobs(child, 15)
+            child.phase = .Terminating(at)
+            (at + GRACE).saturating_sub(now)
+        }
+        .Terminating(at) => (at + GRACE).saturating_sub(now)
+    }
+}

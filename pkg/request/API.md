@@ -12,6 +12,7 @@ pub shareable service request.send.Sends {
     fn take_reply(id: model.contract.SendId, mut result: model.contract.SendResult) -> Option<Veil>
     fn send(move job: Job) -> model.contract.SendId
     fn next(id: model.contract.SendId) -> Option<model.contract.SendEvent>
+    fn ready(id: model.contract.SendId, ns: u64) -> bool
     fn cancel(id: model.contract.SendId)
     fn answer(id: model.contract.SendId, address: str)      // where the browser ended, after `SignIn`
     fn timeline(id: model.contract.SendId) -> model.contract.Timeline
@@ -36,9 +37,17 @@ pub struct request.send.Inputs { host: str, uses: Vec<request.vars.Use>, lacking
 pub fn request.send.Job.inputs(job: Job) -> Inputs
 pub fn request.send.references(secret: model.Secret) -> Vec<str>
 pub fn request.send.Veil.response(v: Veil, mut result: model.contract.SendResult, stop: std.sync.Atomic<bool>)
+pub fn request.send.Veil.with_base64(v: Veil) -> Veil
+pub fn request.send.Veil.join(mut v: Veil, other: Veil, cookies: bool)  // also hides what `other` does, with its cookies or without
+pub fn request.send.Veil.hide_cookie(mut v: Veil, value: str)          // unless the value can be an ordinary word or number
+pub const request.send.SHOWN: u64                                      // how much of a body the timeline keeps
+pub fn request.send.Veil.finds(v: Veil, text: str) -> bool             // a secret is in there; a cookie does not count
+pub fn request.send.Veil.screened(v: Veil, a: model.contract.Response, stop: std.sync.Atomic<bool>) -> Option<model.contract.Response>
 pub fn request.send.levels(job: Job) -> Vec<model.contract.VarLayer>   // every level, the weakest first
 pub const request.send.UNSAVED: str                                    // see "OAuth 2.0"
+pub fn request.vars.is_long(text: str) -> bool                         // 8 characters or more: what nobody marked as secret is hidden from here on
 pub fn request.send.collect(request: model.Id, id: model.contract.SendId) -> model.contract.SendResult needs { Sends }
+pub fn request.send.collect_while(request: model.Id, id: model.contract.SendId, going: || -> bool) -> model.contract.SendResult needs { Sends }  // cancels when `going` says no
 ```
 
 - `inputs` prepares without I/O. `Inputs` gives the destination host, variable uses, missing keys (`lacking`) and an `invalid` flag. Keep the host private. `references` returns just the variable names inside a secret template.
@@ -46,6 +55,7 @@ pub fn request.send.collect(request: model.Id, id: model.contract.SendId) -> mod
 - With enabled certificates, pass the opaque `RunKeys` handle from `begin_keys` to `lookup` and every job. A redirect can select a certificate for the first time. The workers share those reads with the runner until `end_keys`.
 - `send` and `cancel` never wait, so the UI thread calls them.
 - `next` waits on a worker until there is an event. It gives `None` after the last one. One reader per send. Read to the last event also after `cancel`, because that is when the send is forgotten.
+- `ready(id, ns)` waits for the next event for at most that long and says whether `next` would give one now. A layer that has no such thing says true.
 - Every send has exactly one last event (`is_last()`): `Finished`, `Failed` or `Cancelled`. After `cancel` everything not read yet is dropped and the last event is `Cancelled`, within 50 ms, unless the send had ended before: then its own last event stays.
 - Order: `Started`; then per hop `Connected`, `TlsDone` for https, `RequestSent`; then `Headers` and `Body` pieces of the answer that is shown; then the last event. Answers that only lead on (a followed redirect, an answered Digest challenge) appear in the timeline alone.
 - `Started.at` is a reading of `std.perf.now_ns()`. `Finished.timing` adds up the phases of all hops; `total` is measured from the start of the send to its end.
@@ -66,12 +76,12 @@ pub fn request.send.collect(request: model.Id, id: model.contract.SendId) -> mod
 
 ```blood
 // main: made before `run`, freed after it.
-let hub = request.send.Hub.new(8)          // sends that may run at the same moment
+let hub = request.send.Hub.with_lines(8)   // sends that may run at the same moment, over HTTP/2 too
 defer hub.release()
 
 // run(hub: request.send.Hub), inside its `scope`. `hub` has to be a parameter: a layer cannot borrow a local.
 let names = fork { request.send.resolve(hub) }                 // host names, one or two of these
-let one = fork { sender(hub)? }                                // as many as Hub.new got
+let one = fork { sender(hub)? }                                // one more than with_lines got: it carries HTTP/2
 provide { request.send.Sends.Live(hub) } { try window(…) }
 hub.stop()                                                     // cancels what still runs and lets the forks return
 // join names and every sender
@@ -95,19 +105,25 @@ fn sender(hub: request.send.Hub) needs {
 
 The timeline and the detail of a failure show `<hidden>` in these places. Ordinary sends give the caller the original answer (`Headers`, `Body`).
 
-- Every secret this send knows, wherever it stands: `scope.secrets`, secret variables, sign-ins that are marked secret, and what they became once their own placeholders were filled in (`scope.filled`).
+- Every secret this send knows, wherever it stands: `scope.secrets`, secret variables, sign-ins that are marked secret, and what they became once their own placeholders were filled in (`scope.filled`). Of the variables of level `Process` that the request does not name, only values of 8 characters and more count, because `SHLVL=1` would hide every 1.
 - What a sign-in wrote, marked secret or not, by its place: the header of an API key whatever its name, the parameter of an API key in the query, `X-WSSE`, and `Authorization` after its first word. The same text elsewhere is hidden from 8 characters on, because a shorter one is also part of ordinary words and numbers.
 - A sign-in written into the address. It is sent as `Authorization` only when the request has none of its own.
 
-A secret is found as it is, percent-encoded up to three times (also with `+` for a space), in every escape of JSON (`\/`, `\n`, `\u0041`, pairs of `\u` beyond the first 65536 characters), and in both on top of each other. Each of its characters may be written in another way. One that was typed encoded is also found decoded, with a `+` in it as it is and as a space, from 8 characters on. Not found is a secret that a server turned into HTML entities, base64 or hex. Only the base64 of a sign-in that this app wrote itself is known, with and without the `=` at its end.
+A secret is found as it is, percent-encoded up to three times (also with `+` for a space), in every escape of JSON (`\/`, `\n`, `\u0041`, pairs of `\u` beyond the first 65536 characters), and in both on top of each other. Each of its characters may be written in another way. One that was typed encoded is also found decoded, with a `+` in it as it is and as a space, from 8 characters on. So is one that is Base64 of a text. Of a secret object the part that `{{object.key}}` filled in is hidden from 8 characters on. Not found is a secret that a server turned into HTML entities, base64 or hex. Only the base64 of a sign-in that this app wrote itself is known, with and without the `=` at its end.
+
+A `Veil` finds base64 as well, because what passes through one goes to disk, into a report or to a script: in both alphabets, and from three bytes on also inside of a longer text. A line may break anywhere in it. The letters at its ends stay, because they belong to what stands beside it, too. Of a secret of more than 96 bytes the beginning is compared, and as many letters are hidden as it has.
+
+A body in another alphabet, as its content type, a byte order mark or the `<meta>` of a page says, is looked through the way its reader decodes it. When something was hidden in it, it is UTF-8 from then on, with the mark of UTF-8 at its start, which counts more than the content type. `Veil.bytes` takes the content type as its second argument. In wide letters that nothing announces only a secret of ASCII is found.
 
 Where a text is cut, because the timeline shows only the start of it or because the connection broke, everything goes that could be the beginning of a secret.
 
-For ordinary sends, cookies that servers set stay visible in the window. What goes to disk passes through `Keepsake.covered` first, which hides every cookie and also secrets that a server repeats in Base64. For a runner job with a snapshot, `next` and `collect` deliver timing, wire size, the masked timeline and the terminal outcome. The real response stays private. After `collect`, the runner must call `take_reply` once, including for a cancelled attempt. This moves the real response into the result for checks and captures, and returns a veil when redaction is needed. Before publishing, the runner uses `Veil.response` on the result and `Veil.text` on assertion, test and problem text. Discarded attempts release the private response without publishing it. OAuth 2 token exchanges do not use the jar.
+For ordinary sends, cookies that servers set stay visible in the window. What goes to disk passes through `Keepsake.covered` first, which hides cookies, too: in `Cookie` and `Set-Cookie` always, elsewhere from 8 characters on, and from 6 on when it is letters mixed with digits. A shorter one, a word or a number stays, because `lang=th` or `page=10` would take ordinary words and numbers of every answer with it. For a runner job with a snapshot, `next` and `collect` deliver timing, wire size, the masked timeline and the terminal outcome. The real response stays private. After `collect`, the runner must call `take_reply` once, including for a cancelled attempt. This moves the real response into the result for checks and captures, and returns a veil when redaction is needed. Before publishing, the runner uses `Veil.response` on the result and `Veil.text` on assertion, test and problem text. Discarded attempts release the private response without publishing it. OAuth 2 token exchanges do not use the jar.
+
+A program that may not learn the secrets, such as a script of a collection that nobody trusted, gets `veil.with_base64().screened(answer, stop)`: the answer with `<hidden>` in its body, headers, status, address and trailers, also where a secret stands in Base64 or in another alphabet. `None` says that there was nothing to hide. JSON stays JSON: a number or a word in which something was hidden becomes a text, and quotes, commas and the letters of an escape stay, also when a secret consists of one. The person still sees the original answer. Cookies are hidden as in what goes to disk, in the window and in a run alike. For the scripts of a collection `runner.pipeline.after` does all of this.
 
 ## What decides what
 
-- Time limit: `request.settings.timeout`, else `context.options.timeout_ms`; 0 is no limit. It counts for each exchange, with the name lookup.
+- Time limit: `request.settings.timeout`, else `context.options.timeout_ms`; 0 is no limit. It counts for each exchange, with the name lookup. With `Job.attended` a 2xx answer whose first `Content-Type` is `text/event-stream` only has to bring its head in that time and then goes on until the server or `cancel` ends it; without somebody who watches the limit holds for the whole answer.
 - Secrets: a `Stored` name is asked for only when the request uses it, first in `job.secrets`, then in `model.contract.Secrets`, always by its whole key. That is `{ folder: context.root, environment: its name, name }` for a variable of an environment, `folder: job.workspace` for one of a global environment, and an empty `environment` for everything else, such as sign-ins and the passphrase of a certificate. A missing one ends the send with `MissingSecret` and its name. With `job.sealed` only the passphrase of a certificate that a redirect selects is still read from the store.
 - Digest: of all challenges in the `WWW-Authenticate` lines of a 401 the strongest one this app can answer is taken (`request.auth.basic.select_digest`), and the request goes out once more with it. Only the site where the send started gets one, unless `settings.forward_auth` is set.
 - AWS Signature V4 and OAuth 1.0 (`request.auth.sign`) sign every exchange anew, over the headers and cookies it goes out with. Redirects go by the address before it was signed. Another site gets no signature for AWS, and one of OAuth 1.0 only with `settings.forward_auth`. A body from a file is read once for its hash and once more to send it. Set `hub.home` to the home folder, or no AWS profile is found. The RSA methods of OAuth 1.0 sign through `model.contract.Keys` (`mac.tls.Keys` in the app); a key file stands in the folder of the collection and has no passphrase.
@@ -117,7 +133,32 @@ For ordinary sends, cookies that servers set stay visible in the window. What go
   - `ThisMac` reads `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` first, in small or capital letters, then the settings of macOS. `localhost`, `127.0.0.0/8` and `::1` go direct there. A raw exchange (`Exchanges`) treats `ThisMac` as direct.
   - Every proxy failure has the kind `Proxy`. The timeline names the proxy without its sign-in, which is hidden everywhere, and the target never gets it.
   - A PAC script is read for up to 5 s, kept for 5 minutes and asked once for each scheme, host and port until the network changes. One that names a kind macOS leaves out (`SOCKS5`, `SOCKS4`, `HTTPS`, `HTTP`), cannot be read or does not answer within 10 s ends the send. It never goes direct instead.
-- Refused with the number of their work item: HTTP/2 only B17, NTLM B14, gRPC B20, WebSocket B21.
+- Version of HTTP: `settings.http_version` of the request, then of the collection (`http_version`, for GraphQL `graphql_version`), then `context.options.version`. `Auto` offers `h2` and `http/1.1` to an `https` address and goes on with what the server chose, on the same connection; an `http` address gets HTTP/1.1. `Http2` takes nothing else, and speaks HTTP/2 at once to an `http` address. A token of OAuth 2.0 is never fetched with less than `Auto`.
+  - Sends to the same site share one connection. The timeline says so (`Connected { reused: true }`, a line "Used the open HTTP/2 connection to …"), and also names the typed headers that HTTP/2 does not carry, GOAWAY and RST_STREAM with their codes, and a request that went out again. A request goes out at most 3 times, HTTP/2 and HTTP/1.1 counted together, and never again when the server may have handled it, unless repeating its method does no harm (`net.h1.may_repeat`).
+  - A server that wants HTTP/1.1 (code 13) gets it at once for a request that it has not handled, and for all others in the next 10 minutes. With `Http2` the send ends instead and says why.
+  - An `http` address behind a proxy that is not a tunnel gets HTTP/1.1. With `Http2` that send is refused.
+  - `Hub.new(n)` makes a hub without HTTP/2: `Auto` is HTTP/1.1 there, and `Http2` is refused.
+- Refused with the number of their work item: gRPC B20, WebSocket B21.
+
+## NTLMv2
+
+Set `auth.mode` to `Ntlm` on the request, a folder or the collection. The nearest explicit setting wins. With an empty domain, `DOMAIN\user` and `user@domain` supply it. The password can be a template or a stored secret.
+
+`Sends` uses HTTP/1.1 for NTLM, even with HTTP/2 selected. Two bodyless GETs to the same URL ask for the available schemes and the challenge. Only the final request carries the requested method, body and proof. The server must protect GET on this path too. A closed handshake starts over once. Once the transport has accepted any bytes of the final request, the sender never repeats it for sign-in. A final 401 is the server's answer. The same worker can use an authenticated connection again for the same origin, Host, credentials and transport settings. An origin change always ends NTLM, even with `forward_auth`.
+
+`request.auth.ntlm` handles the messages without I/O to the server. The two strings it returns are sensitive Authorization values. The sender hides the account, password and exchanged tokens from its timeline and log.
+
+```blood
+pub struct Account { user: str, domain: str, password: model.Secret }
+pub enum Scheme { Ntlm, Negotiate }
+pub enum Error { Malformed, Legacy, Entropy, TooLarge, Mechanism }
+pub fn offer(head: model.contract.ResponseHead) -> Option<Scheme>
+pub fn Scheme.start(s: Scheme) -> str
+pub fn Scheme.answer(s: Scheme, head: model.contract.ResponseHead, account: Account) -> str
+    needs { std.sys.Clock, std.sys.Random } fails { Error }
+```
+
+The sender prefers NTLM and accepts Negotiate with NTLM. Kerberos, NTLM proxy authentication (407), NTLMv1 and LM are unsupported. The separate load engine uses `net.pool.drive` directly and does not perform this exchange.
 
 ## OAuth 2.0
 
@@ -148,7 +189,7 @@ Load tests take only a token that is in the Keychain already. They look for it w
 
 ## What TLS can say
 
-`mac.tls.Tls` makes its connections with Network.framework: TLS 1.2 and 1.3, `http/1.1` by ALPN. A refused certificate always ends the send, and `Failure.detail` is a sentence for the person.
+`mac.tls.Tls` makes its connections with Network.framework: TLS 1.2 and 1.3. By ALPN it offers `http/1.1`, `h2` before it when `WireOptions.offer_h2` is set, and only `h2` when `version` is `Http2`. A refused certificate always ends the send, and `Failure.detail` is a sentence for the person.
 
 | `Failure.kind` | When |
 |---|---|
@@ -171,6 +212,7 @@ pub shareable service request.cookie.Cookies {
     fn put(cookie: Cookie)                   // also replaces the one with the same name, domain and path
     fn remove(cookie: Cookie)
     fn clear(domain: str)                    // all of them when empty
+    fn seen(key: Option<Snapshot>, url: str) -> Vec<Cookie>  // those that go to url, all for an empty one; it does not count as a use
     fn snapshot() -> Snapshot
     fn offer(key: Snapshot, url: str) -> str
     fn record(key: Snapshot, url: str, lines: Vec<str>)

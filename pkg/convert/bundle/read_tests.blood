@@ -1,0 +1,82 @@
+namespace convert.bundle
+
+priv fn requests(found: Read) -> Vec<str> { [q.name.clone() for one in found.entries if one.document is .Request(q)] }
+
+priv fn said(warnings: Vec<convert.postman.Warning>) -> str { std.text.join([ "${w.place}: ${w.problem.detail}" for w in warnings ], "\n") }
+
+test "only a whole collection in one file counts" {
+    for (text, answer) in [
+        ("opencollection: 1.0.0\nitems: []\n", true), ("# a note\r\nopencollection: \"1.0.0\"\r\n", true), ("{\"opencollection\":\"1.0.0\"}", true)
+        ("\u{FEFF}{\"name\":\"a\",\"version\":\"1\",\"items\":[]}", true), ("{\"name\":\"a\",\"version\":1,\"items\":[]}", true)
+        ("{\"name\":\"a\",\"items\":[]}", false), ("{\"name\":\"a\",\"version\":\"1\",\"items\":{}}", false), ("{\"info\":{\"schema\":\"v2.1.0\"},\"item\":[]}", false)
+        ("info:\n  opencollection: 1\n", false), ("openapi: 3.0.0\n", false), ("{\"name\":", false), ("", false), ("[]", false)
+    ] { assert is_bundle(text) == answer }
+}
+
+test "what cannot be read says why, and never traps" {
+    for (text, why) in [
+        ("opencollection: 1.0.0\ninfo: {name: a}\n", "belongs to a collection folder"), ("opencollection: [\n", ""), ("{\"name\":\"a\"}", "neither")
+        ("{\"opencollection\":\"1\",\"items\":[{]}", ""), ("null", "neither"), ("", "empty")
+    ] {
+        let answer = match try read(text, mut model.Ids.new()) { .Err(p) => p.detail.clone(), .Ok(_) => "it was read" }
+        assert (if answer.contains(why) && answer != "it was read" { "" } else { "$text: $answer" }) == ""
+    }
+    let deep = "{\"name\":\"a\",\"version\":\"1\",\"items\":${"[".repeat(5000)}${"]".repeat(5000)}}"
+    assert (try read(deep, mut model.Ids.new())) is .Err(_)
+}
+
+test "the rest is read when one thing is wrong, and each says what" {
+    let text = r##"{"name":"Shop","version":"1","color":"red","items":[
+      7, {"type":"http","name":"Empty"}, {"type":"soap","name":"Old"}, {"type":"http-request","name":"Good","seq":2,"rating":5,"request":{"url":"http://localhost","method":"GET"}},
+      {"type":"folder","name":"Inner","seq":9,"items":[{"type":"http-request","name":"Deep","request":{"url":"/a","method":"get"}}]},
+      {"type":"http-request","request":{"url":"/b"}}]}"##
+    let found = read(text, mut model.Ids.new())?
+    assert std.text.join(requests(found), ", ") == "Deep, Good, Untitled Request"
+    let notes = said(found.warnings)
+    for part in [": a row that is not an object", "Empty: a request without its fields", "Old: a thing of an unknown kind", "Good: request.rating cannot be kept", ": collection.color cannot be kept"] {
+        assert (if notes.contains(part) { "" } else { "$part is not in $notes" }) == ""
+    }
+    // A folder comes before the requests beside it, and what is in it knows it.
+    assert found.entries[0].document is .Folder(f) && f.name == "Inner" && found.entries[1].parent == f.id
+}
+
+test "passwords go to the Keychain and no note repeats them" {
+    let text = r##"{"name":"Shop","version":"1","root":{"request":{"auth":{"mode":"basic","basic":{"username":"ann","password":"hunter2"}}}},
+      "items":[{"type":"http","name":"A","request":{"url":"/","method":"GET","auth":{"mode":"bearer","bearer":{"token":"hunter2","extra":"hunter2"}}}}],
+      "environments":[{"name":"Local","variables":[{"name":"plain","value":"1"},"hunter2",{"name":"key","value":"hunter2","secret":true}]}]}"##
+    let found = read(text, mut model.Ids.new())?
+    assert !said(found.warnings).contains("hunter2") && !said(found.warnings).contains("password")
+    assert found.collection.defaults.auth.mode is .Basic && found.collection.defaults.auth.basic.password is .Unsaved(_)
+    let rows = found.environments[0].variables.clone()
+    assert rows.len() == 2 && rows[0].value == "1" && rows[1].secret is .Some(.Unsaved(_)) && rows[1].value.is_empty()
+}
+
+test "environments alone come from a list, an object with a list, or one by itself" {
+    let one = r##"{"name":"Local","color":"#aa0000","variables":[{"name":"host","value":"http://localhost","enabled":true,"secret":false,"type":"text"},{"name":"key","value":"","secret":true}]}"##
+    for text in [one.clone(), "[$one]", "{\"info\":{\"type\":\"bruno-environment\",\"exportedAt\":\"now\"},\"environments\":[$one]}", "{\"info\":{\"type\":\"bruno-environment\"},${one[1..]}"] {
+        assert is_environments(text)
+        let found = read_environments(text, mut model.Ids.new())?
+        assert found.environments.len() == 1 && found.environments[0].name == "Local" && found.environments[0].variables.len() == 2
+        assert found.environments[0].variables[1].secret.is_some() && said(found.warnings) == ""
+    }
+    for text in ["{\"name\":\"a\",\"values\":[]}", "[]", "{\"name\":\"a\",\"version\":\"1\",\"items\":[],\"variables\":[]}", "", "name: Local\nvariables: []\n"] { assert !is_environments(text) }
+}
+
+test "a text that looks like a file stays a text, and half of a character does not stop the import" {
+    let text = "{\"name\":\"a\",\"version\":\"1\",\"items\":[{\"type\":\"http\",\"name\":\"up \\ud83d\",\"request\":{\"url\":\"/\",\"method\":\"POST\",\"body\":{\"mode\":\"multipartForm\",\"multipartForm\":[{\"name\":\"note\",\"type\":\"text\",\"value\":\"@file(/etc/hosts)\"}]}}}]}"
+    let found = read(text, mut model.Ids.new())?
+    let .Request(q) = found.entries[0].document else { assert false; return }
+    assert q.name.starts_with("up ") && q.body.parts.len() == 1 && q.body.parts[0].value == .Text("@file(/etc/hosts)")
+}
+
+@tag("slow")
+test "a file of the largest size ends in time" {
+    let row = r##"{"type":"http-request","name":"Read one","request":{"url":"http://localhost/items/1","method":"GET","headers":[{"name":"A","value":"b"}]}}"##
+    let text = "{\"name\":\"a\",\"version\":\"1\",\"items\":[${std.text.join([row.clone() for _ in 0..30000], ",")}]}"
+    provide { std.sys.Host } {
+        let from = std.perf.now_ns()
+        let found = read(text, mut model.Ids.new())?
+        std.sys.Stdio.write_out("30,000 requests, ${text.len()} bytes: ${(std.perf.now_ns() - from) / 1_000_000} ms\n")?
+        assert found.entries.len() == 30000
+    }
+}

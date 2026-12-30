@@ -1,0 +1,141 @@
+/// Byte by byte against the RFCs, after the reviewer's tests of the spike.
+namespace net.h2
+
+test "the first bytes are the preface and SETTINGS, and SETTINGS of the server are acknowledged" {
+    let s = Session.open()
+    let v = s.out.view_of().to_vec()
+    assert std.bytes.eq(v[0..24], hex("505249202a20485454502f322e300d0a0d0a534d0d0a0d0a")?)
+    assert v[24] == 0 && v[25] == 0 && v[27] == 4 && v[28] == 0
+    assert std.bytes.load_u32_be(v, 29) == 0 && v[26] % 6 == 0
+    s.out.clear()
+    let peer = std.bytes.Bytes.new()
+    put_frame(mut peer, 4, 0, 0, hex("000300000064")?)
+    assert !s.settled() && s.room() == 1
+    assert heard_all(mut s, peer).is_empty()
+    assert s.settled() && s.room() == 100
+    assert std.bytes.eq(s.out.view_of(), hex("000000040100000000")?)
+}
+
+test "RFC 7541 C.6: three answers share a table of 256 bytes" {
+    let s = ready(limits(), b"")
+    for i in 1u64..4 { let _ = s.start(i, asked("GET", "/$i"), true)? }
+    let peer = std.bytes.Bytes.new()
+    // The first block starts with "the table has 256 bytes now", because C.6 takes that for granted.
+    put_frame(mut peer, 1, 5, 1, hex("3fe101488264025885aec3771a4b6196d07abe941054d444a8200595040b8166e082a62d1bff6e919d29ad171863c78f0b97c8e9ae82ae43d3")?)
+    put_frame(mut peer, 1, 5, 3, hex("4883640effc1c0bf")?)
+    put_frame(mut peer, 1, 5, 5, hex("88c16196d07abe941054d444a8200595040b8166e084a62d1bffc05a839bd9ab77ad94e7821dd7f2e6c7b335dfdfcd5b3960d5af27087f3672c1ab270fb5291f9587316065c003ed4ee5b1063d5007")?)
+    let rest = "cache-control=private|date=Mon, 21 Oct 2013 20:13:21 GMT|location=https://www.example.com|"
+    assert heard_all(mut s, peer) == [
+        "1 head 302 :status=302|$rest end", "2 head 307 :status=307|$rest end"
+        "3 head 200 :status=200|cache-control=private|date=Mon, 21 Oct 2013 20:13:22 GMT|location=https://www.example.com|content-encoding=gzip|set-cookie=foo=ASDJKHQKBZXOQWEOPIUAXQWEOIU; max-age=3600; version=1| end"
+    ]
+}
+
+test "a header block in three frames is read one byte at a time, and another frame between them ends the line" {
+    let s = ready(limits(), b"")
+    let id = s.start(1, asked("GET", "/"), true)?
+    let block = std.bytes.Bytes.new()
+    put_field(mut block, ":status", "200")
+    put_field(mut block, "x-one", "1")
+    put_field(mut block, "x-two", "2")
+    let b = block.view_of()
+    let peer = std.bytes.Bytes.new()
+    put_frame(mut peer, 1, 1, id, b[0..5])
+    put_frame(mut peer, 9, 0, id, b[5..20])
+    put_frame(mut peer, 9, 4, id, b[20..b.len()])
+    let seen: Vec<str> = []
+    for i in 0u64..peer.len() {
+        let one = std.bytes.Bytes.from_vec([peer.view_of()[i]])
+        seen.append_move(heard_all(mut s, one))
+    }
+    assert seen == ["1 head 200 :status=200|x-one=1|x-two=2| end"]
+    let bad = ready(limits(), b"")
+    let other = bad.start(7, asked("GET", "/"), true)?
+    let broken = std.bytes.Bytes.new()
+    put_frame(mut broken, 1, 1, other, b[0..5])
+    put_frame(mut broken, 6, 0, 0, b"12345678")
+    assert heard_all(mut bad, broken) == ["failed 1"]
+    assert bad.abandon() == [7u64] && bad.room() == 0
+}
+
+/// Adds up the bodies a client put on the wire, reading the frames by hand.
+priv fn sent_data(tx: std.bytes.Bytes, mut ended: bool) -> u64 {
+    let v = tx.view_of()
+    let at: u64 = 0
+    let total: u64 = 0
+    while at + 9 <= v.len() {
+        let n = (v[at].to_u64() << 16) | (v[at + 1].to_u64() << 8) | v[at + 2].to_u64()
+        if v[at + 3] == 0 {
+            total += n
+            if v[at + 4] & 1 == 1 { ended = true }
+        }
+        at += 9 + n
+    }
+    assert at == v.len()
+    total
+}
+
+test "a body larger than a window of 10 bytes goes out as the server allows it, and ends once" {
+    let s = ready(limits(), hex("00040000000a")?)
+    let id = s.start(1, asked("POST", "/up"), false)?
+    s.out.clear()
+    let text = "abcdefghijklmnopqrstuvwxy"
+    let ended = false
+    let sent: u64 = 0
+    // The update of the line alone gives a stream without credit nothing.
+    for (stream, more, want) in [(0u32, 0u32, 10u64), (id, 7, 7), (0, 1000, 0), (id, 100, 8)] {
+        if more > 0 {
+            let peer = std.bytes.Bytes.new()
+            put_number(mut peer, 8, stream, more)
+            assert heard_all(mut s, peer).is_empty()
+        }
+        let n = std.num.min(s.credit(id), text.len() - sent)
+        assert n == want && (n == 0 || s.push(id, text[sent..sent + n], sent + n == text.len()))
+        sent += n
+        assert sent_data(s.out, mut ended) == want && ended == (sent == text.len())
+        s.out.clear()
+    }
+    assert sent == 25
+}
+
+test "a server that sends more than a window of 100 bytes allows loses that stream only" {
+    let config = http.H2Config { mode: .Streaming, initial_stream_window: 100 }
+    let s = ready(config, b"")
+    let id = s.start(1, asked("GET", "/"), true)?
+    let other = s.start(2, asked("GET", "/other"), true)?
+    s.out.clear()
+    let peer = std.bytes.Bytes.new()
+    put_frame(mut peer, 1, 4, id, [0x88u8])
+    put_frame(mut peer, 0, 0, id, Vec.filled<u8>(100, 'a'))
+    put_frame(mut peer, 0, 0, id, "b")
+    put_frame(mut peer, 1, 5, other, [0x88u8])
+    let all = heard_all(mut s, peer)
+    assert all.len() == 4 && all[0] == "1 head 200 :status=200|" && all[1].len() == 107
+    assert all[2] == "1 over Fault.Framing" && all[3] == "2 head 200 :status=200| end"
+    // RST_STREAM with FLOW_CONTROL_ERROR
+    assert id == 1 && std.enc.hex_str(s.out.view_of()).contains("00000403000000000100000003")
+}
+
+test "RST_STREAM keeps its code and leaves the other stream alone" {
+    let s = ready(limits(), b"")
+    let a = s.start(1, asked("GET", "/a"), true)?
+    let b = s.start(2, asked("GET", "/b"), true)?
+    let c = s.start(3, asked("POST", "/c"), true)?
+    let peer = std.bytes.Bytes.new()
+    put_number(mut peer, 3, a, 0xdeadbeefu32)
+    put_frame(mut peer, 1, 5, b, [0x88u8])
+    put_number(mut peer, 3, c, 7)
+    assert heard_all(mut s, peer) == ["1 over reset 3735928559", "2 head 200 :status=200| end", "3 over reset 7"]
+    assert s.active() == 0
+}
+
+test "GOAWAY gives back what the server never handled, tells its text and ends nothing else" {
+    let s = ready(limits(), b"")
+    for i in 1u64..4 { let _ = s.start(i, asked("POST", "/$i"), true)? }
+    let peer = std.bytes.Bytes.new()
+    put_goaway(mut peer, 1, 0, "going\nhome")
+    put_frame(mut peer, 1, 5, 1, [0x88u8])
+    assert heard_all(mut s, peer) == ["leaving 1 0", "3 over refused", "2 over refused", "1 head 200 :status=200| end"]
+    assert s.text() == "goinghome" && s.room() == 0 && s.leaving
+    assert (try s.start(4, asked("GET", "/4"), true)) is .Err(.Disconnected)
+}

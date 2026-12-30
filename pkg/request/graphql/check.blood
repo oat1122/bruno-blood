@@ -1,0 +1,178 @@
+// What a server would refuse about a query, found before it is sent. The rules are those of the specification of October
+// 2021. What nobody can know here, such as what a variable of the app stands for, is not judged.
+namespace request.graphql
+
+@derive(Copy, Eq, Show)
+pub enum FaultKind {
+    /// `meant` belongs where `word` is.
+    Syntax
+    /// `word` is no field of `of`; `meant` is one that is written nearly like it.
+    Field
+    Argument
+    /// `of` cannot be used without the argument or entry `word`.
+    Missing
+    /// `word` has fields, and none is chosen.
+    NoParts
+    /// `word` has no fields.
+    Parts
+    Type
+    /// `word` cannot be a value of the type `of`.
+    Value
+    /// The variable `word` is not declared.
+    Undeclared
+    Unused
+    Fragment
+    /// The fragment `word` is in itself.
+    Cycle
+    /// No operation uses the fragment `word`.
+    Idle
+    /// Nothing can be both a `word` and an `of`.
+    Apart
+    /// The answer would have two different things under the name `word`. The other one is the field `of`, and `meant` is a
+    /// name that would do.
+    Conflict
+    /// `word` is there twice.
+    Twice
+    Directive
+    /// The server has no `word`: no mutations, or no subscriptions.
+    Root
+    /// An operation without a name has to be the only one.
+    Nameless
+    /// Several operations: a server has to be told which one to run.
+    Several
+}
+
+/// Something wrong at a place. The words for it belong to whoever shows it.
+pub struct Fault { at: Span, kind: FaultKind, word: str = "", of: str = "", meant: str = "" }
+
+/// How many faults are worth telling at once.
+priv const MOST_FAULTS: u64 = 50
+/// How many one kind of rule collects, of which the first in the text are told.
+priv const MOST_FOUND: u64 = 500
+/// With how many names a misspelled one is compared in one check.
+priv const MOST_LOOKS: u64 = 20_000
+
+/// A variable where it is used. `of` is the type that belongs there, or "" when nobody knows. `filled` says that the place has
+/// a default of its own.
+priv struct Use { name: str, at: Span, of: str, filled: bool }
+
+/// `...name` in the type `of`. `to` is the place of the fragment in the outline.
+priv struct Spread { name: str, at: Span, of: str, to: Option<u64> = .None }
+
+/// What an operation or a fragment has in it. `open` says that more can be there than anybody sees here.
+priv struct Holding { uses: Vec<Use> = [], spreads: Vec<Spread> = [], open: bool = false, set: u64 = 0 }
+
+priv struct Check {
+    text: str
+    out: Vec<Fault> = []
+    most: u64 = MOST_FOUND
+    looks: u64 = MOST_LOOKS
+    holds: Vec<Holding>
+    /// The operation or fragment that is being read.
+    now: u64 = 0
+    nodes: Vec<Node> = []
+    sets: Vec<Selected> = []
+    kin: Kin = Kin {}
+}
+
+/// Everything in a query that does not fit the schema. Only what cannot be read when there is such a thing.
+pub fn check(s: Schema, text: str) -> Vec<Fault> {
+    let o = outline(text)
+    if o.broken is .Some(f) { return [.{ at: f.at, kind: f.kind, word: f.word.clone(), of: f.of.clone(), meant: f.meant.clone() }] }
+    let c = Check { text: text.clone(), holds: [Holding {} for _ in o.operations] }
+    if text.contains("{{") { opened(mut c, o) }
+    for i in 0..o.operations.len() {
+        c.now = i
+        whole(mut c, s, o.operations[i])
+    }
+    several(mut c, o)
+    next_rules(mut c)
+    let is_sound = through_fragments(mut c, s, o)
+    next_rules(mut c)
+    if is_sound { conflicts(mut c, s) }
+    told_first(move c.out)
+}
+
+/// The type that an operation starts at, or "" when the server has none.
+pub fn root_of(s: Schema, word: str) -> view str from { s } {
+    match word { "query" => s.query, "mutation" => s.mutation, "subscription" => s.subscription, _ => "" }
+}
+
+priv fn add(mut c: Check, at: Span, kind: FaultKind, word: str, of: str, meant: str) {
+    if c.out.len() < c.most { c.out.push(.{ at, kind, word: word.clone(), of: of.clone(), meant: meant.clone() }) }
+}
+
+priv fn next_rules(mut c: Check) { c.most = c.out.len() + MOST_FOUND }
+
+/// The first faults in the order of the text, each of them once.
+priv fn told_first(move all: Vec<Fault>) -> Vec<Fault> {
+    all.sort_by { a, b => if a.at.from == b.at.from { a.at.to.cmp(b.at.to) } else { a.at.from.cmp(b.at.from) } }
+    let out: Vec<Fault> = []
+    for f in move all {
+        if out.len() == MOST_FAULTS { break }
+        if out.is_empty() || !(out[out.len() - 1].at == f.at && out[out.len() - 1].kind == f.kind && out[out.len() - 1].word == f.word) { out.push(f) }
+    }
+    out
+}
+
+/// A name close to `word`, as long as looking for one does not take long.
+priv fn closest(mut c: Check, word: str, names: Vec<str>) -> str {
+    if c.looks < names.len() || c.out.len() > MOST_FAULTS { return "" }
+    c.looks -= names.len()
+    near(word, names)
+}
+
+priv fn closest_type(mut c: Check, s: Schema, word: str) -> str {
+    if c.looks < s.types.len() { return "" }
+    closest(mut c, word, [t.name.clone() for t in s.types])
+}
+
+/// Marks what has variables of the app in place of names or values.
+priv fn opened(mut c: Check, o: Outline) {
+    let i: u64 = 0
+    for t in tokens(c.text) {
+        while i < o.operations.len() && o.operations[i].at.to <= t.from { i += 1 }
+        if i == o.operations.len() { return }
+        if t.sort is .Name && t.from >= o.operations[i].at.from && is_open(c.text[t.from..t.to]) { c.holds[i].open = true }
+    }
+}
+
+priv fn whole(mut c: Check, s: Schema, one: Operation) {
+    let is_fragment = one.word == "fragment"
+    let root = if is_fragment { one.of.clone() } else { root_of(s, one.word).to_owned() }
+    let of_at = Span { from: one.head.saturating_sub(one.of.len()), to: one.head }
+    if is_open(one.word) || is_open(root) { root = "" }
+    else if root.is_empty() { add(mut c, .{ from: one.at.from, to: std.num.max(one.head, one.at.from + 1) }, .Root, one.word, "", "") }
+    else if s.type_of(root).is_none() {
+        if is_fragment { let meant = closest_type(mut c, s, root); add(mut c, of_at, .Type, root, "", meant) }
+        root = ""
+    } else if is_fragment && !s.has_parts(root) { add(mut c, of_at, .Parts, root, root, ""); root = "" }
+    for v in one.variables {
+        marked(mut c, s, v.inner)
+        let of = named(v.value).to_owned()
+        if v.value.is_empty() || is_open(of) { continue }
+        if s.type_of(of).is_none() { let meant = closest_type(mut c, s, of); add(mut c, v.value_at, .Type, of, "", meant) }
+        else if v.read.at.to > 0 { fits(mut c, s, v.read, v.value, false) }
+    }
+    marked(mut c, s, one.marks)
+    let set = chosen_in(mut c, s, one.parts, one.body, root)
+    c.holds[c.now].set = set
+}
+
+/// Two operations or fragments with one name, and what a server needs to know when there are several.
+priv fn several(mut c: Check, o: Outline) {
+    let names: Map<str, bool> = Map.new()
+    let first: Option<u64> = .None
+    let count: u64 = 0
+    for i in 0..o.operations.len() {
+        let one = o.operations[i]
+        if !one.name.is_empty() && !is_open(one.name) {
+            let key = "${one.word == "fragment"} ${one.name}"
+            if names.contains(key) { add(mut c, one.name_at, .Twice, one.name, "", "") } else { names.insert(key, true) }
+        }
+        if one.word != "fragment" { count += 1; if first.is_none() { first = .Some(i) } }
+    }
+    let .Some(i) = first else { return }
+    let one = o.operations[i]
+    if count > 1 { add(mut c, .{ from: one.at.from, to: std.num.max(one.head, one.at.from + 1) }, if one.name.is_empty() { .Nameless } else { .Several }, one.name, "", "") }
+}

@@ -1,0 +1,99 @@
+namespace desktop.shell
+
+priv fn wire_status(hub: request.send.Hub, move job: request.send.Job) -> str {
+    provide { request.send.Sends.Live(hub) } {
+        let id = request.send.Sends.send(move job)
+        let result = request.send.collect(model.Id.none(), id)
+        if result.outcome is .Failed(e) { "${e.kind} ${e.detail}" } else { "answered" }
+    }
+}
+
+priv fn learned_version(hub: request.send.Hub, move job: request.send.Job) -> bool {
+    provide { request.send.Sends.Live(hub) } {
+        let id = request.send.Sends.send(move job)
+        let done = learn(.{ tab: model.Id.none(), run: 1 }, id)
+        done is .Learned { found: .Ok(book), .. } && book.schema.field_of("Shop", "version").is_some()
+    }
+}
+
+priv fn unopened(move job: request.send.Job) -> (bool, str) needs {
+    std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, std.sys.Dns
+    model.contract.Secrets, request.cookie.Cookies
+} fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let host = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+    job.request.url = "$host/graphql"
+    job.request.auth.oauth2.token_url = "$host/token"
+    job.request.settings.timeout = .Millis(500)
+    job.context.options.proxy = .Direct
+    let hub = request.send.Hub.new(1)
+    defer hub.release()
+    let status = ""
+    scope {
+        let worker = fork { courier(hub) }
+        let names = fork { request.send.resolve(hub) }
+        status = wire_status(hub, move job)
+        hub.stop()
+        worker.join_ok()
+        names.join_ok()
+    }
+    if (try std.sys.Net.accept_nonblocking(listener)) is .Ok(fd) {
+        std.sys.Net.close_quiet(move fd)
+        return (true, status)
+    }
+    (false, status)
+}
+
+@timeout(ms: 10000)
+test "no token and no auto fetch must stop introspection with SignIn" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let r = model.Request { kind: .Graphql, auth: .{ mode: .Oauth2, oauth2: .{
+            grant: .ClientCredentials, client_id: "shop", client_secret: .Unsaved(model.Secret.new("made-up-727")), auto_fetch: false
+        } } }
+        let (connected, why) = unopened(request.graphql.question(.{ request: r }))?
+        if connected || !why.contains("SignIn") { std.test.fail_msg("connected=$connected, $why") }
+    }
+}
+
+@timeout(ms: 10000)
+test "invalid variables fail before any request leaves" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let r = model.Request { kind: .Graphql, method: .Post, body: .{ mode: .Graphql, graphql: .{ query: SHOP_QUERY, variables: "{oops" } } }
+        let (connected, why) = unopened(.{ request: r })?
+        assert !connected && why.contains("GraphQL variables")
+    }
+}
+
+@timeout(ms: 10000)
+test "localhost receives the schema question with the original Accept and bearer" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let host = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let r = model.Request {
+            kind: .Graphql, url: "$host/graphql", auth: .{ mode: .Bearer, bearer: .Unsaved(model.Secret.new("made-up-727")) }
+            headers: [.{ name: "Accept", value: "application/graphql-response+json" }, .{ name: "X-Store", value: "abc" }]
+        }
+        let job = request.graphql.question(.{ request: r, context: .{ options: .{ proxy: .Direct } } })
+        let hub = request.send.Hub.new(1)
+        defer hub.release()
+        let heard = ""
+        let loaded = false
+        scope {
+            let server = fork { serve_history(listener, .{ echo: ANSWER.clone() })? }
+            let worker = fork { courier(hub) }
+            let names = fork { request.send.resolve(hub) }
+            loaded = learned_version(hub, move job)
+            hub.stop()
+            worker.join_ok()
+            names.join_ok()
+            heard = server.join()?
+        }
+        assert loaded && heard.starts_with("POST /graphql HTTP/1.1") && heard.contains("IntrospectionQuery")
+        assert heard.contains("Authorization: Bearer made-up-727") && heard.contains("X-Store: abc")
+        let accept = [h.clone() for h in heard.split("\r\n") if h.lower().starts_with("accept:")]
+        assert std.text.join(accept, ", ") == "Accept: application/graphql-response+json"
+    }
+}

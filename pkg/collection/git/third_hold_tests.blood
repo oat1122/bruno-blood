@@ -1,0 +1,177 @@
+namespace collection.git
+
+test "an unborn index still respects another writer's lock" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("third")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let installation = isolated(dir)?
+        std.sys.Fs.create_dir("$dir/bin")?
+        provide { Mac(installation), Bin("$dir/bin"), store.disk.Disk } {
+            std.sys.Fs.create_dir("$dir/shop")?
+            let repo = init("$dir/shop")?
+            play(repo, "doc=mine")?
+            let index = git_path(repo.root, "index")?
+            assert !std.sys.Fs.exists(index)?
+            let was = reviewed(repo)?
+            std.sys.write_text("$index.lock", "busy")?
+            let result = try discard(repo, was)
+            assert std.sys.Fs.read_text("$index.lock")? == "busy"
+            assert result is .Err(e) && e.reason is .Refused && lies_in(repo)? == "doc=mine"
+        }
+    }
+}
+
+priv layer NextWriter: std.sys.Fs needs { std.sys.Fs } {
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        std.sys.Fs.rename(from, to)?
+        if from.ends_with("/index.lock") {
+            let fd = std.sys.Fs.open(from, .ReadWriteCreateNew)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, "next")?
+        }
+    }
+    ..
+}
+
+test "discard cleanup leaves the next writer's lock alone" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("third")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let installation = isolated(dir)?
+        std.sys.Fs.create_dir("$dir/bin")?
+        provide { Mac(installation), Bin("$dir/bin"), store.disk.Disk } {
+            let repo = started(dir, "shop")?
+            play(repo, "doc=mine add")?
+            let was = reviewed(repo)?
+            provide { NextWriter } { discard(repo, was)? }
+            assert lies_in(repo)? == "doc=one"
+            assert std.sys.Fs.exists("${repo.root}/.git/index.lock")?
+            assert std.sys.Fs.read_text("${repo.root}/.git/index.lock")? == "next"
+        }
+    }
+}
+
+priv fn check_copy(repo: Repo) needs { Git, std.sys.Fs, model.contract.Files, std.r#test.Asserts } fails { Problem, std.sys.IoError, std.Malformed } {
+    let index = git_path(repo.root, "index")?
+    std.sys.write_text("${repo.root}/doc", "two")?
+    stage(repo, ["doc"])?
+    let was = reviewed(repo)?
+    let h = hold(repo)?
+    let another = try hold(repo)
+    let_go(h)
+    assert another is .Err(e) && e.reason is .Refused && e.message.contains("$index.lock")
+    discard(repo, was)?
+    assert std.sys.Fs.read_text("${repo.root}/doc")? == "one" && status(repo)?.files.is_empty()
+    assert !std.sys.Fs.exists("$index.lock")? && !std.sys.Fs.exists("$index.lock.lock")?
+}
+
+@timeout(ms: 60000)
+test "discard in linked and nested worktrees and with nondefault indexes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("third")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let installation = isolated(dir)?
+        std.sys.Fs.create_dir("$dir/bin")?
+        provide { Mac(installation), Bin("$dir/bin"), store.disk.Disk } {
+            let source = started(dir, "source")?
+            change(source.root, ["worktree", "add", "--detach", "$dir/linked", "HEAD"])?
+            check_copy(opened("$dir/linked")?)?
+            let parent = started(dir, "parent")?
+            change(parent.root, ["-c", "protocol.file.allow=always", "submodule", "add", "--", source.root.clone(), "child"])?
+            check_copy(opened("${parent.root}/child")?)?
+            for kind in ["v4", "split", "monitor", "sparse"] {
+                let repo = started(dir, kind)?
+                match kind {
+                    "v4" => { change(repo.root, ["config", "index.version", "4"])?; change(repo.root, ["update-index", "--index-version", "4"])? }
+                    "split" => { change(repo.root, ["config", "core.splitIndex", "true"])?; change(repo.root, ["update-index", "--split-index"])? }
+                    "monitor" => { script("$dir/monitor-test", "echo called > '$dir/ran'")?; change(repo.root, ["config", "core.fsmonitor", "$dir/monitor-test"])? }
+                    _ => {
+                        std.sys.Fs.create_dir("${repo.root}/other")?
+                        std.sys.write_text("${repo.root}/other/a", "other")?
+                        let _ = commit(repo, "other", ["other/a"])?
+                        change(repo.root, ["sparse-checkout", "set", "--cone", "--sparse-index"])?
+                        assert read(repo, ["ls-files", "--sparse"])?.contains("other/")
+                    }
+                }
+                check_copy(repo)?
+                assert !std.sys.Fs.exists("$dir/ran")?
+            }
+        }
+    }
+}
+
+test "a stopped command with an inner lock releases both locks" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("third")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let installation = isolated(dir)?
+        std.sys.Fs.create_dir("$dir/bin")?
+        provide { Mac(installation), Bin("$dir/bin"), store.disk.Disk } {
+            let repo = started(dir, "shop")?
+            play(repo, "doc=mine add")?
+            let was = reviewed(repo)?
+            let result = provide { InterruptedReset } { try discard(repo, was) }
+            assert result is .Err(e) && e.reason is .Stopped
+            assert !std.sys.Fs.exists("${repo.root}/.git/index.lock")?
+            assert !std.sys.Fs.exists("${repo.root}/.git/index.lock.lock")?
+        }
+    }
+}
+
+priv layer InterruptedReset: Git needs { Git, std.sys.Fs } {
+    fn run(call: Invocation, transfer: Transfer) -> Output fails { Problem } {
+        if call.args.contains("reset") && !call.index.is_empty() {
+            std.sys.write_text("${call.index}.lock", "incomplete") catch { _ => fail io_problem() }
+            fail issue(.Stopped, "stopped")
+        }
+        Git.run(call, transfer)?
+    }
+}
+
+test "the competing stage really fails and no new index version is published" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("third")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let installation = isolated(dir)?
+        std.sys.Fs.create_dir("$dir/bin")?
+        provide { Mac(installation), Bin("$dir/bin"), store.disk.Disk } {
+            let repo = started(dir, "shop")?
+            play(repo, "doc=two add")?
+            let was = reviewed(repo)?
+            let result = provide { Restage } { try discard(repo, was) }
+            assert result is .Err(e) && e.reason is .Refused
+            assert read(repo, ["show", ":doc"])? == "one"
+            assert lies_in(repo)? == "doc=new work" && thrown("$dir/bin")? == ["two"]
+        }
+    }
+}
+
+test "a refused discard does not replace a private index with a more readable one" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("third")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let installation = isolated(dir)?
+        provide { Mac(installation), store.disk.Trash.Missing, store.disk.Disk } {
+            let repo = started(dir, "shop")?
+            play(repo, "doc=two add")?
+            let index = git_path(repo.root, "index")?
+            std.sys.Fs.rename(index, "$dir/old")?
+            {
+                let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(index), .ReadWriteCreateNew, 0o600)?
+                defer std.sys.Fs.close_quiet(move fd)
+                std.sys.Fs.write_all(fd, std.sys.Fs.read("$dir/old")?)?
+            }
+            let before = std.sys.Fs.stat(index)?
+            let was = reviewed(repo)?
+            assert (try discard(repo, was)) is .Err(e) && e.reason is .Io
+            let after = std.sys.Fs.stat(index)?
+            assert after.mode == before.mode
+        }
+    }
+}

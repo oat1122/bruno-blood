@@ -63,6 +63,25 @@ paths:
 - pattern ใน `is .Some(x)` แก้ค่าข้างในไม่ได้ → `x = x.clone().map { move v => … }` แล้วใส่กลับ
 - `try` กับฟังก์ชันที่ล้มได้หลายแบบต้องระบุ `let n: Option<u64> = try f()` · `for (a, b) in move list` ถ้าจะเก็บ `b` ต่อ
 - fork หลายตัวใน scope เดียวพร้อม `needs` เยอะทำให้ build release ล้ม (`UseUninit`) แม้ `check` ผ่าน → แยก scope และ build release ทุกครั้งที่แก้ `main.blood`
+- `fork` ที่ใช้ service ภายใน operation ของ layer ทำให้ layer ที่อยู่เหนือขึ้นไปทั้งหมดต้อง Shareable: `check` ผ่าน แต่เทสต์กับ release ได้ `worker_violation: the worker reaches a layer whose state "param 0"` → ไม่ fork ให้วนถามพร้อมเวลาจำกัด (`request.send.collect_while`)
+- เรียก method ของ `Atomic`/`Mutex` ผ่าน view ซ้อนหลายชั้น (`d.nest.tally.sent.fetch_add`) ได้ `[lower] unsupported ownership` เฉพาะตอน build → ย้ายไปฟังก์ชันเล็กที่รับ struct นั้น
+- worker ที่ `fork` อ่าน `std.sys.Env` ไม่ได้ตอน build release (`check` ผ่าน) → อ่านบน main thread แล้วส่งค่าไป
+- ค่าแทนใน `if … { x } else { .None }` ไม่มีชนิดคาดหวัง → `let a: Option<view T> = …` · ค่าเริ่มต้นของ field เป็น tuple ไม่ได้ ใช้ `[u64; 2]`
+- ต่อเงื่อนไขกับ `if <try …> is .Ok(v) && v.f() is .Some(x)` ไม่ผูก `x` → แยกเป็นสองขั้น
+- `"${enum}"` ได้ชื่อเต็มพร้อมชนิด · `std.test.fail_msg(ข้อความ)` แทน `assert` ที่มีข้อความ
+- `service` เรียกเมธอดของตัวเองไม่ได้ → แยกงานเป็นฟังก์ชันธรรมดา
+- method ของ `priv struct` เรียกแบบ `x.f()` จากไฟล์อื่นใน namespace เดียวกันไม่ได้ (`no method`) → ฟังก์ชันธรรมดา `priv fn f(x: T)`
+- `guard` ในแขนของ `match` (`if x is .Some(e)`) ไม่ผูกชื่อ `e` · ค่าใน `Box` ดูด้วย `b.view()` เอาออกด้วย `b.take()`
+- enum ที่มีตัวเองอยู่ข้างในใช้ `Box<T>` · ฟังก์ชันที่รับ `mut s` แล้วเรียกตัวเองกับ state ที่ซ้อนอยู่ข้างใน คอมไพเลอร์ปฏิเสธ → แยกเป็นสองฟังก์ชัน (`on` กับ `act` ใน `request/http/update.blood`)
+- `f() catch { _ => … }` และ `f() ?? return x` ไม่ใส่ `try` ข้างหน้า · เทียบผลของ `try` ต้องมีวงเล็บ `(try f()) != .Ok(true)` · หลายคำสั่งใช้ `try { … }`
+- `let xs = [a]` ได้ array ขนาดคงที่ → `let xs: Vec<T> = [a]` · tuple เกิน 7 ช่องไม่มี `==`
+- แก้ `p.x` ระหว่างวน `p.y` ไม่ได้ → เก็บรายการของ path หรือ id ออกมาก่อน
+- `provide { X.Live(s.hub) }` ใน closure ของเทสต์ถูกปฏิเสธ → แยกเป็นฟังก์ชัน
+
+- list comprehension มี `for` ได้ชั้นเดียว สองชั้นเป็น `syntax_error` · `syntax_error` หรือชื่อ field ซ้ำในไฟล์เดียวทำให้ทั้ง namespace ขึ้น `unbound_name` → หา `syntax_error` ก่อน
+- `std.path.parent(p)` กับ `file_name(p)` ล้มเหลวได้ ใช้ `?? …` · `Vec.find` คืนค่า ไม่ใช่ view → ฟังก์ชันที่คืน `Option<view T>` ต้องวน `for`
+- `std.mem.take` ใช้ได้เฉพาะชนิดที่มี `std.Default` · struct literal ที่มี `..base` ต้องเขียน `..base` ท้ายสุด
+- ในข้อความของเทสต์ `$` ต้องเขียน `$$` · ตัวแปรของ `for` เป็นการยืม → `.clone()` ก่อนเก็บ
 
 ## UI
 - หน้าจอ = `draw(state, mut v)` วาดอย่างเดียว + `on(mut state, msg, cmds)` แก้ state อย่างเดียว
@@ -71,6 +90,8 @@ paths:
 - `v.scope(...)` ไม่สร้าง node: `widget.form.holds` และ `scene.rect_of` ต้องใช้ id ของ row หรือ col จริง
 - ลำดับของปุ่ม: `v.on_key` ของช่องที่ถือโฟกัส → `v.on_input` → ช่องข้อความ → `v.key` ซึ่งไม่ทำงานเมื่อมี dialog บัง · ปุ่มคู่ ⌘ ผ่านแถบเมนูก่อนเสมอ
 - เทสต์ที่เรียก `on(...)` ตรง ๆ ต้อง `scene.invalidate()` ก่อนวาดใหม่
+- `ui.Window.headless(.Dark)` วัดความกว้างอักษรได้ 0 → เทสต์ที่ต้องวัดใช้ `ui.Window.open(...)`
+- Tab ข้ามของที่อยู่นอกกรอบมองเห็น → ฟอร์มยาวใช้ `widget.form.Stop.follow` ข้อความยาวใช้ `widget.form.reader`
 - ใช้ key เดิมทุกเฟรม ไม่งั้น focus และ animation หาย · `ui.StyleId` อยู่ได้เฟรมเดียว เก็บ `ui.Style` แทน
 - เทสต์หน้าจอไม่ต้องเปิดหน้าต่าง: `ui.Scene.open` + `ui.FakeShell {}` + `ui.OutlineText {}`
 

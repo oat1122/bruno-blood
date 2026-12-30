@@ -1,12 +1,15 @@
 namespace collection.git
 
 /// Text versions from the index and working file, absent for missing stages.
+@derive(Eq)
 pub struct Sides {
     base: Option<str>
     ours: Option<str>
     theirs: Option<str>
     marked: Option<str>
     priv path: str
+    /// Who may read, write and run the working file.
+    priv mode: Option<u16> = .None
 }
 
 priv fn version(repo: Repo, oid: str) -> str needs { Git } fails { Problem } {
@@ -48,27 +51,69 @@ pub fn conflict(repo: Repo, path: str) -> Sides needs { Git, std.sys.Fs } fails 
         }
     }
     sides.marked = working_text(repo, path)?
+    if (try std.sys.Fs.stat("${repo.root}/$path")) is .Ok(stat) { sides.mode = .Some(stat.mode) }
     sides
 }
 
-/// Atomically replace the reviewed conflict and stage just that file.
-pub fn resolve(repo: Repo, reviewed: Sides, text: str) needs { Git, std.sys.Fs } fails { Problem } {
-    let path = still(repo, reviewed)?
-    std.sys.Fs.write_atomic("${repo.root}/$path", text) catch { _ => fail io_problem() }
-    change(repo.root, ["add", "--", path])?
+/// Atomically replace the reviewed conflict and stage just that file. When somebody wrote a line into it that neither side has and
+/// `text` leaves out, a copy goes to the Trash first.
+pub fn resolve(repo: Repo, reviewed: Sides, text: str) needs { Git, std.sys.Fs, model.contract.Files } fails { Problem } {
+    let held = hold(repo)?
+    provide { OnCopy(held.copy) } { write_resolved(repo, reviewed, text) catch { e => { let_go(held); fail e } } }
+    publish(held)?
 }
 
-/// Agree with the side that deleted the reviewed file.
-pub fn resolve_deleted(repo: Repo, reviewed: Sides) needs { Git, std.sys.Fs } fails { Problem } {
+priv fn write_resolved(repo: Repo, reviewed: Sides, text: str) needs { Git, std.sys.Fs, model.contract.Files } fails { Problem } {
     let path = still(repo, reviewed)?
-    change(repo.root, ["rm", "-q", "-f", "--", path])?
+    let file = "${repo.root}/$path"
+    // Without it the marks of Git count as words of a person.
+    let fresh: Option<str> = try read(repo, ["cat-file", "blob", "AUTO_MERGE:$path"])
+    try {
+        if reviewed.marked is .Some(marked) {
+            if loses_words(reviewed, fresh, marked, text) { keep_copy(file, marked)? }
+            if marked != text { model.contract.Files.replace(file, marked, text)? }
+        } else { model.contract.Files.create(file, text)? }
+    } catch { e => fail if e.kind is .Changed | .Exists | .NotFound { dirty() } else { io_problem() } }
+    let print = fingerprint(repo, path)
+    change(repo.root, ["add", "--", literal(path)])?
+    // Somebody else may have saved the file before Git read it.
+    if print.is_none() || fingerprint(repo, path) != print || working_text(repo, path)? != .Some(text.clone()) { fail outdated() }
+}
+
+/// The Trash gets the text under a name of its own, because the file stays.
+priv fn keep_copy(file: str, text: str) needs { model.contract.Files } fails { model.contract.FileError } {
+    for n in 1..100 {
+        let copy = if n == 1 { "$file (before merge)" } else { "$file (before merge $n)" }
+        model.contract.Files.create(copy, text) catch { e => { if e.kind is .Exists { continue }; fail e } }
+        return model.contract.Files.trash(copy) catch { e => { let _ = try model.contract.Files.remove(copy, text); fail e } }
+    }
+    fail model.contract.FileError { kind: .Exists, path: file.clone() }
+}
+
+/// Whether somebody wrote a line into the file that is nowhere else. `fresh` is the file as Git left it.
+priv fn loses_words(s: Sides, fresh: Option<str>, marked: str, text: str) -> bool {
+    let kept = Set.new<str>()
+    for version in [s.base.clone() ?? "", s.ours.clone() ?? "", s.theirs.clone() ?? "", fresh.clone() ?? "", text.clone()] {
+        for line in version.split("\n") { let _ = kept.insert(line.clone()) }
+    }
+    marked.split("\n").any({ line => !kept.contains(line) })
+}
+
+/// Agree with the side that deleted the reviewed file. What is left of it goes to the Trash.
+pub fn resolve_deleted(repo: Repo, reviewed: Sides) needs { Git, std.sys.Fs, model.contract.Files } fails { Problem } {
+    let held = hold(repo)?
+    provide { OnCopy(held.copy) } { drop_resolved(repo, reviewed) catch { e => { let_go(held); fail e } } }
+    publish(held)?
+}
+
+priv fn drop_resolved(repo: Repo, reviewed: Sides) needs { Git, std.sys.Fs, model.contract.Files } fails { Problem } {
+    let path = still(repo, reviewed)?
+    if reviewed.marked.is_some() { to_trash(repo, path)? }
+    change(repo.root, ["rm", "-q", "--cached", "--", literal(path)])?
 }
 
 /// The path, if the conflict is as it was reviewed.
 priv fn still(repo: Repo, reviewed: Sides) -> str needs { Git, std.sys.Fs } fails { Problem } {
-    let now = conflict(repo, reviewed.path)?
-    if now.marked != reviewed.marked || now.base != reviewed.base || now.ours != reviewed.ours || now.theirs != reviewed.theirs {
-        fail dirty()
-    }
+    if conflict(repo, reviewed.path)? != reviewed { fail dirty() }
     reviewed.path.clone()
 }

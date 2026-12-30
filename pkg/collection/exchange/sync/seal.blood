@@ -1,0 +1,75 @@
+// What the files that were compared held, to notice later that somebody changed one.
+namespace collection.exchange.sync
+
+/// A sum for each request file, over itself and what lies beside it under the same name.
+priv struct Seal { sums: std.BTreeMap<str, str> = std.BTreeMap.new() }
+
+/// The request files that a comparison looks at, and those that could not be read.
+priv fn compared_paths(items: Vec<model.Item>) -> Vec<str> {
+    [item.path.clone() for item in items if item.path.ends_with(".api") && (item.kind is .Request(.Http | .Graphql) || item.problem.is_some())]
+}
+
+/// Reads the files at `paths`, relative to `folder`.
+priv fn sealed(folder: str, paths: Vec<str>) -> Seal needs { model.contract.Files, std.tasks.Tasks } fails { Error } {
+    let beside = std.BTreeMap.new<str, Vec<model.contract.FileInfo>>()
+    let seen = std.BTreeSet.new<str>()
+    for path in paths {
+        let home = folder_of(path)
+        if !seen.insert(home.clone()) { continue }
+        let list = try { model.contract.Files.list(joined(folder, home))? } catch { e => fail Error.Disk(e) }
+        list.sort_by { a, b => a.name.cmp(b.name) }
+        for info in list {
+            if info.kind is .Folder || info.name.ends_with(".api") { continue }
+            let key = stem_key(joined(home, info.name))
+            let all = beside.remove(key) ?? []
+            all.push(info.clone())
+            beside.insert(key, all)
+        }
+    }
+    let sums = std.tasks.par_map_dynamic(paths, 8, { path => sum_of(folder, path, beside.get_cloned(stem_key(path)) ?? []) })
+    let out = Seal {}
+    for i in 0..paths.len() { out.sums.insert(paths[i].clone(), sums[i].clone()) }
+    out
+}
+
+priv fn joined(folder: str, name: str) -> str { if folder.is_empty() || name.is_empty() { "$folder$name" } else { "$folder/$name" } }
+
+/// The path without its last ending, as a disk sees it that ignores letter case.
+priv fn stem_key(path: str) -> str {
+    let end = if std.bytes.rfind_byte(path, '.') is .Some(at) { at } else { path.len() }
+    collection.exchange.same_case(path[..end])
+}
+
+priv fn sum_of(folder: str, path: str, beside: Vec<model.contract.FileInfo>) -> str needs { model.contract.Files } {
+    let sum = std.crypto.Sha256.new()
+    feed_file(mut sum, "$folder/$path")
+    let home = folder_of(path)
+    for info in beside {
+        sum.update("${info.name.len()}:${info.name}")
+        // A script is read whole. Of anything else, which may be large, it is enough to know that nobody wrote it.
+        if info.kind is .File && (info.name.ends_with(".lua") || info.name.ends_with(".js")) {
+            feed_file(mut sum, "${joined(folder, home)}/${info.name}")
+        } else { sum.update("${info.size}:${info.written}:${info.id};") }
+    }
+    std.enc.hex_str(sum.finish())
+}
+
+priv fn feed_file(mut sum: std.crypto.Sha256, path: str) needs { model.contract.Files } {
+    try {
+        let bytes = model.contract.Files.read(path)?
+        sum.update("${bytes.len()}:")
+        sum.update(bytes)
+    } catch { e => sum.update("unread ${e.kind};") }
+}
+
+/// The files that are not as they were when `o` was opened, those that are gone and those that came, all of them, so that the
+/// person hears it once.
+priv fn changed_since(o: Opened) -> Vec<str> needs { model.contract.Files, std.tasks.Tasks } fails { Error } {
+    let tree = try { collection.open.scan(o.folder, mut collection.open.Index.empty(), [], mut model.Ids.new())? } catch { e => fail Error.Disk(e) }
+    let now = sealed(o.folder, compared_paths(tree.items))?
+    let out: Vec<str> = []
+    for path in o.seal.sums.keys_cloned() { if now.sums.remove(path) != o.seal.sums.get_cloned(path) { out.push(path.clone()) } }
+    out.append_move(now.sums.keys_cloned())
+    if !holds("${o.folder}/collection.api", o.main.source)? { out.push("collection.api") }
+    out
+}
