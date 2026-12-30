@@ -38,10 +38,11 @@ priv const SENDS: u64 = 8
 priv const READERS: u64 = 32
 
 /// Takes jobs until the queue closes. Each result wakes the window through `writer`.
-priv fn worker(work: std.sync.Channel<desktop.shell.Job>, replies: std.sync.Channel<desktop.shell.Completion>, writer: std.os.Fd)
+priv fn worker(work: std.sync.Channel<desktop.shell.Job>, replies: std.sync.Channel<desktop.shell.Completion>, changed: std.sync.Channel<bool>, writer: std.os.Fd)
     needs { desktop.catalog.Catalog, request.send.Sends, model.contract.Files, desktop.response.body.Pictures, desktop.settings.Store, std.sys.Net, std.sys.Random, std.sys.Clock, request.cookie.Cookies } {
     while (try work.recv()) is .Ok(job) {
         let settings: Option<desktop.settings.Values> = if job is .Remember(values) { .Some(values.clone()) } else { .None }
+        let may_change = job is .Follow { .. } | .Cookies(_)
         let cookies: Option<desktop.cookie.Listed> = if job is .Cookies(change) { .Some(desktop.cookie.perform(change)) } else { .None }
         desktop.shell.perform(move job) { move result =>
             let answer = if settings is .Some(values) { desktop.shell.Completion.Remembered(keep(values)) }
@@ -49,6 +50,8 @@ priv fn worker(work: std.sync.Channel<desktop.shell.Job>, replies: std.sync.Chan
             // A full pipe has woken the window already.
             if replies.send(move answer) is .Ok(_) { let _ = try std.sys.Net.send(writer, [1u8]) }
         }
+        // When it is full the keeper is about to look anyway.
+        if may_change { let _ = changed.try_send(true) }
     }
 }
 
@@ -65,23 +68,24 @@ priv fn loader(work: std.sync.Channel<desktop.load.Job>, stop: std.sync.Atomic<b
 priv fn brake(stop: std.sync.Atomic<bool>, on: bool) { stop.store(on, .Release) }
 
 /// Runs folders, one at a time. The number of a run on `halts` ends it.
-priv fn batches(work: std.sync.Channel<desktop.runner.Job>, halts: std.sync.Channel<u64>, replies: std.sync.Channel<desktop.shell.Completion>, writer: std.os.Fd)
+priv fn batches(work: std.sync.Channel<desktop.runner.Job>, halts: std.sync.Channel<u64>, replies: std.sync.Channel<desktop.shell.Completion>, changed: std.sync.Channel<bool>, writer: std.os.Fd)
     needs { mac.tls.System, model.contract.Files, model.contract.Secrets, request.cookie.Cookies, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Dns, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
     while (try work.recv()) is .Ok(job) {
         desktop.runner.work(move job, halts) { move done =>
             if replies.send(.Ran(move done)) is .Ok(_) { let _ = try std.sys.Net.send(writer, [1u8]) }
         }
+        let _ = changed.try_send(true)
     }
 }
 
 /// The load tests and the runs. They have a scope of their own, because Blood 0.0.26 refuses to build a third task with
 /// the needs of `courier` in one scope, although `check` passes.
 priv fn senders(loads: std.sync.Channel<desktop.load.Job>, stop: std.sync.Atomic<bool>, runs: std.sync.Channel<desktop.runner.Job>, halts: std.sync.Channel<u64>,
-    replies: std.sync.Channel<desktop.shell.Completion>, writer: std.os.Fd)
+    replies: std.sync.Channel<desktop.shell.Completion>, changed: std.sync.Channel<bool>, writer: std.os.Fd)
     needs { mac.tls.System, model.contract.Files, model.contract.Secrets, request.cookie.Cookies, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Dns, std.tasks.Tasks, std.sys.Random, std.sys.Clock } {
     scope {
         let tests = fork { loader(loads, stop, replies, writer) }
-        let folders = fork { batches(runs, halts, replies, writer) }
+        let folders = fork { batches(runs, halts, replies, changed, writer) }
         tests.join_ok()
         folders.join_ok()
     }
@@ -206,15 +210,17 @@ priv fn run(mut measure: desktop.shell.Measurement, hub: request.send.Hub) needs
     defer halts.release()
     let replies = std.sync.Channel.new<desktop.shell.Completion>(0)
     defer replies.release()
+    let changed = std.sync.Channel.new<bool>(1)
+    defer changed.release()
     scope {
+        let cookies = fork { desktop.cookie.keep(changed) }
         // Waiting for a server must not hold up opening and saving files.
-        // Waiting for a server must not hold up opening and saving files.
-        let disk = fork { worker(files, replies, writer) }
-        let readers = [fork { worker(sends, replies, writer) } for _ in 0..READERS]
+        let disk = fork { worker(files, replies, changed, writer) }
+        let readers = [fork { worker(sends, replies, changed, writer) } for _ in 0..READERS]
         let couriers = [fork { courier(hub)? } for _ in 0..SENDS]
         let names = [fork { request.send.resolve(hub) } for _ in 0..2]
         let others = fork { watcher(folders, replies, writer) }
-        let runs_and_loads = fork { senders(loads, stop, runs, halts, replies, writer) }
+        let runs_and_loads = fork { senders(loads, stop, runs, halts, replies, changed, writer) }
         let outcome = try window(mut s, Queue { files, sends, folders, loads, stop, runs, halts, replies, reader, writer }, mut measure)
         desktop.shell.shutdown(mut s)
         stop.store(true, .Release)
@@ -235,6 +241,8 @@ priv fn run(mut measure: desktop.shell.Measurement, hub: request.send.Hub) needs
         for task in move names { task.join_ok() }
         let broken: Option<std.sys.IoError> = .None
         for task in move couriers { if task.join() is .Err(e) { broken = .Some(e) } }
+        changed.close()
+        cookies.join_ok()
         outcome?
         kept?
         if broken is .Some(e) { fail e }
