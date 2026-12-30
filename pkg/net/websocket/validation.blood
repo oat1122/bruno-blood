@@ -1,0 +1,117 @@
+// Adapted from Blood v0.0.26 pkg/http (MIT, see LICENSE).
+namespace net.websocket
+
+priv fn ws_read_u64_be(rx: [u8], at: u64) -> u64 {
+    let v: u64 = 0u64
+    for i: u64 in 0u64..8u64 {
+        v = (v << 8u64) | rx[at + i].to_u64()
+    }
+    v
+}
+
+/// Whether a caller can send this status and UTF-8 reason in a Close frame.
+pub fn valid_close(code: u16, reason: str) -> bool { (try ws_validate_close_parts(code, reason)) is .Ok(_) }
+
+priv fn ws_validate_close_parts(code: u16, reason: str) fails { WsError } {
+    if !valid_send_code(code) {
+        fail WsError.MalformedFrame
+    }
+    let rlen: u64 = reason.len()
+    if rlen > WS_MAX_CONTROL_BYTES - 2u64 {
+        fail WsError.ControlTooLarge { len: 2u64 + rlen }
+    }
+}
+
+priv fn ws_queue_close_frame(mut tx: std.bytes.Bytes, close: WsClose, mask: [u8; 4]) fails { WsError } {
+    match close {
+        WsClose.NoStatus => {
+            ws_encode_frame_into(mut tx, true, WS_OPCODE_CLOSE, b"", Option.Some(mask))
+        },
+        WsClose.Status { code, reason } => {
+            ws_validate_close_parts(code, reason)?
+            if reason.len() == 0u64 {
+                let payload: [u8; 2] = [(code >> 8u16).to_u8(), code.to_u8()]
+                ws_encode_frame_into(mut tx, true, WS_OPCODE_CLOSE, payload, Option.Some(mask))
+            } else {
+                let payload: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2u64 + reason.len())
+                payload.push_u16_be(code)
+                payload.push_str(reason)
+                ws_encode_frame_into(mut tx, true, WS_OPCODE_CLOSE, payload.view_of(), Option.Some(mask))
+            }
+        },
+    }
+}
+
+priv fn ws_preflight_server_frame(avail: [u8], max_frame_bytes: u64) -> bool fails { WsError } {
+    if avail.len() < 2u64 { return false }
+    let b0: u8 = avail[0]
+    let b1: u8 = avail[1]
+    if (b0 & 0x70u8) != 0u8 { fail WsError.MalformedFrame }
+    let fin: bool = (b0 & 0x80u8) != 0u8
+    let opcode: u8 = b0 & 0x0fu8
+    if opcode > 0x0au8 || (opcode >= 0x03u8 && opcode <= 0x07u8) {
+        fail WsError.MalformedFrame
+    }
+
+    if (b1 & 0x80u8) != 0u8 { fail WsError.MaskedServerFrame }
+    let len7: u8 = b1 & 0x7fu8
+    if opcode >= 0x08u8 {
+        if !fin { fail WsError.FragmentedControl }
+        if len7 == 126u8 {
+            if avail.len() < 4u64 { return false }
+            let plen: u64 = (avail[2].to_u64() << 8u64) | avail[3].to_u64()
+            if plen < 126u64 { fail WsError.MalformedFrame }
+            fail WsError.ControlTooLarge { len: plen }
+        }
+        if len7 == 127u8 {
+            if avail.len() < 10u64 { return false }
+            let plen: u64 = ws_read_u64_be(avail, 2u64)
+            if (plen >> 63u64) != 0u64 || plen <= 0xffffu64 { fail WsError.MalformedFrame }
+            fail WsError.ControlTooLarge { len: plen }
+        }
+    } else if len7 < 126u8 && len7.to_u64() > max_frame_bytes {
+        fail WsError.TooLarge { len: len7.to_u64(), max: max_frame_bytes }
+    }
+    true
+}
+
+priv fn ws_violation_close_code(err: WsError) -> u16 {
+    match err {
+        WsError.InvalidUtf8 => WS_CLOSE_INVALID_PAYLOAD,
+        WsError.TooLarge { .. } => WS_CLOSE_MESSAGE_TOO_BIG,
+        _ => WS_CLOSE_PROTOCOL_ERROR,
+    }
+}
+
+priv fn ws_classify_malformed(avail: [u8]) -> WsError {
+    if avail.len() < 2u64 { return WsError.MalformedFrame }
+    let b0: u8 = avail[0]
+    let fin: bool = (b0 & 0x80u8) != 0u8
+    let opcode: u8 = b0 & 0x0fu8
+    let len7: u8 = avail[1] & 0x7fu8
+    if opcode == WS_OPCODE_TEXT && fin {
+        let (hdr, plen, ok): (u64, u64, bool) = if len7 < 126u8 {
+            (2u64, len7.to_u64(), true)
+        } else if len7 == 126u8 && avail.len() >= 4u64 {
+            let p: u64 = (avail[2].to_u64() << 8u64) | avail[3].to_u64()
+            (4u64, p, p >= 126u64)
+        } else if len7 == 127u8 && avail.len() >= 10u64 {
+            let p: u64 = ws_read_u64_be(avail, 2u64)
+            (10u64, p, (p >> 63u64) == 0u64 && p > 0xffffu64)
+        } else {
+            (0u64, 0u64, false)
+        }
+        if ok && plen <= avail.len() - hdr && !std.bytes.is_valid_utf8(avail[hdr..hdr + plen]) {
+            return WsError.InvalidUtf8
+        }
+    } else if opcode == WS_OPCODE_CLOSE && len7 >= 2u8 && len7 <= 125u8 {
+        let plen: u64 = len7.to_u64()
+        if plen <= avail.len() - 2u64 {
+            let code: u16 = (avail[2].to_u16() << 8u16) | avail[3].to_u16()
+            if valid_send_code(code) && !std.bytes.is_valid_utf8(avail[4u64..2u64 + plen]) {
+                return WsError.InvalidUtf8
+            }
+        }
+    }
+    WsError.MalformedFrame
+}

@@ -1,0 +1,167 @@
+namespace request.websocket
+
+priv fn sender(hub: Hub) needs {
+    std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, model.contract.Secrets, request.cookie.Cookies
+} fails { std.sys.IoError } {
+    let link = request.send.Link.new()
+    defer link.release()
+    provide { net.r#loop.Tcp, model.contract.Keys.None } { work(hub, link)? }
+}
+
+priv struct Log { events: Vec<Event> = [], items: Vec<Item> = [], elapsed: u64 = 0, batches: u64 = 0 }
+
+priv fn job_for(port: u16) -> request.send.Job {
+    let job = request.send.Job { request: .{ kind: .WebSocket, url: "127.0.0.1:$port/echo" } }
+    job.context.options.proxy = .Direct
+    job.request.headers = [.{ name: "Sec-WebSocket-Protocol", value: "other, soap" }]
+    job.request.auth.mode = .Bearer
+    job.request.auth.bearer = .Unsaved(model.Secret.new("fake-bearer"))
+    job
+}
+
+priv fn collect(id: model.contract.SendId, script: Script) -> Log needs { Sockets, std.sys.Clock } {
+    let log = Log {}
+    let start = std.perf.now_ns()
+    while Sockets.next(id) is .Some(event) {
+        if event is .Opened { .. } {
+            start = std.perf.now_ns()
+            if script is .Cancel { Sockets.cancel(id) }
+            if script is .Never | .Both | .Ours | .CancelClose { let _ = Sockets.close(id, 1000, "bye") }
+            if script is .CancelClose {
+                std.sys.Clock.sleep(.{ ns: 50000000 })
+                start = std.perf.now_ns()
+                Sockets.cancel(id)
+            }
+        }
+        if event is .Started { .. } && script is .Wait {
+            std.sys.Clock.sleep(.{ ns: 50000000 })
+            start = std.perf.now_ns()
+            Sockets.cancel(id)
+        }
+        match move event {
+            .Batch(batch) => { log.batches += 1; log.items.append_move(move batch) }
+            other => log.events.push(move other)
+        }
+    }
+    log.elapsed = std.perf.now_ns() - start
+    log
+}
+
+priv fn scenario(hub: Hub, script: Script) -> (Seen, Log) needs {
+    std.sys.Clock, std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Random, std.tasks.Tasks
+    request.cookie.Cookies, model.contract.Secrets
+} fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+    defer std.sys.Net.close_quiet(move listener)
+    let job = job_for(std.sys.Net.local_port(listener)?)
+    if script is .Ping | .NoPong { job.request.settings.keep_alive_ms = 10 }
+    let id = provide { Sockets.Live(hub) } {
+        let id = Sockets.open(move job)
+        if script is .Echo {
+            let payloads: Vec<Said> = [.Text("one"), .Binary([0u8,255u8]), .Text(""), .Binary([])]
+            for payload in move payloads {
+                assert Sockets.say(id, move payload)
+            }
+        }
+        if script is .Large | .Fragmented { assert Sockets.say(id, .Binary(Vec.filled<u8>(16777216, 42))) }
+        id
+    }
+    scope {
+        let peer = fork { serve(listener, script)? }
+        let worker = fork { sender(hub)? }
+        let result = provide { Sockets.Live(hub) } { collect(id, script) }
+        hub.stop()
+        let pair = (peer.join(), worker.join())
+        pair.1?
+        (pair.0?, move result)
+    }
+}
+
+priv fn exercise(script: Script) -> (Seen, Log) needs {
+    std.sys.Clock, std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Random, std.tasks.Tasks
+    request.cookie.Cookies, model.contract.Secrets
+} fails { std.sys.IoError } {
+    let hub = Hub.new(1)
+    defer hub.release()
+    scenario(hub, script)?
+}
+
+priv fn perform(id: model.contract.SendId, deeds: Vec<Deed>) needs { Sockets, std.sys.Clock } {
+    for deed in deeds {
+        match deed {
+            .Tell(said) => { let _ = Sockets.say(id, said.clone()) }
+            .Shut(code, reason) => { let _ = Sockets.close(id, code, reason) }
+            .Halt => Sockets.cancel(id)
+            .Idle(ms) => std.sys.Clock.sleep(.{ ns: (ms * 1000000).to_i64() })
+        }
+    }
+}
+
+priv fn gather(id: model.contract.SendId) -> Log needs { Sockets } {
+    let log = Log {}
+    let start = std.perf.now_ns()
+    while Sockets.next(id) is .Some(event) {
+        match move event {
+            .Batch(batch) => { log.batches += 1; log.items.append_move(move batch) }
+            other => log.events.push(move other)
+        }
+    }
+    log.elapsed = std.perf.now_ns() - start
+    log
+}
+
+/// PORT in the address becomes the port of the server.
+priv fn bout_on(hub: Hub, move job: request.send.Job, steps: Vec<Step>, deeds: Vec<Deed>) -> (Saw, Log) needs {
+    std.sys.Clock, std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Random, std.tasks.Tasks
+    request.cookie.Cookies, model.contract.Secrets
+} fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    job.request.url = job.request.url.replace("PORT", "$port")
+    scope {
+        let peer = fork { play(listener, steps) }
+        let worker = fork { sender(hub)? }
+        let log = provide { Sockets.Live(hub) } { talk(move job, deeds) }
+        hub.stop()
+        let done = worker.join()
+        // Free a server that still waits for a connection.
+        if !peer.is_finished() {
+            if (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)) is .Ok(fd) { std.sys.Net.close_quiet(move fd) }
+        }
+        let saw = peer.join_ok()
+        done?
+        (move saw, move log)
+    }
+}
+
+priv fn talk(move job: request.send.Job, deeds: Vec<Deed>) -> Log needs { Sockets, std.sys.Clock, std.tasks.Tasks } {
+    let id = Sockets.open(move job)
+    scope {
+        let hand = fork { perform(id, deeds) }
+        let log = gather(id)
+        hand.join_ok()
+        log
+    }
+}
+
+priv fn bout(move job: request.send.Job, steps: Vec<Step>, deeds: Vec<Deed>) -> (Saw, Log) needs {
+    std.sys.Clock, std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Random, std.tasks.Tasks
+    request.cookie.Cookies, model.contract.Secrets
+} fails { std.sys.IoError } {
+    let hub = Hub.new(1)
+    defer hub.release()
+    bout_on(hub, move job, steps, deeds)?
+}
+
+priv fn simple_job() -> request.send.Job {
+    let job = request.send.Job { request: .{ kind: .WebSocket, url: "ws://127.0.0.1:PORT/x" } }
+    job.context.options.proxy = .Direct
+    job
+}
+
+priv fn count_heard(log: Log) -> u64 {
+    let n = 0u64
+    for i in log.items { if i is .Heard { .. } { n += 1 } }
+    n
+}

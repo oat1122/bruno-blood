@@ -1,0 +1,155 @@
+namespace request.websocket
+
+priv const SAMPLES: u64 = 10000
+
+priv fn echo(listener: std.os.Fd) -> Vec<u64> needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, switching(head_of(fd)?, "")?)?
+    let f = Frames {}
+    let times = Vec.with_capacity<u64>(SAMPLES)
+    for _ in 0u64..SAMPLES {
+        let request = frame(mut f, fd)?
+        if request.opcode != 2 || request.payload.len() != 100 { fail bad() }
+        let reply = http.ws_encode_frame(true, 2, request.payload, .None)
+        times.push(std.perf.now_ns())
+        std.sys.Net.send(fd, reply.view_of())?
+    }
+    let bye = http.ws_encode_frame(true, 8, [3u8,232u8], .None)
+    std.sys.Net.send(fd, bye.view_of())?
+    if frame(mut f, fd)?.opcode != 8 { fail bad() }
+    times
+}
+
+priv fn opened_at(port: u16) -> model.contract.SendId needs { Sockets } {
+    let id = Sockets.open(job_for(port))
+    while Sockets.next(id) is .Some(e) {
+        if e is .Opened { .. } { return id }
+        assert !e.is_last()
+    }
+    assert false
+    id
+}
+
+priv fn burst(id: model.contract.SendId, depth: u64) -> (Vec<u64>, u64) needs { Sockets } {
+    let payload = Vec.filled<u8>(100, 97)
+    let times = Vec.with_capacity<u64>(SAMPLES)
+    let start = std.perf.now_ns()
+    let count = 0u64
+    while times.len() < SAMPLES {
+        while count < std.num.min(SAMPLES, times.len() + depth) {
+            assert Sockets.say(id, .Binary(payload.clone()))
+            count += 1
+        }
+        let event = Sockets.next(id)
+        let at = std.perf.now_ns()
+        let .Some(.Batch(items)) = event else { assert false; break }
+        for item in items {
+            if item is .Heard { message, .. } {
+                assert message == .Binary(payload.clone())
+                times.push(at)
+            }
+        }
+    }
+    let elapsed = std.perf.now_ns() - start
+    assert times.len() == SAMPLES
+    assert Sockets.next(id) is .Some(.Closed { code: 1000, .. })
+    (move times, elapsed)
+}
+
+priv fn speed(hub: Hub, depth: u64) needs {
+    std.sys.Clock, std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Random, std.tasks.Tasks
+    request.cookie.Cookies, model.contract.Secrets, std.sys.Stdio
+} fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    scope {
+        let server = fork { echo(listener)? }
+        let one = fork { sender(hub)? }
+        let (ends, elapsed) = provide { Sockets.Live(hub) } { burst(opened_at(port), depth) }
+        hub.stop()
+        let pair = (one.join(), server.join())
+        pair.0?
+        let starts = pair.1?
+        let delays = [ends[i] - starts[i] for i in 0u64..SAMPLES]
+        delays.sort()
+        std.sys.Stdio.write_out("bytes=100 in_flight=$depth echoed=$SAMPLES msg_s=${SAMPLES*1000000000/elapsed} send_to_next_ns_p50=${delays[5000]} p95=${delays[9500]}\n")?
+    }
+}
+
+@tag("slow")
+@timeout(ms: 60000)
+test "echo throughput and server write to next with 1 in flight then 64" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        for depth in [1u64,64] {
+            let hub = Hub.new(1)
+            defer hub.release()
+            speed(hub, depth)?
+        }
+    }
+}
+
+@tag("slow")
+@timeout(ms: 60000)
+test "cold start with 64 in flight" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let hub = Hub.new(1)
+        defer hub.release()
+        speed(hub, 64)?
+    }
+}
+
+priv fn cpu_ms() -> u64 needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", "exec /bin/ps -o time= -p $$PPID"]
+    let result = std.sys.Process.run_status(cmd)?
+    let time = result.stdout.trim()
+    let colon = time.find(":") ?? fail bad()
+    let minutes = std.num.parse_u64(time[..colon]) ?? fail bad()
+    let ticks = std.num.parse_u64(time[colon+1..].clone().replace(".", "")) ?? fail bad()
+    minutes * 60000 + ticks * 10
+}
+
+priv fn idle(hub: Hub) needs {
+    std.sys.Clock, std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Random, std.tasks.Tasks
+    request.cookie.Cookies, model.contract.Secrets, std.sys.Stdio, std.sys.Process
+} fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0u64..8 {
+            tasks.push(fork { let _ = try serve(listener, .Cancel) })
+            tasks.push(fork { let _ = try sender(hub) })
+        }
+        std.sys.Clock.sleep(.{ ns: 100000000 })
+        let before = std.perf.rss_bytes() ?? 0
+        let after = 0u64
+        provide { Sockets.Live(hub) } {
+            for i in 0u64..8 {
+                let _ = opened_at(port)
+                if i == 0 { after = std.perf.rss_bytes() ?? 0 }
+            }
+        }
+        std.sys.Clock.sleep(.{ ns: 100000000 })
+        let cpu = try cpu_ms()
+        std.sys.Clock.sleep(.{ ns: 5000000000 })
+        let end = try cpu_ms()
+        hub.stop()
+        tasks.drain_with { move t => t.join_ok() }
+        let used = end? - cpu?
+        std.sys.Stdio.write_out("first_line_rss_delta_bytes=${after.to_i64()-before.to_i64()} idle_lines=8 seconds=5 cpu_ms=$used\n")?
+    }
+}
+
+@tag("slow")
+@timeout(ms: 30000)
+test "eight idle sockets" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let hub = Hub.new(8)
+        defer hub.release()
+        idle(hub)?
+    }
+}

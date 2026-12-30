@@ -1,0 +1,166 @@
+namespace request.websocket
+
+priv fn last(log: Log) -> view Event { log.events[log.events.len()-1] }
+
+@timeout(ms: 10000)
+test "commands before open, control reply before data, text binary empty and split UTF-8" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let (seen, log) = exercise(.Echo)?
+        assert seen.head.starts_with("GET /echo HTTP/1.1\r\n")
+        assert seen.head.contains("Authorization: Bearer fake-bearer\r\n")
+        assert seen.messages == [b"one", [0u8,255u8], [], []]
+        assert seen.close == [3u8,232u8]
+        assert log.events[0] is .Started { .. } && log.events[1] is .Connected { .. }
+        assert log.events[2] is .Opened { status: 101, protocol: "soap", .. }
+        assert last(log) is .Closed { code: 1000, reason: "bye", by_us: false }
+        let heard: Vec<Said> = []
+        let sent: Vec<Said> = []
+        for item in log.items {
+            if item is .Heard { message, .. } { heard.push(message.clone()) }
+            if item is .Said { message, .. } { sent.push(message.clone()) }
+        }
+        assert log.batches < log.items.len()
+        assert sent == [Said.Text("one"), .Binary([0u8,255u8]), .Text(""), .Binary([])]
+        assert heard == [Said.Text("ส🌻"), .Text("one"), .Binary([0u8,255u8]), .Text(""), .Binary([])]
+    }
+}
+
+@timeout(ms: 10000)
+test "refused upgrades keep status, headers and body with secrets masked" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        for code in [401u16, 403, 404, 502, 307] {
+            let (_, log) = exercise(.Reply("HTTP/1.1 $code No\r\nX-Test: fake-bearer\r\nContent-Length: 16\r\n\r\noops fake-bearer"))?
+            assert log.events[2] is .Refused { status, headers, body } && status == code && headers[0].value == "<hidden>" && body == b"oops <hidden>"
+            assert log.events.len() == 4 && last(log) is .Failed(_)
+        }
+    }
+}
+
+@timeout(ms: 10000)
+test "protocol error Close reaches the peer before teardown" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let cases: Vec<(Vec<u8>, u8)> = [([193u8, 0], 234u8), ([129u8, 1, 255], 239u8), ([130u8,127,0,0,0,0,4,0,0,1], 241u8)]
+        for (data, expected) in cases {
+            let (seen, log) = exercise(.Bad(data.clone()))?
+            assert seen.close == [3u8, expected]
+            assert last(log) is .Failed(f) && f.kind is .Protocol
+        }
+    }
+}
+
+@timeout(ms: 10000)
+test "server disappears, redirects with cookies, simultaneous Close, timed Pong" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let (_, gone) = exercise(.Gone)?
+        assert last(gone) is .Closed { code: 1006, .. }
+        let (_, half) = exercise(.Half)?
+        assert last(half) is .Closed { code: 1006, by_us: false, .. }
+        let (seen, redirected) = exercise(.Redirect)?
+        assert seen.head.starts_with("GET /new HTTP/1.1") && seen.head.contains("Cookie: foo=123")
+        assert last(redirected) is .Closed { code: 1006, .. }
+        let (crossed, both) = exercise(.Both)?
+        assert crossed.close == [3u8,232u8] && last(both) is .Closed { code: 1000, .. }
+        let (_, ping) = exercise(.Ping)?
+        assert ping.items.any { item => item is .Pong { round_trip: .Some(_), .. } }
+    }
+}
+
+@timeout(ms: 10000)
+test "cancellation wakes handshake and open sockets" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        for script in [Script.Wait, .Cancel] {
+            let (_, log) = exercise(script)?
+            assert last(log) is .Cancelled && log.elapsed < 50000000
+        }
+    }
+}
+
+@tag("slow")
+@timeout(ms: 10000)
+test "unanswered Close gets five seconds" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let (seen, log) = exercise(.Never)?
+        assert seen.close == [3u8,232,98,121,101]
+        assert last(log) is .Closed { code: 1006, by_us: true, .. }
+        assert log.elapsed >= 5000000000 && log.elapsed < 5500000000
+    }
+}
+
+@tag("slow")
+@timeout(ms: 30000)
+test "echo a 16 MiB binary frame over loopback" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let (seen, log) = exercise(.Large)?
+        assert seen.messages[0].len() == 16777216
+        assert log.items.any { item => item is .Heard { message: .Binary(bytes), .. } && bytes == seen.messages[0] }
+        assert last(log) is .Closed { code: 1000, .. }
+    }
+}
+
+@timeout(ms: 5000)
+test "local Close carries the reason and waiting for its reply can be cancelled" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let (ours, log) = exercise(.Ours)?
+        assert ours.close == [3u8,232,98,121,101]
+        assert last(log) is .Closed { code: 1000, reason: "bye", by_us: true }
+        let (waiting, cancelled) = exercise(.CancelClose)?
+        assert waiting.close == ours.close
+        assert last(cancelled) is .Cancelled && cancelled.elapsed < 50000000
+    }
+}
+
+@tag("slow")
+@timeout(ms: 15000)
+test "unanswered Ping ends the connection" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let (_, log) = exercise(.NoPong)?
+        assert log.items.len() == 1 && log.items[0] is .Ping { by_us: true, .. }
+        assert last(log) is .Closed { code: 1006, .. }
+        assert log.elapsed >= 10000000000 && log.elapsed < 10500000000
+    }
+}
+
+test "refusals distinguish an oversized message, a full queue and a closed line" {
+    let hub = Hub.new(1)
+    defer hub.release()
+    queue_limits(hub)
+}
+
+priv fn queue_limits(hub: Hub) {
+    provide { Sockets.Live(hub) } {
+        let id = Sockets.open(job_for(9000))
+        assert Sockets.enqueue(id, .Binary(Vec.filled<u8>(net.websocket.LIMIT+1, 0))) is .Err(.TooLarge)
+        assert Sockets.enqueue(id, .Binary(Vec.filled<u8>(net.websocket.LIMIT, 0))) is .Ok(_)
+        assert Sockets.enqueue(id, .Text("x")) is .Err(.Full)
+        Sockets.cancel(id)
+        assert Sockets.enqueue(id, .Text("")) is .Err(.Closed)
+        assert Sockets.next(id) is .Some(.Cancelled) && Sockets.next(id) is .None
+    }
+    hub.stop()
+}
+
+@timeout(ms: 5000)
+test "a long refusal stops at 64 KiB and hides a credential crossing the cut" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let b = std.bytes.Bytes.new()
+        b.resize(65532, 97)
+        b.push_str("fake-bearer")
+        let body = std.text.from_utf8_lossy(b.view_of())
+        let (_, log) = exercise(.Reply("HTTP/1.1 403 No\r\nContent-Length: ${body.len()}\r\n\r\n$body"))?
+        let .Refused { status, body: data, .. } = log.events[2] else { assert false; return }
+        assert status == 403 && data.len() <= 65536 && data.len() >= 65532
+        assert !std.text.from_utf8_lossy(data).contains("fake")
+        assert last(log) is .Failed(_)
+    }
+}
+
+@tag("slow")
+@timeout(ms: 60000)
+test "echo 16 MiB in single-byte continuation frames over loopback" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let (seen, log) = exercise(.Fragmented)?
+        assert seen.messages[0].len() == 16777216
+        assert log.items.any { item => item is .Heard { message: .Binary(bytes), .. } && bytes == seen.messages[0] }
+        assert last(log) is .Closed { code: 1000, .. }
+    }
+}
