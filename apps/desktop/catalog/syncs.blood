@@ -1,0 +1,154 @@
+namespace desktop.catalog
+
+/// The worker owns the parsed descriptions and the exact files that were compared.
+pub struct SyncDesk {
+    memory: store.disk.Shelf
+    folder: str = ""
+    priv opened: Option<collection.exchange.sync.Opened> = .None
+    priv compared: Option<collection.exchange.sync.Compared> = .None
+    priv text: str = ""
+}
+
+/// A separate desk keeps automatic checks from replacing an open review.
+pub fn desk(memory: store.disk.Shelf) -> SyncDesk { SyncDesk { memory: memory.clone() } }
+
+/// Performs one command, retaining only comparisons accepted by the engine.
+pub fn perform_sync(mut d: SyncDesk, task: desktop.openapi.sync.Task, transfer: desktop.openapi.sync.Transfer) -> desktop.openapi.sync.Outcome
+    needs { model.contract.Files, std.tasks.Tasks, request.send.Sends, std.sys.Clock } {
+    let at = collection.exchange.sync.Place { folder: task.folder.clone(), memory: d.memory.clone() }
+    try { run_sync(mut d, at, task, transfer)? } catch {
+        collection.exchange.sync.Error.Changed(paths) => .Changed(paths.clone())
+        e => .Failed(sync_problem(e))
+    }
+}
+
+priv fn sync_problem(e: collection.exchange.sync.Error) -> str {
+    match e {
+        .Disk(p) => "ดิสก์ปฏิเสธ · ${why(p)} · ตรวจสิทธิ์แล้วลองอีกครั้ง"
+        .Edit(p) => "บันทึกไม่ได้ · ${reason(p)} · ตรวจไฟล์อีกครั้ง"
+        .Undecided { rows, wrong } => "ยังไม่ได้เลือก ${rows.len()} รายการ · คำตอบใช้ไม่ได้ ${wrong.len()} รายการ · ตรวจใหม่แล้วเลือกอีกครั้ง"
+        .Refused(p) => "ตรวจไฟล์ OpenAPI 3 แล้วลองอีกครั้ง · ${p.detail}"
+        .Changed(_) => "มีไฟล์เปลี่ยน · ตรวจใหม่อีกครั้ง"
+    }
+}
+
+priv fn run_sync(mut d: SyncDesk, at: collection.exchange.sync.Place, task: desktop.openapi.sync.Task, transfer: desktop.openapi.sync.Transfer) -> desktop.openapi.sync.Outcome
+    needs { model.contract.Files, std.tasks.Tasks, request.send.Sends, std.sys.Clock } fails { collection.exchange.sync.Error } {
+    if task.work is .Read | .Release || d.folder != at.folder {
+        d = SyncDesk { memory: at.memory.clone(), folder: at.folder.clone() }
+    }
+    match task.work {
+        .Read => return read_sync(mut d, at)?
+        .Release | .Observe => {}
+        .Approve(check) => collection.exchange.sync.approve(at, task.shown, check)?
+        .Dismiss => collection.exchange.sync.dismiss(at, task.shown)?
+        .Save(settings) => collection.exchange.sync.configure(at, task.shown, settings)?
+        .Disconnect => {
+            if collection.exchange.sync.watch(at)?.shown != task.shown { return .Failed(desktop.openapi.sync.UNAPPROVED) }
+            collection.exchange.sync.disconnect(at)?
+        }
+        .Fetch => return fetched(mut d, at, task, transfer)?
+        .Text => return whole_text(d, at)?
+        .Preview { row, choice } => {
+            let .Some(c) = std.mem.take(mut d.compared) else { return .Failed("ตรวจอีกครั้งก่อนดูผล") }
+            let answer = desktop.openapi.sync.preview(mut c.result, row, choice)
+            d.compared = .Some(move c)
+            return answer
+        }
+        .Apply(decision) => {
+            if !desktop.openapi.sync.allowed(collection.exchange.sync.watch(at)?, task) { return .Failed(desktop.openapi.sync.UNAPPROVED) }
+            let (.Some(o), .Some(c)) = (std.mem.take(mut d.opened), std.mem.take(mut d.compared)) else { return .Failed("ตรวจอีกครั้งก่อนใช้ผล") }
+            let now = collection.exchange.sync.Decision { date: std.time.format_rfc3339(std.sys.Clock.wall()), ..decision.clone() }
+            return .Applied(collection.exchange.sync.apply(at, o, mut c, now)?)
+        }
+    }
+    .Saved
+}
+
+priv fn read_sync(mut d: SyncDesk, at: collection.exchange.sync.Place) -> desktop.openapi.sync.Outcome
+    needs { model.contract.Files, std.tasks.Tasks } fails { collection.exchange.sync.Error } {
+    let watch = collection.exchange.sync.watch(at)?
+    if !(watch.standing is .Approved) { return .Read { watch, config: .{}, notes: [], list: .None } }
+    let o = collection.exchange.sync.open(at)?
+    if o.config.source.trim() != watch.shown { return .Failed(desktop.openapi.sync.UNAPPROVED) }
+    let config = o.config.clone()
+    let notes: Vec<str> = []
+    if !o.has_text { notes.push("ไม่มีฉบับก่อน จึงแยกไม่ได้ว่าใครแก้ · ตรวจทุกคำขอก่อนใช้") }
+    else if !o.is_current { notes.push("มีคนซิงก์จากเครื่องอื่นแล้ว · ตรวจฉบับในเครื่องก่อนใช้") }
+    for b in o.broken { notes.push("ข้าม ${b.path} · อาจแสดงเป็นคำขอใหม่ · ${b.problem.detail}") }
+    let list: Option<desktop.openapi.sync.List> = .None
+    if o.has_text {
+        match move try collection.exchange.sync.compare(o, .None) {
+            .Ok(c) => { list = .Some(desktop.openapi.sync.indexed(c.result, config.spec_hash)); d.compared = .Some(move c) }
+            .Err(e) => notes.push(sync_problem(e))
+        }
+    }
+    d.opened = .Some(move o)
+    .Read { watch, config, notes, list }
+}
+
+priv fn fetched(mut d: SyncDesk, at: collection.exchange.sync.Place, task: desktop.openapi.sync.Task, transfer: desktop.openapi.sync.Transfer) -> desktop.openapi.sync.Outcome
+    needs { model.contract.Files, request.send.Sends, std.sys.Clock } fails { collection.exchange.sync.Error } {
+    let w = collection.exchange.sync.watch(at)?
+    if !desktop.openapi.sync.allowed(w, task) { return .Failed(desktop.openapi.sync.UNAPPROVED) }
+    let .Some(o) = d.opened else { return .Failed("อ่าน collection อีกครั้ง") }
+    if o.config.source.trim() != w.shown { return .Failed(desktop.openapi.sync.UNAPPROVED) }
+    let result = if w.source is .Some(s) && s.kind is .Url { desktop.openapi.sync.download(at, task, transfer) } else { read_spec(w.location)? }
+    let text = match move result { .Err(why) => return .Failed(move why), .Ok(text) => move text }
+    if transfer.stopped(task.number) { return .Failed("หยุดแล้ว · กดตรวจอีกครั้ง") }
+    let c = collection.exchange.sync.compare(o, .Some(text.clone()))?
+    let list = desktop.openapi.sync.indexed(c.result, o.config.spec_hash)
+    d.compared = .Some(move c)
+    d.text = move text
+    .Compared(move list)
+}
+
+priv fn read_spec(path: str) -> Result<str, str> needs { model.contract.Files } fails { collection.exchange.sync.Error } {
+    let info = try { model.contract.Files.info(path)? } catch { e => fail .Disk(e) }
+    if !(info is .Some(f) && f.kind is .File) { return .Err("ไม่พบไฟล์ปกติ · เลือกไฟล์ OpenAPI ใหม่") }
+    if info is .Some(f) && f.size > desktop.openapi.sync.LIMIT { return .Err(desktop.openapi.sync.TOO_BIG) }
+    let bytes = try { model.contract.Files.read(path)? } catch { e => fail .Disk(e) }
+    desktop.openapi.sync.decoded(bytes)
+}
+
+priv fn whole_text(d: SyncDesk, at: collection.exchange.sync.Place) -> desktop.openapi.sync.Outcome needs { model.contract.Files } fails { collection.exchange.sync.Error } {
+    // Opened keeps the original text private. Use the shelf key from collection.exchange.sync.memory.
+    let sum = std.crypto.Sha256.new()
+    sum.update(at.folder)
+    let stored = try { at.memory.get("openapi-text-${std.enc.hex_str(sum.finish())}")? } catch { e => fail .Disk(e) }
+    let before = stored ?? []
+    if before.len() > 5_242_880 || d.text.len() > 5_242_880 { return .Failed("ไฟล์เกิน 5 MiB · ดูความต่างทีละคำขอแทน") }
+    let text = std.text.from_utf8(before) ?? { return .Failed("อ่านฉบับก่อนเป็น UTF-8 ไม่ได้ · ตรวจอีกครั้ง") }
+    if d.compared is .Some(c) && !text.is_empty() && (try convert.openapi.sync.fingerprint(text)) != .Ok(c.result.sign_before.clone()) {
+        return .Failed("ฉบับก่อนเปลี่ยนแล้ว · ตรวจอีกครั้ง")
+    }
+    .Picture(desktop.openapi.sync.beside(move text, d.text.clone()))
+}
+
+/// Links an OpenAPI import to the same source on this computer.
+pub fn bring_linked(path: str, into: str, options: convert.openapi.Options, move ids: model.Ids, home: str) -> Result<Collection, str>
+    needs { Catalog, model.contract.Files, std.sys.Clock } {
+    let original: Option<str> = if Catalog.recognise(path) is .Ok(.Openapi) { try collection.exchange.contents(path) } else { .None }
+    let result = Catalog.bring(path, into, options, move ids)
+    let .Some(text) = original else { return result }
+    let data = match move result { .Ok(data) => move data, .Err(why) => return .Err(move why) }
+    let at = collection.exchange.sync.Place { folder: data.info.folder.clone(), memory: .{ folder: home.clone() } }
+    let settings = collection.exchange.sync.Settings {
+        source: path.clone(), group: options.group, name_from: options.name_from, auth: options.auth
+        start: .Some(.{ text: text.clone(), date: std.time.format_rfc3339(std.sys.Clock.wall()) })
+    }
+    if (try collection.exchange.contents(path)) != .Ok(text) {
+        data.notes.push(.{ place: path.clone(), text: "ไฟล์เปลี่ยนขณะนำเข้า · เชื่อมต่อใหม่ใน OpenAPI Sync" })
+    } else if (try collection.exchange.sync.configure(at, "", settings)) is .Err(e) {
+        data.notes.push(.{ place: path.clone(), text: sync_problem(e) })
+    } else if (try collection.open.load("${at.folder}/collection.api", mut model.Ids.new())) is .Ok(r) && r.document is .Collection(c) {
+        data.info.collection = model.Collection { id: data.info.collection.id, ..c.clone() }
+    }
+    .Ok(move data)
+}
+
+/// A collection that left the app is asked about its description again when it comes back. Answers why it could not be done.
+pub fn unlinked(folder: str, home: str) -> str needs { model.contract.Files } {
+    let at = collection.exchange.sync.Place { folder: folder.clone(), memory: .{ folder: home.clone() } }
+    if (try collection.exchange.sync.forget(at)) is .Err(e) { sync_problem(e) } else { "" }
+}
