@@ -1,0 +1,164 @@
+namespace net.proxy
+
+/// The longest header of an answer to `CONNECT`, and how much of the body of a refusal is kept.
+pub const HEAD_LIMIT: u64 = 65536
+pub const BODY_LIMIT: u64 = 4096
+
+@derive(Copy, Eq, Show)
+pub enum Step {
+    /// Nothing to do before more bytes come.
+    More
+    /// Send this part of the `Opening`, then wait for more.
+    Send(u8)
+    /// The tunnel is open. What follows after this many bytes already belongs to the target.
+    Open(u64)
+    /// The proxy said no, or something else than an answer. `reason` tells what.
+    Refused
+}
+
+/// How far the talk with a proxy is. It allocates nothing, so that a callback of macOS can run it.
+@derive(Copy, Eq, Show)
+pub struct Shake {
+    pub protocol: Protocol
+    pub login: bool = false
+    /// SOCKS5: 0 method, 1 sign-in, 2 request. HTTP: 0 header, 1 body of a refusal.
+    pub stage: u8 = 0
+    /// Where the answer that is being read starts, or for HTTP the first byte that was not looked at.
+    pub at: u64 = 0
+    /// HTTP: where the header of the last answer starts.
+    pub head: u64 = 0
+}
+
+/// Goes on with everything the proxy has sent since the connection was made. After `Send` call it again with the same
+/// bytes, after `Open` or `Refused` no more.
+pub fn Shake.advance(mut s: Shake, reply: [u8]) -> Step {
+    match s.protocol {
+        .Http | .Https => http(mut s, reply)
+        .Socks4 => socks4_answer(reply)
+        .Socks5 => socks5_answer(mut s, reply)
+    }
+}
+
+priv fn socks4_answer(reply: [u8]) -> Step {
+    if reply.len > 0 && reply[0] != 0 { return .Refused }
+    if reply.len > 1 && reply[1] != 90 { return .Refused }
+    if reply.len < 8 { .More } else { .Open(8) }
+}
+
+priv fn socks5_answer(mut s: Shake, reply: [u8]) -> Step {
+    let have = reply.len - s.at
+    let version: u8 = if s.stage == 1 { 1 } else { 5 }
+    if have > 0 && reply[s.at] != version { return .Refused }
+    if have < 2 { return .More }
+    let code = reply[s.at + 1]
+    match s.stage {
+        0 => {
+            if code != 0 && !(code == 2 && s.login) { return .Refused }
+            s.at += 2
+            s.stage = if code == 2 { 1 } else { 2 }
+            .Send(if code == 2 { 2 } else { 1 })
+        }
+        1 => {
+            if code != 0 { return .Refused }
+            s.at += 2
+            s.stage = 2
+            .Send(1)
+        }
+        _ => {
+            if code != 0 { return .Refused }
+            if have < 5 { return .More }
+            let size: u64 = match reply[s.at + 3] {
+                1 => 10
+                3 => 7 + reply[s.at + 4].to_u64()
+                4 => 22
+                _ => return .Refused
+            }
+            if have < size { .More } else { .Open(s.at + size) }
+        }
+    }
+}
+
+priv fn http(mut s: Shake, reply: [u8]) -> Step {
+    while s.stage == 0 {
+        if !begins_http(reply[s.head..]) { return .Refused }
+        let end = head_end(reply, s.head, mut s.at)
+        if end == 0 { return if reply.len - s.head >= HEAD_LIMIT { .Refused } else { .More } }
+        if end - s.head > HEAD_LIMIT { return .Refused }
+        let code = status(reply[s.head..end])
+        if code == 0 || code == 101 { return .Refused }
+        if code >= 200 && code < 300 { return .Open(end) }
+        s.at = end
+        // 100 and its like come before the answer itself.
+        if code < 200 { s.head = end } else { s.stage = 1 }
+    }
+    if body_whole(reply[s.head..s.at], reply[s.at..]) { .Refused } else { .More }
+}
+
+/// Whether `data` is the start of an answer in HTTP/1, as far as it goes.
+priv fn begins_http(data: [u8]) -> bool {
+    let want: [u8] = "HTTP/1."
+    for i in 0u64..std.num.min(data.len, want.len) { if data[i] != want[i] { return false } }
+    true
+}
+
+/// Where the header that starts at `from` ends, or 0. `seen` is where to look on.
+priv fn head_end(reply: [u8], from: u64, mut seen: u64) -> u64 {
+    while seen < reply.len {
+        let at = seen
+        seen += 1
+        if reply[at] != 10 || at == from { continue }
+        if reply[at - 1] == 10 || (at - from >= 3 && reply[at - 1] == 13 && reply[at - 2] == 10) { return at + 1 }
+    }
+    0
+}
+
+/// The number in `HTTP/1.1 407 Reason`, or 0.
+priv fn status(head: [u8]) -> u32 {
+    if head.len < 13 || head[8] != 32 { return 0 }
+    let out: u32 = 0
+    for i in 9u64..12 {
+        if head[i] < 48 || head[i] > 57 { return 0 }
+        out = out * 10 + (head[i] - 48).to_u32()
+    }
+    if out < 100 || (head[12] != 32 && head[12] != 13 && head[12] != 10) { 0 } else { out }
+}
+
+/// Whether as much of the body has come as is kept. Without a length it ends with the connection.
+priv fn body_whole(head: [u8], body: [u8]) -> bool {
+    if body.len >= BODY_LIMIT { return true }
+    if value_of(head, "transfer-encoding").len > 0 { return ends_with(body, "0\r\n\r\n") }
+    let length = value_of(head, "content-length")
+    if length.len == 0 { return false }
+    let size: u64 = 0
+    for b in length {
+        if b < 48 || b > 57 || size > BODY_LIMIT { return true }
+        size = size * 10 + (b - 48).to_u64()
+    }
+    body.len >= size
+}
+
+priv fn ends_with(data: [u8], tail: [u8]) -> bool {
+    if data.len < tail.len { return false }
+    for i in 0u64..tail.len { if data[data.len - tail.len + i] != tail[i] { return false } }
+    true
+}
+
+/// The value of the first header of this name, given in small letters, or nothing.
+priv fn value_of(head: [u8], name: [u8]) -> [u8] from { head } {
+    let at = std.bytes.find_byte(head, 0, head.len, 10) + 1
+    while at < head.len {
+        let end = std.bytes.find_byte(head, at, head.len, 10)
+        let line = head[at..end]
+        if line.len > name.len && line[name.len] == 58 && same(line[..name.len], name) { return std.bytes.trim_ascii(line[name.len + 1..]) }
+        at = end + 1
+    }
+    head[..0]
+}
+
+priv fn same(data: [u8], lower: [u8]) -> bool {
+    for i in 0u64..lower.len {
+        let b = if data[i] >= 65 && data[i] <= 90 { data[i] + 32 } else { data[i] }
+        if b != lower[i] { return false }
+    }
+    true
+}

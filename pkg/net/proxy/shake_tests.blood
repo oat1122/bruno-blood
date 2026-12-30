@@ -1,0 +1,74 @@
+namespace net.proxy
+
+priv fn proxy(text: str) -> Server fails { Refusal } { Server.parse(text)? }
+
+/// What came of a talk: the parts that were sent after the first, the end, and how the state stands then.
+@derive(Eq, Show)
+priv struct Talk { sent: Vec<u8> = [], end: Step = .More, shake: Shake, had: u64 = 0 }
+
+/// Gives the machine the first `sizes[0]` bytes, then more, and stops at an end.
+priv fn talk(move shake: Shake, reply: [u8], sizes: Vec<u64>) -> Talk {
+    let out = Talk { shake }
+    for size in sizes {
+        out.had = size
+        loop {
+            match out.shake.advance(reply[..size]) {
+                .More => break
+                .Send(part) => out.sent.push(part)
+                end => { out.end = end; return out }
+            }
+        }
+    }
+    out
+}
+
+/// Whether every way to cut the reply in two or to give it byte by byte ends like the whole reply does.
+priv fn any_split_alike(shake: Shake, reply: [u8]) -> bool {
+    let whole = talk(shake, reply, [reply.len])
+    let single = talk(shake, reply, [i for i in 0u64..reply.len + 1])
+    if single.end != whole.end || single.sent != whole.sent { return false }
+    for cut in 0u64..reply.len + 1 {
+        let two = talk(shake, reply, [cut, reply.len])
+        if two.end != whole.end || two.sent != whole.sent { return false }
+    }
+    true
+}
+
+/// What the person reads after this answer to `CONNECT api.test:443`.
+priv fn said(s: Server, reply: str, ended: bool) -> str fails { Refusal } {
+    let data = std.bytes.of_str(reply)
+    let t = talk(opening(s, "api.test", 443)?.shake, data, [data.len()])
+    reason(s, t.shake, data, ended)
+}
+
+priv fn bytes(text: str) -> Vec<u8> { std.bytes.of_str(text) }
+
+test "CONNECT asks for the target with the sign-in, and only a 2xx opens the tunnel" {
+    let o = opening(proxy("http://ann:pa%3Ass@proxy.test:3128")?, "api.test", 443)?
+    assert o.parts == [bytes("CONNECT api.test:443 HTTP/1.1\r\nHost: api.test:443\r\nProxy-Authorization: Basic YW5uOnBhOnNz\r\n\r\n")]
+    assert opening(proxy("proxy.test:8080")?, "::1", 8443)?.parts == [bytes("CONNECT [::1]:8443 HTTP/1.1\r\nHost: [::1]:8443\r\n\r\n")]
+    let good = "HTTP/1.1 200 Connection established\r\nContent-Length: 5\r\n\r\n"
+    assert talk(o.shake, "$good\x16\x03rest", [good.len() + 6]).end == .Open(good.len())
+    assert talk(o.shake, "HTTP/1.0 200\r\n\r\n", [16]).end == .Open(16)
+    assert talk(o.shake, "HTTP/1.1 200 OK\n\n", [17]).end == .Open(17)
+    let late = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 204 Fine\r\n\r\n"
+    assert talk(o.shake, late, [late.len()]).end == .Open(late.len())
+    for reply in [
+        "${good}more", late.clone(), "HTTP/1.1 407 Auth\r\nContent-Length: 4\r\n\r\nnope", "HTTP/1.1 502 Bad\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nbad\r\n0\r\n\r\n"
+        "SSH-2.0-x\r\n", "HTTP/1.1 abc\r\n\r\n", "HTTP/1.1 101 Switch\r\n\r\n"
+    ] { assert any_split_alike(o.shake, std.bytes.of_str(reply)) }
+}
+
+test "a refusal to CONNECT is told with its reason and the start of its body, never with the password" {
+    let open = proxy("http://proxy.test:3128")?
+    let named = proxy("http://ann:made-up@proxy.test:3128")?
+    assert said(open, "HTTP/1.1 407 Auth\r\nContent-Length: 0\r\n\r\n", false)? == "The proxy proxy.test:3128 wants a user name and password."
+    let wrong = said(named, "HTTP/1.1 407 Auth\r\nContent-Length: 6\r\n\r\nno way", false)?
+    assert wrong == "The proxy proxy.test:3128 did not accept the user name and password.\nno way" && !wrong.contains("made-up")
+    let blocked = said(open, "HTTP/1.1 403 Forbidden\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nroom\r\n5\r\n full\r\n0\r\n\r\n", false)?
+    assert blocked == "The proxy proxy.test:3128 refused the connection: 403 Forbidden. It does not allow this address.\nroom full"
+    assert said(open, "HTTP/1.1 502 Bad Gateway\r\n\r\n", true)?.contains("could not reach the address")
+    assert said(open, "", true)?.contains("without an answer")
+    assert said(open, "HTTP/1.1 20", true)?.contains("in the middle of its answer")
+    assert said(open, "\x05\x00", false)?.contains("did not answer in HTTP")
+}
