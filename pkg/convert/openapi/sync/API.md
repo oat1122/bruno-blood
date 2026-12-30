@@ -39,24 +39,32 @@ gRPC and WebSocket requests are not compared.
 | `Same` | file and description agree | nothing |
 | `New` | the description has it since the last time | makes the file |
 | `Gone` | the description no longer has it; `edited` says that something of the person goes with the file | needs an answer |
-| `There` | the description changed it | takes it |
+| `There` | the description changed it, and nothing that the person typed goes or is replaced | takes it |
 | `Here` | the person changed it | nothing |
-| `Both` | both changed it | needs an answer |
+| `Both` | both changed it, or the description takes something of the person along | needs an answer |
 | `Own` | made by the person | nothing |
 | `Missing` | the person deleted the file, the description still has it | nothing |
 
-Without `before` nobody can say who changed something: every difference is one of the description, and there is no `Gone`.
+Without `before` nobody can say who changed something: every difference is one of the description, and there is no `Gone`. Whatever is
+filled in and would go is then a `Both`.
+
+A `Both` difference with `Removed`, or with `Turned`, says that the description did it and that the file holds something there which the
+last description did not put there: the value, note or switch of a row, the content type or value of a part, a value anywhere in a removed
+JSON field, what is in a sign-in or body whose kind changes. The note of a row stays while the description leaves its own.
+A request that nobody touched since its file was written has no such difference, unless the description changed an example or a note in
+the meantime: the file keeps the old one then, which looks like the person's.
 
 `differences` has names and kinds, never values, so nothing secret gets on the screen. `text` makes a sentence of one.
-A field that the schema allows and the sample leaves out is no difference. For JSON at most 200 places are listed.
+A field that the schema allows and the sample leaves out is no difference. For JSON at most 200 places are listed; a body that the person
+edited and that has more is a `Both`.
 A body that is no JSON, or has more than 75,000 members in one place, is never changed by `Take`; the row then says only that the
 description changed the JSON body.
 
 ## Choices
 
 - `Keep`: the file stays as it is, also in a conflict.
-- `Take`: the fields of the description with the values of the person. Rows and JSON fields that the description does not have go,
-  so a row that the person added is a conflict first. Name and docs change only when the description changed its own.
+- `Take`: the fields of the description with the values of the person. Rows and JSON fields that the description does not have go, with
+  what is in them. Name and docs change only when the description changed its own.
 - `Restore`: like `Take`, and a value whose type is wrong becomes the sample.
 - `Reset`: everything that the description says, values too.
 - `Remove`: the file goes to the Trash.
@@ -66,6 +74,12 @@ stay. `Take` and `Restore` keep the address too, as only the way the server is w
 
 Modes: `TextOnly` changes no request. `Reset` is `Reset` for every endpoint of the description and makes the missing files; nothing
 is removed. `Sync` does the choice of each row.
+
+## Fingerprint
+
+SHA-256 of the values. Layout, JSON or YAML and the order of keys do not count; the order of a list does. A hash of Bruno (MD5), and one that
+was made before the order of keys stopped counting, never matches, so that collection shows as changed until its next sync. There is no
+migration: no released page wrote one.
 
 ## Limits
 
