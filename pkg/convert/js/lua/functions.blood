@@ -3,13 +3,17 @@ namespace convert.js.lua
 priv fn function_code(p: script.js.Program, mut w: Writer, f: script.js.Function, name: str) -> Code from {} {
     let raw = slice(w.source, f.place)
     let varargs = !f.is_arrow && raw.contains("arguments") || f.params.len() > 45
+    if varargs && are_tied(p, f, raw) {
+        let _ = unsupported(mut w, "arguments: a change of it changes the parameter in JavaScript, and the other way round. Write to a name of its own.", "api")
+    }
     let hint = std.mem.replace(mut w.hint, .None) ?? Hint { unused: false }
     let is_async = f.is_async && !hint.waits
     let outer = std.mem.replace(mut w.flow, Flow { unused: hint.unused, waits: hint.waits, returns: hint.returns })
     let guarded = std.mem.replace(mut w.guarded, w.guarded || hint.returns == .Failure)
     let around_reads = std.mem.replace(mut w.reads_this, false)
-    let frame = w.frame
+    let (frame, awake) = (w.frame, w.awake)
     w.frame = w.scopes.len()
+    if !hint.at_once || f.is_async || f.is_generator { w.awake = w.frame }
     w.scopes.push(new_scope())
     let params: Vec<str> = []
     let setup = ""
@@ -45,7 +49,7 @@ priv fn function_code(p: script.js.Program, mut w: Writer, f: script.js.Function
         .Value { value } => {
             w.waits = hint.waits
             let text = if hint.unused { effect(p, mut w, value) } else { "return ${result_text(expr(p, mut w, value), hint.returns)}" }
-            line(mut setup, if text.starts_with(IDLE_VALUE) { "return ${text[IDLE_VALUE.len()..text.len() - 4]}" } else { text })
+            line(mut setup, if text.starts_with(IDLE_VALUE) && !(p.expr(value).kind is .Sequence { .. }) { "return ${text[IDLE_VALUE.len()..text.len() - 4]}" } else { text })
             w.waits = false
         }
         .Block { body } => {
@@ -65,6 +69,7 @@ priv fn function_code(p: script.js.Program, mut w: Writer, f: script.js.Function
     w.reads_this = around_reads || f.is_arrow && w.reads_this
     let head = "function(${if !receiver { "" } else if params.is_empty() { "__this" } else { "__this, " }}${std.text.join(params, ", ")})"
     w.frame = frame
+    w.awake = awake
     w.guarded = guarded
     w.flow = move outer
     let text = if content.is_empty() { "$head end" }
@@ -101,10 +106,41 @@ priv fn sleep_arg(p: script.js.Program, w: Writer, id: script.js.ExprId) -> Opti
     if r == resolve { .Some(ms) } else { .None }
 }
 
+/// Whether the value could be one to wait for. What a list or a text gives never is, nor is anything that JavaScript works out.
+priv fn may_wait(p: script.js.Program, w: Writer, id: script.js.ExprId) -> bool {
+    let todo: Vec<script.js.ExprId> = [id]
+    while !todo.is_empty() {
+        let at = todo.pop() ?? return false
+        match p.expr(at).kind {
+            .Name { name } => { if name != "undefined" { return true } }
+            .Call { target, .. } => { if w.own_each || !(p.expr(target).kind is .Member { name, .. } && name.text == "forEach") { return true } }
+            .Member { .. } | .Index { .. } | .New { .. } | .Chain { .. } | .Tagged { .. } | .This | .Import { .. } => return true
+            .Object { members } => {
+                for m in members {
+                    let key = match m.kind { .Value { key, .. } => key, .Method { key, .. } => key, .Spread { .. } => return true }
+                    match key.kind {
+                        .Name { name } => { if name == "then" { return true } }
+                        .Text { value } => { if value == "then" { return true } }
+                        .Computed { .. } => return true
+                        _ => {}
+                    }
+                }
+            }
+            .Assign { value, .. } => todo.push(value)
+            .Change { op: .Logical { .. }, .. } => return true
+            .Sequence { items } => { if !items.is_empty() { todo.push(items[items.len() - 1]) } }
+            .Conditional { then, otherwise, .. } => { todo.push(then); todo.push(otherwise) }
+            .Logical { left, right, .. } => { todo.push(left); todo.push(right) }
+            _ => {}
+        }
+    }
+    false
+}
+
 priv fn await_code(p: script.js.Program, mut w: Writer, id: script.js.ExprId) -> Code from {} {
     if !w.flush && sleep_arg(p, w, id) is .Some(ms) { return code("bru.sleep(${expr(p, mut w, ms).lua})", .Undefined) }
     let v = expr(p, mut w, id)
-    if v.kind == .Promise || w.flush || v.kind == .Unknown && !v.direct {
+    if v.kind == .Promise || w.flush || v.kind is .Unknown | .Object && !v.direct {
         return Code { lua: around("js.await(", v.lua, ")"), held: v.held, kind: if v.kind == .Promise { .Unknown } else { v.kind }, path: v.path, calls: v.calls }
     }
     v

@@ -1,13 +1,18 @@
 namespace convert.js.lua
 
 priv fn member(p: script.js.Program, mut w: Writer, id: script.js.ExprId, obj: Code, name: str) -> Code from {} {
+    harden(p, mut w, id)
     let path = obj.path.clone()
     if !path.is_empty() { path.push(name.clone()) }
     let v = Code { lua: obj.lua.clone(), receiver: obj.lua.clone(), key: quote(name), method: name.clone(), path,
         receiver_kind: obj.kind,
-        calls: obj.calls.clone(), direct: obj.direct && obj.calls.is_empty() && !obj.path.is_empty() }
+        calls: obj.calls.clone(), direct: obj.direct && obj.calls.is_empty() && !obj.path.is_empty() && !(name is "apply" | "call" | "bind") }
     let decision = apply_rule(p, w, v, .Some(id), .Member)
-    if !(decision is .Pass) { return mapped(mut w, move v, decision) }
+    if !(decision is .Pass) {
+        let x = mapped(mut w, move v, decision)
+        if x.lua.ends_with(field(name)) { soften(mut w, id, obj) }
+        return x
+    }
     if lacks(obj, name) { return code(unsupported(mut w, "${obj.path[0]}.$name: this is not here. Write what it does in the script.")) }
     if obj.kind == .Json && obj.lua.len() <= 512 && is_of_lists(name) && is_called(w.source, p.expr(id).place.end) { w.lists.insert(obj.lua.clone(), true) }
     if holds_data(obj.kind) { v = Code { path: [], calls: [], direct: false, ..v } }
@@ -21,10 +26,12 @@ priv fn member(p: script.js.Program, mut w: Writer, id: script.js.ExprId, obj: C
     } else if name == "prototype" && obj.kind == .Function { v.lua = "js.prototype(${obj.lua})" }
     else if name == "name" && obj.kind == .Function { v.lua = "js.name(${obj.lua})" }
     else {
-        v.lua = if obj.kind is .Unknown | .Null | .Undefined && obj.path.is_empty() || obj.kind is .Json | .Text && is_of_texts(name) {
-            "js.get(${obj.lua}, ${quote(name)})"
-        } else { "$target${field(name)}" }
-        if obj.kind == .Json { v.kind = .Json }
+        let asks = w.checks && !is_called(w.source, p.expr(id).place.end)
+        let is_data = obj.kind is .Json | .Text | .List | .Sparse || may_be_scalar(obj)
+        if obj.path.is_empty() && (obj.kind is .Unknown | .Null | .Undefined || obj.kind == .Object && asks && script.ported.is_inherited(name, true))
+            || is_data && (is_of_texts(name) || asks && script.ported.is_inherited(name)) { v.lua = "js.get(${obj.lua}, ${quote(name)})" }
+        else { v.lua = "$target${field(name)}"; soften(mut w, id, obj) }
+        if obj.kind == .Json { v.kind = .Json; v.open = true }
     }
     v
 }
@@ -39,24 +46,24 @@ priv fn index_code(mut w: Writer, obj: Code, key: Code, listed: bool = false) ->
         let parsed: Option<u64> = try std.num.parse_u64(key.lua)
         if obj.kind == .Json { w.asks_lists = true }
         if obj.kind == .Json && (parsed.is_none() || !listed && (w.checks || !w.lists.contains(obj.lua))) {
-            return Code { lua: "js.get(${obj.lua}, ${key.lua})", kind: .Json, receiver: obj.lua.clone(), receiver_kind: obj.kind, key: key.lua.clone() }
+            return Code { lua: "js.get(${obj.lua}, ${key.lua})", kind: .Json, open: true, receiver: obj.lua.clone(), receiver_kind: obj.kind, key: key.lua.clone() }
         }
         let i = if parsed is .Some(n) && n < 4294967295 { "${n+1}" }
             else { "${group(key,5)} + 1" }
         "${prefix(obj)}[$i]"
     } else if key.kind == .Text && (obj.kind == .Object || obj.kind == .Json && is_name(key.lua)) { "${prefix(obj)}[${key.lua}]" }
     else { "js.get(${obj.lua}, ${key.lua})" }
-    Code { lua, receiver: obj.lua.clone(), receiver_kind: obj.kind, key: key.lua.clone(), kind: if obj.kind == .Json { .Json } else { .Unknown } }
+    Code { lua, receiver: obj.lua.clone(), receiver_kind: obj.kind, key: key.lua.clone(), kind: if obj.kind == .Json { .Json } else { .Unknown }, open: true }
 }
 
 /// Whether a literal cannot be a position in a list.
 priv fn is_name(text: str) -> bool { text.len() > 2 && text.starts_with("\"") && !std.text.is_ascii_digit(text.byte(1)) }
 
-priv fn arguments(p: script.js.Program, mut w: Writer, items: [script.js.Item], hint: Option<Hint>) -> Vec<Argument> from {} {
+priv fn arguments(p: script.js.Program, mut w: Writer, items: [script.js.Item], hint: Hint) -> Vec<Argument> from {} {
     let args: Vec<Argument> = []
     for item in items {
         let id = match item { .Value { value } => value, .Spread { value } => value, .Hole => continue }
-        if args.is_empty() && p.expr(id).kind is .Function { .. } { w.hint = hint.clone() }
+        if args.is_empty() && p.expr(id).kind is .Function { .. } { w.hint = .Some(hint.clone()) }
         let x = expr(p, mut w, id)
         let a = argument(id, x)
         a.spread = item is .Spread { .. }
@@ -76,6 +83,7 @@ priv fn spread_args(args: [Argument]) -> Vec<str> from {} {
 }
 
 priv fn call_code(p: script.js.Program, mut w: Writer, id: script.js.ExprId, target: Code, items: [script.js.Item], form: Form) -> Code from {} {
+    harden(p, mut w, id)
     let v = Code { lua: target.lua.clone(), path: target.path.clone(), calls: target.calls.clone() }
     let asked = Code { receiver: target.receiver.clone(), ..v.clone() }
     let before = apply_rule(p, w, asked, .Some(id), .Before)
@@ -99,6 +107,9 @@ priv fn call_code(p: script.js.Program, mut w: Writer, id: script.js.ExprId, tar
     }
     if name == "eval" || name == "js.Function" {
         return code(unsupported(mut w, "dynamic JavaScript cannot run", "dynamic"))
+    }
+    if form == .New && target.direct && name is "js.String" | "js.Number" | "js.Boolean" && !is_taken_apart(w.source, p.expr(id).place.end) {
+        return code(unsupported(mut w, "new ${name[3..]}: an object around a value is not here. Leave `new` away."))
     }
     if w.base != "" && (name == w.base || target.receiver == w.base) {
         let a: Vec<str> = [w.base.clone(), "__this", if name == w.base { "\"constructor\"" } else { target.key.clone() }]
@@ -179,7 +190,7 @@ priv fn result_kind(name: str, method: str) -> Kind {
 priv fn is_method(name: str) -> bool {
     match name {
         "map" | "filter" | "join" | "sort" | "slice" | "toString" | "replace" | "split" | "includes" | "forEach" |
-        "toLowerCase" | "toUpperCase" | "then" | "catch" | "finally" | "push" | "pop" | "find" | "reduce" => true
+        "toLowerCase" | "toUpperCase" | "then" | "catch" | "finally" | "push" | "pop" | "find" | "reduce" | "apply" | "call" | "bind" => true
         _ => false
     }
 }
