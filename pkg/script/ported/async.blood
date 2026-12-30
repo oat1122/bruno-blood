@@ -44,59 +44,97 @@ local P={}
 local method
 local function state(p) return type(p)=="table" and meta[p] and meta[p].class==P and meta[p] end
 local function blank()
-  local p=setmetatable({},{__inside=true,__type="promise"})
-  meta[p]={class=P,method=method,waiting={}}
+  local p=setmetatable({},{__inside=true,__type="promise",__index=function(o,k) return js.member(o,k) end})
+  meta[p]={class=P,method=method,waiting={},text=function() return "[object Promise]" end}
   return p
+end
+-- Runs code of the script. What the translation cannot do goes on to the test or to the end of the script.
+local function safely(fn,...)
+  local ok,v=pcall(fn,...)
+  if ok then return true,v end
+  if js.ours(v) then error(v) end
+  return false,js.caught(v)
 end
 local function settle(p,ok,value)
   local s=meta[p]
   if s.ready then return end
-  if ok and state(value) then
-    if value==p then return settle(p,false,js.TypeError("Promise cycle")) end
+  s.ready,s.ok,s.value=true,ok,value
+  for _,f in ipairs(s.waiting) do enqueue(f) end
+end
+local function callable(f) return type(f)=="function" or type(f)=="table" and js.callable(f) end
+-- What makes a value one to wait for is a function `then`, wherever it comes from. An assertion has none.
+local function follows(v)
+  if type(v)~="table" or v==null or v==undef or v==hole or getmetatable(v)==false then return nil end
+  local f=v["then"]
+  return callable(f) and f or nil
+end
+local resolve
+-- The two functions that end a promise. Only the first call of one of them counts.
+local function ends(p)
+  local over=false
+  local function once(f) return function(v) if not over then over=true f(p,v) end end end
+  return once(resolve),once(function(_,v) settle(p,false,v) end)
+end
+resolve=function(p,value)
+  if value==p then return settle(p,false,js.TypeError("Chaining cycle detected for promise")) end
+  if state(value) then
     method(value,"then",function(v) settle(p,true,v) end,function(v) settle(p,false,v) end)
     return
   end
-  s.ready,s.ok,s.value=true,ok,value
-  for _,f in ipairs(s.waiting) do enqueue(f) end
+  local ok,f=safely(follows,value)
+  if not ok then return settle(p,false,f) end
+  if not f then return settle(p,true,value) end
+  enqueue(function()
+    local done,failed=ends(p)
+    local fine,why=safely(js.call,f,value,done,failed)
+    if not fine then failed(why) end
+  end)
 end
 function P.resolve(value)
   if state(value) then return value end
   local p=blank()
-  settle(p,true,value)
+  resolve(p,value)
   return p
 end
 function P.reject(value) local p=blank() settle(p,false,value) return p end
 local function promise(_,fn)
+  if not callable(fn) then error(js.TypeError("Promise resolver "..js.str(fn).." is not a function")) end
   local p=blank()
-  local ok,err=pcall(fn,function(v) settle(p,true,v) end,function(v) settle(p,false,v) end)
-  if not ok then settle(p,false,js.caught(err)) end
+  local done,failed=ends(p)
+  local ok,why=safely(fn,done,failed)
+  if not ok then failed(why) end
   return p
 end
 method=function(p,k,success,failure)
+  if k~="then" and k~="catch" and k~="finally" then js.unknown(p,k) end
   local s=meta[p]
   local child=blank()
   if k=="catch" then failure=success success=nil end
   local function run()
     local fn=failure
     if s.ok or k=="finally" then fn=success end
-    if type(fn)~="function" then settle(child,s.ok,s.value) return end
-    local ok,v=pcall(fn,s.value)
-    if not ok then v=js.caught(v) end
-    if k=="finally" and ok then settle(child,s.ok,s.value) else settle(child,ok,v) end
+    if not callable(fn) then settle(child,s.ok,s.value) return end
+    local ok,v
+    if k=="finally" then ok,v=safely(fn) else ok,v=safely(fn,s.value) end
+    if not ok then settle(child,false,v)
+    elseif k~="finally" then resolve(child,v)
+    -- What `finally` gives is waited for, and only its failure counts.
+    else method(P.resolve(v),"then",function() settle(child,s.ok,s.value) end,function(x) settle(child,false,x) end) end
   end
   if s.ready then enqueue(run) else s.waiting[#s.waiting+1]=run end
   return child
 end
-js.Promise=setmetatable(P,{__call=promise})
+js.Promise=js.space("Promise",P,promise)
 function js.async(f)
   return function(...)
-    local ok,v=pcall(f,...)
+    local ok,v=safely(f,...)
     if ok then return P.resolve(v) end
-    return P.reject(js.caught(v))
+    return P.reject(v)
   end
 end
 function js.after(value,f) return method(P.resolve(value),"then",f) end
 function js.await(v)
+  if not state(v) and follows(v) then v=P.resolve(v) end
   local s=state(v)
   if not s or s.ready then
     local endAt=#queue
@@ -112,12 +150,13 @@ function js.waits(f)
   return function()
     return js.await(promise(nil,function(resolve,reject)
       local v=f(function(x) if js.truth(x) then reject(x) else resolve() end end)
-      if state(v) then method(v,"catch",reject) end
+      if state(v) or follows(v) then method(P.resolve(v),"catch",reject) end
     end))
   end
 end
 local function combine(t,kind)
   local p=blank()
+  t=js.expand(js.spread(t))
   local r,remaining=js.array(),#t
   local function receive(i,ok,v)
     if kind=="race" or kind=="any" and ok then settle(p,ok,v) return end

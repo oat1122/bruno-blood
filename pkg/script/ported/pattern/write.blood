@@ -1,0 +1,140 @@
+/// Writes a pattern of JavaScript in the words of the engine here, which reads them as Perl does.
+namespace script.ported.pattern
+
+/// A group as JavaScript counts them.
+pub struct Group {
+    pub name: str
+    /// Its number for the engine, which counts marks of ours as well.
+    pub at: u64
+    /// The marks that say where the last round of the parts around it began. JavaScript forgets what older rounds found.
+    pub rounds: Vec<u64>
+}
+
+pub struct Written {
+    pub text: str
+    pub groups: Vec<Group>
+    /// Whether the end of what is found, or a group, may be another one than in JavaScript.
+    pub unsure: bool
+    /// Whether the engine has nothing to go back for, nor to count.
+    pub simple: bool
+}
+
+priv const LINE_END: str = r"[\n\r\x{2028}\x{2029}]"
+
+priv struct Writer {
+    lines: bool
+    /// Whether case does not matter, in the way of a pattern without the flag `u`.
+    folds: bool
+    count: u64 = 0
+    groups: Vec<Group>
+    /// For every group whether something asks for it, its mark, and the way to it once it is closed.
+    asked: Vec<bool>
+    marks: Vec<u64>
+    closed: Vec<Option<Vec<(u64, u64)>>>
+    rounds: Vec<u64> = []
+    /// From the whole pattern to here: which parts were passed, and at which place inside them.
+    way: Vec<(u64, u64)> = []
+    behind: bool = false
+    unsure: bool = false
+}
+
+/// The pattern for `regex`, or why there is none.
+pub fn translated(source: [u8], flags: str) -> Written fails { Unread } {
+    let t = read(source, flags)?
+    let n = t.names.len()
+    let w = Writer {
+        lines: flags.contains("m"), folds: flags.contains("i") && !flags.contains("u"),
+        groups: [Group { name: name.clone(), at: 0, rounds: [] } for name in t.names],
+        asked: [false for _ in 0..n], marks: [0 for _ in 0..n], closed: [Option.None for _ in 0..n]
+    }
+    for p in t.parts { if p is .Same { index } { w.asked[index - 1] = true } }
+    let text = part(t, mut w, t.root)?
+    if flags.contains("i") { text = "(?i:$text)" }
+    let simple = t.parts.all({ p => match p {
+        .Letters(_) | .Series { .. } | .Edge { .. } => true
+        .Start | .End => !w.lines
+        .Repeat { least, most, .. } => least < 2 && (most ?? 1) < 2
+        _ => false
+    } })
+    Written { text, groups: w.groups, unsure: w.unsure, simple }
+}
+
+priv fn part(t: Tree, mut w: Writer, id: u64) -> str fails { Unread } {
+    match t.parts[id] {
+        .Letters(set) => letters(set, w.folds)
+        .Start => if w.lines { "(?:\\A|(?<=$LINE_END))" } else { "\\A" }
+        .End => if w.lines { "(?=$LINE_END|\\z)" } else { "\\z" }
+        .Edge { inside } => if inside { "(?-u:\\B)" } else { "(?-u:\\b)" }
+        .Series { parts } => inner(t, mut w, id, parts, "")?
+        .Choice { parts } => "(?:${inner(t, mut w, id, parts, "|")?})"
+        .Repeat { body, least, most, lazy } => {
+            let times = match (least, most) {
+                (0, .None) => "*", (1, .None) => "+", (0, .Some(1)) => "?", (_, .None) => "{$least,}", (_, .Some(m)) => "{$least,$m}"
+            }
+            "${repeated(t, mut w, id, body, (most ?? 2) > 1)?}$times${if lazy { "?" } else { "" }}"
+        }
+        .Group { .. } => group_text(t, mut w, id, false)?
+        .Look { body, behind, negated } => {
+            let before = w.behind
+            w.behind = before || behind
+            let text = step(t, mut w, (id, 0), body)?
+            w.behind = before
+            "(?${if behind { "<" } else { "" }}${if negated { "!" } else { "=" }}$text)"
+        }
+        .Same { index } => same(t, mut w, index)?
+    }
+}
+
+priv fn step(t: Tree, mut w: Writer, at: (u64, u64), id: u64) -> str fails { Unread } {
+    w.way.push(at)
+    let text = part(t, mut w, id)?
+    w.way.truncate(w.way.len() - 1)
+    text
+}
+
+priv fn inner(t: Tree, mut w: Writer, id: u64, parts: [u64], between: str) -> str fails { Unread } {
+    let out = ""
+    for i in 0..parts.len {
+        if i > 0 { out.push(between) }
+        out.push(step(t, mut w, (id, i), parts[i])?)
+    }
+    out
+}
+
+priv fn repeated(t: Tree, mut w: Writer, id: u64, body: u64, again: bool) -> str fails { Unread } {
+    if again && may_be_empty(t, body) && is_delicate(t, body) { w.unsure = true }
+    w.way.push((id, 0))
+    let text = match t.parts[body] {
+        .Group { .. } => group_text(t, mut w, body, again)?
+        .Letters(set) => { let x = letters(set, w.folds); if x.starts_with("(") { "(?:$x)" } else { x } }
+        _ => "(?:${round(t, mut w, (id, 0), body, again)?})"
+    }
+    w.way.truncate(w.way.len() - 1)
+    text
+}
+
+/// What comes in one round, behind a mark for its beginning where a group stands inside.
+priv fn round(t: Tree, mut w: Writer, at: (u64, u64), body: u64, again: bool) -> str fails { Unread } {
+    if !again || !holds_groups(t, body) { return step(t, mut w, at, body)? }
+    w.count += 1
+    w.rounds.push(w.count)
+    let text = step(t, mut w, at, body)?
+    w.rounds.truncate(w.rounds.len() - 1)
+    "()$text"
+}
+
+priv fn group_text(t: Tree, mut w: Writer, id: u64, again: bool) -> str fails { Unread } {
+    let .Group { body, index } = t.parts[id] else { return "" }
+    if w.behind { fail .Strange("a group inside `(?<=…)`") }
+    w.count += 1
+    w.groups[index - 1].at = w.count
+    w.groups[index - 1].rounds = w.rounds.clone()
+    let text = round(t, mut w, (id, 0), body, again)?
+    if w.asked[index - 1] {
+        w.count += 1
+        w.marks[index - 1] = w.count
+        text.push("()")
+    }
+    w.closed[index - 1] = .Some(w.way.clone())
+    "($text)"
+}

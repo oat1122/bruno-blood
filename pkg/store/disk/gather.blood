@@ -1,0 +1,83 @@
+// Many new files at once. Each is only sent to the disk, and `make_last` flushes the disk once for all of them. Apple promises for
+// that flush (`F_FULLFSYNC` in fcntl(2)) that "data that had been fsync'd on the same device before is guaranteed to be persisted
+// when this call returns". So everything is sent first, the folders too, and the flush is the last thing.
+namespace store.disk
+
+/// Whether `place` is in a folder that a plan fills.
+priv fn is_gathered(locks: Shared<Mutex<Vec<Lock>>>, place: str) -> bool {
+    locks.with_mutex { mut all => all.any { lock => is_in(place, lock.draft) } }
+}
+
+priv fn is_in(place: str, draft: str) -> bool {
+    !draft.is_empty() && place.len() > draft.len() && place.byte(draft.len()) == '/' && place.starts_with(draft)
+}
+
+/// Writes a new file under its own name, and sends it.
+priv fn put_down(place: str, content: [u8]) needs { std.sys.Fs, Renames } fails { std.sys.IoError } {
+    let fd = Renames.open(place, std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL)?
+    let written = try {
+        std.sys.Fs.write_all(fd, content)?
+        Renames.send(fd)?
+    }
+    std.sys.close_quiet(move fd)
+    if written is .Err(e) {
+        discard(place)
+        fail e
+    }
+}
+
+/// Keeps for `make_last` that a name came or went at `place`, which is in a draft, and that there is a file at `file` now, if any.
+priv fn touch(locks: Shared<Mutex<Vec<Lock>>>, place: str, file: str) {
+    locks.with_mutex { mut all =>
+        for lock in mut all {
+            if !is_in(place, lock.draft) { continue }
+            // The folders above may be as new as what is in them.
+            let folder = place.clone()
+            while folder != lock.draft {
+                folder = std.path.parent(folder) ?? "/"
+                if lock.touched.contains(folder) { break }
+                lock.touched.insert(folder.clone())
+            }
+            if file.is_empty() { continue }
+            lock.newest = file.clone()
+            if is_in(file, lock.draft) { continue }
+            let home = std.path.parent(file) ?? "/"
+            lock.touched.insert(std.path.parent(home) ?? "/")
+            lock.touched.insert(home)
+        }
+    }
+}
+
+/// Makes all last that was made in the draft of the plan at `plan` or moved out of it, and the lines about that.
+priv fn make_last(locks: Shared<Mutex<Vec<Lock>>>, plan: str) needs { std.sys.Fs, Renames } fails { std.sys.IoError } {
+    let folders: Vec<str> = []
+    let newest = ""
+    let files: Vec<i32> = []
+    locks.with_mutex { mut all =>
+        for lock in mut all {
+            if lock.behind { files.push(lock.file) }
+            lock.behind = false
+            if lock.place != plan { continue }
+            folders = lock.touched.to_vec_cloned()
+            lock.touched = std.BTreeSet.new()
+            newest = std.mem.take(mut lock.newest)
+        }
+    }
+    for file in files { append(file, .None, "", true)? }
+    for folder in folders {
+        let fd = Renames.open(folder, std.os.O_NONBLOCK)?
+        let sent = try Renames.send(fd)
+        std.sys.close_quiet(move fd)
+        // Some volumes send no folders. Nothing more can be done there, as with a single file.
+        if sent is .Err(e) && !unsupported(e) { fail e }
+    }
+    if newest.is_empty() {
+        if !folders.is_empty() { settle_folder("${folders[0]}/new") }
+        return
+    }
+    // The flush goes through a file, as every volume can flush one if it can flush at all.
+    let fd = Renames.open(newest, std.os.O_NONBLOCK)?
+    let flushed = try std.sys.Fs.sync(fd, .Stable)
+    std.sys.close_quiet(move fd)
+    if flushed is .Err(e) { fail e }
+}

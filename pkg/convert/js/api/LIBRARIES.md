@@ -11,6 +11,10 @@ D8 requests and cookies. Names, arguments and results are fixed here: changing o
   with `message`. It is called before the function returns. Without a callback the error is raised as a text: a turned `catch`
   gets a `js.Error` made of it, which seven tests of Bruno ask for with `instanceof Error`.
 - Lists start at 1. Results that come from JSON use `null` of `script.value` for null.
+- A library that needs something of `js`, as `bru.cookies` needs `js.Date`, takes the global `jsHost`. `require("js")` is for scripts:
+  from there on the whole run reads fields and long numbers as JavaScript does. A library that asks for it gets an error, so that a
+  handwritten script never changes unnoticed. `jsHost` is only in the template for scripts that use `js`. `runner.pipeline` has to
+  choose that one for scripts with such a library, as `touched.blood` does for `bru.cookies`.
 - *Seen* counts calls in the samples: 1,428 scripts of `compat/references`, `packages/bruno-tests`, `e2e/tests` and the Postman
   collections.
 
@@ -128,6 +132,7 @@ An error has `message`, `instancePath` (`/items/0/id`), `schemaPath` and `keywor
 `instancePath`, as in tv4. Every check lists all errors. Options: `coerceTypes`, `useDefaults`, `removeAdditional`, `validateFormats`.
 `jsonSchema` also gets `allErrors` and `strict`, which change nothing here. Formats in use: `date-time date time duration email
 hostname ipv4 ipv6 uri uri-reference uri-template uuid json-pointer regex byte int32 int64 float double`.
+`pattern` and the names in `patternProperties` are patterns of JavaScript with the flag `u`: `script.ported.pattern` reads them.
 A schema that is wrong raises an error that starts with `JSON schema compile error`: two tests of Bruno compare that.
 
 ```lua
