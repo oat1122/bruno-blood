@@ -98,11 +98,17 @@ C1 กับ C2 ใช้ผู้เขียนคนเดียวแล้�
 | B18 schema และตรวจ query ของ GraphQL | แก้แล้ว รอตรวจซ้ำ | ผู้ประสานงาน (C) | X | fix/graphql | ae08779 | 1 | อ่าน introspection และ SDL · ตรวจ เติมคำ |
 | V10 หน้า GraphQL | แก้แล้ว รอตรวจซ้ำ | ผู้ประสานงาน (C) | X | fix/graphql | ae08779 | 1 | เฟรมช้าสุด 7.5 ms กับ 5,000 types · ภาพ `docs/design/screens/graphql*.png` |
 | V13 ตัวอย่างคำตอบ | แก้แล้ว รอตรวจซ้ำ | ผู้ประสานงาน (C) | X | feat/examples | 602c813, 294ee7c, e2de06f | 2 | แท็บ Examples เก็บจากคำตอบ แก้ และลองส่ง · ค่าลับและ cookie เป็น `<hidden>` · ภาพ `docs/design/screens/request-examples-*.png` |
-| X7 หน้า Git และ clone | ตรวจแล้ว กำลังแก้ 20 ข้อ | ผู้ประสานงาน (C) | X astra high | fix/git4 | 8e905f2, d6a9139, 16752f6, fcbc859 | 3 | เทสต์กับ Git จริงในโฟลเดอร์ชั่วคราว |
+| X7 หน้า Git และ clone | แก้แล้ว รอตรวจซ้ำ | ผู้ประสานงาน (C) แล้ว C opus high | X astra high | fix/git4 | fcfa720, 546b5ad | 4 | แก้ครบ 20 ข้อและเพิ่มอีก 3 · เทสต์กับ Git จริงในโฟลเดอร์ชั่วคราว |
 | B19 อ่าน `.proto` และ descriptor | รอตรวจ | X astra high | C | feat/proto | 554a484 | 0 | เทสต์ 22/22 · อ่าน 11 ไฟล์ 113 µs |
 | W8 นำเข้าไฟล์เดียวของ Bruno (OpenCollection, JSON) และ environment หลายตัว | รอตรวจ | ผู้ประสานงาน (C) | X | feat/bundle | 9d1d49c | 0 | ไฟล์ของต้นแบบ 11 ไฟล์อ่านได้ครบ |
 | A6 workspace + U19 ส่วนที่เหลือ | รอตรวจ | ผู้ประสานงาน (C) | X | feat/workspace | – | 0 | environment ที่ใช้ร่วมกันและที่สืบทอด ในแอปและ CLI · เมนูสลับ collection · นำเข้า workspace ของ Bruno ทั้งก้อน |
-| X4 mock server | รอตรวจ (รวมในงาน X5) | X astra high | C | feat/mock | dc2e114 | 0 | เทสต์ 29/29 ครอบ 93 จาก 112 กรณีของต้นแบบ · 275,000 ครั้ง/วิ ที่ 50 การเชื่อมต่อ |
+| X4 mock server | รอตรวจ | X astra high | C | feat/mock | dc2e114 | 0 | เทสต์ 29/29 ครอบ 93 จาก 112 กรณีของต้นแบบ · 275,000 ครั้ง/วิ ที่ 50 การเชื่อมต่อ |
+| X5 หน้า mock server | รอตรวจ | ผู้ประสานงาน (C) | X | feat/mockpage | f9ddd43 | 0 | เทสต์ 34/34 · ภาพ `docs/design/screens/mock-*.png` |
+| J4 แปลงสคริปต์ทั้ง collection พร้อมหน้าจอ | รอตรวจ | X astra high, หน้าจอโดยผู้ประสานงาน (C) | C, หน้าจอโดย X | feat/turnup, feat/turn-page | 9e73941, c018e9f, af70e91 | 0 | ไม่ทับ Lua ที่คนแก้เอง · ภาพ `docs/design/screens/scripts-*.png` |
+| W7 ส่งออก OpenAPI + ปุ่มใน W10 | รอตรวจ | X astra high, ปุ่มโดยผู้ประสานงาน (C) | C, ปุ่มโดย X | feat/apiwrite, feat/exports | 2389d3d, e733d6e | 0 | ⌥⌘E · เทสต์ 967/967 ของส่วนที่แตะ |
+| B14 NTLM | รอตรวจ | X astra high | C | feat/ntlm | 4582b07 | 0 | เทสต์ 7/7 และ 264/264 ของการส่ง · ยังไม่ได้ลองกับ server อื่น · ยังไม่มี: ยิงโหลด, proxy, Kerberos |
+| B20 เรียก gRPC | กำลังตรวจ | C opus max | X astra high | feat/grpc | 838661a | 0 | เรียกทีละครั้ง 53,151 ครั้ง/วิ · stream 100,000 ข้อความ 27 ms · ยังไม่ได้ลองกับ server อื่น |
+| X18 แท็บ App และไฟล์ข้อความเดียว | รอตรวจ | ผู้ประสานงาน (C) | X | feat/app-tab | – | 0 | เปิดไฟล์ app และโมดูล Lua จากแถบข้างมาแก้ได้ · ภาพ `docs/design/screens/{app-code,module}.png` |
 
 ## ผลวัดของแอปล่าสุด
 
