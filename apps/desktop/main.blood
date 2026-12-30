@@ -210,6 +210,7 @@ priv fn switchboard(hub: request.websocket.Hub, lines: std.sync.Channel<desktop.
 
 @derive(Copy)
 priv struct Queue {
+    lookup: view desktop.search.Worker
     assistant: view std.sync.Channel<desktop.ai.Work>
     files: view std.sync.Channel<desktop.shell.Job>
     sends: view std.sync.Channel<desktop.shell.Job>
@@ -368,6 +369,9 @@ priv fn drive(mut s: desktop.shell.State, queue: Queue, mut measure: desktop.she
                 if result.brings_cookies() && queue.cookies.len() == 0 { let _ = queue.cookies.send(.Look) }
                 let _ = r.send(mut s, ui.app.MAIN, .Complete(Box.new(move result)), desktop.shell.on)
             }
+            while queue.lookup.replies.try_recv() is .Ok(news) {
+                let _ = r.send(mut s, ui.app.MAIN, .Searching(move news), desktop.shell.on)
+            }
             for byte in signal.view_of() {
                 if desktop.shell.command(byte) is .Some(picked) { let _ = r.send(mut s, ui.app.MAIN, .Bar(picked), desktop.shell.on) }
             }
@@ -376,6 +380,10 @@ priv fn drive(mut s: desktop.shell.State, queue: Queue, mut measure: desktop.she
         if s.workspace.folder != window.folder {
             window.folder = s.workspace.folder.clone()
             if queue.folders.send(window.folder.clone()) is .Err(_) { return }
+        }
+        if desktop.shell.lookup(mut s, queue.lookup) is .Some(msg) {
+            let _ = r.send(mut s, ui.app.MAIN, .Searching(move msg), desktop.shell.on)
+            r.wake_now()
         }
         desktop.ai.dispatch(mut s.assistant, queue.assistant, s.settings.values)
         for key in move desktop.settings.key_jobs(mut s.settings) { let _ = queue.assistant.send(.Key(move key)) }
@@ -455,16 +463,20 @@ priv fn run(mut measure: desktop.shell.Measurement, sync_home: str, move given: 
     defer assistant.release()
     let brain = ai.provider.Desk.new()
     defer brain.release()
-    let queue = Queue { assistant, syncs, fetching, files, sends, folders, loads, stop, runs, halts, scripts, replies, cookies, gits, terminals, bell, mocks, lines, transfer, reader, writer }
+    let lookup = desktop.search.Worker.new()
+    defer lookup.release()
+    let queue = Queue { lookup, assistant, syncs, fetching, files, sends, folders, loads, stop, runs, halts, scripts, replies, cookies, gits, terminals, bell, mocks, lines, transfer, reader, writer }
     scope {
         let checks = fork { synchronise(queue, sync_home) }
         let desk = fork { worker(files, replies, writer) }
+        let searches = fork { searching(lookup, writer) }
         // One more, which carries the connections of HTTP/2.
         let couriers = [fork { courier(hub)? } for _ in 0..SENDS + 1]
         let names = [fork { request.send.resolve(hub) } for _ in 0..2]
         let others = fork { watcher(folders, replies, writer) }
         let crews = fork { crews(queue, stop, hub.home) }
         let outcome = try assisted(mut s, queue, mut measure, hub, brain)
+        lookup.stop()
         fetching.stop(std.u64.MAX)
         syncs.close()
         desktop.shell.shutdown(mut s)
@@ -481,6 +493,7 @@ priv fn run(mut measure: desktop.shell.Measurement, sync_home: str, move given: 
         sends.close()
         hub.stop()
         checks.join_ok()
+        searches.join_ok()
         desk.join_ok()
         others.join_ok()
         crews.join_ok()
@@ -642,5 +655,30 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Ne
             if benchmark { return measured(mut measure, hub, sockets) }
             live(mut measure, hub, sockets)
         } }
+    }
+}
+
+priv fn wake_search(writer: std.os.Fd) needs { std.sys.Net } {
+    // A full nonblocking pipe already has a wakeup waiting.
+    std.sys.Net.send(writer, [1u8]) ?? return
+}
+
+priv fn searching(w: desktop.search.Worker, writer: std.os.Fd)
+    needs { std.sys.Net, std.sys.Fs, model.contract.Files, std.tasks.Tasks } {
+    let sources: Vec<collection.search.Source> = []
+    while (try w.work.recv()) is .Ok(job) {
+        match move job {
+            .Sources(items) => sources = move items
+            .Walk { number, folder } => {
+                let skipped = collection.discover.walk(.{ folder, number, current: w.current }) { move pick =>
+                    if w.replies.send(.Found { number, pick: move pick }) is .Ok(_) { wake_search(writer) }
+                }
+                if w.current.load(.Acquire) == number {
+                    let _ = w.replies.send(.Done { number, skipped })
+                    wake_search(writer)
+                }
+            }
+            query => desktop.search.contents(w, sources, query) { wake_search(writer) }
+        }
     }
 }
