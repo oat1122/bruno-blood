@@ -39,7 +39,13 @@ pub enum Done {
 }
 
 /// Something that happened to one row.
-pub struct Step { row: u64, now: u64, what: What }
+pub struct Step {
+    row: u64
+    now: u64
+    what: What
+    /// What went over the network for a row that is over, without the bodies of the answers.
+    wire: Vec<model.contract.Exchange> = []
+}
 
 pub enum What { Waiting(runner.batch.Wait), Running, Over(Row) }
 
@@ -178,7 +184,7 @@ priv fn fire(order: Order, halts: std.sync.Channel<u64>, post: |move Done| -> ()
     let start = std.perf.now_ns()
     let summary = watched(order, halts, stop, board, start, post)
     let now = std.perf.now_ns() - start
-    post(.Progress { run: order.run, now, steps: std.sync.Mutex.into_inner(move board) })
+    post(.Progress { run: order.run, now, steps: hushed(std.sync.Mutex.into_inner(move board)) })
     post(.Ended { run: order.run, now, total: total_of(summary, order.suite), changes: move summary.changes })
 }
 
@@ -194,7 +200,7 @@ priv fn watched(order: Order, halts: std.sync.Channel<u64>, stop: runner.batch.S
         loop {
             match halts.recv_timeout(BEAT) {
                 .Ok(n) => { if n == OVER { break } else if n == order.run { stop.cancel() } }
-                .Err(.Timeout) => post(.Progress { run: order.run, now: std.perf.now_ns() - start, steps: taken(board) })
+                .Err(.Timeout) => post(.Progress { run: order.run, now: std.perf.now_ns() - start, steps: hushed(taken(board)) })
                 // The app is closing.
                 .Err(.Closed) => { stop.cancel(); break }
             }
@@ -212,54 +218,34 @@ priv fn reported(order: Order, stop: runner.batch.Stop, board: std.sync.Mutex<Ve
 
 priv fn taken(board: std.sync.Mutex<Vec<Step>>) -> Vec<Step> { board.with { mut steps => std.mem.take(mut steps) } }
 
+/// Hides cookies wherever the exchanges repeat them, as for a request that is sent by hand. It happens here because this
+/// thread has nothing else to do and the run does not wait for it.
+priv fn hushed(move steps: Vec<Step>) -> Vec<Step> {
+    for step in mut steps {
+        if step.wire.is_empty() { continue }
+        let kept = request.send.Keepsake { timeline: .{ exchanges: std.mem.take(mut step.wire) }, whole: true }
+        let request.send.Keepsake { timeline, .. } = (move kept).covered(.Some(request.send.Veil.new([])))
+        step.wire = move timeline.exchanges
+    }
+    steps
+}
+
 /// Keeps what the runner reports for the next look.
 priv layer Log(board: std.sync.Mutex<Vec<Step>>, start: u64, count: u64): runner.batch.Reports {
     fn emit(move event: runner.batch.Event) {
         let now = std.perf.now_ns() - start
+        let wire: Vec<model.contract.Exchange> = []
         let (at, what) = match move event {
             // Every row begins like this.
             .State(_) | .Waiting { why: .Queue, .. } => return
             .Waiting { at, why } => (at, What.Waiting(why))
             .Running(at) => (at, What.Running)
-            .Result { at, result, reason, printed } => (at, What.Over(row_of(move result, reason, move printed)))
-        }
-        board.with { mut steps => steps.push(Step { row: at.round.to_u64() * count + at.index, now, what: move what }) }
-    }
-}
-
-/// The longest piece of a body that is kept.
-priv const PIECE: u64 = 2000
-
-priv fn row_of(move result: model.contract.SendResult, reason: str, move printed: Vec<str>) -> Row {
-    let passed = result.passed()
-    let model.contract.SendResult { outcome, timeline, tests, assertions, .. } = move result
-    let report = Report { reason: reason.clone(), found: .{ tests, assertions, printed } }
-    let row = Row { mark: if passed { .Passed } else { .Failed } }
-    // The answer itself still has the keys that the address was sent with; the timeline has them hidden.
-    for x in timeline.exchanges { if x.cause is .Request | .Redirect { report.url = x.sent.url.clone() } }
-    match move outcome {
-        .Skipped => row.mark = .Skipped
-        // The person stopped it, so nothing is wrong with the request.
-        .Failed(f) if f.kind is .Cancelled => { row.mark = .Skipped; report.reason = "stopped" }
-        .Failed(f) => report.failure = .Some(move f)
-        .Answered(a) => {
-            row.status = a.head.status
-            row.size = a.wire_size
-            if !passed || a.head.status >= 400 {
-                let end = std.num.min(PIECE, a.body.len())
-                report.body = net.decode.text(a.body[..end], a.head.header("content-type") ?? "")
-                if end < a.body.len() { report.body.push("…") }
+            .Result { at, result, reason, printed, speakers } => {
+                wire = std.mem.take(mut result.timeline.exchanges)
+                for x in mut wire { x.body = []; x.sent.body.truncate(PIECE) }
+                (at, What.Over(row_of(move result, wire, reason, move printed, speakers)))
             }
         }
-    }
-    row.report = .Some(Box.new(move report))
-    row
-}
-
-priv fn total_of(s: runner.batch.Summary, suite: runner.plan.Suite) -> Total {
-    Total {
-        tests: s.tests, tests_passed: s.tests_passed
-        elapsed: s.elapsed_ns, beside: s.overlap_percent, serial: s.serial
-        stopped: s.stopped == "cancelled", bailed: s.stopped == "bail", problems: ["${suite.entries[p.at.index].request.name}: ${p.message}" for p in s.issues]
+        board.with { mut steps => steps.push(Step { row: at.round.to_u64() * count + at.index, now, what: move what, wire: move wire }) }
     }
 }
