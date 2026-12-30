@@ -1,0 +1,133 @@
+namespace mock.files
+
+priv fn sample() -> File {
+    let s = mock.engine.Server { name: "Test", port: 4321, delay_ms: 42, auto_start: true }
+    s.add("POST", "/a/:id", .{ name: "created", operation: .Any, rules: [
+        .{ source: "path", key: "id", operator: "eq", value: "10" },
+        .{ source: "header", key: "X-Mode", operator: "matches", value: "^fast" }
+    ], response: .{ status: 201, status_text: "Created", format: .Text,
+        headers: [.{ name: "X-Q", value: " x " }], body: "before\n```\n[example]\nafter\n" } })
+    s.add("POST", "/a/:id", .{ name: "other" })
+    File { server: s }
+}
+
+test "file round trip keeps rules, response, headers, fences, settings, and comments" {
+    let text = write(sample())?
+    assert text.starts_with("mock 1\n")
+    assert !text.contains("uid:")
+    let src = text.replace("port:", "# keep\nextra: setting\nport:").replace("@source path", "@future mark\n@source path")
+    src.push("[unrecognized]\nother: 10\n")
+    let file = read(src)?
+    assert write(file)? == src
+    assert file.server.port == 4321 && file.server.delay_ms == 42 && file.server.auto_start
+    assert file.server.routes[0].answers.len() == 2
+    let q = mock.engine.Asked { method: "POST", target: "/a/10" }
+    let r = mock.engine.choose(file.server, q)
+    assert r.status == 201 && r.headers[0].value == " x "
+    assert r.body == sample().server.routes[0].answers[0].response.body
+    file.server.port = 4567
+    file.server.routes[0].answers[0].rules[0].value = "11"
+    let saved = write(file)?
+    assert saved.contains("# keep\nextra: setting\nport: 4567") && saved.contains("@future mark")
+    assert saved.ends_with("[unrecognized]\nother: 10\n")
+    assert mock.engine.choose(read(saved)?.server, q).status == 200
+}
+
+test "newer is read only and malformed cannot become empty" {
+    let file = read("mock 2\nname: next\n")?
+    assert file.read_only && file.server.name == "next"
+    assert (try write(file)) is .Err(model.Problem { kind: .TooNew, .. })
+    assert (try read("mock 1\n[vars]\nport: 65536\n")).is_err()
+    assert (try read("mock 1\n[example]\nname: ```\nmissing")).is_err()
+    assert (try read("http 1\n")).is_err()
+}
+
+test "saved examples use owner route, with unique names and independent edits" {
+    let r = model.Request { method: .Post, url: "{{base}}/pets/{{id}}?a=b", examples: [
+        .{ name: "Pet", url: "/1", response: .{ status: 201 } }, .{ name: "pet", response: .{ status: 404 } }
+    ] }
+    let s = from_collection([r])
+    assert s.routes.len() == 1 && s.routes[0].method == "POST" && s.routes[0].path == "/pets/:id"
+    assert s.routes[0].answers[1].name == "pet (2)"
+    let file = read(write(File { server: s })?)?
+    file.server.routes[0].answers[1].name = "PET"
+    assert (try write(file)).is_err()
+    file.server.routes[0].answers[1].name = "missing"
+    assert read(write(file)?)?.server.routes[0].answers[1].response.status == 404
+    let _ = file.server.routes[0].answers.remove(0)?
+    assert read(write(file)?)?.server.routes[0].answers[0].name == "missing"
+}
+
+test "per-server files, unique names, clean filenames, collision suffix, listing and external writes" {
+    provide { model.contract.Files.Fake } {
+        assert load("/w/mocks/Missing.api")?.is_none()
+        let a = sample()
+        a.server.name = "a/b"
+        let path = save("/w", "", mut a)?
+        assert path == "/w/mocks/a-b.api"
+        let other = sample()
+        other.server.name = "A/b"
+        assert (try save("/w", "", mut other)) is .Err(.Duplicate(_))
+        other.server.name = "a:b"
+        let second = save("/w", "", mut other)?
+        assert second == "/w/mocks/a-b-2.api"
+        other.server.name = "A/B"
+        assert (try save("/w", second, mut other)) is .Err(.Duplicate(_))
+        other.server.name = "renamed"
+        assert save("/w", second, mut other)? == second
+        let blank = sample()
+        blank.server.name = "???"
+        assert save("/w", "", mut blank)? == "/w/mocks/untitled.api"
+        a.server.port = 4111
+        model.contract.FilesControl.fail_next(path, .Denied)
+        assert (try save("/w", path, mut a)).is_err()
+        let .Some(loaded) = load(path)? else { assert false; return }
+        assert loaded.server.port == 4321 && loaded.server.name == "a/b"
+        assert loaded.server.routes[0].answers[1].name == "other"
+        model.contract.FilesControl.put("/w/mocks/.backup/old.api", "mock 1\n")
+        model.contract.FilesControl.put("/w/mocks/bad.api", "broken\n")
+        let (all, broken) = list("/w")?
+        assert all.len() == 3 && broken.len() == 1
+        model.contract.FilesControl.put(path, "mock 1\nname: external\n")
+        assert (try save("/w", path, mut a)) is .Err(.Disk(model.contract.FileError { kind: .Changed, .. }))
+        assert model.contract.FilesControl.text_of(path) == .Some("mock 1\nname: external\n")
+    }
+}
+
+test "edit response beside docs and unknown route, reload, and trash only the chosen file" {
+    provide { model.contract.Files.Fake } {
+        let raw = "mock 1\nname: Mixed\n\n[docs]\n```\nHand written\n```\n\n[future.route]\nmode: graphql\n"
+        let file = read(raw)?
+        assert file.server.routes.is_empty()
+        file.server.add("GET", "/", .{ name: "root" })
+        let path = save("/local", "", mut file)?
+        file.server.routes[0].answers[0].response.body = "changed"
+        assert save("/local", path, mut file)? == path
+        let .Some(copy) = load(path)? else { assert false; return }
+        assert copy.source.contains("Hand written") && copy.source.contains("[future.route]")
+        assert mock.engine.choose(copy.server, .{}).body == "changed"
+        model.contract.Files.trash(path)?
+        assert load(path)?.is_none()
+    }
+}
+
+test "two hand-authored equal names stay attached to the correct examples on rename" {
+    let src = "mock 1\nname: A\n[example]\nname: same\nurl: /pets\ncustom: first\n[example]\nname: same\nurl: /pets\ncustom: second\n"
+    for i in 0u64..2 {
+        let f = read(src)?
+        assert f.server.routes[0].answers[0].origin != f.server.routes[0].answers[1].origin
+        f.server.routes[0].answers[i].name = "renamed"
+        let text = write(f)?
+        let id = if i == 0 { "first" } else { "second" }
+        assert text.contains("name: renamed\nurl: /pets\ncustom: $id")
+        assert read(text)?.server.routes[0].answers[i].name == "renamed"
+    }
+}
+
+test "settings syntax in a body is literal even in CRLF files" {
+    let src = "mock 1\r\nname: A\r\n[vars]\r\nport: 4001\r\n[example]\r\nname: sample\r\n[example.response]\r\n```\r\n[vars]\r\n[example.rules]\r\n```\r\n"
+    let f = read(src)?
+    assert f.server.port == 4001
+    assert f.server.routes[0].answers[0].response.body == "[vars]\n[example.rules]"
+    assert write(f)? == src
+}

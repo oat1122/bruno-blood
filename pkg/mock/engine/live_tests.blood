@@ -1,0 +1,151 @@
+namespace mock.engine
+
+priv const GET: str = "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"
+
+priv fn dial(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+}
+
+priv fn once(live: Live, raw: str) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let fd = dial(live.port)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, raw)?
+    let rx = std.bytes.Bytes.new()
+    while std.sys.Net.recv_upto(fd, mut rx, 32768)? != 0 {}
+    rx.to_str()?
+}
+
+priv fn service(name: str) -> Server {
+    let s = Server { port: 0 }
+    s.add("GET", "/", named(name, []))
+    s
+}
+
+@timeout(ms: 20000)
+test "two independent ports and whole reloads between 1000 requests" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks } {
+        let a = start(service("one"))?
+        defer a.release()
+        let b = start(service("two"))?
+        defer b.release()
+        assert a.port != 0 && a.port != b.port
+        scope {
+            let t = fork { try a.serve() }
+            let u = fork { try b.serve() }
+            defer { a.stop(); b.stop(); assert std.tasks.Task.join_ok(move t).is_ok(); assert std.tasks.Task.join_ok(move u).is_ok() }
+            let fd = dial(a.port)?
+            defer std.sys.Net.close_quiet(move fd)
+            for i in 0u64..1000 {
+                if i == 500 { a.change(service("new")) }
+                std.sys.Net.send(fd, GET)?
+                let rx = std.bytes.Bytes.new()
+                let want = if i < 500 { "one" } else { "new" }
+                while !rx.to_str()?.ends_with(want) {
+                    assert std.sys.Net.recv_upto(fd, mut rx, 1024)? > 0
+                    assert rx.len() < 1024
+                    if rx.to_str()?.contains("\r\n\r\n") && rx.to_str()?.ends_with("one") { assert want == "one" }
+                }
+            }
+            assert once(b, "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?.ends_with("two")
+            let log = a.batch()
+            assert log.len() == 500 && log[0].name == "new" && a.batch().is_empty()
+        }
+    }
+}
+
+test "occupied port suggests another, free after release" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let a = start(service("one"))?
+        let port = a.port
+        let next: Option<u16> = match (try start(Server { port })) {
+            .Ok(other) => { other.release(); .None }
+            .Err(.Taken { next, .. }) => next
+            .Err(.Io(_)) => .None
+        }
+        a.release()
+        assert next.is_some()
+        let b = start(Server { port })?
+        b.release()
+    }
+}
+
+@timeout(ms: 10000)
+test "bad JSON, interim status, malformed framing, chunked and oversized bodies" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks } {
+        let s = service("ok")
+        s.add("GET", "/proto", .{ response: .{ status: 101 } })
+        s.add("POST", "/orders", named("chunk", [.{ source: "body", key: "x", value: "1" }]))
+        let a = start(move s)?
+        defer a.release()
+        scope {
+            let t = fork { try a.serve() }
+            defer { a.stop(); assert std.tasks.Task.join_ok(move t).is_ok() }
+            let head = "POST /orders HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\n"
+            let bad = once(a, "${head}Content-Length: 1\r\n\r\n{")?
+            assert bad.contains("400 Bad Request") && bad.ends_with("{\"error\":\"Request body is not valid JSON\"}")
+            let interim = once(a, "GET /proto HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?
+            assert interim.contains("500") && interim.contains("101 is an interim status")
+            assert once(a, "${head}Content-Length: 10485761\r\n\r\n")?.contains("413")
+            assert once(a, "${head}Content-Length: -1\r\n\r\n")?.contains("400")
+            assert once(a, "${head}Transfer-Encoding: chunked\r\n\r\n7\r\n{\"x\":1}\r\n0\r\n\r\n")?.ends_with("chunk")
+            let log = a.batch()
+            assert log[0].status == 400 && log[0].path == "/orders" && log[0].error.contains("not valid JSON")
+            assert log[1].status == 500 && log[1].name == "Mock Response"
+        }
+    }
+}
+
+@timeout(ms: 10000)
+test "stop during delayed answer and incomplete requests" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks } {
+        let s = service("wait")
+        s.delay_ms = 60000
+        let live = start(move s)?
+        defer live.release()
+        scope {
+            let fd = dial(live.port)?
+            defer std.sys.Net.close_quiet(move fd)
+            let slow = Vec.new_linear<std.os.Fd>()
+            defer std.Vec.drain_with(move slow) { move socket => std.sys.Net.close_quiet(move socket) }
+            let t = fork { try live.serve() }
+            defer {
+                let before = std.perf.now_ns()
+                live.stop()
+                assert std.tasks.Task.join_ok(move t).is_ok()
+                assert std.perf.now_ns() - before < 50000000
+            }
+            std.sys.Net.send(fd, GET)?
+            for _ in 0u64..4 {
+                for _ in 0u64..50 { slow.push(dial(live.port)?) }
+                let probe = once(live, "OPTIONS / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?
+                assert probe.starts_with("HTTP/1.1 204")
+            }
+            assert live.batch().any({ e => e.delay_ms == 60000 && e.name == "wait" })
+        }
+    }
+}
+
+test "sensitive path parameter hidden even without a path rule" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let s = Server { port: 0 }
+        s.add("GET", "/users/:access_token", named("ok", []))
+        let live = start(s.clone())?
+        defer live.release()
+        let q = Asked { target: "/users/example-only?api_key=fake" }
+        record(live, q, choose(s, q))
+        assert live.batch()[0].path == "<redacted>"
+    }
+}
+
+test "body rejection cannot reveal a sensitive path" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let s = Server { port: 0 }
+        s.add("POST", "/reset/:token", named("ok", []))
+        let live = start(s.clone())?
+        defer live.release()
+        let q = Asked { method: "POST", target: "/reset/fictional", body: "{",
+            headers: [.{ name: "Content-Type", value: "application/json" }] }
+        record(live, q, choose(s, q))
+        assert live.batch()[0].path == "<redacted>"
+    }
+}

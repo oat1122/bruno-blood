@@ -1,0 +1,101 @@
+namespace mock.engine
+
+priv const LIMIT: u64 = 10_485_760
+
+/// Resolves a complete request against one immutable snapshot, without I/O or sleeping.
+pub fn choose(server: view Server, asked: Asked) -> Chosen {
+    let method = std.text.upper(asked.method)
+    let path = request_path(asked.target)
+    let result = decide(server, asked, (method, path))
+    if result.reason is .Invalid && result.candidates.is_empty() { result.redact_path = hidden_path(server, asked) }
+    cors(mut result, asked)
+    result
+}
+
+priv fn hidden_path(server: Server, asked: Asked) -> bool {
+    for f in matches(server, std.text.upper(asked.method), request_path(asked.target)) {
+        if f.params.any({ h => sensitive(h.name) }) { return true }
+    }
+    false
+}
+
+priv fn request_path(target: str) -> str {
+    let end = target.find("?") ?? target.len()
+    if end < 2 { return "/" }
+    if target.byte(end - 1) == '/' { end -= 1 }
+    target[..end].clone()
+}
+
+priv fn decide(server: Server, asked: Asked, key: (str, str)) -> Chosen {
+    if asked.body.len() > LIMIT { return invalid(413, "Request body is too large") }
+    let encoding = std.text.lower(header(asked.headers, "content-encoding") ?? "identity")
+    if encoding != "identity" { return invalid(415, "Request body encoding is not supported") }
+    let media = std.text.lower(header(asked.headers, "content-type") ?? "")
+    for field in media.split(";") {
+        if field.trim().starts_with("charset=") && !field.contains("utf-8") && !field.contains("utf8") {
+            return invalid(415, "Request body charset is not supported")
+        }
+    }
+    let body = (try std.json.Value.parse(asked.body)).ok()
+    if !asked.body.is_empty() && media.starts_with("application/json") && body.is_none() {
+        return invalid(400, "Request body is not valid JSON")
+    }
+    let ctx = Context { headers: asked.headers.clone(), query: query_of(asked.target), body }
+    let redact_path = false
+    let trace: Vec<Candidate> = []
+    let chosen: Option<u64> = .None
+    let fallback: Option<u64> = .None
+    for f in matches(server, key.0, key.1) {
+        if f.params.any({ h => sensitive(h.name) }) { redact_path = true }
+        let row = server.routes[f.index]
+        for i in 0..row.answers.len() {
+            let answer = row.answers[i]
+            let c = candidate(answer, ctx, f)
+            c.answer = i
+            if c.checks.is_empty() && fallback.is_none() { fallback = .Some(trace.len()) }
+            else if !c.checks.is_empty() && c.matched && chosen.is_none() { chosen = .Some(trace.len()) }
+            trace.push(c)
+        }
+    }
+    let winner = if chosen.is_some() { chosen } else { fallback }
+    let result = if winner is .Some(index) {
+        trace[index].selected = true
+        let selected = trace[index]
+        let response = server.routes[selected.route].answers[selected.answer].response
+        let reply = serve_answer(response, if chosen.is_some() { Reason.Specific } else { Reason.Fallback })
+        reply.delay_ms = server.delay_ms
+        reply
+    } else { missing(server, key, trace.len()) }
+    result.redact_path = redact_path
+    result.candidates = move trace
+    result
+}
+
+priv fn candidate(answer: Answer, ctx: Context, f: Fit) -> Candidate {
+    let c = Candidate { name: answer.name.clone(), route: f.index, answer: 0, operation: answer.operation }
+    let count: u64 = 0
+    for rule in answer.rules {
+        if rule.source.trim().is_empty() { continue }
+        let check = evaluate(rule, ctx, f)
+        if check.passed { count += 1 }
+        c.checks.push(move check)
+    }
+    c.matched = count == c.checks.len() || (answer.operation is .Any && count > 0)
+    c
+}
+
+@derive(std.Json)
+priv struct Miss { error: str, method: str, path: str, hint: str, availableRoutes: Vec<str> }
+
+priv fn missing(server: Server, key: (str, str), count: u64) -> Chosen {
+    if key.0 == "OPTIONS" { return Chosen { status: 204, reason: .Options } }
+    let routes = ["${r.method} ${r.path}" for r in server.routes]
+    routes.sort()
+    if routes.len() > 50 { routes.truncate(50) }
+    let body = std.json.encode(Miss {
+        error: if count == 0 { "No mock response found" } else { "No matching mock response" }
+        method: key.0.clone(), path: key.1.clone(), availableRoutes: routes
+        hint: if count == 0 { "Create a mock response for this route" } else { "Add or adjust mock response rules for this route" }
+    })
+    Chosen { status: 404, reason: if count == 0 { .NoRoute } else { .NoRuleMatch }, body, headers: [content("application/json")] }
+}

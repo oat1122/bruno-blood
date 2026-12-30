@@ -1,0 +1,89 @@
+namespace mock.engine
+
+priv fn footprint() -> u64 needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let command = std.sys.command("/usr/bin/footprint")
+    for arg in ["-f","bytes","-p","${std.sys.Process.pid()}"] { std.sys.arg(mut command, arg) }
+    let text = std.sys.Process.run(command)?.stdout
+    for line in text.lines() {
+        let s = line.trim()
+        if s.starts_with("phys_footprint:") {
+            for word in s.split(" ") { let n = std.num.parse_u64(word) ?? continue; return n }
+        }
+    }
+    0
+}
+
+priv fn stats(move values: Vec<u64>) -> str {
+    values.sort()
+    "${values[values.len()/2]} [${values[0]}..${values[values.len()-1]}]"
+}
+
+priv fn load_round(sockets: Vec<std.os.Fd>, target: str) -> u64 needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let request = "GET $target HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    let start = std.perf.now_ns()
+    let rx = std.bytes.Bytes.new()
+    for _ in 0u64..20 {
+        for fd in sockets { std.sys.Net.send(fd, request)? }
+        for fd in sockets {
+            rx.clear()
+            loop {
+                if std.sys.Net.recv_upto(fd, mut rx, 4096)? == 0 { return 0 }
+                let reply = rx.to_str()?
+                if reply.ends_with("\r\n\r\nok") && reply.starts_with("HTTP/1.1 200 ") { break }
+                if reply.len() > 4096 { return 0 }
+            }
+        }
+    }
+    1000000000000u64 / (std.perf.now_ns() - start)
+}
+
+@tag("slow")
+@timeout(ms: 60000)
+test "idle memory and fifty loopback connections" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let before = footprint()?
+        let begin = std.perf.now_ns()
+        let live = start(service("ok"))?
+        let bound = std.perf.now_ns() - begin
+        defer live.release()
+        let stopped = 0u64
+        let fds = Vec.new_linear<std.os.Fd>()
+        defer std.Vec.drain_with(move fds) { move fd => std.sys.Net.close_quiet(move fd) }
+        scope {
+            let ready = std.sync.WaitFlag.new()
+            let worker = fork { ready.notify_all(); try live.serve() }
+            defer {
+                let t = std.perf.now_ns()
+                live.stop()
+                assert std.tasks.Task.join_ok(move worker).is_ok()
+                stopped = std.perf.now_ns() - t
+            }
+            assert ready.wait_timeout(1000000000)
+            let idle = footprint()?
+            assert before > 0 && idle > 0
+            std.sys.Stdio.write_out("bind_ns=$bound before_bytes=$before idle_bytes=$idle delta_bytes=${idle.to_i64()-before.to_i64()}\n")?
+            for _ in 0u64..50 { fds.push(dial(live.port)?) }
+            let s = Server { port: 0 }
+            for i in 0u64..1000 { s.routes.push(.{ path: "/$i", answers: [named("ok", [])] }) }
+            let q = Asked { target: "/999" }
+            let times: Vec<u64> = []
+            for _ in 0u64..11 {
+                let t = std.perf.now_ns()
+                let total = 0u64
+                for _ in 0u64..1000 { total += choose(s, q).status.to_u64() }
+                times.push((std.perf.now_ns() - t) / 1000)
+                assert total == 200000
+            }
+            std.sys.Stdio.write_out("choose_1000_ns=${stats(move times)}\n")?
+            for target in ["/", "/999"] {
+                if target == "/999" { live.change(s) }
+                assert load_round(fds, target)? > 0
+                let rates: Vec<u64> = []
+                for _ in 0u64..11 { rates.push(load_round(fds, target)?) }
+                assert !rates.contains(0)
+                std.sys.Stdio.write_out("connections=50 path=$target req/s=${stats(move rates)}\n")?
+            }
+        }
+        std.sys.Stdio.write_out("stop_join_ns=$stopped\n")?
+    }
+}
