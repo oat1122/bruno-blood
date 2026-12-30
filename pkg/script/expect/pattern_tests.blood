@@ -1,0 +1,101 @@
+namespace script.expect
+
+test "match uses JavaScript classes and flags through script.check" {
+    let src = r#"
+      test("patterns",function()
+        expect("a\nZ").to.match("/^a.z$/is")
+        expect("a\nZ").to.match("/^Z/m")
+        expect("🙂").to.match("[^]")
+        expect("123").to.match("^\\d+$")
+        expect("๑").to.Not.match("\\d")
+        expect("ab").to.match("a(?=b)")
+        expect("abc").to.match("/abc/g")
+        expect("a/b").to.match("/a\\/b/i")
+        expect("abc").to.Not.match("/bc/y")
+        expect(nil).to.Not.match(".*")
+      end)
+      test("invalid",function() expect("x").to.Not.match("[") end)
+      test("flags",function() expect("x").to.match("/x/ii") end)
+    "#
+    provide { std.tasks.PoolTasks } {
+        let rows = results(src)?
+        assert rows[0].message == ""
+        assert rows[0].status == .Passed
+        assert rows[1].status == .Failed && rows[1].script_error
+        assert rows[2].status == .Failed && rows[2].script_error
+    }
+}
+
+priv const SLOW: str = r#"test('before',function() end)
+test('pattern',function()
+  local s=('a'):rep(3000)..'!'
+  while true do pcall(function() expect(s).to.match('(?=a)^(a+)+$') end) end
+end)"#
+
+@derive(Copy)
+priv struct Probe {
+    template: view script.engine.Template
+    program: view script.engine.Script
+    json: view script.engine.Script
+    lib: view Library
+    rows: view std.sync.Mutex<Vec<model.contract.TestResult>>
+}
+
+priv fn run_probe(p: Probe, how: script.engine.Run) -> Result<(), script.engine.Failure> {
+    provide { script.engine.Host.Nothing, script.value.Json(p.json), Tests(p.lib, p.rows, .Tests) } {
+        try script.engine.run(p.template, p.program, how)
+    }
+}
+
+@timeout(ms: 30_000)
+test "stop while matching returns within 50 ms and retains completed tests" {
+    let template = script.engine.Template.new([script.value.module(), module()], 7)?
+    let json = script.value.library()?
+    let program = script.engine.compile("stop.lua", SLOW)?
+    let memory = script.engine.Memory.new()
+    let stop = std.sync.Atomic.new(false)
+    let lib = library()?
+    let events = std.sync.Channel.new<()>(2)
+    let rows = std.sync.Mutex.new(Vec.new<model.contract.TestResult>())
+    let p = Probe { template, program, json, lib, rows }
+    let (ran, us, active) = provide { std.tasks.PoolTasks } {
+        scope {
+            let worker = fork {
+                if lib.inbox.recv_timeout(2_000_000_000) is .Ok(job) {
+                    let _ = events.try_send(())
+                    respond(move job)
+                    let _ = events.try_send(())
+                }
+            }
+            let task = fork {
+                let end = run_probe(p, script.engine.Run.new(stop, memory))
+                (move end, std.perf.now_ns())
+            }
+            let active = events.recv_timeout(2_000_000_000) is .Ok(_) && events.recv_timeout(5_000_000) is .Err(.Timeout)
+            let from = std.perf.now_ns()
+            stop.store(true, .Release)
+            let (out, ended) = std.tasks.Task.join_ok(move task)
+            lib.stop()
+            std.tasks.Task.join_ok(move worker)
+            (move out, std.u64.saturating_sub(ended, from) / 1000, active)
+        }
+    }
+    lib.release()
+    let got = rows.into_inner()
+    events.release()
+    assert active
+    assert ran is .Err(f) && f.kind is .Cancelled
+    assert got == [model.contract.TestResult { name: "before", status: .Passed, line: 1 }]
+    assert memory.used() == 0
+    provide { std.sys.Host } { std.sys.Stdio.write_out("match stop $us us\n")? }
+    assert us < 50_000
+}
+
+@timeout(ms: 30_000)
+test "the regex budget escapes both pcall and test" {
+    provide { std.tasks.PoolTasks } {
+        let got = execute(SLOW)?
+        assert got.fault is .Some(f) && f.kind is .Limit && f.message.contains("regular expression budget")
+        assert got.rows == [model.contract.TestResult { name: "before", status: .Passed, line: 1 }]
+    }
+}
