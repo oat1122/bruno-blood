@@ -1,0 +1,129 @@
+namespace net.grpc.call.peer
+
+/// Lines at once.
+priv const PLACES: u64 = 128
+priv const LISTENER: u64 = 0xffff
+
+/// One connection to a client.
+priv struct Guest {
+    id: std.sys.Token
+    number: u64
+    h2: http.H2Conn
+    out: std.bytes.Bytes
+    blocked: bool = false
+    jobs: Vec<Job> = []
+    /// Closes once everything is written.
+    leaving: bool = false
+    /// Neither says nor hears anything any more.
+    mute: bool = false
+}
+
+/// Serves until `stop`. Run it on a thread of its own.
+pub fn Stand.serve(s: Stand) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    provide { net.r#loop.Tcp } {
+        let io = net.r#loop.Connections.open(std.sys.SocketAddr.localhost(0), PLACES)?
+        let listener = s.listener.borrow().raw_fd()
+        std.sys.Poll.register(mut io.queue, listener, std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+        let guests: Vec<Guest> = []
+        let ended = try attend(s, mut io, mut guests)
+        for g in guests { net.r#loop.Transport.close(mut io, g.id) }
+        std.sys.Poll.deregister(mut io.queue, listener) ?? ()
+        io.shutdown()?
+        ended?
+    }
+}
+
+priv fn attend(s: Stand, mut io: net.r#loop.Connections, mut guests: Vec<Guest>)
+    needs { net.r#loop.Transport, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let events: Vec<std.sys.PollEvent> = []
+    let buf = std.bytes.Bytes.with_capacity(65536)
+    let number: u64 = 0
+    let once = false
+    while !s.over.load(.Acquire) {
+        let wait: u64 = 20_000_000
+        let i: u64 = 0
+        while i < guests.len() {
+            wait = std.num.min(wait, work_off(mut guests[i], std.perf.now_ns()))
+            if !flush(mut guests[i], mut io) || (guests[i].leaving && guests[i].out.is_empty()) {
+                net.r#loop.Transport.close(mut io, guests[i].id)
+                note(s, "${guests[i].number} closed")
+                let _ = guests.try_remove(i)
+                continue
+            }
+            i += 1
+        }
+        net.r#loop.Transport.poll(mut io, mut events, wait)?
+        for k in 0u64..events.len() {
+            let e: std.sys.PollEvent = events[k]
+            if e.token.raw == LISTENER {
+                while welcome(s, mut io, mut guests, number + 1) { number += 1 }
+                continue
+            }
+            let at = guests.find_index({ g => g.id == e.token }) ?? continue
+            if e.writable { guests[at].blocked = false }
+            if (e.readable || e.hangup || e.error) && !listen_to(s, mut guests[at], mut io, mut buf, mut once) {
+                net.r#loop.Transport.close(mut io, guests[at].id)
+                note(s, "${guests[at].number} closed")
+                let _ = guests.try_remove(at)
+            }
+        }
+    }
+}
+
+/// Takes one more connection in.
+priv fn welcome(s: Stand, mut io: net.r#loop.Connections, mut guests: Vec<Guest>, number: u64) -> bool
+    needs { net.r#loop.Transport, std.sys.Net, std.sys.Poll } {
+    if guests.len() >= PLACES { return false }
+    let .Ok(fd) = try std.sys.Net.accept_nonblocking(s.listener) else { return false }
+    let slot: u64 = 0
+    while guests.any({ g => net.r#loop.index(g.id) == slot }) { slot += 1 }
+    let id = std.sys.Token { raw: number * 65536 + slot }
+    if !net.r#loop.take(mut io, id, net.r#loop.Parcel { raw: std.os.into_raw(move fd) }) { return false }
+    let out = std.bytes.Bytes.new()
+    let config = http.H2Config { max_streams: s.manner.streams, initial_stream_window: s.manner.window, max_send_body: 0xffff_ffff, max_send_buffered: 0xffff_ffff, max_idle_frames: 1_000_000, max_resets: 1_000_000, ..http.H2Config.streaming() }
+    let h2 = http.H2Conn.open(.Server, config, mut out)
+    guests.push(Guest { id, number, h2, out })
+    note(s, "$number open")
+    true
+}
+
+/// Writes what waits. False when the connection is broken.
+priv fn flush(mut g: Guest, mut io: net.r#loop.Connections) -> bool needs { net.r#loop.Transport } {
+    while !g.blocked && !g.out.is_empty() {
+        match net.r#loop.Transport.write(mut io, g.id, g.out.view_of()) {
+            .Bytes(n) => {
+                g.blocked = n < g.out.len()
+                g.out.consume(n)
+            }
+            .Wait => { g.blocked = true }
+            _ => return false
+        }
+    }
+    true
+}
+
+/// Reads once and takes the requests out. False when the client is gone.
+priv fn listen_to(s: Stand, mut g: Guest, mut io: net.r#loop.Connections, mut buf: std.bytes.Bytes, mut once: bool) -> bool
+    needs { net.r#loop.Transport } {
+    buf.clear()
+    match net.r#loop.Transport.read(mut io, g.id, mut buf) {
+        .Bytes(_) => {}
+        .Wait => return true
+        _ => return false
+    }
+    if g.mute { return true }
+    let at: u64 = 0
+    loop {
+        match try g.h2.receive_stream(buf.view_of(), mut at, mut g.out) {
+            .Ok(.None) => return true
+            .Ok(.Some(event)) => take_in(s, mut g, move event, mut once)
+            .Err(e) => {
+                note(s, "${g.number}:${e.stream} broke ${e.code.to_u32()}")
+                if e.stream == 0 {
+                    g.leaving = true
+                    return true
+                }
+            }
+        }
+    }
+}

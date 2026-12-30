@@ -1,0 +1,161 @@
+namespace net.grpc.call.peer
+
+/// One call and how far its answer is.
+priv struct Job {
+    stream: u32
+    /// The last part of the path.
+    what: str
+    wants: Vec<(str, str)>
+    /// Bytes of the client that are no whole message yet.
+    came: std.bytes.Bytes = std.bytes.Bytes.new()
+    count: u64 = 0
+    asked: bool = false
+    due: u64 = 0
+    begun: bool = false
+    /// How often `first` still goes out, for `Many`.
+    left: u64 = 0
+    first: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Bytes that go out next.
+    back: std.bytes.Bytes = std.bytes.Bytes.new()
+    dead: bool = false
+}
+
+priv fn want(j: Job, name: str) -> str {
+    for (n, v) in j.wants { if n == name { return v.clone() } }
+    ""
+}
+
+priv fn has(j: Job, name: str) -> bool { j.wants.any({ w => w.0 == name }) }
+
+priv fn number(j: Job, name: str, usual: u64) -> u64 { std.num.parse_u64(want(j, name)) ?? usual }
+
+priv fn take_in(s: Stand, mut g: Guest, move event: http.H2StreamEvent, mut once: bool) {
+    match move event {
+        .Headers { stream, headers, end_stream } => {
+            let path = ""
+            let line = ""
+            let wants: Vec<(str, str)> = []
+            for f in headers {
+                let (name, value) = (std.text.from_utf8_lossy(f.name.view_of()), std.text.from_utf8_lossy(f.value.view_of()))
+                if name == ":path" { path = value.clone() }
+                line.push("$name=$value|")
+                if name.starts_with("x-") { wants.push((name, value)) }
+            }
+            note(s, "${g.number}:$stream $path $line")
+            let parts = path.split("/")
+            if wants.any({ w => w.0 == "x-once" }) {
+                if once { wants.clear() }
+                once = true
+            }
+            let job = Job { stream, what: plain_part(parts[parts.len() - 1]), wants, asked: end_stream }
+            if job.what == "One" { job.what = "Echo" }
+            if path.contains("/grpc.reflection.") { job.what = if path.contains("reflection.${s.known.version}.") { "ServerReflectionInfo" } else { "" } }
+            if has(job, "x-mute") { g.mute = true }
+            job.due = if has(job, "x-wait") { std.perf.now_ns() + number(job, "x-wait", 0) * 1_000_000 } else { 0 }
+            g.jobs.push(move job)
+        }
+        .Data { stream, bytes, end_stream } => {
+            let i = g.jobs.find_index({ j => j.stream == stream }) ?? return
+            g.jobs[i].came.push_bytes(bytes)
+            if !has(g.jobs[i], "x-deaf") { g.h2.release_stream_capacity(stream, bytes.len(), mut g.out) ?? () }
+            unwrap(s, mut g.jobs[i])
+            if end_stream { finish(s, g.number, mut g.jobs[i]) }
+        }
+        .Reset { stream, code } => {
+            note(s, "${g.number}:$stream reset $code")
+            g.jobs.retain({ j => j.stream != stream })
+        }
+        .GoAway { code, .. } => note(s, "${g.number} goaway $code")
+        _ => {}
+    }
+}
+
+/// Without the query, which nothing here asks for.
+priv fn plain_part(part: str) -> str { part[..std.bytes.find_byte(part, 0, part.len(), '?')].clone() }
+
+priv fn finish(s: Stand, guest: u64, mut j: Job) {
+    note(s, "$guest:${j.stream} end ${j.count}")
+    j.asked = true
+    if j.what == "Last" { j.back = j.first.clone() }
+}
+
+/// Takes whole messages out of what came, and says what goes back for them.
+priv fn unwrap(s: Stand, mut j: Job) {
+    let at: u64 = 0
+    while j.came.len() - at >= 5 {
+        let size = std.bytes.load_u32_be(j.came.view_of(), at + 1).to_u64() + 5
+        if j.came.len() - at < size { break }
+        j.count += 1
+        match j.what {
+            "Echo" => push_message(mut j, at, size)
+            "Last" => {
+                j.first.clear()
+                j.first.push_bytes(j.came.view_of()[at..at + size])
+            }
+            "Many" => {
+                if j.count == 1 { j.left = number(j, "x-count", 1) }
+                j.first.push_bytes(j.came.view_of()[at..at + size])
+            }
+            "ServerReflectionInfo" => {
+                let told = tell(s.known, j.came.view_of()[at + 5..at + size])
+                j.back.push_byte(0)
+                j.back.push_u32_be(told.len().to_u32())
+                j.back.push_bytes(told.view_of())
+            }
+            _ => {}
+        }
+        at += size
+    }
+    j.came.consume(at)
+}
+
+priv fn push_message(mut j: Job, at: u64, size: u64) {
+    if !has(j, "x-gzip") {
+        j.back.push_bytes(j.came.view_of()[at..at + size])
+        return
+    }
+    let small = std.compress.gzip.compress(j.came.view_of()[at + 5..at + size])
+    j.back.push_byte(1)
+    j.back.push_u32_be(small.len().to_u32())
+    j.back.push_bytes(small)
+}
+
+/// Answers a question of reflection.
+priv fn tell(known: Known, question: [u8]) -> std.bytes.Bytes {
+    let inner = std.bytes.Bytes.new()
+    // A question for a file or a symbol, else for the services.
+    if question.len() > 0 && (question[0] == 34 || question[0] == 26) {
+        let wanted = std.text.from_utf8_lossy(question[2..])
+        let files: Vec<Vec<u8>> = [f.clone() for f in known.files]
+        if wanted.starts_with("missing") || files.is_empty() {
+            let error = std.bytes.Bytes.new()
+            error.push_bytes([8u8, 5])
+            put(mut error, 18, "not found: $wanted")
+            put(mut inner, 58, error.view_of())
+            return inner
+        }
+        let all = std.bytes.Bytes.new()
+        for f in files { put(mut all, 10, f) }
+        put(mut inner, 34, all.view_of())
+        return inner
+    }
+    let all = std.bytes.Bytes.new()
+    for name in known.services {
+        let one = std.bytes.Bytes.new()
+        put(mut one, 10, name)
+        put(mut all, 10, one.view_of())
+    }
+    put(mut inner, 50, all.view_of())
+    inner
+}
+
+priv fn put(mut out: std.bytes.Bytes, key: u8, data: [u8]) {
+    out.push_byte(key)
+    let n = data.len()
+    while n > 127 {
+        out.push_byte((n % 128 + 128).to_u8())
+        n /= 128
+    }
+    out.push_byte(n.to_u8())
+    out.push_bytes(data)
+}
