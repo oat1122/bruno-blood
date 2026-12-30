@@ -1,0 +1,132 @@
+// What scripts that nobody trusts may do with a request that has a secret.
+namespace runner.pipeline
+
+/// `X-Key` has the secret `key`, `{{base}}` is the server, and the runtime variable `mask` stands before a secret.
+priv fn guarded_job(t: Town, lua: str) -> request.send.Job {
+    let j = secret_job(t, lua, KEY)
+    j.request.url = "{{base}}/echo"
+    j.request.headers = [.{ name: "X-Key", value: "{{key}}" }, .{ name: "X-Mask", value: "{{mask}}" }]
+    for (name, value) in [("base", "http://127.0.0.1:${t.port}"), ("way", "{{key}}"), ("plain", "{{place}}")] {
+        j.context.environment.variables.push(.{ name: name.clone(), value: value.clone() })
+    }
+    for name in ["other", "mask"] {
+        j.context.environment.variables.push(.{ name: name.clone(), secret: .Some(.Unsaved(model.Secret.new("made-up-$name"))) })
+    }
+    j.layers = [
+        .{ level: .Runtime, variables: [.{ name: "mask", value: "open" }] }
+        .{ level: .Process, variables: [.{ name: "MADE_UP", secret: .Some(.Unsaved(model.Secret.new("made-up-process"))) }] }
+    ]
+    j
+}
+
+priv const AWAY: str = "untrusted secret access: a script changed where a request with a secret goes"
+priv const BROUGHT: str = "untrusted secret access: a script brought a secret into the request"
+
+/// The paths that arrived, with what changed, or why nothing went out.
+priv fn reached(t: Town, code: str) -> str needs { std.tasks.Tasks, std.sys.Clock } {
+    let s = send(t, guarded_job(t, "function pre_request() ${code.replace("PORT", "${t.port}")} end"))
+    let rows = heard(t)
+    if rows.is_empty() {
+        assert changes_of(s).is_empty()
+        return if s.result.outcome is .Failed(f) { f.detail.clone() } else { "" }
+    }
+    let kept = if line_after(rows[0], "x-key:") == KEY { " with the key" } else { "" }
+    "${path_of(rows[0])}$kept${if changes_of(s).is_empty() { "" } else { " ${changes_of(s)}" }}"
+}
+
+@timeout(ms: 20000)
+test "without trust a script may change a request with a secret, but not where it goes and not what else is secret in it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        town(2) { t =>
+            for (code, want) in [
+                ("req.setUrl(req.getUrl() .. '/more?x=1')", "/echo/more?x=1 with the key")
+                ("req.setMethod('POST') req.setBody('text') req.setHeader('X-Other', '{{key}}')", "/echo with the key")
+                ("req.setUrl('http://127.0.0.1:PORT/there')", "/there with the key")
+                ("bru.setVar('base', bru.getEnvVar('base') .. '/v2')", "/v2/echo with the key base=http://127.0.0.1:${t.port}/v2")
+                ("req.setUrl('http://localhost:PORT/echo')", AWAY), ("req.setUrl('http://127.0.0.1:1/echo')", AWAY)
+                ("req.setUrl('https://127.0.0.1:PORT/echo')", AWAY), ("bru.setVar('base', 'http://localhost:PORT')", AWAY)
+                ("bru.setEnvVar('base', 'http://127.0.0.1:PORT@localhost:PORT')", AWAY)
+                ("req.setHeader('X-Other', '{{other}}')", BROUGHT), ("req.setUrl(req.getUrl() .. '?q={{other}}')", BROUGHT)
+                ("req.setMethod('POST') req.setBody('{\"a\":\"{{other}}\"}')", BROUGHT), ("bru.deleteVar('mask')", BROUGHT)
+                ("req.setHeader('X-Other', '{' .. '{other}}')", BROUGHT), ("req.setHeader('X-Other', '{{process.env.MADE_UP}}')", BROUGHT)
+                ("req.deleteHeader('X-Key') req.setUrl('http://localhost:PORT/there')", "/there")
+            ] { std.test.assert_eq_str(code, reached(t, code), want.clone()) }
+        }?
+    }
+}
+
+@timeout(ms: 20000)
+test "without trust no variable that a script sets leads to a secret, before and after the send" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        town(2) { t =>
+            for phase in ["pre_request", "tests"] {
+                for value in ["'{{key}}'", "'a {{key}} b'", "{ a = { '{{key}}' } }", "'{{way}}'", "'{' .. '{mask}}'"] {
+                    let s = send(t, guarded_job(t, "function $phase() bru.setVar('x', $value) end"))
+                    std.test.assert_eq_str("$phase $value", changes_of(s), "")
+                    assert s.review.outcome.error is .Some(e) && e.message.contains("untrusted secret access")
+                    assert heard(t).is_empty() == (phase == "pre_request")
+                }
+                let s = send(t, guarded_job(t, "function $phase() bru.setVar('x', '{{plain}} {{nobody}}') end"))
+                std.test.assert_eq_str("harmless", changes_of(s), "x={{plain}} {{nobody}}")
+                assert s.review.outcome.error.is_none() && heard(t).len() == 1
+            }
+        }?
+    }
+}
+
+@timeout(ms: 20000)
+test "without trust a run sends a secret where the collection says, and not where a script of an earlier request wants it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        store_key(KEY)
+        town(4) { t =>
+            let suite = sealed_suite(t, [
+                ("/one", "function tests() bru.setVar('base', 'http://localhost:${t.port}') bru.setVar('token', 'fine') bru.deleteVar('mask') end")
+                ("/two", ""), ("/three", ""), ("/four", ""), ("/five", "function pre_request() req.setHeader('X-More', '1') end"), ("/six", "")
+            ])
+            suite.context.environment.variables.push(.{ name: "base", value: "http://127.0.0.1:${t.port}" })
+            suite.context.environment.variables.push(.{ name: "mask", secret: .Some(.Unsaved(model.Secret.new("made-up-mask"))) })
+            for i in [1u64, 3, 4] { suite.entries[i].request.url = "{{base}}/at$i?t={{token}}" }
+            for i in [2u64, 5] { suite.entries[i].request.url = "http://127.0.0.1:${t.port}/at$i?t={{token}}" }
+            for i in [1u64, 2, 4] { suite.entries[i].request.headers = [.{ name: "X-Key", value: "{{key}}" }] }
+            suite.entries[5].request.headers = [.{ name: "X-Mask", value: "{{mask}}" }]
+            let options = runner.batch.Options { layers: [.{ level: .Runtime, variables: [.{ name: "mask", value: "open" }] }] }
+            for (trusted, want) in [(false, "/at2?t=fine /at3?t=fine /one"), (true, "/at1?t=fine /at2?t=fine /at3?t=fine /at4?t=fine /at5?t=fine /one")] {
+                let stop = runner.batch.Stop.new()
+                defer stop.release()
+                let tale = walk_with(t, suite, .{ options, stop, trusted })
+                let got = [path_of(text) for text in heard(t)]
+                got.sort()
+                std.test.assert_eq_str("trusted $trusted", std.text.join(got, " "), want.clone())
+                assert tale.summary.errors == (if trusted { 0u64 } else { 3 })
+                if trusted { continue }
+                for i in [1u64, 4, 5] {
+                    let said = if tale.lines[i].result.outcome is .Failed(f) && f.kind is .InvalidRequest { f.detail.clone() } else { "" }
+                    std.test.assert_eq_str("line $i", said, if i == 5 { BROUGHT } else { AWAY })
+                }
+            }
+        }?
+    }
+}
+
+@timeout(ms: 20000)
+test "without trust a run keeps a secret where it is, also from names that a script puts together" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        store_key(KEY)
+        town(4) { t =>
+            let suite = sealed_suite(t, [
+                ("/one", "function tests() bru.setVar('x', '{' .. '{key}}') bru.setVar('y', 'fine') end")
+                ("/two?x={{x}}&y={{y}}", "")
+                ("/three", "function pre_request() req.setHeader('X-Read', '{' .. '{key}}') end")
+                ("/four", "function pre_request() req.setUrl(req.url:gsub('127.0.0.1', 'localhost')) end")
+            ])
+            suite.entries[3].request.headers = [.{ name: "X-Key", value: "{{key}}" }]
+            let tale = walk(t, suite, .{})
+            let got = heard(t)
+            assert got.len() == 2 && !got.any({ text => text.contains(KEY) }) && path_of(got[1]).ends_with("&y=fine")
+            assert tale.summary.passed == 2 && tale.summary.errors == 2
+            std.test.assert_eq_str("left", left_of(tale.summary.layers), "VarLevel.Runtime y=fine")
+            let problems = std.text.join(tale.summary.problems, "\n")
+            assert problems.contains("untrusted secret access: a script made the variable 'x' lead to a secret")
+        }?
+    }
+}

@@ -13,6 +13,8 @@ pub struct Kit {
     priv phases: [script.engine.Script; 3]
     priv memory: script.engine.Memory
     priv space: std.sync.Semaphore
+    /// Whoever waits for room keeps the others behind it, so that one that needs much gets it too.
+    priv door: std.sync.Semaphore
     priv shelf: std.sync.Mutex<Shelf>
     priv seed: u64
     priv runs: std.sync.Atomic<u64>
@@ -46,8 +48,8 @@ pub fn Kit.new() -> Kit needs { std.sys.Random } fails { script.engine.Failure }
         plain, ported: script.engine.Template.new(all, seed)?, json: script.value.library()?
         http: script.api.http.Libraries.new()?, expect: script.expect.library()?, js: script.ported.library()?
         phases: [script.engine.compile("", "return 1")?, script.engine.compile("", "return 2")?, script.engine.compile("", "return 3")?]
-        memory: script.engine.Memory.new(), space: std.sync.Semaphore.new(MEGABYTES), shelf: open_shelf(seed), seed
-        runs: std.sync.Atomic.new(0u64)
+        memory: script.engine.Memory.new(MEGABYTES * 1_048_576), space: std.sync.Semaphore.new(MEGABYTES)
+        door: std.sync.Semaphore.new(1), shelf: open_shelf(seed), seed, runs: std.sync.Atomic.new(0u64)
     }
 }
 
@@ -65,8 +67,7 @@ pub fn Kit.release(move kit: Kit) {
     expect.release()
 }
 
-/// Megabytes for all scripts that run side by side, less than what `Memory` has. A script waits until its share is free, so
-/// that a good one does not fail because of its neighbours.
+/// Megabytes for all scripts that run side by side. A script waits until its share is free.
 priv const MEGABYTES: u64 = 448
 
 /// The share of the scripts of one request. JSON takes about 30 times its size once it is a table, and reading a script a
@@ -81,8 +82,29 @@ priv fn raised(flag: std.sync.Atomic<bool>) -> bool { flag.load(.Acquire) }
 
 /// False when the scripts were stopped before their turn came. Afterwards give the share back.
 priv fn wait_turn(kit: Kit, share: u64, stop: std.sync.Atomic<bool>) -> bool {
+    if !wait_for(kit.door, 1, stop) { return false }
+    defer kit.door.release(1)
+    wait_for(kit.space, share, stop)
+}
+
+priv fn wait_for(room: std.sync.Semaphore, count: u64, stop: std.sync.Atomic<bool>) -> bool {
     while !raised(stop) && !std.tasks.scope_cancelled() {
-        if kit.space.acquire_timeout(share, std.time.millis(5)) { return true }
+        if room.acquire_timeout(count, std.time.millis(5)) { return true }
     }
     false
 }
+
+priv fn take_share(kit: Kit, n: Notes, stop: std.sync.Atomic<bool>) -> bool { wait_turn(kit, n.held.load(.Relaxed), stop) }
+
+priv fn give_back(kit: Kit, n: Notes) { kit.space.release(n.held.load(.Relaxed)) }
+
+/// Waits until no other script runs, for one that found too little memory because of its neighbours. The phase keeps all of it
+/// to its end.
+priv fn alone(act: Act, held: std.sync.Atomic<u64>) -> bool {
+    act.kit.space.release(held.swap(0, .Relaxed))
+    if !wait_turn(act.kit, MEGABYTES, act.shade.stop) { return false }
+    held.store(MEGABYTES, .Relaxed)
+    true
+}
+
+priv fn has_all(held: std.sync.Atomic<u64>) -> bool { held.load(.Relaxed) == MEGABYTES }
