@@ -109,25 +109,30 @@ fn encode(value: lua.Value, root: str = "body", indent: u64 = 0) -> str fails { 
 fn results(text: [u8], run: Option<script.engine.Run> = .None) -> Vec<lua.Value> fails { script.engine.Failure }
 enum Step { Key(str), Index(u64) }
 fn at(text: [u8], path: [Step]) -> Option<lua.Value> fails { script.engine.Failure }
+fn spelled(x: f64) -> str
 ```
 
 - `decode` and `encode` convert host values. `at(text, [.Key("a"), .Index(0), .Key("c")])` selects one value without building the rest. Source indexes start at zero. Missing paths give `.None` and JSON null gives `.Some`. Duplicate names keep the last value in the first position.
 - To expose JSON to Lua, return `script.value.results(text, .Some(c.run))?` in the host and use `json.wrap(host.body)` in the module. In a running script the equivalent is `json.value(host.body())`. The wrapper restores null identity and numeric metatables. It also joins pieces of deep trees across the VM's 512-level limit. Direct host calls and `engine.eval` still have that limit.
 - Lua has `json.decode(text)`, `json.encode(value [, indent])`, `json.array(t)` and `null`. Arrays start at one. An unmarked empty table encodes as `{}`. A marked empty list encodes as `[]`. The marker is visible as the boolean key `true` in `pairs`. Boolean keys are reserved for the bridge. `nil` encodes as JSON null. Indentation is clamped to 0–10 spaces. A field of `null` cannot be read or written: `null.x` fails like a field of nil. `print` shows a table as JSON, unless its metatable has `__tostring`. One that JSON cannot hold, for a function or a cycle in it, looks as in Lua: `table: 0x…`.
 - Objects retain field order. JSON containers may nest 1,000 deep. Errors from `json.encode` use paths such as `body.items[3].price`. Raw table entries are read without invoking user metamethods.
-- A number matching its double's shortest decimal is an ordinary Lua number, including negative zero. Its spelling can change, e.g. `1.00` becomes `1`. Other numbers keep their original bytes for `tostring` and encoding. Arithmetic produces an ordinary double. Two such boxed numbers compare by their nearest doubles. Lua 5.1 only dispatches comparison metamethods between tables. For comparison with a plain number use `x + 0 > 3` or `x + 0 == 3`. Direct mixed equality is false and mixed ordering raises an error.
+- `encode` writes an ordinary number as `JSON.stringify` does, and so does `spelled` for any finite one: the shortest digits that read back as the same double, `0` for negative zero, and an exponent only from 1e21 and below 1e-6.
+- A number matching its double's shortest decimal is an ordinary Lua number, including negative zero. Its spelling can change, e.g. `1.00` becomes `1` and `1e-5` becomes `0.00001`. Other numbers keep their original bytes for `tostring` and encoding. Arithmetic produces an ordinary double. Two such boxed numbers compare by their nearest doubles. Lua 5.1 only dispatches comparison metamethods between tables. For comparison with a plain number use `x + 0 > 3` or `x + 0 == 3`. Direct mixed equality is false and mixed ordering raises an error.
+- After `require("js")` a script gets the nearest double for these numbers too, as in JavaScript. What it decoded before that line keeps its digits.
 
-Release measurements on Apple M4, 2026-12-30. Reproduce with `QUEUE_WAIT=600 tools/queue.sh alone tools/blood.sh test --release --show-output --tag slow pkg/script/value/speed_tests.blood`.
+Release measurements on Apple M4, 2026-12-31. Reproduce with `QUEUE_WAIT=600 tools/queue.sh alone tools/blood.sh test --release --show-output --tag slow pkg/script/value/speed_tests.blood`.
 
 | Operation | Median | Range |
 |---|---:|---:|
-| Extra time per run with json installed | 678 ns | 498–2,379 ns |
-| Extra heap allocation per run | 3,248 bytes | 3,248–3,248 bytes |
-| `decode` 1,069,814 bytes | 2.704 ms | 2.671–3.850 ms |
-| `encode` 1,069,814 bytes | 3.457 ms | 3.430–4.736 ms |
-| `at` last count in 10,695,815 bytes | 5.789 ms | 5.735–7.378 ms |
+| Extra time per run with json installed | 1,017 ns | 855–1,976 ns |
+| Extra heap allocation per run | 7,112 bytes | 7,112–7,112 bytes |
+| `decode` 1,069,814 bytes | 2.743 ms | 2.716–3.517 ms |
+| `encode` 1,069,814 bytes | 3.469 ms | 3.391–4.302 ms |
+| `encode` 180,000 ordinary numbers, 1,489,641 bytes | 3.332 ms | 3.315–5.001 ms |
+| `encode` 120,000 numbers from 1e16 or below 1e-4, 1,473,314 bytes | 3.960 ms | 3.927–4.098 ms |
+| `at` last count in 10,695,815 bytes | 5.898 ms | 5.862–6.899 ms |
 
-The module delta uses 21 alternating pairs of 500 fresh runs of `local x=1`. The other measurements cover the Blood functions over 11 runs with synthetic product records. They exclude VM handover and the Lua walkers.
+The module delta uses 21 alternating pairs of 500 fresh runs of `local x=1`. The other measurements cover the Blood functions, the numbers over 31 runs and the rest over 11 with synthetic product records. They exclude VM handover and the Lua walkers.
 
 ## script.expect
 
@@ -319,7 +324,8 @@ promise queue and timer list. The writer emits `js.flush()` when the queue needs
 
 From `require("js")` on, a field of a number, a boolean or a text is nil in all of the VM, and
 writing one does nothing, as in a JavaScript without `"use strict"`. `("abc")[1]` is a letter.
-A field of nil or `null` still fails. A VM that never loads `js` reads as Lua does, and `getmetatable(0)` tells them
+A field of nil or `null` still fails. A JSON number that a double cannot hold is rounded, as
+JavaScript does. A VM that never loads `js` reads as Lua does, and `getmetatable(0)` tells them
 apart. Handwritten lines in the same file, or in a file that it loads, read the new way too.
 A script of another level has a VM of its own.
 
