@@ -1,0 +1,111 @@
+namespace convert.openapi
+
+priv fn parse(source: str) -> Spec fails { model.Problem } {
+    let text = clean(source)
+    if text.len() > 67_108_864 { fail too_large() }
+    let d = Spec {}
+    if std.text.trim_start_view(text).starts_with("{") && (try std.json.Doc.parse_with(text, .{ max_depth: 96 })) is .Ok(doc) {
+        d.root = json_node(mut d, doc.root())?
+    } else {
+        let doc = yaml.Doc.new()
+        let scratch = yaml.ParseScratch.new()
+        try { yaml.Doc.parse_view_into_with(text, .{ max_depth: 96, max_nodes: 700_000, validate_aliases: true }, mut scratch, mut doc)? } catch {
+            e => fail model.Problem { kind: .Syntax, line: e.line.to_u32(), detail: "The specification is malformed or too deeply nested." }
+        }
+        if doc.root_id() is .Some(id) {
+            let input = Yaml { src: text, doc: move doc }
+            d.root = yaml_node(mut d, mut input, id)?
+        }
+    }
+    if d.limited { fail too_large() }
+    let version = field(d, d.root, "swagger")
+    d.swagger = supported("swagger", version)
+    if version.starts_with("1.") || word(d, d.root, "swaggerVersion").starts_with("1.") {
+        fail wrong("Swagger 1 is unsupported, please use Swagger 2.0 or OpenAPI 3.x.")
+    }
+    if !d.swagger && !supported("openapi", word(d, d.root, "openapi")) { fail wrong("Expected an OpenAPI 3.x or Swagger 2.0 specification.") }
+    if kind(d, get(d, d.root, "paths")) != .Object { fail wrong("The specification needs a paths object.") }
+    d
+}
+
+priv fn wrong(detail: str) -> model.Problem { .{ kind: .WrongKind, detail: detail.clone() } }
+
+priv fn json_node(mut d: Spec, n: std.json.DocNode) -> u32 fails { model.Problem } {
+    if d.limited || (n.is_object() || n.is_array()) && n.len() > 75_000 { fail too_large() }
+    let v = Value {}
+    if n.is_object() {
+        let it = n.fields()
+        v.fields = Vec.with_capacity(n.len())
+        while it.next(n) is .Some(f) { v.fields.push(.{ key: f.key_str(), id: json_node(mut d, f.value)? }) }
+        ordered(mut v.fields)
+    } else if n.is_array() {
+        v.kind = .Array
+        v.fields = Vec.with_capacity(n.len())
+        let it = n.elems()
+        while it.next(n) is .Some(item) { v.fields.push(.{ id: json_node(mut d, item)? }) }
+    } else if n.as_str() is .Some(s) {
+        v.kind = .String
+        v.scalar = s
+    } else if n.is_null() { v.kind = .Null }
+    else {
+        v.kind = if n.is_bool() { .Bool } else { .Number }
+        v.scalar = std.text.from_utf8_lossy(n.raw_bytes())
+    }
+    add(mut d, move v)
+}
+
+priv struct Yaml {
+    src: view str
+    doc: yaml.Doc
+    depth: u64 = 0
+    aliases: u64 = 4096
+    bytes: u64 = 67_108_864
+}
+
+priv fn yaml_node(mut d: Spec, mut input: Yaml, id: yaml.NodeId) -> u32 fails { model.Problem } {
+    if d.limited || input.depth > 96 { fail too_large() }
+    let doc_kind = input.doc.kind(id)
+    if doc_kind is .Scalar {
+        let text = input.doc.as_str_with(input.src, id) ?? ""
+        if text.len() > input.bytes { fail too_large() }
+        input.bytes -= text.len()
+        return add(mut d, yaml_scalar(move text, input.doc.scalar_style(id)))
+    }
+    input.depth += 1
+    if doc_kind is .Alias {
+        let .Some(target) = input.doc.resolve_with_budget(id, mut input.aliases) else { fail too_large() }
+        let resolved = yaml_node(mut d, mut input, target)?
+        input.depth -= 1
+        return resolved
+    }
+    let count = if doc_kind is .Map { input.doc.pair_count(id) } else { input.doc.child_count(id) }
+    if count > 75_000 { fail too_large() }
+    let v = Value { kind: if doc_kind is .Map { .Object } else { .Array }, fields: Vec.with_capacity(count) }
+    let next = input.doc.first_child(id)
+    while next is .Some(child) {
+        let key = ""
+        let value = child
+        if doc_kind is .Map {
+            key = input.doc.as_str_with(input.src, child) ?? { fail wrong("A YAML key must be a scalar.") }
+            value = input.doc.next_child(id, child) ?? { fail wrong("A YAML key needs a value.") }
+        }
+        v.fields.push(.{ key, id: yaml_node(mut d, mut input, value)? })
+        next = input.doc.next_child(id, value)
+    }
+    if doc_kind is .Map { ordered(mut v.fields) }
+    input.depth -= 1
+    add(mut d, move v)
+}
+
+priv fn yaml_scalar(move s: str, style: yaml.ScalarStyle) -> Value {
+    if style is .Plain {
+        if s.is_empty() || s == "~" || std.text.eq_ignore_ascii_case(s, "null") { return .{ kind: .Null } }
+        if std.text.eq_ignore_ascii_case(s, "true") || std.text.eq_ignore_ascii_case(s, "false") {
+            return .{ kind: .Bool, scalar: std.text.lower(s) }
+        }
+        if (std.text.is_ascii_digit(s.byte(0)) || s.starts_with("-")) && (try std.json.Doc.parse(s)) is .Ok(n) && n.root().is_number() {
+            return .{ kind: .Number, scalar: move s }
+        }
+    }
+    .{ kind: .String, scalar: move s }
+}
