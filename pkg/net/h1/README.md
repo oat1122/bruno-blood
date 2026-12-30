@@ -26,7 +26,7 @@ Stream.upload(mut s: Self, mut chunk: std.bytes.Bytes) -> bool
 
 ## Transport and DNS
 
-The [transport contract](../loop/transport.blood) uses generation-tagged tokens. Capture `io.target` at start and track attempts by token. One client can have up to 96 pending dials. The first writable signal completes a dial. The TLS layer reports its handshake duration through connected. Poll must re-signal unread input, including buffered plaintext and EOF, and deliver pending events on zero-duration waits. Use the poller's shared `std.sys.WAKE_TOKEN` and drain coalesced completions. Retire stale callbacks on close.
+The [transport contract](../loop/transport.blood) uses generation-tagged tokens. Capture `io.target` at start and track attempts by token. One client can have up to 96 pending dials. The first writable signal completes a dial. The TLS layer reports its handshake duration through connected. Tcp answers None for a loopback socket that got the very port it dials, because that socket is connected to itself. Poll must re-signal unread input, including buffered plaintext and EOF, and deliver pending events on zero-duration waits. Use the poller's shared `std.sys.WAKE_TOKEN` and drain coalesced completions. Retire stale callbacks on close.
 
 ```blood
 net.r#loop.Connections.open(target: std.sys.SocketAddr, capacity: u64) -> Connections
