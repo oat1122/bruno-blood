@@ -6,6 +6,11 @@ priv struct Binding {
     fixed: bool = false
     ready: bool = false
     forward: bool = false
+    /// `var` or never declared: undefined before the first write.
+    loose: bool = false
+    written: bool = false
+    /// Nothing changes it after its first write, so closures can rely on `kind` and `path`.
+    steady: bool = false
     path: Vec<str> = []
     arity: Option<u64> = .None
 }
@@ -23,9 +28,15 @@ priv fn new_scope() -> Scope {
 
 priv fn word(b: u8) -> bool { b == '_' || std.text.is_ascii_alnum(b) }
 
-priv fn ident(s: str) -> bool {
+/// Whether a key can stand behind a dot.
+priv fn plain_key(s: str) -> bool {
     if s.is_empty() || std.text.is_ascii_digit(s.byte(0)) { return false }
     for i in 0..s.len() { if !word(s.byte(i)) { return false } }
+    true
+}
+
+priv fn ident(s: str) -> bool {
+    if !plain_key(s) { return false }
     match s {
         "and" | "break" | "do" | "else" | "elseif" | "end" | "false" | "for" | "function" | "if" | "in" |
         "local" | "nil" | "not" | "or" | "repeat" | "return" | "then" | "true" | "until" | "while" | "goto" => false
@@ -33,7 +44,8 @@ priv fn ident(s: str) -> bool {
     }
 }
 
-priv fn field(name: str) -> str from {} {
+/// The access of a field, `.name` or `["a name"]`.
+pub fn field(name: str) -> str from {} {
     if ident(name) { ".$name" } else { "[${quote(name)}]" }
 }
 
@@ -54,6 +66,11 @@ priv fn safe(s: str) -> str from {} {
     name
 }
 
+priv fn own_name(w: Writer, name: str) -> str from {} {
+    for (from, to) in w.taken { if from == name { return to.clone() } }
+    safe(name)
+}
+
 priv fn locate(w: Writer, name: str) -> Option<u64> {
     let i = w.scopes.len()
     while i > 0 {
@@ -67,12 +84,17 @@ priv fn binding(w: Writer, name: str) -> Option<Binding> {
     w.scopes[locate(w, name)?].bindings.get_cloned(name)
 }
 
-priv struct Declaration { name: str, fixed: bool = false, forward: bool = false, level: u64 }
+priv struct Declaration { name: str, fixed: bool = false, forward: bool = false, loose: bool = false, level: u64 }
 
 priv fn reserve(mut w: Writer, d: Declaration) {
     let level = d.level
     if w.scopes[level].bindings.contains(d.name) { return }
-    let text = safe(d.name)
+    if level == 0 && w.aliases.get_cloned(d.name) is .Some(b) {
+        w.scopes[0].bindings.insert(d.name.clone(), b)
+        return
+    }
+    if !d.fixed { w.loose = true }
+    let text = own_name(w, d.name)
     if w.scopes[level].bindings.len() >= 48 {
         if w.scopes[level].spill.is_empty() {
             let table = fresh(mut w, "locals")
@@ -81,7 +103,31 @@ priv fn reserve(mut w: Writer, d: Declaration) {
         }
         text = "${w.scopes[level].spill}.$text"
     } else if d.forward { line(mut w.scopes[level].prelude, "local $text") }
-    w.scopes[level].bindings.insert(d.name.clone(), Binding { text, fixed: d.fixed, forward: d.forward, ready: d.forward })
+    w.scopes[level].bindings.insert(d.name.clone(), Binding { text, fixed: d.fixed, forward: d.forward, ready: d.forward, loose: d.loose })
+}
+
+priv fn declare_ahead(mut w: Writer, name: str) {
+    let level = locate(w, name) ?? { return }
+    let b = w.scopes[level].bindings.get(name) ?? { return }
+    if b.forward || b.text.contains(".") { return }
+    line(mut w.scopes[level].prelude, "local ${b.text}")
+    mark_declared(mut w, name)
+}
+
+priv fn mark_declared(mut w: Writer, name: str) {
+    let level = locate(w, name) ?? { return }
+    let b = w.scopes[level].bindings.get(name) ?? { return }
+    b.forward = true
+    w.scopes[level].bindings.insert(name.clone(), b)
+}
+
+/// Whether a loose name gets its `local` with this write. Anywhere else it gets it at the top of its function.
+priv fn starts_here(mut w: Writer, name: str, mode: Bind) -> bool {
+    let b = binding(w, name) ?? { return false }
+    if !b.loose || b.ready || b.forward || b.text.contains(".") { return false }
+    if mode is .Var && (locate(w, name) ?? 0) == w.scopes.len() - 1 { return true }
+    declare_ahead(mut w, name)
+    false
 }
 
 priv fn register_pattern(p: script.js.Program, mut w: Writer, id: script.js.PatternId, d: Declaration) {
@@ -109,12 +155,20 @@ priv fn register_pattern(p: script.js.Program, mut w: Writer, id: script.js.Patt
 }
 
 priv fn set_binding(mut w: Writer, name: str, value: Code) -> Binding from {} {
-    let .Some(level) = locate(w, name) else { return Binding { text: safe(name) } }
-    let b = w.scopes[level].bindings.get(name) ?? Binding { text: safe(name) }
-    b.kind = if b.ready && !b.fixed && b.kind != value.kind && level < w.scopes.len()-1 { .Unknown } else { value.kind }
+    let .Some(level) = locate(w, name) else {
+        if w.strays.contains(name) { w.moved.insert(name.clone(), true) }
+        w.strays.insert(name.clone(), true)
+        return Binding { text: own_name(w, name) }
+    }
+    let b = w.scopes[level].bindings.get(name) ?? Binding { text: own_name(w, name) }
+    let home = level == w.scopes.len() - 1
+    if b.written { w.moved.insert(name.clone(), true) }
+    b.kind = if (b.ready || b.loose) && !b.fixed && b.kind != value.kind && !home { .Unknown } else { value.kind }
+    b.steady = b.fixed || w.settled && home && !w.moved.contains(name)
+    b.written = true
     b.ready = true
     b.arity = value.arity
-    b.path = if b.fixed && value.calls.is_empty() && value.path.len() <= 64 { value.path.clone() } else { [] }
+    b.path = if b.steady && value.calls.is_empty() && value.path.len() <= 64 { value.path.clone() } else { [] }
     w.scopes[level].bindings.insert(name.clone(), b.clone())
     b
 }
@@ -130,7 +184,12 @@ priv fn exit_scope(mut w: Writer, text: str) -> str from {} {
     out
 }
 
-priv fn list_hints() -> std.SecureMap<str, bool> {
+priv fn names_seen() -> std.SecureMap<str, bool> {
     let bytes: [u8; 16] = [11; 16]
+    std.SecureMap.with_key(std.crypto.SipKey.from_bytes(bytes))
+}
+
+priv fn aliases_seen() -> std.SecureMap<str, Binding> {
+    let bytes: [u8; 16] = [13; 16]
     std.SecureMap.with_key(std.crypto.SipKey.from_bytes(bytes))
 }

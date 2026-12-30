@@ -2,15 +2,17 @@ namespace convert.js.lua
 
 priv fn function_code(p: script.js.Program, mut w: Writer, f: script.js.Function, name: str) -> Code from {} {
     let raw = slice(w.source, f.place)
-    let receiver = !f.is_arrow && (raw.contains("this") || raw.contains("super"))
     let varargs = !f.is_arrow && raw.contains("arguments") || f.params.len() > 45
-    let outer = std.mem.replace(mut w.flow, Flow {})
+    let hint = std.mem.replace(mut w.hint, .None) ?? Hint { unused: false }
+    let is_async = f.is_async && !hint.waits
+    let outer = std.mem.replace(mut w.flow, Flow { unused: hint.unused, waits: hint.waits, returns: hint.returns })
+    let guarded = std.mem.replace(mut w.guarded, w.guarded || hint.returns == .Failure)
+    let around_reads = std.mem.replace(mut w.reads_this, false)
     let frame = w.frame
     w.frame = w.scopes.len()
     w.scopes.push(new_scope())
     let params: Vec<str> = []
     let setup = ""
-    if receiver { params.push("__this") }
     if varargs { line(mut setup, "local __arguments = js.array(...)") }
     let d = Declaration { name: "", level: w.frame }
     let arity = f.params.len()
@@ -20,11 +22,16 @@ priv fn function_code(p: script.js.Program, mut w: Writer, f: script.js.Function
         if p.pattern(id).kind is .Default { .. } && i < arity { arity = i }
         if !varargs && p.pattern(id).kind is .Name { name: n } {
             let key = n.clone()
-            params.push(set_binding(mut w, key, code("nil")).text.clone())
+            let given = hinted(hint, i, "nil")
+            let b = set_binding(mut w, key, given)
+            if must_follow(p, w, b, given.path) {
+                let _ = unsupported(mut w, "$key: this name gets another value later. Give that value a name of its own.", "api")
+            }
+            params.push(b.text.clone())
         } else {
             let param = if varargs { "js.get(__arguments, $i)" } else { "__arg${i+1}" }
             if !varargs { params.push(param.clone()) }
-            line(mut setup, bind_pattern(p, mut w, id, code(param), .Parameter))
+            line(mut setup, bind_pattern(p, mut w, id, hinted(hint, i, param), .Parameter))
         }
     }
     if varargs || f.rest.is_some() { params.push("...") }
@@ -33,31 +40,45 @@ priv fn function_code(p: script.js.Program, mut w: Writer, f: script.js.Function
         let list = if varargs { "js.slice(__arguments, ${f.params.len()})" } else { "js.array(...)" }
         line(mut setup, bind_pattern(p, mut w, rest, code(list, .List), .Parameter))
     }
-    let head = "function(${std.text.join(params, ", ")})"
     let short = setup.is_empty()
     match f.body {
-        .Value { value } => line(mut setup, "return ${expr(p, mut w, value).lua}")
+        .Value { value } => {
+            w.waits = hint.waits
+            let text = if hint.unused { effect(p, mut w, value) } else { "return ${result_text(expr(p, mut w, value), hint.returns)}" }
+            line(mut setup, if text.starts_with(IDLE_VALUE) { "return ${text[IDLE_VALUE.len()..text.len() - 4]}" } else { text })
+            w.waits = false
+        }
         .Block { body } => {
             hoist(p, mut w, body)
             let text = if f.is_generator { generator_body(p, mut w, body) }
-                else if f.is_async { async_body(p, mut w, body) } else { body_text(p, mut w, body) }
+                else if is_async { async_body(p, mut w, body) } else { body_text(p, mut w, body) }
             line(mut setup, text)
-            if !f.is_generator && (body.is_empty() || !(p.stmt(body[body.len()-1]).kind is .Return { .. } | .Throw { .. })) {
+            if hint.unused {
+                if setup == IDLE_RETURN || setup.ends_with("\n$IDLE_RETURN") { setup = std.text.trim_end(setup[0..setup.len() - IDLE_RETURN.len()]) }
+            } else if !hint.takes_one && !f.is_generator && (body.is_empty() || !(p.stmt(body[body.len()-1]).kind is .Return { .. } | .Throw { .. })) {
                 line(mut setup, "return nil")
             }
         }
     }
     let content = exit_scope(mut w, setup)
+    let receiver = !f.is_arrow && w.reads_this
+    w.reads_this = around_reads || f.is_arrow && w.reads_this
+    let head = "function(${if !receiver { "" } else if params.is_empty() { "__this" } else { "__this, " }}${std.text.join(params, ", ")})"
     w.frame = frame
+    w.guarded = guarded
     w.flow = move outer
-    let text = if short && !content.contains("\n") && !content.contains("--") && content.len() + head.len() < 76 {
-        "$head $content end"
-    } else { block(head, content) }
+    let text = if content.is_empty() { "$head end" }
+        else if short && !content.contains("\n") && !content.contains("--") && content.len() + head.len() < 76 { "$head $content end" }
+        else { block(head, content) }
     if receiver || !name.is_empty() && raw.contains("arguments") {
         text = "js.fn($text, $receiver, ${quote(name)}, $arity)"
     }
-    if f.is_async { text = "js.async($text)"; w.flush = true }
+    if is_async { text = "js.async($text)"; w.flush = true }
     Code { lua: text, kind: .Function, arity: .Some(arity) }
+}
+
+priv fn result_text(x: Code, returns: Returns) -> str from {} {
+    match returns { .Condition => truth(x), .Known => unmarked(x.lua), _ => x.lua.clone() }
 }
 
 priv fn sleep_arg(p: script.js.Program, w: Writer, id: script.js.ExprId) -> Option<script.js.ExprId> {
@@ -82,7 +103,9 @@ priv fn sleep_arg(p: script.js.Program, w: Writer, id: script.js.ExprId) -> Opti
 priv fn await_code(p: script.js.Program, mut w: Writer, id: script.js.ExprId) -> Code from {} {
     if !w.flush && sleep_arg(p, w, id) is .Some(ms) { return code("bru.sleep(${expr(p, mut w, ms).lua})", .Undefined) }
     let v = expr(p, mut w, id)
-    if v.kind == .Promise || w.flush || v.kind == .Unknown && !v.direct { return code("js.await(${v.lua})") }
+    if v.kind == .Promise || w.flush || v.kind == .Unknown && !v.direct {
+        return Code { lua: around("js.await(", v.lua, ")"), held: v.held, kind: if v.kind == .Promise { .Unknown } else { v.kind }, path: v.path, calls: v.calls }
+    }
     v
 }
 

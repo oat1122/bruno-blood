@@ -1,10 +1,14 @@
 # JavaScript to editable Lua
 
 ```blood
-fn port(source: str, rules: fn(Query) -> Decision) -> Port
-fn write(program: script.js.Program, source: str, rules: fn(Query) -> Decision) -> Port
+fn port(source: str, rules: fn(Query) -> Decision, taken: [(str, str)] = []) -> Port
+fn write(program: script.js.Program, source: str, rules: fn(Query) -> Decision, taken: [(str, str)] = []) -> Port
 fn plain(q: Query) -> Decision
 fn quote(text: str) -> str
+fn field(name: str) -> str
+fn call_text(name: str, args: [Argument]) -> str
+fn unmarked(text: str) -> str
+fn bare(text: str) -> str
 ```
 
 Call `port(source, plain)` for standard JavaScript. If you already have the tree from
@@ -12,43 +16,75 @@ Call `port(source, plain)` for standard JavaScript. If you already have the tree
 `Port { lua: str, issues: Vec<Issue>, uses_js: bool }`. Keep the source until import has finished.
 Only the template for `uses_js` needs [script.ported](../../../script/API.md#scriptported).
 Both templates need `script.value` for JSON null. The caller supplies application globals.
+`taken` lists names that mean something to the host, each with the name that a variable of the
+script gets instead. For the commands of Bruno and Postman use [convert.js.api](../api/API.md).
 
 ## J3 rules
 
-A rule is a named Blood function. Keep it deterministic. The writer can visit a script twice
-when it learns that a JSON path with a length check is indexed later.
+A rule is a named Blood function. Keep it deterministic. The writer visits a script up to four
+times, because it learns on the way which names change and which paths are lists.
 
 | Query field | Meaning |
 |---|---|
-| `program`, `source`, `id` | Borrowed program and source, expression id of the current operation |
-| `form` | `.Name`, `.Member`, `.Call` or `.New` |
+| `program`, `source`, `id` | Borrowed program and source, expression id of the current operation. No id in patterns |
+| `form` | What is asked, see below |
 | `path: [str]` | Global root followed by literal keys, including through const aliases and object patterns |
 | `calls: [Call]` | Calls so far, in path order. Each has `end` (exclusive path length) and `args` |
-| `base: view str` | The emitted name, member's receiver, or callee, before this rewrite |
+| `base: view str` | The emitted name, the owner of a member or key, or the callee, before this rewrite |
+| `receiver: view str` | What the called function belongs to, as emitted |
+| `unused: bool` | The call is a statement of its own. Never set for `.Set` |
+| `guarded: bool` | An error of this call is looked at: it stands in `try`, or in a function with `.Failure` |
 
-An `Argument` has its original `id`, its emitted `lua`, inferred `kind` and a `spread` flag.
-Inspect `q.program.expr(arg.id).kind` for a literal or a function. Use `quote` for new text.
-When emitting a replacement, preserve evaluation order and evaluate each argument once.
+| Form | Asked for | The last call holds |
+|---|---|---|
+| `.Name`, `.Alias` | A global, a local name that stands for a known path | - |
+| `.Member` | `x.name`, `x["name"]`, a field of a pattern | - |
+| `.Index` | `x[key]`. The path ends in `"[]"` | the key |
+| `.Before` | A call or `new` whose arguments are not written yet | not in `calls` yet |
+| `.Call`, `.New` | A call with its arguments | the arguments |
+| `.Set` | `x.name = value`, `x[key] = value` | the value, or the key and the value |
+
+An `Argument` has its original `id`, its emitted `lua`, inferred `kind`, a `spread` flag and the
+`path` that rules gave it. Inspect `q.program.expr(arg.id).kind` for a literal or a function. Use
+`quote` for new text. When emitting a replacement, preserve evaluation order and evaluate each
+argument once.
 
 For `expect(x).to.not.equal(y)` the last call has path `["expect","to","not","equal"]`.
 The two calls end at 1 and 4. The first holds x and the second holds y. For
 `const r = pm.response; const {json: read} = r; read()` the last path is
 `["pm","response","json"]`. A parameter named pm hides the global. A computed key
-without a known spelling ends the path. Local aliases still have an initializer in Lua.
-Map intermediate objects too, e.g. `pm.response` to `res`.
+without a known spelling ends the path. A method of something that no rule knows is asked once
+as `.Call` with the path `["?", name]`. Map intermediate objects too, e.g. `pm.response` to `res`.
 
 Return one of the following.
 
 - `.Pass` keeps the ordinary translation. Use it on prefixes that might continue.
-- `.Lua { text, kind }` emits a Lua expression. Parenthesize an infix replacement.
-  Use `.Unknown` unless the result has a guaranteed kind. `.Json` enables JSON indexing.
+- `.Lua { text, kind }` emits a Lua expression, or a whole statement for `.Set`. Put parentheses
+  around an infix replacement: the writer drops them where nothing needs them.
+  Use `.Unknown` unless the result has a guaranteed kind. `.Json` enables JSON indexing,
+  `.Optional` is a value or nothing, which `if` can test as it is.
   The other kinds are `.Text`, `.Number`, `.BigInt`, `.Bool`, `.List`, `.Sparse`, `.Object`,
   `.Function`, `.Null`, `.Undefined` and `.Promise`. A terminal assertion must be a call.
+  The path goes on behind an `.Object` or a `.Function`. Fields of any other kind are plain data.
+- `.Root { text, kind, root }` is `.Lua` whose result starts a new path. No path with an empty root.
+- `.Partial { kind, reason, root }` waits: the statement is an issue unless something behind it is known.
+- `.Held { text, kind, root, reason }` is a value whose parts have other names here. A name can keep it,
+  `if` can test it and `await` passes it on. Any other use is an issue.
 - `.Issue { kind, reason }` rejects the enclosing statement. Do this only when no extension
   of the path could be valid. The writer calls the rule on prefixes before the full path.
+- `.Arrange { args }` answers `.Before` with other arguments. `.Value` writes an expression of the
+  script, `.Lua` a text, `.Table` a table without the fields that have no value. `.Function` says
+  for each parameter what its path is (`roots`) and what the caller does with the result
+  (`returns`): `.Nothing`, `.Value`, `.Condition` for true or false, `.Known` if it may be a held value,
+  `.Failure` if the caller only looks whether it fails, as `expect(f).to.throw()` does.
+  With `.Nothing` the caller also waits for the function, so an `async` one becomes a plain one.
 
-See `rules_tests.blood` for a small Bruno, Postman and expectation mapping.
-It belongs to tests. J3 supplies the real rule table.
+An answer to `.Alias` with the text of `base` only tells the kind. With another text the name falls
+away: every use gets that text and the declaration disappears. So answer `.Alias` only for things
+that stay what they are, such as functions and whole objects of the host. A text that is the name
+itself, as for `const { expect } = require("chai")`, also drops the declaration.
+
+See `rules_tests.blood` and `hosts_tests.blood` for small hosts with one thing of every kind.
 
 ## J4 diagnostics
 
@@ -73,10 +109,15 @@ No issues means the code compiled. Host functions and modules can still be unava
   Numeric string keys and dynamic keys use the runtime. Object key `"0"` needs quotes.
 - Dense arrays and records use Lua tables. Empty lists, holes and explicit undefined entries
   need markers. The public boundary represents undefined by nil and null by the JSON singleton.
+- An error of Lua is a text. A handler that reads `message` or asks for the class of its error
+  starts with a line that makes a `js.Error` of such a text. After `throw` of anything but `new …`
+  in the tried body the line is left out, because a thrown text has to stay one.
+- A function gets a receiver (`js.fn(function(__this) … end, true, …)`) only if its own body reads `this`.
 - A synchronous application call can lose its await. The runtime queues promise callbacks and
   timers. A direct delay with no earlier queue becomes `bru.sleep(ms)`.
-- Leading and trailing comments follow their statements. Interior comments without a statement
-  anchor move immediately above the statement. Hoisted functions can move with their comments.
+- Leading and trailing comments follow their statements. Block comments lose the stars of their
+  lines. Interior comments without a statement anchor move immediately above the statement.
+  Hoisted functions can move with their comments.
 
 ## Bounds
 
@@ -92,6 +133,7 @@ from the source unless the same literal includes U+FFFD. The writer issues `unic
 
 `reference_tests.blood` reads all 169 cases and 9,320 operator rows. It snapshots each
 out call, preserving special numbers, holes and undefined. There is no exception table.
+`hosts_tests.blood` holds what each answer of a rule does to a script.
 `corpus_tests.blood` compiles the eight recorded probe scripts, request and inherited
 scripts from Bruno's BRU and YAML fixtures, and their seven library files. The original
 server source is outside that set. No fixture is sent or executed as JavaScript.

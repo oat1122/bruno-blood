@@ -5,9 +5,10 @@ priv fn member(p: script.js.Program, mut w: Writer, id: script.js.ExprId, obj: C
     if !path.is_empty() { path.push(name.clone()) }
     let v = Code { lua: obj.lua.clone(), receiver: obj.lua.clone(), key: quote(name), method: name.clone(), path,
         receiver_kind: obj.kind,
-        calls: obj.calls.clone(), direct: obj.direct && obj.calls.is_empty() }
-    let decision = apply_rule(p, w, v, id, .Member)
+        calls: obj.calls.clone(), direct: obj.direct && obj.calls.is_empty() && !obj.path.is_empty() }
+    let decision = apply_rule(p, w, v, .Some(id), .Member)
     if !(decision is .Pass) { return mapped(mut w, move v, decision) }
+    if holds_data(obj.kind) { v = Code { path: [], calls: [], direct: false, ..v } }
     let target = prefix(obj)
     if name == "length" {
         let is_list = obj.kind == .List || obj.kind == .Json && w.lists.contains(obj.lua)
@@ -26,6 +27,9 @@ priv fn member(p: script.js.Program, mut w: Writer, id: script.js.ExprId, obj: C
     v
 }
 
+/// Whether no rule can say more about the fields of a value.
+priv fn holds_data(kind: Kind) -> bool { kind is .Text | .Number | .BigInt | .Bool | .List | .Sparse | .Json | .Optional }
+
 priv fn index_code(obj: Code, key: Code) -> Code from {} {
     let lua = if (obj.kind is .List | .Json) && key.kind == .Number {
         let parsed: Option<u64> = try std.num.parse_u64(key.lua)
@@ -35,17 +39,23 @@ priv fn index_code(obj: Code, key: Code) -> Code from {} {
         let i = if parsed is .Some(n) && n < 4294967295 { "${n+1}" }
             else { "${group(key,5)} + 1" }
         "${prefix(obj)}[$i]"
-    } else if key.kind == .Text && obj.kind == .Object { "${prefix(obj)}[${key.lua}]" }
+    } else if key.kind == .Text && (obj.kind == .Object || obj.kind == .Json && is_name(key.lua)) { "${prefix(obj)}[${key.lua}]" }
     else { "js.get(${obj.lua}, ${key.lua})" }
     Code { lua, receiver: obj.lua.clone(), receiver_kind: obj.kind, key: key.lua.clone(), kind: if obj.kind == .Json { .Json } else { .Unknown } }
 }
 
-priv fn arguments(p: script.js.Program, mut w: Writer, items: [script.js.Item]) -> Vec<Argument> from {} {
+/// Whether a literal cannot be a position in a list.
+priv fn is_name(text: str) -> bool { text.len() > 2 && text.starts_with("\"") && !std.text.is_ascii_digit(text.byte(1)) }
+
+priv fn arguments(p: script.js.Program, mut w: Writer, items: [script.js.Item], hint: Option<Hint>) -> Vec<Argument> from {} {
     let args: Vec<Argument> = []
     for item in items {
         let id = match item { .Value { value } => value, .Spread { value } => value, .Hole => continue }
+        if args.is_empty() && p.expr(id).kind is .Function { .. } { w.hint = hint.clone() }
         let x = expr(p, mut w, id)
-        args.push(Argument { id, lua: x.lua, kind: x.kind, spread: item is .Spread { .. } })
+        let a = argument(id, x)
+        a.spread = item is .Spread { .. }
+        args.push(move a)
     }
     args
 }
@@ -61,12 +71,18 @@ priv fn spread_args(args: [Argument]) -> Vec<str> from {} {
 }
 
 priv fn call_code(p: script.js.Program, mut w: Writer, id: script.js.ExprId, target: Code, items: [script.js.Item], form: Form) -> Code from {} {
-    let args = arguments(p, mut w, items)
-    let parts = spread_args(args)
     let v = Code { lua: target.lua.clone(), path: target.path.clone(), calls: target.calls.clone() }
-    if !v.path.is_empty() {
-        v.calls.push(Call { end: v.path.len(), args })
-        let decision = apply_rule(p, w, v, id, form)
+    let asked = Code { receiver: target.receiver.clone(), ..v.clone() }
+    let before = apply_rule(p, w, asked, .Some(id), .Before)
+    if before is .Issue { .. } { return mapped(mut w, move v, before) }
+    let args = if before is .Arrange { args: parts } { arranged(p, mut w, id, parts) } else { arguments(p, mut w, items, hint_for(target)) }
+    let parts = spread_args(args)
+    let is_stray = v.path.is_empty() && !target.method.is_empty()
+    if is_stray { asked.path = ["?", target.method.clone()] }
+    if !asked.path.is_empty() {
+        asked.calls.push(Call { end: asked.path.len(), args })
+        if !is_stray { v.calls = asked.calls.clone() }
+        let decision = apply_rule(p, w, asked, .Some(id), form)
         if !(decision is .Pass) { return mapped(mut w, move v, decision) }
     }
     let name = target.lua.clone()
@@ -89,9 +105,9 @@ priv fn call_code(p: script.js.Program, mut w: Writer, id: script.js.ExprId, tar
         return code(invoke("js.new", a), .Object)
     }
     let known = target.receiver_kind is .Text | .Number | .Sparse | .List | .Promise
-    v.kind = result_kind(name, if known { target.method.clone() } else { "" })
+    v.kind = if known { result_kind("", target.method) } else { result_kind(name, "") }
     if !target.receiver.is_empty() && !target.direct && (target.path.is_empty() || !target.calls.is_empty() || is_method(target.method)) {
-        if !known && !parts.is_empty() {
+        if !known && !parts.is_empty() && !are_still(p, items) {
             v.lua = invoke("js.bound(${target.receiver}, ${target.key})", parts)
             return v
         }
@@ -102,6 +118,34 @@ priv fn call_code(p: script.js.Program, mut w: Writer, id: script.js.ExprId, tar
         v.lua = invoke(prefix(target), parts)
     }
     v
+}
+
+/// Whether the arguments may as well be read before the method is looked up.
+priv fn are_still(p: script.js.Program, items: [script.js.Item]) -> bool {
+    for item in items {
+        let .Value { value } = item else { return false }
+        if !is_still(p, value) { return false }
+    }
+    true
+}
+
+priv fn is_still(p: script.js.Program, id: script.js.ExprId) -> bool {
+    match p.expr(id).kind {
+        .Name { .. } | .This | .Text { .. } | .Number { .. } | .Bool { .. } | .Null | .Regex { .. } | .Function { .. } => true
+        .Member { object, .. } => is_still(p, object)
+        .Template { pieces } => pieces.all({ piece => match piece { .Value { value } => is_still(p, value), _ => true } })
+        .Binary { left, right, .. } => is_still(p, left) && is_still(p, right)
+        .New { target, args } => p.expr(target).kind is .Name { name } && name == "RegExp" && are_still(p, args)
+        .Array { items } => are_still(p, items)
+        .Object { members } => {
+            for m in members {
+                let .Value { key, value } = m.kind else { return false }
+                if key.kind is .Computed { .. } || !is_still(p, value) { return false }
+            }
+            true
+        }
+        _ => false
+    }
 }
 
 priv fn result_kind(name: str, method: str) -> Kind {

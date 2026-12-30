@@ -7,39 +7,87 @@ pub struct Issue { kind: str, reason: str, js_line: u64, lua_line: u64, source: 
 /// Editable code and diagnostics for the places where conversion stopped.
 pub struct Port { lua: str, issues: Vec<Issue> = [], uses_js: bool = false }
 
-/// A value kind a rule can vouch for.
+/// A value kind a rule can vouch for. `Optional` is a table, or `nil` where JavaScript has `null`.
 @derive(Copy, Eq, Show)
-pub enum Kind { Unknown, Bool, Number, BigInt, Text, List, Sparse, Object, Json, Function, Null, Undefined, Promise }
+pub enum Kind { Unknown, Bool, Number, BigInt, Text, List, Sparse, Object, Json, Function, Null, Undefined, Promise, Optional }
 
-/// A call argument in both languages.
-pub struct Argument { id: script.js.ExprId, lua: str, kind: Kind, spread: bool }
+/// A call argument in both languages. `path` is what it stands for, as in `Query`, or empty.
+pub struct Argument { id: script.js.ExprId, lua: str, kind: Kind, spread: bool, path: Vec<str> = [] }
 
 /// A call after path[0..end], including intermediate calls in a chain.
 pub struct Call { end: u64, args: Vec<Argument> }
 
 /// The operation on the last name.
 @derive(Copy, Eq)
-pub enum Form { Name, Member, Call, New }
+pub enum Form {
+    Name
+    /// A local name that stands for the path. Another text replaces it, and its declaration falls away.
+    Alias
+    Member
+    /// `path[key]`. The key is in the last call.
+    Index
+    /// A call whose arguments are not written yet. Answer `.Arrange` to change them.
+    Before
+    Call
+    New
+    /// `path = value`. The value ends the last call, behind the key of an `Index`.
+    Set
+}
 
 /// Global origin of a reference after resolving local aliases.
+/// The path of a method called on something that no rule knows is `?` and its name. Only `Call` asks for it.
 pub struct Query {
     program: view script.js.Program
     source: view str
-    id: script.js.ExprId
+    /// Missing for a name in a pattern.
+    id: Option<script.js.ExprId>
     path: [str]
     calls: [Call]
     form: Form
     base: view str
+    /// What a called function was taken from, as emitted.
+    receiver: view str
+    /// Nobody uses what the call gives.
+    unused: bool
+    /// The script looks whether it fails, with `try` or with a function that the host only runs for that.
+    guarded: bool
 }
 
 /// Replace the expression, explain why it cannot move, or keep the standard translation.
-pub enum Decision { Lua { text: str, kind: Kind }, Issue { kind: str, reason: str }, Pass }
+pub enum Decision {
+    Lua { text: str, kind: Kind }
+    /// As `Lua`. What the script does with the result comes back with a path that starts at `root`.
+    /// Without a root it is plain data, and nothing comes back.
+    Root { text: str, kind: Kind, root: str }
+    /// The start of something. It becomes this issue where the script uses it as a value. `root` as in `Root`, or empty.
+    Partial { kind: str, reason: str, root: str }
+    /// As `Root`, for a value that only its parts make sense of. Used as a whole it becomes an issue with this reason.
+    Held { text: str, kind: Kind, root: str, reason: str }
+    Arrange { args: Vec<Part> }
+    Issue { kind: str, reason: str }
+    Pass
+}
+
+/// An argument that a rule puts together. A field without a value is left out.
+pub enum Part {
+    Lua { text: str }
+    Value { id: script.js.ExprId }
+    /// A function that the host calls. Its parameters stand for `roots`.
+    Function { id: script.js.ExprId, roots: Vec<str>, returns: Returns }
+    Table { names: Vec<str>, values: Vec<Part> }
+}
+
+/// What the host does with the result of a function. After `Nothing` it waits for the function, so no promise is needed.
+/// `Known` is a value whose parts the rule still follows. `Failure` is as `Nothing`, and only errors count.
+@derive(Copy, Eq)
+pub enum Returns { Nothing, Value, Condition, Known, Failure }
 
 /// Translate with the standard JavaScript globals only.
 pub fn plain(_q: Query) -> Decision { .Pass }
 
-/// Parse and translate, keeping unreadable input in a comment.
-pub fn port(source: str, rules: fn(Query) -> Decision) -> Port {
+/// Parse and translate, keeping unreadable input in a comment. `taken` holds names that the rules write themselves,
+/// each with what a local of the script is called that has it.
+pub fn port(source: str, rules: fn(Query) -> Decision, taken: [(str, str)] = []) -> Port {
     let p = script.js.read(source) catch {
         e => {
             let s = script.js.spot(source, e.at)
@@ -47,26 +95,27 @@ pub fn port(source: str, rules: fn(Query) -> Decision) -> Port {
                 js_line: s.line, lua_line: 0, source: source.clone() })
         }
     }
-    write(p, source, rules)
+    write(p, source, rules, taken)
 }
 
 /// Translate an already parsed script with an optional API mapping.
-pub fn write(program: script.js.Program, source: str, rules: fn(Query) -> Decision) -> Port {
-    let w = Writer { source: source.clone(), rules, scopes: [new_scope()], lines: line_starts(source) }
+pub fn write(program: script.js.Program, source: str, rules: fn(Query) -> Decision, taken: [(str, str)] = []) -> Port {
+    let w = Writer { source: source.clone(), rules, taken: [(from.clone(), to.clone()) for (from, to) in taken], scopes: [new_scope()], lines: line_starts(source) }
     for c in program.comments {
         if c.side is .Inside { of } {
             if w.inside.index_of_opt(of) is .Some(i) { w.inside.push_at(i, c.place) }
             else { w.inside.insert(of, [c.place]) }
         }
     }
-    hoist(program, mut w, program.body)
-    let lines = body_text(program, mut w, program.body)
-    if w.json_length && !w.lists.is_empty() {
-        let next = Writer { source: move w.source, rules, scopes: [new_scope()], lines: move w.lines,
-            inside: move w.inside, lists: move w.lists, hints_ready: true }
+    let lines = pass(program, mut w)
+    let known = 0u64
+    for _ in 0..3 {
+        if learned(w) <= known { break }
+        known = learned(w)
+        let next = Writer { source: move w.source, rules, taken: move w.taken, scopes: [new_scope()], lines: move w.lines, inside: move w.inside,
+            lists: move w.lists, moved: move w.moved, strays: move w.strays, aliases: move w.aliases, settled: true }
         w = move next
-        hoist(program, mut w, program.body)
-        lines = body_text(program, mut w, program.body)
+        lines = pass(program, mut w)
     }
     let text = exit_scope(mut w, lines)
     if program.body.is_empty() {
@@ -80,11 +129,25 @@ pub fn write(program: script.js.Program, source: str, rules: fn(Query) -> Decisi
     finish(move w, text)
 }
 
+priv fn pass(p: script.js.Program, mut w: Writer) -> str from {} {
+    hoist(p, mut w, p.body)
+    let strays = [name.clone() for name in w.strays.keys_view()]
+    for name in move strays { reserve(mut w, Declaration { name, loose: true, level: 0 }) }
+    body_text(p, mut w, p.body)
+}
+
+/// What a pass found out for the next one. It only grows.
+priv fn learned(w: Writer) -> u64 {
+    let lists = if w.json_length { w.lists.len() } else { 0u64 }
+    lists + w.moved.len() + w.strays.len() + w.aliases.len() + if w.loose { 1u64 } else { 0u64 }
+}
+
 priv struct Problem { kind: str, reason: str }
 
 priv struct Writer {
     source: str
     rules: fn(Query) -> Decision
+    taken: Vec<(str, str)>
     scopes: Vec<Scope>
     lines: Vec<u64>
     inside: Map<script.js.StmtId, Vec<script.js.Place>> = Map.new()
@@ -97,9 +160,28 @@ priv struct Writer {
     flow: Flow = Flow {}
     base: str = ""
     frame: u64 = 0
-    lists: std.SecureMap<str, bool> = list_hints()
+    lists: std.SecureMap<str, bool> = names_seen()
     json_length: bool = false
-    hints_ready: bool = false
+    /// Names that the script writes to more than once, and names that it never declares.
+    moved: std.SecureMap<str, bool> = names_seen()
+    strays: std.SecureMap<str, bool> = names_seen()
+    /// Names of the whole script that rules replace. Functions above their declaration use them too.
+    aliases: std.SecureMap<str, Binding> = aliases_seen()
+    loose: bool = false
+    /// `moved` and `strays` are complete.
+    settled: bool = false
+    hint: Option<Hint> = .None
+    /// The call that is a statement of its own.
+    alone: Option<script.js.ExprId> = .None
+    waits: bool = false
+    guarded: bool = false
+    /// The function being written reads its `this`.
+    reads_this: bool = false
+    /// Something throws a value that is no new error. A text among them has to stay one.
+    throws_values: bool = false
+    partial: bool = false
+    /// The next object literal goes to a host, where a field without a value is no field.
+    bare: bool = false
 }
 
 priv fn fresh(mut w: Writer, prefix: str) -> str from {} {

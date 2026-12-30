@@ -1,0 +1,104 @@
+/// What Postman lets a script say about a response, said about its parts.
+namespace convert.js.api
+
+/// Where the parts of a response are. `name` is that of the variable that holds it.
+priv struct Response { name: str, sent: bool }
+
+priv fn response_in(x: convert.js.lua.Argument) -> Option<Response> {
+    let whole = x.path.len() == 1 && x.path[0] == "@answer"
+    if !whole && !(x.path.len() == 2 && x.path[0] is "pm" | "postman" && x.path[1] == "response") { return .None }
+    .Some(Response { name: if whole { convert.js.lua.unmarked(x.lua) } else { "res" }, sent: whole })
+}
+
+priv fn part(r: Response, what: str) -> str {
+    if !r.sent {
+        return match what {
+            "code" => "res.status", "status" => "res.statusText", "body" => "res.getBody()", "text" => "res.getDataBuffer()"
+            "responseTime" => "res.responseTime", _ => "res.getSize().body"
+        }
+    }
+    let field = match what {
+        "code" => "status", "status" => "statusText", "body" => "data", "text" => "text", "responseTime" => "duration", _ => "size"
+    }
+    "${r.name}.$field"
+}
+
+priv fn header_of(r: Response, name: convert.js.lua.Argument) -> str {
+    if !r.sent { return "res.getHeader(${name.lua})" }
+    "${r.name}.headers[${lowered(name.lua)}]"
+}
+
+/// The name of a header as `bru.sendRequest` gives it.
+priv fn lowered(name: str) -> str { if name.starts_with("\"") { std.text.lower(name) } else { "string.lower($name)" } }
+
+/// The rules of `pm.response.to.be`: the status from and to.
+priv const STATUS_WORDS: [(str, u64, u64); 13] = [
+    ("info", 100, 199), ("success", 200, 299), ("redirection", 300, 399), ("clientError", 400, 499)
+    ("serverError", 500, 599), ("error", 400, 599), ("ok", 200, 200), ("accepted", 202, 202), ("badRequest", 400, 400)
+    ("unauthorized", 401, 401), ("forbidden", 403, 403), ("notFound", 404, 404), ("rateLimited", 429, 429)
+]
+
+/// `pm.response.to.have.status(200)` and its like, for any response.
+priv fn responding(q: convert.js.lua.Query, ask: Ask) -> Option<convert.js.lua.Decision> {
+    let start = if ask.key.starts_with("@answer.") { 1u64 } else if ask.key.starts_with("pm.response.") { 2u64 } else { return .None }
+    if !(q.path[start] is "to" | "not" | "be" | "have") { return .None }
+    if ask.form == .Before { return .Some(checked(q, .Value)) }
+    let r = Response { name: if start == 1 { ask.on.clone() } else { "res" }, sent: start == 1 }
+    let said = words(q, start)
+    let last = said[said.len() - 1].name.clone()
+    .Some(about(q, r, said) ?? refused("assertion", unlike(last, "Check a part of the response, as `res.status` or `res.getBody()`.").reason))
+}
+
+/// Nothing where the words say nothing that only a response can.
+priv fn about(q: convert.js.lua.Query, r: Response, said: Vec<Word>) -> Option<convert.js.lua.Decision> {
+    let to = "to"
+    for i in 0..said.len() {
+        let w = said[i]
+        if w.name == "not" { to = "to.Not"; continue }
+        if w.args.is_none() && w.name is "to" | "be" | "been" | "is" | "that" | "and" | "has" | "have" | "with" | "a" | "an" | "deep" { continue }
+        if w.args.is_none() && w.name is "status" | "header" | "body" | "jsonBody" | "jsonSchema" | "property" { return .Some(too_short(said)) }
+        if w.name is "responseTime" | "responseSize" && w.args.is_none() {
+            let lua = part(r, w.name)
+            let rest = [Word { name: if x.name == "have" { "be" } else { x.name.clone() }, args: .None } for x in said[..i]]
+            for x in said[i + 1..] { rest.push(x.clone()) }
+            if !claims(rest) { return .Some(too_short(said)) }
+            return .Some(settled(try chain(q, Subject { whole: "expect($lua)", lua }, rest)))
+        }
+        let text = claim(q, r, w, to)?
+        if i + 1 == said.len() { return .Some(.Lua { text, kind: .Object }) }
+        return .Some(refused("assertion", "check one thing about the response at a time."))
+    }
+    .Some(too_short(said))
+}
+
+/// One claim as a whole assertion.
+priv fn claim(q: convert.js.lua.Query, r: Response, w: Word, to: str) -> Option<str> {
+    let has_body = "expect(${part(r, "text")}).${if to == "to" { "to.Not" } else { "to" }}.be.empty()"
+    let .Some(args) = w.args else {
+        for (word, low, high) in STATUS_WORDS {
+            if word != w.name { continue }
+            return .Some("expect(${part(r, "code")}).$to.${if low == high { "equal($low)" } else { "be.within($low, $high)" }}")
+        }
+        return match w.name { "withBody" => .Some(has_body), "json" => .Some("expect(${part(r, "body")}).$to.have.jsonBody()"), _ => .None }
+    }
+    if args.is_empty() { return match w.name { "body" => .Some(has_body), "jsonBody" => .Some("expect(${part(r, "body")}).$to.have.jsonBody()"), _ => .None } }
+    let rest = rest_of(args, 1)
+    let named = literal(q.program, args[0].id) ?? ""
+    let known = named is "code" | "status" | "responseTime" | "responseSize"
+    match w.name {
+        "status" => .Some(said_of(part(r, if args[0].kind == .Text { "status" } else { "code" }), "$to.equal", args))
+        "header" => .Some(if rest.is_empty() { "expect(${header_of(r, args[0])}).$to.exist()" } else { said_of(header_of(r, args[0]), "$to.equal", rest) })
+        "property" if known => .Some(if rest.is_empty() { "expect(${part(r, named)}).$to.exist()" } else { said_of(part(r, named), "$to.equal", rest) })
+        "jsonBody" | "jsonSchema" => .Some(said_of(part(r, "body"), "$to.have.${w.name}", args))
+        "body" => {
+            if pattern_of(q.program, args[0].id) is .Some(p) { return .Some("expect(${part(r, "text")}).$to.match(${convert.js.lua.quote(p)})") }
+            if args[0].kind is .Object | .List | .Sparse | .Json { return .Some(said_of(part(r, "body"), "$to.eql", args)) }
+            .Some(said_of(part(r, "text"), "$to.equal", args))
+        }
+        _ => .None
+    }
+}
+
+priv fn said_of(subject: str, words: str, args: Vec<convert.js.lua.Argument>) -> str {
+    convert.js.lua.call_text("expect($subject).$words", args)
+}
