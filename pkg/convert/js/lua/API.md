@@ -14,8 +14,9 @@ fn is_still(p: script.js.Program, id: script.js.ExprId, getters: bool = false) -
 
 Call `port(source, plain)` for standard JavaScript. If you already have the tree from
 `script.js.read(source)`, pass that tree and the exact same text to `write`. Both return a
-`Port { lua: str, issues: Vec<Issue>, uses_js: bool }`. Keep the source until import has finished.
-Only the template for `uses_js` needs [script.ported](../../../script/API.md#scriptported).
+`Port { lua: str, issues: Vec<Issue>, uses_js: bool, like_js: bool }`. Keep the source until import has finished.
+Only the template for `uses_js` or `like_js` needs [script.ported](../../../script/API.md#scriptported).
+With `like_js` nothing in the text names `js`, but its first line loads it, and that changes how fields are read.
 Both templates need `script.value` for JSON null. The caller supplies application globals.
 `taken` lists names that mean something to the host, each with the name that a variable of the
 script gets instead. For the commands of Bruno and Postman use [convert.js.api](../api/API.md).
@@ -35,6 +36,7 @@ times, because it learns on the way which names change and which paths are lists
 | `receiver: view str` | What the called function belongs to, as emitted |
 | `unused: bool` | The call is a statement of its own. Never set for `.Set` |
 | `guarded: bool` | An error of this call is looked at: it stands in `try`, or in a function with `.Failure` |
+| `getters: bool` | The script gives objects getters, so reading a field can run code of it |
 
 | Form | Asked for | The last call holds |
 |---|---|---|
@@ -43,11 +45,12 @@ times, because it learns on the way which names change and which paths are lists
 | `.Index` | `x[key]`. The path ends in `"[]"` | the key |
 | `.Before` | A call or `new` whose arguments are not written yet | not in `calls` yet |
 | `.Call`, `.New` | A call with its arguments | the arguments |
-| `.Set` | `x.name = value`, `x[key] = value` | the value, or the key and the value |
+| `.Set` | `x.name = value`, `x[key] = value`, and `name = value` for a name that nobody declared | the value, or the key and the value |
 
 An `Argument` has its original `id`, its emitted `lua`, inferred `kind`, a `spread` flag and the
 `path` that rules gave it. `shape` is there for a function that can be no other one: its `length`, and
-whether something may come back from it. Inspect `q.program.expr(arg.id).kind` for a literal or a function. Use
+whether something may come back from it. A field of data is `open`: it may be missing, and a whole that has it may be no
+table. Inspect `q.program.expr(arg.id).kind` for a literal or a function. Use
 `quote` for new text. When emitting a replacement, preserve evaluation order and evaluate each
 argument once. `is_still` tells whether it does not matter when an expression is evaluated. Where a
 replacement would change the order of others, answer an issue.
@@ -67,9 +70,13 @@ Return one of the following.
   Use `.Unknown` unless the result has a guaranteed kind. `.Json` enables JSON indexing,
   `.Optional` is a table, or nil where JavaScript has `null`, and `.Maybe` a table, or nil for `undefined`.
   `if` can test both as they are.
+  `.Record` is JSON that is a table in any case, as the headers are.
   The other kinds are `.Text`, `.Number`, `.BigInt`, `.Bool`, `.List`, `.Sparse`, `.Object`,
   `.Function`, `.Null`, `.Undefined` and `.Promise`. A terminal assertion must be a call.
   The path goes on behind an `.Object` or a `.Function`. Fields of any other kind are plain data.
+- `.Checked { text, sure, like_js }` is an assertion. `sure` holds the expressions that it fails for when they are
+  undefined. A field of a number needs no JavaScript there, because the check fails either way, only with another text.
+  Any other soft field, or `like_js`, makes the file load `js`.
 - `.Root { text, kind, root }` is `.Lua` whose result starts a new path. No path with an empty root.
 - `.Partial { kind, reason, root }` waits: the statement is an issue unless something behind it is known.
 - `.Held { text, kind, root, reason }` is a value whose parts have other names here. A name can keep it,
@@ -115,6 +122,14 @@ No issues means the code compiled. Host functions and modules can still be unava
   that is no list, and a check of the length would pass.
 - Dense arrays and records use Lua tables. Empty lists, holes and explicit undefined entries
   need markers. The public boundary represents undefined by nil and null by the JSON singleton.
+- A field read of data stays `x.y`. A number, a boolean or a text has no such field: JavaScript gives `undefined`, and Lua
+  stops. A script that tests something and could tell the two apart loads `js`, by name or with the line
+  `require("js") -- numbers as in JavaScript: a field is nil, long ones are rounded`. Every other script stops there.
+- A number of an answer with more digits than a double holds keeps them until `js` is loaded, and `==` finds it equal to
+  no plain number. The same line stands in a script that has such a number itself, or that tests `json.encode` of an answer.
+- What a test or a function in it gives back is waited for with `js.await`, unless it is surely no promise.
+- A `let`, `const` or class that is used before its declaration has run becomes `js.dead("name")`, which raises, where the
+  text shows that nothing can have run it. In a function that is called too early it is nil.
 - An error of Lua is a text. `js.try` and promises hand it to a handler as a `js.Error`. A text that the
   script threw itself stays a text.
 - A callback loses its `return` only where nobody can use the result: a statement `x.forEach(…)`, in a script

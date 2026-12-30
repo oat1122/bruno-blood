@@ -113,7 +113,7 @@ fn at(text: [u8], path: [Step]) -> Option<lua.Value> fails { script.engine.Failu
 
 - `decode` and `encode` convert host values. `at(text, [.Key("a"), .Index(0), .Key("c")])` selects one value without building the rest. Source indexes start at zero. Missing paths give `.None` and JSON null gives `.Some`. Duplicate names keep the last value in the first position.
 - To expose JSON to Lua, return `script.value.results(text, .Some(c.run))?` in the host and use `json.wrap(host.body)` in the module. In a running script the equivalent is `json.value(host.body())`. The wrapper restores null identity and numeric metatables. It also joins pieces of deep trees across the VM's 512-level limit. Direct host calls and `engine.eval` still have that limit.
-- Lua has `json.decode(text)`, `json.encode(value [, indent])`, `json.array(t)` and `null`. Arrays start at one. An unmarked empty table encodes as `{}`. A marked empty list encodes as `[]`. The marker is visible as the boolean key `true` in `pairs`. Boolean keys are reserved for the bridge. `nil` encodes as JSON null. Indentation is clamped to 0–10 spaces. A field of `null` cannot be read or written: `null.x` fails like a field of nil. `print` shows a table as JSON.
+- Lua has `json.decode(text)`, `json.encode(value [, indent])`, `json.array(t)` and `null`. Arrays start at one. An unmarked empty table encodes as `{}`. A marked empty list encodes as `[]`. The marker is visible as the boolean key `true` in `pairs`. Boolean keys are reserved for the bridge. `nil` encodes as JSON null. Indentation is clamped to 0–10 spaces. A field of `null` cannot be read or written: `null.x` fails like a field of nil. `print` shows a table as JSON, unless its metatable has `__tostring`. One that JSON cannot hold, for a function or a cycle in it, looks as in Lua: `table: 0x…`.
 - Objects retain field order. JSON containers may nest 1,000 deep. Errors from `json.encode` use paths such as `body.items[3].price`. Raw table entries are read without invoking user metamethods.
 - A number matching its double's shortest decimal is an ordinary Lua number, including negative zero. Its spelling can change, e.g. `1.00` becomes `1`. Other numbers keep their original bytes for `tostring` and encoding. Arithmetic produces an ordinary double. Two such boxed numbers compare by their nearest doubles. Lua 5.1 only dispatches comparison metamethods between tables. For comparison with a plain number use `x + 0 > 3` or `x + 0 == 3`. Direct mixed equality is false and mixed ordering raises an error.
 
@@ -173,6 +173,8 @@ end)
 ```
 
 - `test(name, fn)` records completed calls in order. Assertion failures and ordinary errors both have status `Failed`. Only ordinary errors set `script_error`. The line comes from the caught error or the call to `test` on success. An assertion outside a test propagates to `script.trace.text`. Bruno's `test.js` has no `test.skip`.
+- A run that loaded `js` tests as JavaScript does. A promise that `fn` gives back is waited for. Names that every list, text or object has count as fields. Lengths compare as `==` does. What only fails in Lua, such as `1 + nil`, does not count as thrown.
+- A failed assertion that a script catches is a table with `name`, `message`, `actual`, `expected` and `showDiff`, as far as chai fills them.
 - `expect(value [, message])`, `expect.fail([message])` and `expect.fail(actual, expected [, message])`. Every chain ends with a call. Lua reserves `not`, `and`, `true`, `false` and `nil`. Write `Not`, `And`, `True()`, `False()` and `Nil()`. Unknown words suggest the nearest spelling.
 
 | Use | Words and aliases |
@@ -192,20 +194,24 @@ end)
 - What chai refuses to compare fails, also behind `Not`: `empty`, `include` or a length of nil or a number, `property` of nil, `members` of no list, an order check of a text. So `expect(body.missing).to.Not.include("a")` does not pass.
 - A table can say more about itself in its metatable, as the values of `script.ported` do. `__type` is the name for `a`. `__inside` is a function that gives what the table holds, for deep equality, or `true` if it equals only itself.
   Two values of the type `date` also have an order, by the first thing that they hold.
-- `throw([substring])` checks a Lua error message. Lua has no JS error classes or RegExp objects. `match` accepts a JavaScript pattern string, bare or delimited like `"/a.c/i"`. It uses `script.check.run` with `Matches`. Flags `i m s` affect matching, `y` anchors the start, `d g u` need no extra state for a single UTF-8 search. Missing values never match. JS class assertions and `assert.*` are outside D4. `jsonSchema` belongs to D5.
+- `throw([substring])` checks a Lua error message. In a run that loaded `js` it also takes an error, `js.Error` or a class of the script, and a text behind it. Lua has no RegExp objects. `match` accepts a JavaScript pattern string, bare or delimited like `"/a.c/i"`. It is read as JavaScript reads it, by `script.ported.pattern`, and searched by `script.check.run` with `Matches`. A pattern that cannot be read that way fails the test and says why. Flags `i m s u` affect matching, `y` anchors the start, `d g` need no extra state for a single search. Missing values never match. `finds(raw, input)` tells other packages whether such a pattern finds something. `assert.*` is outside D4. `jsonSchema` belongs to D5.
 
 ### Limits and cost
 
 - At most 5,000 results per list. Result 5,001 ends the run with `Limit`. Names use at most 256 bytes, messages 1,024. Invalid UTF-8 becomes U+FFFD. Values in a message use up to 40 characters. Each report side is JSON from `script.value.encode` up to 1,024 bytes. Cycles, depth over 128 and over-budget trees use `"[truncated]"`. Unencodable values use `"[unserializable]"`. The checks themselves can compare 1,000 levels.
 - Paths and patterns take up to 4,096 bytes, match input up to 1 MiB. Scripts that match at the same moment wait for their turn at the worker, first come first served. The wait is not counted, and a script can be stopped while it waits. A search of more than 250 ms, more than one second total spent matching in a layer, or a library that nobody serves for 60 s ends the run with `Limit`. The caller checks cancellation every 2 ms, also while it waits. The regex library has no cancellation callback, so a worker can finish a bounded search after the script returns. It holds its own input and reply channel, with no reference to the VM.
-- Apple M4, release, 2026-12-30. Run `QUEUE_WAIT=600 tools/queue.sh alone tools/blood.sh test --release --show-output pkg/script/expect/*_tests.blood`. The benchmark uses 21 rounds of 500 fresh VMs after warmup. It alternates the unused module with the JSON-only baseline. Times for five passing checks include the VM and result list. They exclude compilation, JSON decoding and the worker lifetime.
+- Apple M4, release, 2026-12-31. Run `QUEUE_WAIT=600 tools/queue.sh alone tools/blood.sh test --release --show-output pkg/script/expect/*_tests.blood`. The benchmark uses 21 rounds of 500 fresh VMs after warmup. It alternates the unused module with the JSON-only baseline. Times for five passing checks include the VM and result list. They exclude compilation, JSON decoding and the worker lifetime.
 
 | Operation | Median | Range |
 |---|---:|---:|
-| Additional time without calls | 465 ns | 419–493 ns |
-| Additional heap without calls | 2,432 bytes | 2,432–2,432 bytes |
-| One test with equal, True, a, least, below | 20.453 µs | 20.299–21.054 µs |
-| One test with equal, property, a, False, Not.equal | 20.412 µs | 20.283–20.839 µs |
+| Additional time without calls | 462 ns | 369–542 ns |
+| Additional heap without calls | 1,984 bytes | 1,984–1,984 bytes |
+| One test with equal, True, a, least, below | 22.579 µs | 22.493–25.869 µs |
+| One test with equal, property, a, False, Not.equal | 22.770 µs | 22.646–23.899 µs |
+
+A test with a single everyday assertion takes 12.8 to 17.0 µs and 86,856 to 96,923 bytes, one with five fields 22.931 µs and
+93,936 bytes. `cost_tests.blood` has 25 of the first kind and fails above 25 µs or 100,000 bytes. On a slower or busy machine,
+or in a debug build, it allows as much more time as a script that only counts needs there.
 
 Stopping during a backtracking search took 1,002 µs from raising the flag to return from the script in the same release run.
 
@@ -305,32 +311,50 @@ provide { script.engine.Host.Nothing, script.value.Json(json), script.ported.Run
 
 Include the other application layers in that same `provide`. The runtime handles `jsHost`
 and the module names `js` and `js.*` listed in `ported/module.blood`. All other calls and
-names go to the previous layer. The core operators and indexing are in the template.
+names go to the previous layer. `is_inherited(name)` tells the importer which names every
+object, list, text or number of JavaScript has. The core operators and indexing are in the template.
 Additional methods load by group on first use. Each VM has its own metadata, globals,
 promise queue and timer list. The writer emits `js.flush()` when the queue needs draining.
 `js.missing(reason)` raises the same text recorded on the import issue.
 
+From `require("js")` on, a field of a number, a boolean or a text is nil in all of the VM, and
+writing one does nothing, as in a JavaScript without `"use strict"`. `("abc")[1]` is a letter.
+A field of nil or `null` still fails. A VM that never loads `js` reads as Lua does, and `getmetatable(0)` tells them
+apart. Handwritten lines in the same file, or in a file that it loads, read the new way too.
+A script of another level has a VM of its own.
+
 Mistakes fail as in JavaScript instead of giving nothing: `js.iter` and `js.spread` of what is
 no list, `js.get` and `js.len` of null, an unknown method. A `catch` gets `js.caught(e)`: an error
 of Lua or of a host becomes a `js.Error` with `name` and `message`, a thrown text stays a text.
+What JavaScript would not mind, such as `nil + 1`, and `js.missing` are failures of the translation:
+`js.ours(e)` is true for them, and `js.try` and promises let them through to the end of the test.
 `js.waits(f)` is a test that runs until it calls `done`, and fails with what it gives to `done`.
 
+`js.Date` reads ISO dates of any year, the form of HTTP headers and what `toString()` writes. It
+gives an invalid date where every engine does, and stops with a reason at any other way to write
+one, because engines differ there. So do `toLocaleString()` and its relatives.
+
 JSON conversion uses `script.value`. Native helpers handle number formatting and parsing,
-UTF-16, dates, base64, large integers and regular expressions. Patterns use the Blood
-PCRE matcher with its search budget, a 4,096 byte pattern limit and 1 MiB of input.
-The match is synchronous. A stop cannot interrupt the matcher mid-call. See the
+UTF-16, base64, large integers and regular expressions. A pattern has up to 4,096 bytes and
+1 MiB of input. The match is synchronous. A stop cannot interrupt the matcher mid-call. See the
 [J2 differences](../../docs/differences.md) for language and representation limits.
+
+`script.ported.pattern` is for `js.RegExp` and for `match`. `translated(source, flags)` reads a
+pattern by the rules of JavaScript, with or without `u`, and writes it for the PCRE matcher of
+Blood. `Wrong` is what JavaScript refuses too, `Strange` what only this side cannot do.
+`subject(text, flags)` is the text to search: a letter that JavaScript counts as two becomes two.
+`joined` turns a piece of it back.
 
 `ported/speed_tests.blood` compares 21 alternating rounds of 300 fresh VMs after warmup.
 Numbers are the additional time and heap per run over a JSON-only template with a plain
 local declaration. Compiling the templates and loading extra groups are separate costs.
 
-Release medians on 2026-12-30 using
-`tools/queue.sh alone tools/blood.sh test --release --show-output pkg/convert/js/lua/*_tests.blood pkg/script/ported/*_tests.blood`.
+Release medians on 2026-12-31 using
+`tools/queue.sh alone tools/blood.sh test --release --show-output --tag slow pkg/script/ported/speed_tests.blood`.
 
 | Additional work | Time | Heap |
 |---|---:|---:|
-| `require("js")` | 5.315 µs | 56,096 bytes |
-| Require and check `js.truth(0)` | 5.060 µs | 56,800 bytes |
-| Require and check `js.add(3,4)` | 5.869 µs | 57,352 bytes |
-| Require and check `js.get({x=1},"x")` | 5.844 µs | 58,208 bytes |
+| `require("js")` | 6.880 µs | 59,816 bytes |
+| Require and check `js.truth(0)` | 7.130 µs | 60,120 bytes |
+| Require and check `js.add(3,4)` | 8.025 µs | 60,880 bytes |
+| Require and check `js.get({x=1},"x")` | 8.059 µs | 61,528 bytes |

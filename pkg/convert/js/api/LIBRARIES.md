@@ -128,6 +128,7 @@ An error has `message`, `instancePath` (`/items/0/id`), `schemaPath` and `keywor
 `instancePath`, as in tv4. Every check lists all errors. Options: `coerceTypes`, `useDefaults`, `removeAdditional`, `validateFormats`.
 `jsonSchema` also gets `allErrors` and `strict`, which change nothing here. Formats in use: `date-time date time duration email
 hostname ipv4 ipv6 uri uri-reference uri-template uuid json-pointer regex byte int32 int64 float double`.
+`pattern` and the names in `patternProperties` are patterns of JavaScript with the flag `u`: `script.ported.pattern` reads them.
 A schema that is wrong raises an error that starts with `JSON schema compile error`: two tests of Bruno compare that.
 
 ```lua
