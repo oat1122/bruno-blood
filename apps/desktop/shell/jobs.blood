@@ -18,7 +18,11 @@ pub enum Job {
     Change { folder: str, items: Vec<model.Item>, change: desktop.catalog.Change, opened: Vec<desktop.catalog.Opened>, ids: model.Ids }
     /// Reads the folders above a request, which it inherits from, and the secrets it needs.
     Prepare { from: Run, folder: str, path: str, job: request.send.Job, ids: model.Ids }
-    Follow { from: Run, id: model.contract.SendId, plan: Option<Plan> }
+    Follow { from: Run, id: model.contract.SendId }
+    /// Sends a request that has scripts, captures or assertions. The host does it, which has what scripts run on.
+    Play { from: Run, act: Act }
+    /// Ends the scripts of a run. The window does it, because the worker is busy.
+    Halt(u64)
     /// Fills a request in for the page with program code.
     Code { run: u64, folder: str, path: str, wish: desktop.code.Wish, ids: model.Ids }
     /// Finds out which variables there are for the panel. `reveal` names the secret whose text it wants.
@@ -54,10 +58,14 @@ pub enum Completion {
     Seen { folder: str, now: desktop.catalog.Seen }
     Changed { folder: str, change: desktop.catalog.Change, done: desktop.catalog.Changed }
     Prepared { from: Run, job: request.send.Job, prompts: Vec<str>, problem: str }
+    /// A request went out after its scripts, under this number.
+    Departed { from: Run, id: model.contract.SendId }
+    /// The scripts of a request kept it here.
+    Held { from: Run, why: desktop.response.Held }
     /// The whole record of a send. It comes just before the last event.
     Record { from: Run, timeline: model.contract.Timeline }
     Event { from: Run, event: model.contract.SendEvent }
-    /// What the assertions say and which variables the answer gave. It comes after the last event.
+    /// What the scripts and assertions say and which variables they gave. It comes after the last event.
     Checked { from: Run, found: Checked }
     Replied(desktop.response.Done)
     /// A send to keep, without its secrets.
@@ -76,6 +84,8 @@ pub enum Completion {
     /// The password of the proxy is kept, unless there is a problem.
     KeptLogin(str)
     Cookies(desktop.cookie.Listed)
+    /// What Git found or did.
+    Git(desktop.git.Done)
 }
 
 priv fn load(mut s: State, path: str, into: str, action: desktop.workspace.Msg) {
@@ -107,13 +117,10 @@ priv fn prepare(move data: desktop.catalog.Collection) -> Loaded {
     Loaded { data: move data, tree: move tree }
 }
 
-/// Does a job on a worker. `post` hands results to the window as they come.
+/// Does a job that does not wait for a server. `post` hands the result to the window.
 pub fn perform(move job: Job, post: |move Completion| -> ())
-    needs { desktop.catalog.Catalog, request.send.Sends, model.contract.Files, desktop.response.body.Pictures, std.sys.Random, std.sys.Clock } {
-    match move job {
-        .Follow { from, id, plan } => follow(from, id, move plan, post)
-        other => post(answer(move other))
-    }
+    needs { desktop.catalog.Catalog, model.contract.Files, desktop.response.body.Pictures, std.sys.Random, std.sys.Clock } {
+    post(answer(move job))
 }
 
 priv fn answer(move job: Job) -> Completion
@@ -187,7 +194,8 @@ priv fn answer(move job: Job) -> Completion
         .Recall { number, .. } => .Recalled { number, past: .None }
         .Cookies(_) => .Cookies(desktop.cookie.Listed {})
         .Reply(work) => .Replied(desktop.response.perform(move work))
-        .Follow { from, .. } => .Event { from, event: .Cancelled { timing: model.contract.Timing {} } }
+        .Follow { from, .. } | .Play { from, .. } => .Event { from, event: .Cancelled { timing: model.contract.Timing {} } }
+        .Halt(run) => .Event { from: Run { tab: model.Id.none(), run }, event: .Cancelled { timing: model.contract.Timing {} } }
     }
 }
 
@@ -203,15 +211,23 @@ pub fn jobs(mut s: State) -> Vec<Job> needs { Folders, request.send.Sends, deskt
     for address in std.mem.take(mut s.visits) { if desktop.response.awaits(s.replies, address) { Folders.visit(address) } }
     for address in std.mem.take(mut s.links) { Folders.visit(address) }
     for (id, address) in std.mem.take(mut s.brought) { request.send.Sends.answer(id, address) }
+    for run in std.mem.take(mut s.halting) { s.pending.push(.Halt(run)) }
+    pay(mut s)
     let leaving = move s.leaving
     s.leaving = []
     for next in move leaving {
         let from = next.from
         let .Some(i) = running(s, from) else { continue }
-        let plan: Option<Plan> = if next.job.aim is .Send { plan_of(s.workspace.folder, next.job) } else { .None }
+        if next.job.aim is .Send && has_more(next.job) {
+            s.playing.push(from)
+            desktop.response.expect_checks(mut s.replies, from.tab)
+            let trusted = is_trusted(s)
+            s.pending.push(.Play { from, act: Act { folder: s.workspace.folder.clone(), path: s.tabs.opened[i].path.clone(), job: move next.job, trusted } })
+            continue
+        }
         let id = request.send.Sends.send(move next.job)
         s.tabs.opened[i].job = .Some(id)
-        s.pending.push(.Follow { from, id, plan: move plan })
+        s.pending.push(.Follow { from, id })
     }
     for work in move desktop.response.jobs(mut s.replies) { s.pending.push(.Reply(move work)) }
     // The disk comes after the window has shown the answer, so a send waits here for one turn.
@@ -232,6 +248,7 @@ priv fn running(s: State, from: Run) -> Option<u64> {
 priv fn start(mut s: State, id: model.Id, aim: request.send.Aim) {
     let (.Some(at), .Some(i)) = (s.tabs.find(id), document(s, id)) else { return }
     if s.request(id).is_none() { return }
+    end_scripts(mut s, at)
     let from = Run { tab: id, run: s.ids.next().number() }
     s.tabs.opened[at].run = from.run
     s.tabs.opened[at].latest = from.run

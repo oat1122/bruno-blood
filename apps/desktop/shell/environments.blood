@@ -5,6 +5,7 @@ priv fn edit_environments(mut s: State, mut c: ui.Cmds<Msg>) {
     if !s.workspace.collection.id.exists() || s.environments.open { return }
     if s.environments.is_busy() { s.environments.open = true } else {
         let ids = s.ids.split(1000000)
+        s.under = []
         s.environments = desktop.environment.begin(s.workspace.environments, s.workspace.files, s.workspace.environment, move ids)
     }
     s.behind = s.focus
@@ -12,10 +13,13 @@ priv fn edit_environments(mut s: State, mut c: ui.Cmds<Msg>) {
 }
 
 priv fn leave_environments(mut s: State, mut c: ui.Cmds<Msg>) {
+    let was_dirty = s.environments.is_dirty()
     let waits = s.wishes.any({ wish => wish is .Environments(_) })
     s.wishes.retain { wish => !(wish is .Environments(_)) }
     // What the disk is at work on goes on, and only the page knows the new names in it.
     if s.environments.is_busy() && !waits { s.environments.open = false } else { s.environments = desktop.environment.initial() }
+    // What other programs wrote meanwhile was not taken in, because of the edits.
+    if was_dirty { look(mut s) }
     c.focus(s.behind)
 }
 
@@ -29,7 +33,7 @@ priv fn environment(mut s: State, move msg: desktop.environment.Msg, mut c: ui.C
             .Err(problem) => c.send(.Notice(.Show(.Error(problem.clone()))))
             .Ok(edits) if edits.is_empty() => {}
             .Ok(edits) if is_writing(s) => s.wishes.push(.Environments(edits.clone()))
-            .Ok(edits) => write_environments(mut s, edits.clone())
+            .Ok(edits) => write_environments(mut s, edits)
         }
     }
 }
@@ -47,52 +51,117 @@ priv fn environment_taken(mut s: State, move result: Result<(model.Environment, 
         .Ok(found) => {
             let (environment, notes) = move found
             scoped(mut c, environment_msg) { mut child => desktop.environment.brought(mut s.environments, environment, mut child) }
-            if notes.is_empty() { return }
-            s.notices.notes = move notes
-            dialog(mut s, .Report, mut c)
+            show_notes(mut s, move notes, mut c)
         }
     }
 }
 
-priv fn write_environments(mut s: State, move edits: Vec<desktop.catalog.EnvironmentEdit>) {
+priv fn write_environments(mut s: State, edits: Vec<desktop.catalog.EnvironmentEdit>) {
+    s.edits = [caught_up(s, edit) for edit in edits]
     let ids = s.ids.split(1000000)
-    write(mut s, .Environments { folder: s.workspace.folder.clone(), edits: move edits, ids })
+    write(mut s, .Environments { folder: s.workspace.folder.clone(), edits: s.edits.clone(), ids })
 }
 
-/// What an environment is called now that the page was saved, if that name got to the disk.
-priv fn renamed(s: State, name: str, there: Vec<model.Environment>) -> str {
-    let now = desktop.environment.name_of(s.environments, name)
-    if there.any({ e => e.name == now }) { now } else { name.clone() }
+/// What the person typed while a value from a script was written, on top of that value. Variables that they changed stay theirs.
+priv fn caught_up(s: State, edit: desktop.catalog.EnvironmentEdit) -> desktop.catalog.EnvironmentEdit {
+    let .Write { path, was, now } = edit else { return edit.clone() }
+    let .Some(before) = s.under.find({ e => e.id == now.id && e.source == now.source }) else { return edit.clone() }
+    let .Some(there) = s.workspace.environments.find({ e => e.id == now.id }) else { return edit.clone() }
+    let own = differing(before.variables, now.variables)
+    let rows = now.variables.clone()
+    for name in differing(before.variables, there.variables) {
+        if own.contains(name) { continue }
+        let at = rows.find_index({ row => row.enabled && row.name == name }) ?? rows.len()
+        rows.retain { row => !row.enabled || row.name != name }
+        for row in there.variables {
+            if !row.enabled || row.name != name { continue }
+            let _ = try rows.insert(at, row.clone())
+            at += 1
+        }
+    }
+    .Write { path: path.clone(), was: was.clone(), now: model.Environment { variables: rows, source: there.source.clone(), ..now.clone() } }
 }
 
-priv fn environment_called(s: State, name: str) -> model.Environment {
-    for env in s.workspace.environments { if env.name == name { return env.clone() } }
+/// The environment as it is now, also under a new name. One that was deleted gives way to another of its name.
+priv fn environment_now(s: State, was: model.Environment) -> model.Environment {
+    for env in s.workspace.environments { if env.id == was.id { return env.clone() } }
+    for env in s.workspace.environments { if env.name == was.name { return env.clone() } }
     model.Environment {}
 }
 
-/// The environment in use stays in use when it is only edited, also under a new name.
 priv fn environments_saved(mut s: State, folder: str, move done: desktop.catalog.Environments, mut c: ui.Cmds<Msg>) {
+    let paying = std.mem.replace(mut s.paying, false)
+    let edits = std.mem.take(mut s.edits)
     if folder != s.workspace.folder { return }
-    let used = ""
-    for env in s.workspace.environments { if env.id == s.workspace.environment { used = renamed(s, env.name, done.list) } }
-    for wish in move std.mem.take(mut s.wishes) {
-        s.wishes.push(match move wish {
-            .Send { from, job } => {
-                job.context.environment.name = renamed(s, job.context.environment.name, done.list)
-                .Send { from, job: move job }
-            }
-            other => move other
-        })
+    if paying && done.problem.is_empty() { paid(mut s, true) }
+    let known = s.workspace.environments.clone()
+    done.list = take_environments(mut s, done.list, done.paths, [edits[i].clone() for i in done.finished if i < edits.len()], paying)
+    if known.is_empty() && !done.list.is_empty() { s.workspace.environment = done.list[0].id }
+    // Nothing is lost when all of it was written by hand in the meantime.
+    let lost = s.ahead.any({ a => a.fate is .Paying })
+    paid(mut s, false)
+    // The page keeps what the person typed while a value from a script was written.
+    if !paying || done.problem.is_empty() && !s.environments.is_dirty() && !s.environments.is_busy() { desktop.environment.saved(mut s.environments, done) }
+    else if done.problem.is_empty() {
+        for edit in edits { if edit is .Write { now, .. } && known.find({ e => e.id == now.id }) is .Some(before) { s.under.push(before.clone()) } }
     }
-    let was_empty = s.workspace.environments.is_empty()
-    desktop.environment.saved(mut s.environments, done)
-    s.workspace.environments = done.list.clone()
-    s.workspace.files = done.paths.clone()
-    s.workspace.environment = if was_empty && !done.list.is_empty() { done.list[0].id } else { model.Id.none() }
-    for env in done.list { if env.name == used { s.workspace.environment = env.id } }
     tell_names(mut s)
+    if paying && !lost && done.leftover.is_empty() { return }
     let trouble = if done.problem.is_empty() { done.leftover.clone() } else { done.problem.clone() }
+    if lost { trouble = "เก็บค่าที่สคริปต์ให้ลง environment ไม่ได้ ใช้ได้จนกว่าจะปิดแอป · $trouble" }
     c.send(.Notice(.Show(if trouble.is_empty() { .Success("บันทึกแล้ว") } else { .Error(trouble) })))
+}
+
+/// Takes in the environments that are on disk now, and returns them as the window knows them. `edits` is what our own hand did
+/// to them, for a script when `paying`. The one in use stays in use.
+priv fn take_environments(mut s: State, there: Vec<model.Environment>, paths: Vec<str>, edits: Vec<desktop.catalog.EnvironmentEdit>, paying: bool) -> Vec<model.Environment> {
+    let list = with_known_ids(s, there, paths, edits)
+    let known = std.mem.replace(mut s.workspace.environments, list.clone())
+    s.workspace.files = paths.clone()
+    let used = ""
+    for was in known {
+        if was.id == s.workspace.environment { used = was.name.clone() }
+        let .Some(at) = list.find_index({ e => e.id == was.id }) else { continue }
+        let names = differing(was.variables, list[at].variables)
+        for edit in edits {
+            let .Write { now, .. } = edit else { continue }
+            if now.id != was.id { continue }
+            // The file does not tell that a secret was typed over.
+            let own = differing(was.variables, now.variables)
+            if paying { names.retain { name => !own.contains(name) } } else { names.append_move(own) }
+        }
+        overrule(mut s, was.id, names)
+    }
+    // What scripts gave to an environment goes with it.
+    s.ahead.retain { a => !a.environment.exists() || list.any({ e => e.id == a.environment }) }
+    let current = s.workspace.environment
+    if !list.any({ e => e.id == current }) {
+        s.workspace.environment = if list.find({ e => e.name == used }) is .Some(env) { env.id } else { model.Id.none() }
+    }
+    list
+}
+
+/// Gives environments that were just read the ids they had: first those that the window wrote, then those in their old files,
+/// then those with their old names. What stands in for one that was deleted is another one.
+priv fn with_known_ids(s: State, there: Vec<model.Environment>, paths: Vec<str>, edits: Vec<desktop.catalog.EnvironmentEdit>) -> Vec<model.Environment> {
+    let list = there.clone()
+    let free = [i for i in 0..list.len()]
+    for edit in edits {
+        let .Write { path, now, .. } = edit else { continue }
+        let at = free.find_index({ i => list[i].name == now.name && paths[i] == path }) ?? free.find_index({ i => list[i].name == now.name }) ?? { continue }
+        list[free[at]].id = now.id
+        let _ = free.try_remove(at)
+    }
+    for by_file in [true, false] {
+        for k in 0..s.workspace.environments.len() {
+            let (was, file) = (s.workspace.environments[k].clone(), s.workspace.files[k].clone())
+            if list.any({ e => e.id == was.id }) || edits.any({ edit => edit is .Delete(path) && path == file }) { continue }
+            let at = free.find_index({ i => if by_file { paths[i] == file } else { list[i].name == was.name } }) ?? { continue }
+            list[free[at]].id = was.id
+            let _ = free.try_remove(at)
+        }
+    }
+    list
 }
 
 /// Tells the open requests which variables there are.

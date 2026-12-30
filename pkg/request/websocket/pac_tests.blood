@@ -1,0 +1,116 @@
+namespace request.websocket
+
+priv const DIRECT: str = "function FindProxyForURL(url, host) { return \"DIRECT\" }"
+
+priv fn scripted(hub: Hub, file: str) -> (Saw, Log) needs {
+    mac.tls.System, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks
+    model.contract.Secrets, request.cookie.Cookies
+} fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let job = simple_job()
+    job.request.url = "ws://127.0.0.1:$port/x"
+    job.context.options.proxy = .Script(if file.is_empty() { "http://127.0.0.1:$port/proxy.pac" } else { file.clone() })
+    job.context.options.timeout_ms = 3000
+    let pac = DIRECT
+    let steps: Vec<Step> = if !file.is_empty() { [.Accept(""), .Raw(close_frame(1000, ""))] } else { [
+        .Raw(std.bytes.of_str("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: ${pac.len()}\r\n\r\n$pac")), .Refresh
+        .Accept(""), .Raw(close_frame(1000, ""))
+    ] }
+    scope {
+        let peer = fork { play(listener, steps) }
+        let worker = fork { secure_worker(hub)? }
+        let log = provide { Sockets.Live(hub) } { gather(Sockets.open(move job)) }
+        hub.stop()
+        let done = worker.join()
+        if !peer.is_finished() {
+            if (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)) is .Ok(fd) { std.sys.Net.close_quiet(move fd) }
+        }
+        let saw = peer.join_ok()
+        done?
+        (move saw, move log)
+    }
+}
+
+@timeout(ms: 30000)
+test "a proxy script with a web address works as for HTTP" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, std.Unsafe } {
+        provide { mac.tls.System } {
+            let hub = Hub.new(1)
+            defer hub.release()
+            let (saw, log) = scripted(hub, "")?
+            assert saw.heads.len() == 2 && saw.heads[0].starts_with("GET /proxy.pac HTTP/1.1")
+            assert last(log) is .Closed { code: 1000, .. }
+        }
+    }
+}
+
+@timeout(ms: 10000)
+test "a file PAC decodes percent escapes in its path" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, std.Unsafe } {
+        provide { mac.tls.System } {
+            let dir = std.r#test.TempDir.new()?
+            defer { let _ = try dir.close() }
+            std.sys.write_text(dir.join("test proxy.pac")?, DIRECT)?
+            let hub = Hub.new(1)
+            defer hub.release()
+            let (saw, log) = scripted(hub, "file://${dir.path()}/test%20proxy.pac")?
+            assert saw.heads.len() == 1
+            assert last(log) is .Closed { code: 1000, .. }
+        }
+    }
+}
+
+priv fn secure_script(hub: Hub, mut server: Server, ca: str) -> (str, Log) needs {
+    mac.tls.System, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks
+    model.contract.Secrets, request.cookie.Cookies
+} fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let job = job_for(port)
+    job.context.options.proxy = .Script("https://127.0.0.1:${server.port}/proxy.pac")
+    job.context.options.ca_path = ca.clone()
+    job.context.options.timeout_ms = 5000
+    scope {
+        let peer = fork { play(listener, [.Accept(""), .Raw(close_frame(1000, ""))]) }
+        let worker = fork { secure_worker(hub)? }
+        let result = provide { Sockets.Live(hub) } {
+            let id = Sockets.open(move job)
+            let output = heard(mut server, "\r\n\r\n")
+            let start = std.bytes.find(output, 0, output.len(), "GET ")
+            let head = output[start..].clone()
+            let reply = "HTTP/1.1 200 OK\r\nContent-Length: ${DIRECT.len()}\r\nConnection: close\r\n\r\n$DIRECT"
+            if !head.is_empty() { let _ = try server.child.write_all(std.bytes.of_str(reply)) }
+            (move head, gather(id))
+        }
+        hub.stop()
+        if !peer.is_finished() {
+            if (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)) is .Ok(fd) { std.sys.Net.close_quiet(move fd) }
+        }
+        let _ = peer.join_ok()
+        worker.join()?
+        result
+    }
+}
+
+@tag("slow")
+@timeout(ms: 20000)
+test "HTTPS PAC uses the trusted test CA without the WebSocket sign-in" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, std.Unsafe } {
+        provide { mac.tls.System } {
+            let dir = std.r#test.TempDir.new()?
+            defer { let _ = try dir.close() }
+            authority(dir.path(), "ca")?
+            issue(dir.path(), Leaf { name: "server" })?
+            let server = tls_server(dir.path(), "server", "-tls1_3 -alpn http/1.1")?
+            defer stop(move server)
+            let hub = Hub.new(1)
+            defer hub.release()
+            let (head, log) = secure_script(hub, mut server, dir.join("ca.pem")?)?
+            assert head.starts_with("GET /proxy.pac HTTP/1.1") && !head.contains("fake-bearer")
+            assert last(log) is .Closed { code: 1000, .. }
+        }
+    }
+}

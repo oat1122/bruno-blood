@@ -1,0 +1,106 @@
+namespace request.websocket
+
+priv layer Waiting(at: view std.sync.Channel<()>): net.r#loop.Transport needs { net.r#loop.Transport } {
+    fn start(mut _io: net.r#loop.Connections, _id: std.sys.Token) -> bool { true }
+
+    fn poll(mut io: net.r#loop.Connections, mut events: Vec<std.sys.PollEvent>, wait_ns: u64) fails { std.sys.IoError } {
+        let _ = at.try_send(())
+        net.r#loop.Transport.poll(mut io, mut events, wait_ns)?
+    }
+    ..
+}
+
+priv fn waiting_sender(hub: Hub, at: std.sync.Channel<()>) needs {
+    std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, model.contract.Secrets, request.cookie.Cookies
+} fails { std.sys.IoError } {
+    let link = request.send.Link.new()
+    defer link.release()
+    provide { net.r#loop.Tcp, Waiting(at), model.contract.Keys.None } { work(hub, link)? }
+}
+
+priv fn interrupted(hub: Hub, target: str) needs {
+    std.sys.Clock, std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Random, std.tasks.Tasks
+    request.cookie.Cookies, model.contract.Secrets
+} fails { std.sys.IoError } {
+    let at = std.sync.Channel.new<()>(1)
+    defer at.release()
+    let job = job_for(9000)
+    job.request.url = target.clone()
+    job.request.settings.timeout = .Millis(0)
+    scope {
+        let worker = fork { waiting_sender(hub, at)? }
+        let start = provide { Sockets.Live(hub) } {
+            let id = Sockets.open(move job)
+            assert Sockets.next(id) is .Some(.Started { .. })
+            assert at.recv_timeout(1000000000) is .Ok(_)
+            let now = std.perf.now_ns()
+            Sockets.cancel(id)
+            assert Sockets.next(id) is .Some(.Cancelled)
+            assert Sockets.next(id) is .None
+            now
+        }
+        hub.stop()
+        worker.join()?
+        assert std.perf.now_ns() - start < 50000000
+    }
+}
+
+@timeout(ms: 5000)
+test "cancel wakes a worker waiting for DNS or a pending transport dial with no deadline" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        for target in ["ws://missing.localhost", "ws://127.0.0.1:9000", "wss://127.0.0.1:9000"] {
+            let hub = Hub.new(1)
+            defer hub.release()
+            interrupted(hub, target)?
+        }
+    }
+}
+
+@tag("slow")
+@timeout(ms: 15000)
+test "a message taken by say goes out although the Close after it has a code that is not allowed" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        for (code, reason) in [(1005u16, ""), (1000u16, "เหตุผลที่ยาวเกินหนึ่งร้อยยี่สิบสามไบต์เมื่อเขียนเป็นภาษาไทย")] {
+            let steps: Vec<Step> = [.Accept(""), .Want(1), .Raw(close_frame(1000, "")), .Want(8)]
+            let (saw, log) = bout(simple_job(), steps, [.Tell(.Text("last words")), .Shut(code, reason.clone())])?
+            assert saw.frames.len() >= 1
+            assert saw.frames[0].0 == 1 && saw.frames[0].1 == b"last words"
+            assert last(log) is .Closed { code: 1000, by_us: false, .. }
+        }
+    }
+}
+
+@tag("slow")
+@timeout(ms: 15000)
+test "a Close while the server still thinks about the upgrade ends the line" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let steps: Vec<Step> = [.Rest(2000), .Accept(""), .Want(8), .Raw(close_frame(1000, ""))]
+        let (_, log) = bout(simple_job(), steps, [.Idle(100), .Shut(1000, "")])?
+        assert last(log).is_last()
+        assert last(log) is .Closed { code: 1000, by_us: true, .. }
+        assert log.elapsed < 500000000
+        assert !log.events.any { e => e is .Opened { .. } }
+    }
+}
+
+test "close rejects invalid arguments without changing the queue and interrupts a queued opening" {
+    let hub = Hub.new(1)
+    defer hub.release()
+    check_close(hub)
+}
+
+priv fn check_close(hub: Hub) {
+    provide { Sockets.Live(hub) } {
+        let id = Sockets.open(job_for(9000))
+        assert Sockets.say(id, .Text("one"))
+        assert !Sockets.close(id, 1005, "")
+        assert !Sockets.close(id, 1000, std.text.from_utf8_lossy(Vec.filled<u8>(124, 97)))
+        assert Sockets.say(id, .Text("two"))
+        assert Sockets.close(id, 3000, "bye")
+        assert !Sockets.close(id, 1000, "")
+        assert Sockets.next(id) is .Some(.Closed { code: 3000, reason: "bye", by_us: true })
+        assert Sockets.next(id) is .None
+        assert !Sockets.close(id, 1000, "")
+    }
+    hub.stop()
+}

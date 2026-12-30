@@ -60,10 +60,10 @@ pub fn snapshot(s: State) -> desktop.session.Snapshot {
 
 priv fn stop(mut s: State, id: model.Id) {
     let .Some(i) = s.tabs.find(id) else { return }
+    end_scripts(mut s, i)
     if s.tabs.opened[i].run == 0 { return }
     stop_asking(mut s, id)
     if s.tabs.opened[i].job is .Some(job) { s.cancel.push(job) }
-    s.tabs.opened[i].settled = s.tabs.opened[i].run
     s.tabs.opened[i].run = 0
     s.tabs.opened[i].job = .None
     s.tabs.opened[i].pulse.on(.Idle, s.now)
@@ -80,23 +80,44 @@ pub fn shutdown(mut s: State) needs { request.send.Sends } {
 }
 
 priv fn finish(mut s: State, move result: Completion, mut c: ui.Cmds<Msg>) {
-    let own = !(result is .Event { .. } | .Record { .. } | .Replied(_) | .Prepared { .. } | .Checked { .. } | .Tested(_) | .Ran(_) | .Coded { .. } | .Cookies(_) | .Sent { .. } | .Listed { .. } | .Recalled { .. } | .Recognised { .. })
-    if result is .Kept { .. } | .Saved { .. } | .Environments { .. } | .Changed { .. } { s.writing = s.writing.saturating_sub(1) }
+    let own = !(result is .Event { .. } | .Record { .. } | .Replied(_) | .Prepared { .. } | .Departed { .. } | .Held { .. } | .Checked { .. } | .Tested(_) | .Ran(_) | .Coded { .. } | .Cookies(_) | .Sent { .. } | .Listed { .. } | .Recalled { .. } | .Recognised { .. })
+    if result is .Kept { .. } | .Saved { .. } | .Environments { .. } | .Changed { .. } {
+        s.writing = s.writing.saturating_sub(1)
+        if s.git.open { desktop.git.refresh(mut s.git) }
+    }
     take(mut s, move result, mut c)
     if own { go_on(mut s, mut c) }
     if own && s.stale { look(mut s) }
 }
 
+/// Tells what an opening put right or could not bring along. It joins what the person has not closed yet.
+priv fn show_notes(mut s: State, move notes: Vec<desktop.notice.Note>, mut c: ui.Cmds<Msg>) {
+    if notes.is_empty() { return }
+    if s.notices.dialogs.any({ d => d == .Report }) { s.notices.notes.append_move(move notes); return }
+    s.notices.notes = move notes
+    dialog(mut s, .Report, mut c)
+}
+
+/// The window does not show the folder that was opened, but files in it may have moved to the Trash by then.
+priv fn notes_elsewhere(mut s: State, move data: desktop.catalog.Collection, mut c: ui.Cmds<Msg>) {
+    let name = std.path.file_name(data.info.folder) ?? data.info.folder.clone()
+    show_notes(mut s, [desktop.notice.Note { place: "$name/${n.place}", text: n.text.clone() } for n in data.notes], mut c)
+}
+
 priv fn take(mut s: State, move result: Completion, mut c: ui.Cmds<Msg>) {
     match move result {
         .Loaded { id, result: outcome } => {
-            if id != s.loading { return }
+            if id != s.loading {
+                if move outcome is .Ok(bundle) { notes_elsewhere(mut s, move bundle.data, mut c) }
+                return
+            }
             s.loading = 0
             match move outcome {
                 .Ok(bundle) => {
                     if has_new_work(s) {
                         s.restoring = false
                         c.send(.Notice(.Show(.Error("มีการแก้ไขระหว่างโหลด กรุณาเปิดโฟลเดอร์อีกครั้ง"))))
+                        notes_elsewhere(mut s, move bundle.data, mut c)
                         return
                     }
                     s.tree = move bundle.tree
@@ -109,14 +130,15 @@ priv fn take(mut s: State, move result: Completion, mut c: ui.Cmds<Msg>) {
                     s.stale = false
                     s.environments = desktop.environment.initial()
                     s.runtime = []
+                    s.changed = []
+                    s.ahead = []
+                    s.written = Map.new()
                     s.runner = desktop.runner.initial()
                     s.given = Map.new()
                     if s.restoring { choose_environment(mut s) }
                     restore_tabs(mut s, bundle.data.initial_tabs)
-                    if !bundle.data.notes.is_empty() {
-                        s.notices.notes = move bundle.data.notes
-                        dialog(mut s, .Report, mut c)
-                    }
+                    desktop.git.follow(mut s.git, s.workspace.folder)
+                    show_notes(mut s, move bundle.data.notes, mut c)
                 }
                 .Err(reason) => c.send(.Notice(.Show(.Error(move reason))))
             }
@@ -148,7 +170,10 @@ priv fn take(mut s: State, move result: Completion, mut c: ui.Cmds<Msg>) {
         .Kept { id, edits, path, done } => kept(mut s, id, edits, path, move done, mut c)
         .Saved { id, edits, files, written, problem } => saved(mut s, id, edits, files, written, problem, mut c)
         .Touched(folder) => { if folder == s.workspace.folder { s.stale = true } }
-        .Seen { folder, now } => seen(mut s, folder, move now, mut c)
+        .Seen { folder, now } => {
+            seen(mut s, folder, move now, mut c)
+            desktop.git.refresh(mut s.git)
+        }
         .Environments { folder, done } => environments_saved(mut s, folder, move done, mut c)
         .Changed { folder, change: what, done } => changed(mut s, folder, what, move done, mut c)
         .Prepared { from, job, prompts, problem } => {
@@ -157,6 +182,17 @@ priv fn take(mut s: State, move result: Completion, mut c: ui.Cmds<Msg>) {
             if problem.is_empty() { dispatch(mut s, from, move job, prompts, mut c); return }
             stop(mut s, from.tab)
             c.send(.Notice(.Show(.Error(move problem))))
+        }
+        .Departed { from, id } => match running(s, from) {
+            .Some(i) => { s.tabs.opened[i].job = .Some(id) }
+            // It was stopped before the window knew its number.
+            .None => s.cancel.push(id)
+        }
+        .Held { from, why } => {
+            let .Some(i) = running(s, from) else { return }
+            s.tabs.opened[i].run = 0
+            s.tabs.opened[i].pulse.on(if why is .Broken(_) | .Question(_) { .Failed } else { .Idle }, s.now)
+            desktop.response.hold(mut s.replies, from.tab, move why)
         }
         .Record { from, timeline } => {
             if running(s, from).is_none() { return }
@@ -178,6 +214,7 @@ priv fn take(mut s: State, move result: Completion, mut c: ui.Cmds<Msg>) {
         .Vars { run, page, text } => desktop.variables.panel.receive(mut s.variables, run, move page, move text)
         .Coded { run, result } => desktop.code.receive(mut s.code, run, move result)
         .Cookies(listed) => cookies_listed(mut s, move listed, mut c)
+        .Git(done) => git_done(mut s, move done)
         .Replied(done) => { if desktop.response.finish(mut s.replies, move done) is .Some(told) { c.send(.Notice(.Show(move told))) } }
         .Event { from, event } => {
             let .Some(i) = running(s, from) else { return }

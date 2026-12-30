@@ -32,12 +32,15 @@ that uses `Disk` needs a chain of `allow_ffi: true` in the manifests from a pack
   then, so a window that opens the collection leaves such a change alone. The system drops the lock when the app ends.
 - `follow` tells a plan what its first steps made and where the next ones begin, and `done` after each of those adds a line to
   its file: the inode, size and times of what the step put there. That is the only sign that the app did a step, as the same
-  text or name may be from anybody. Before a step is undone its line says `undoing`.
+  text or name may be from anybody. Before a step is undone its line says `undoing`. `follow` always writes, unless there is
+  no note at all, so it also shows whether the plan can be written.
 - `expect` ties a path to a thing as it was seen. What is moved or deleted from there gets a name first that nobody else knows,
-  is looked at, and goes back if it is not that thing. What goes to the Trash is looked at right before. On a volume that does
+  is looked at, and goes back if it is not that thing. What goes to the Trash is looked at right before. With `strict`,
+  `move_to` never looks first and then renames, so it fails on a volume without exclusive renames. On a volume that does
   not keep the inode of a file it never is that thing.
-- `supersede` puts the file that is there in the Trash as it is and a new one in its place. `trash` and `supersede` change
-  nothing when there is no Trash.
+- `supersede` puts a new file at a path. The file that `expect` told of goes to the Trash as it is, and any other stays and
+  makes this fail. `trash` and `supersede` change nothing when there is no Trash, nor does `supersede` on a volume without
+  exclusive renames.
 - `forget` deletes the plan file that is locked, never one that another program put at its path.
 
 Tests use `model.contract.Files.Fake`.
@@ -66,7 +69,7 @@ pub fn secret_names(folder: str, skip: str) -> Vec<str> needs { model.contract.F
   `tree.read > 0`. `scan` is for looking again at a collection that is open.
 - `left` is what became of a change that was cut off: every path that `collection.edit.open` changed, or is unsure about. With
   an `error` the disk refused, and the next opening tries again; then the tree has a `problem` too. Without one it is told
-  once: `Kept` is not as the app noted it, so nothing of that change was touched, `Trashed` is in the Trash now, `Replaced`
+  once: `Kept` is not as the app noted it, so the app left it and went no further, `Trashed` is in the Trash now, `Replaced`
   has the new version and the old one is in the Trash, and `Settled` was moved or written to that path. Show all of them.
 - `secret_names` fails when any file cannot be read, because a name in it could be given away. Then store no secret. It also
   looks at what the collection ignores, but not into hidden folders and `node_modules`.
@@ -145,10 +148,23 @@ pub fn file_name(name: str) -> str
   hidden name. In between, ask the Keychain what it has for that path: an older collection there may have left something.
   When another program takes the path meanwhile, `create_at` fails and nothing stays behind.
 - `open` deletes nothing and writes over nothing: what must leave its place goes to the Trash as it is, and without a Trash
-  that step waits. It puts a change right only when the disk is as the plan has it at every step. Otherwise all of the change
-  stays as it is and the plan goes. Whatever it does or leaves is in `left`.
-- `clear_drafts(folder)` puts new collections in the Trash that never got their name, and answers which. `create_at` does
-  so too but cannot tell, so an import calls it first.
+  that step waits. It puts a change right only when the disk is as the plan has it at every step, also at the paths where
+  something is still to go, and when the plan can be written. Otherwise all of the change stays as it is. If the disk is not
+  so, that is told once, for each path where something else is, or from which something is gone, and the plan goes. If another program comes in between two steps, `open` stops there.
+- `left` has what this very opening did or left, and nothing that was done before it. When the folder cannot be read after
+  that, `open` answers a tree without items that has a `problem` and `left`, and it only fails when `left` is empty.
+- What this cannot do: when the app dies after `open` has changed something and before anybody saw `left`, nobody hears of
+  that change; what was taken away is in the Trash. A plan that can neither be written nor deleted is told of at every
+  opening. On a volume without exclusive renames, such as FAT and exFAT, no move, no new file and no save over a file that is
+  there can go on: all files stay, and every opening says so. If the disk gets full or the app dies right when the note of a
+  step that goes back is written, that note may be lost, and then the change stays as it is. If it was a save that was being
+  taken back, new text of a script that only the plan had is lost with it.
+- When the app dies in `open` between putting the old file in the Trash and naming the new one, the path is empty. The new
+  text is then only in a hidden file beside it, `.blood-tmp-` in its name. The next opening tells of the path as `Kept`, but
+  not of that hidden file, and the plan goes. A death shortly before that leaves such a file too, as a copy.
+- `clear_drafts(folder)` puts new collections in the Trash that never got their name, and answers which. `create` and
+  `create_at` leave them, as they have nobody to tell. An import calls this when it is whole, because one that fails has no
+  report. `open` does it for its own folder.
 - `Changed` means another program made, changed or deleted the file since it was read. Nothing was written; ask the user.
 - A password that belongs to a file is replaced in the `last` of `replace_then`: when the Keychain refuses it, the files go
   back and the answer is `(0, .None)`. `obstacle` says beforehand what would stop them.

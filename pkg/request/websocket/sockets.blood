@@ -1,0 +1,108 @@
+namespace request.websocket
+
+/// A typed payload, with templates already filled by the caller.
+@derive(Eq, Show)
+pub enum Said { Text(str), Binary(Vec<u8>) }
+
+/// Why the nonblocking output queue refused a message.
+@derive(Copy, Eq, Show)
+pub enum Refusal { Closed, TooLarge, Full }
+
+/// Message and control activity in wire order, with monotonic nanosecond timestamps.
+@derive(Eq, Show)
+pub enum Item {
+    Said { at: u64, message: Said }
+    Heard { at: u64, message: Said }
+    Ping { at: u64, data: Vec<u8>, by_us: bool }
+    Pong { at: u64, data: Vec<u8>, round_trip: Option<u64> }
+}
+
+/// The display stream of one connection. Only messages bypass the veil.
+@derive(Eq, Show)
+pub enum Event {
+    Started { at: u64 }
+    Connected { remote: str, reused: bool }
+    TlsDone { version: str, protocol: str }
+    Opened { status: u16, headers: Vec<model.contract.Header>, protocol: str, timing: model.contract.Timing }
+    Refused { status: u16, headers: Vec<model.contract.Header>, body: Vec<u8> }
+    Batch(Vec<Item>)
+    Closed { code: u16, reason: str, by_us: bool }
+    Failed(model.contract.Failure)
+    Cancelled
+}
+
+/// True for the unique last event of a connection.
+pub fn Event.is_last(e: Event) -> bool { e is .Closed { .. } | .Failed(_) | .Cancelled }
+
+/// Commands from the window and a blocking, single-reader stream for its worker.
+pub shareable service Sockets {
+    /// Submit without waiting for a worker.
+    fn open(move job: request.send.Job) -> model.contract.SendId
+    /// Queue in order even before Opened. False means the message was refused.
+    fn say(id: model.contract.SendId, move message: Said) -> bool
+    /// Like say, preserving the reason for refusal.
+    fn enqueue(id: model.contract.SendId, move message: Said) -> Result<(), Refusal>
+    /// Wait until there is something to display, or return None after the end.
+    fn next(id: model.contract.SendId) -> Option<Event>
+    /// Refuse invalid or duplicate Close. Abort an upgrade or close after queued messages.
+    fn close(id: model.contract.SendId, code: u16, reason: str) -> bool
+    /// Discard unread events and wake both reader and worker.
+    fn cancel(id: model.contract.SendId)
+}
+
+/// Provide the window with the hub's sockets.
+pub layer Sockets.Live(hub: Hub): Sockets {
+    fn open(move job: request.send.Job) -> model.contract.SendId {
+        let id = hub.board.with { mut b => register(mut b, move job) }
+        let _ = hub.jobs.try_send(id)
+        model.contract.SendId.from_number(id)
+    }
+
+    fn say(id: model.contract.SendId, move message: Said) -> bool { submit(hub, id.number(), move message) is .Ok(_) }
+
+    fn enqueue(id: model.contract.SendId, move message: Said) -> Result<(), Refusal> { submit(hub, id.number(), move message) }
+
+    fn next(id: model.contract.SendId) -> Option<Event> { read_next(hub, id.number()) }
+
+    fn close(id: model.contract.SendId, code: u16, reason: str) -> bool {
+        if !net.websocket.valid_close(code, reason) { return false }
+        let (accepted, wake) = hub.board.with { mut b =>
+            let .Some(i) = find(b, id.number()) else { return (false, Option<std.sys.Waker>.None) }
+            if b.lines[i].state is .Ended | .Closing { return (false, .None) }
+            if b.lines[i].state is .Open {
+                b.lines[i].state = .Closing
+                b.lines[i].out.push_back(.Close { code, reason: reason.clone() })
+            } else {
+                if b.lines[i].desk is .Some(d) { hub.flags[d].store(true, .Release) }
+                deliver(mut b.lines[i], .Closed { code, reason: reason.clone(), by_us: true })
+            }
+            (true, alarm(b.lines[i]))
+        }
+        ring(move wake)
+        accepted
+    }
+
+    fn cancel(id: model.contract.SendId) { cancel_one(hub, id.number()) }
+}
+
+priv fn submit(hub: Hub, id: u64, move message: Said) -> Result<(), Refusal> {
+    let payload: net.websocket.Message = match move message {
+        .Text(s) => .Text(move s)
+        .Binary(b) => .Binary(move b)
+    }
+    let n = payload.size()
+    if n > net.websocket.LIMIT { return .Err(.TooLarge) }
+    let result: Result<Option<std.sys.Waker>, Refusal> = hub.board.with { mut b =>
+        let .Some(i) = find(b, id) else { return .Err(.Closed) }
+        if b.lines[i].state is .Ended | .Closing { return .Err(.Closed) }
+        if b.lines[i].bytes + n > net.websocket.LIMIT || b.lines[i].out.len() + b.lines[i].said_count >= 65536 { return .Err(.Full) }
+        b.lines[i].bytes += n
+        let wake = b.lines[i].waiting && b.lines[i].out.is_empty()
+        b.lines[i].out.push_back(.Send(move payload))
+        .Ok(if wake { alarm(b.lines[i]) } else { .None })
+    }
+    match move result {
+        .Ok(w) => { ring(move w); .Ok(()) }
+        .Err(e) => .Err(e)
+    }
+}
