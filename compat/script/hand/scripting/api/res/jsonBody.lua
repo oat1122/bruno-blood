@@ -1,0 +1,63 @@
+-- Validate JSON by value and by zero-based path, including escaping and negation.
+function tests()
+  local function check() return expect(res.getBody()).to.have end
+  test("jsonBody() - no args validates JSON body",function() check().jsonBody() end)
+  test("jsonBody(object) - deep equality",function()
+    check().jsonBody({
+      hello="bruno",data={items={{name="first"},{name="second"}}},matrix={{1,2},{3,4}},tags={"api","test"},
+      ["some-key"]="hyphenated",["a.b"]="dotted-key",nested={["x.y"]={z="deep-dotted"}},
+      ["it's"]="apostrophe-key",['say "hi"']="quoted-key"
+    })
+  end)
+  test("jsonBody(path) - nested property exists",function()
+    check().jsonBody("hello")
+    check().jsonBody("data.items")
+  end)
+  test("jsonBody(path, value) - nested property equals value",function() check().jsonBody("hello","bruno") end)
+  test("jsonBody with bracket notation",function() check().jsonBody("data.items[0].name","first") end)
+  test("bracket notation - access array element returns object",function()
+    check().jsonBody("data.items[0]",{name="first"})
+    check().jsonBody("data.items[1]",{name="second"})
+  end)
+  test("bracket notation - access top-level array elements",function()
+    check().jsonBody("tags[0]","api")
+    check().jsonBody("tags[1]","test")
+  end)
+  test("bracket notation - consecutive brackets for nested arrays",function()
+    check().jsonBody("matrix[0][0]",1)
+    check().jsonBody("matrix[0][1]",2)
+    check().jsonBody("matrix[1][0]",3)
+    check().jsonBody("matrix[1][1]",4)
+  end)
+  test("bracket notation - access nested array as whole value",function()
+    check().jsonBody("matrix[0]",{1,2})
+    check().jsonBody("matrix[1]",{3,4})
+  end)
+  test("bracket notation - out of bounds index is not found",function()
+    check().Not.jsonBody("tags[5]")
+    check().Not.jsonBody("data.items[99]")
+  end)
+  test("quoted bracket notation - double quotes for string keys",function() check().jsonBody('["some-key"]',"hyphenated") end)
+  test("quoted bracket notation - single quotes for string keys",function() check().jsonBody("['some-key']","hyphenated") end)
+  test("quoted bracket notation - keys containing dots",function() check().jsonBody('["a.b"]',"dotted-key") end)
+  test("quoted bracket notation - nested path with dotted keys",function() check().jsonBody('nested["x.y"].z',"deep-dotted") end)
+  test("quoted bracket notation - key containing the other quote type",function()
+    check().jsonBody("[\"it's\"]","apostrophe-key")
+  end)
+  test("quoted bracket notation - escaped quotes in key",function() check().jsonBody('["say \\"hi\\""]',"quoted-key") end)
+
+  local function negate(label,chain,trap)
+    test(label .. "(path) - negation for missing property",function() chain().jsonBody("nonexistent") end)
+    test(label .. "(path, value) - negation for wrong value",function() chain().jsonBody("hello","wrong") end)
+    test(label .. "(object) - negation for deep inequality",function() chain().jsonBody({wrong="data"}) end)
+    if trap then
+      test(label .. " fails when body matches",function()
+        local ok = pcall(function() chain().jsonBody("hello") end)
+        expect(not ok).to.be.True()
+      end)
+    end
+  end
+  negate("to.not.have.jsonBody",function() return expect(res.getBody()).to.Not.have end)
+  negate("not.to.have.jsonBody",function() return expect(res.getBody()).Not.to.have end,true)
+  negate("to.have.not.jsonBody",function() return check().Not end,true)
+end

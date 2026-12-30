@@ -99,7 +99,7 @@ let review = runner.pipeline.after(kit, move p, mut result, v)    // ตัว�
 ```blood
 pub shareable service runner.pipeline.Outside default Outside.Nothing { deliver, unseal, find, cookies, keep, zone }
 pub layer runner.pipeline.Outside.Live: Outside
-    needs { request.send.Sends, request.cookie.Cookies, model.contract.Files, std.sys.Clock, std.tasks.Tasks }
+    needs { model.contract.ScriptCrypto, request.send.Sends, request.cookie.Cookies, model.contract.Files, std.sys.Clock, std.tasks.Tasks }
 pub fn runner.pipeline.Passage.exchanges(p: Passage) -> Vec<model.contract.Exchange>
 pub fn runner.plan.find(root: str, path: str) -> Option<Found> needs { model.contract.Files }
 ```
@@ -150,7 +150,7 @@ Apple M4, release, 2026-12-31 · `QUEUE_WAIT=600 tools/queue.sh alone tools/bloo
 - รันทั้งชุด GET 1,000 ตัว เซิร์ฟเวอร์ตอบใน 20 ms ตัวละหนึ่ง `test` ห้าข้อ ใช้ 1424 ms ไม่มีสคริปต์ใช้ 1398 ms ถ้าเซิร์ฟเวอร์ตอบทันทีใช้ 26.6 กับ 24.3 ms สคริปต์ที่ประกอบ URL เองใช้ 1397 ms เพราะยังส่งพร้อมกันได้ ดู [V7](batch/v7.md#scripts-2026-12-30)
 - `Kit.new` ใช้ 3.0 ms ครั้งเดียว
 - ช่วงที่ไฟล์ไม่มีฟังก์ชันไม่ถูกรัน ดูจากข้อความของไฟล์ ถ้าไฟล์ใช้ `_G` แบบที่บอกชื่อไม่ได้ (`_G[name]`, `rawset(_G, name, f)`, `local g = _G`, `setmetatable(_G, …)`) รันครบทั้งสามช่วง คำสั่งนอกฟังก์ชันจึงทำงานทุกช่วง และช่วงที่เกินมามีราคาเท่าฟังก์ชันว่างในแม่แบบใหญ่ ไฟล์อื่นไม่เสียอะไรเพิ่ม VM ไม่มี `setfenv`, `getfenv`, `load` จึงไม่มีทางอื่นไปถึง global
-- แม่แบบของ VM มีสองตัว ไฟล์ที่เรียก `require("js")` จริงใช้ตัวใหญ่ คำนี้ในคอมเมนต์หรือในข้อความไม่นับ
+- แม่แบบของ VM มีสองตัว ไฟล์ที่เรียก `require` ใช้ตัวใหญ่เพื่อให้ไลบรารีเข้าถึง `jsHost` ได้ คำนี้ในคอมเมนต์หรือในข้อความไม่นับ
 
 | แม่แบบ | เวลาสร้าง | หน่วยความจำ | เวลาเพิ่มต่อหนึ่งช่วง |
 |---|---:|---:|---:|
@@ -158,6 +158,12 @@ Apple M4, release, 2026-12-31 · `QUEUE_WAIT=600 tools/queue.sh alone tools/bloo
 | มี `js` | 0.57 ms | 72–87 KiB | 6.6 µs |
 
 - `Nil()`, `a("table")` และการเทียบที่ซับซ้อนโหลดส่วนที่สองของ `script.expect` เพิ่มราว 45 µs ต่อหนึ่งช่วง
+
+### Script libraries
+
+`Outside.script_file(root: str, path: str) -> Option<str> fails { script.engine.Failure }` reads a normalized relative Lua path through `model.contract.Files`. `Outside.Live` checks each component, refuses links, and accepts regular files of at most 1 MiB. `Outside.Nothing` returns no file. The reader is available before trust. Network and secret checks still apply inside required files.
+
+`Outside.platform(op: model.contract.Primitive) -> Option<Vec<u8>>` delegates to `model.contract.ScriptCrypto.apply(op)`. The app and CLI install `mac.tls.Scripts` with `mac.tls.Cc` and `std.sys.Random`. Tests without platform access can use `model.contract.ScriptCrypto.Off`. The per-run `CollectionFiles` layer implements `script.api.libs.Source.read(path)` and `platform(op)`.
 
 ## `runner.load.stats` สถิติของการยิงโหลด
 

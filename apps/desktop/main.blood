@@ -64,13 +64,18 @@ priv fn worker(work: std.sync.Channel<desktop.shell.Job>, replies: std.sync.Chan
 }
 
 // The send veil is handed out only once, to the reader that also prepares history.
-priv layer Attended(replies: std.sync.Channel<desktop.shell.Completion>): request.send.Sends needs { request.send.Sends } {
+priv layer Attended(replies: std.sync.Channel<desktop.shell.Completion>, errand: Option<desktop.devtools.Errand>): request.send.Sends needs { request.send.Sends } {
     fn send(move job: request.send.Job) -> model.contract.SendId { request.send.Sends.send(move job) }
     fn next(id: model.contract.SendId) -> Option<model.contract.SendEvent> { request.send.Sends.next(id) }
     fn ready(id: model.contract.SendId, ns: u64) -> bool { request.send.Sends.ready(id, ns) }
     fn cancel(id: model.contract.SendId) { request.send.Sends.cancel(id) }
     fn answer(id: model.contract.SendId, address: str) { request.send.Sends.answer(id, address) }
-    fn timeline(id: model.contract.SendId) -> model.contract.Timeline { request.send.Sends.timeline(id) }
+    fn timeline(id: model.contract.SendId) -> model.contract.Timeline {
+        let all = request.send.Sends.timeline(id)
+        // Nobody wakes the window for it: an automatic check that finds nothing new draws no frame.
+        if errand is .Some(kind) && !all.exchanges.is_empty() { let _ = replies.send(.Fetched { errand: kind, tab: model.Id.none(), wire: all.exchanges.clone() }) }
+        move all
+    }
     fn take_reply(id: model.contract.SendId, mut result: model.contract.SendResult) -> Option<request.send.Veil> { request.send.Sends.take_reply(id, mut result) }
     fn begin_keys() -> Option<request.send.RunKeys> { request.send.Sends.begin_keys() }
     fn end_keys(handle: request.send.RunKeys) { request.send.Sends.end_keys(handle) }
@@ -79,15 +84,15 @@ priv layer Attended(replies: std.sync.Channel<desktop.shell.Completion>): reques
     }
     fn veil(id: model.contract.SendId) -> Option<request.send.Veil> {
         let found = request.send.Sends.veil(id)
-        if found is .Some(v) { let _ = replies.send(.Veil(v.clone())) }
+        if errand.is_none() && found is .Some(v) { let _ = replies.send(.Veil(v.clone())) }
         move found
     }
 }
 
 /// Takes sends until the queue closes. Waiting for a server must not hold up opening and saving files.
 priv fn reader(kit: Option<view runner.pipeline.Kit>, scripts: desktop.shell.Halts, work: std.sync.Channel<desktop.shell.Job>, replies: std.sync.Channel<desktop.shell.Completion>, writer: std.os.Fd)
-    needs { request.send.Sends, request.cookie.Cookies, model.contract.Files, std.tasks.Tasks, std.sys.Net, std.sys.Clock } {
-    provide { Attended(replies), runner.pipeline.Outside.Live } {
+    needs { request.send.Sends, request.cookie.Cookies, model.contract.Files, std.tasks.Tasks, std.sys.Net, std.sys.Clock, mac.tls.Cc, std.sys.Random } {
+    provide { Attended(replies, .None), mac.tls.Scripts, runner.pipeline.Outside.Live } {
         while (try work.recv()) is .Ok(job) {
             desktop.shell.carry(kit, scripts, move job) { move result =>
                 if replies.send(move result) is .Ok(_) { let _ = try std.sys.Net.send(writer, [1u8]) }
@@ -210,6 +215,7 @@ priv fn switchboard(hub: request.websocket.Hub, lines: std.sync.Channel<desktop.
 
 @derive(Copy)
 priv struct Queue {
+    lookup: view desktop.search.Worker
     assistant: view std.sync.Channel<desktop.ai.Work>
     files: view std.sync.Channel<desktop.shell.Job>
     sends: view std.sync.Channel<desktop.shell.Job>
@@ -276,9 +282,9 @@ priv fn rpc_writer(rpc: Rpc, replies: std.sync.Channel<desktop.shell.Completion>
 
 priv struct Window { retire: bool = false, bar: Option<mac.menu.Items> = .None, bar_turn: u64 = 0, folder: str = "" }
 
-priv fn assisted(mut s: desktop.shell.State, queue: Queue, mut measure: desktop.shell.Measurement, hub: request.send.Hub, brain: ai.provider.Desk)
+priv fn assisted(mut s: desktop.shell.State, queue: Queue, mut measure: desktop.shell.Measurement, hub: request.send.Hub, brain: ai.provider.Desk, replies: std.sync.Channel<desktop.shell.Completion>)
     needs { desktop.catalog.Catalog, std.os.Libc, mac.tls.System, model.contract.Secrets, std.sys.Poll, std.sys.Fs, std.sys.Dns, std.tasks.Tasks, std.sys.Random, std.sys.Env, desktop.shell.Darwin, desktop.shell.AppKit, std.sys.Stdio, ui.WindowHost, widget.editor.core.rows.Shape, desktop.shell.Folders, desktop.response.SavePanel, request.send.Sends, request.websocket.Sockets, std.sys.Net, std.sys.Clock, mac.menu.Bar, mac.keyboard.Layout, mac.frames.Layers, mac.zone.Zones } fails { std.sys.IoError } {
-    provide { request.send.Exchanges(hub), ai.provider.Assistant.Live(brain) } {
+    provide { request.send.Exchanges(hub) } { provide { desktop.shell.Overheard(replies) } { provide { ai.provider.Assistant.Live(brain) } {
         scope {
             let timer = fork { ai.provider.watch(brain) }
             let answers = fork { desktop.ai.work(queue.assistant) { move news =>
@@ -291,7 +297,7 @@ priv fn assisted(mut s: desktop.shell.State, queue: Queue, mut measure: desktop.
             answers.join_ok()
             result?
         }
-    }
+    } } }
 }
 
 priv fn window(mut s: desktop.shell.State, queue: Queue, mut measure: desktop.shell.Measurement)
@@ -355,7 +361,7 @@ priv fn drive(mut s: desktop.shell.State, queue: Queue, mut measure: desktop.she
             if count == 2 { r.invalidate_all() }
             r.wake_now()
         }
-        desktop.shell.gauge(mut r, mut s)
+        provide { desktop.shell.Sight.Mac } { desktop.shell.gauge(mut r, mut s) }
         if measure.record(mut r, mut s)? { break }
         if s.ready {
             s.ready = false
@@ -368,6 +374,9 @@ priv fn drive(mut s: desktop.shell.State, queue: Queue, mut measure: desktop.she
                 if result.brings_cookies() && queue.cookies.len() == 0 { let _ = queue.cookies.send(.Look) }
                 let _ = r.send(mut s, ui.app.MAIN, .Complete(Box.new(move result)), desktop.shell.on)
             }
+            while queue.lookup.replies.try_recv() is .Ok(news) {
+                let _ = r.send(mut s, ui.app.MAIN, .Searching(move news), desktop.shell.on)
+            }
             for byte in signal.view_of() {
                 if desktop.shell.command(byte) is .Some(picked) { let _ = r.send(mut s, ui.app.MAIN, .Bar(picked), desktop.shell.on) }
             }
@@ -376,6 +385,10 @@ priv fn drive(mut s: desktop.shell.State, queue: Queue, mut measure: desktop.she
         if s.workspace.folder != window.folder {
             window.folder = s.workspace.folder.clone()
             if queue.folders.send(window.folder.clone()) is .Err(_) { return }
+        }
+        if desktop.shell.lookup(mut s, queue.lookup) is .Some(msg) {
+            let _ = r.send(mut s, ui.app.MAIN, .Searching(move msg), desktop.shell.on)
+            r.wake_now()
         }
         desktop.ai.dispatch(mut s.assistant, queue.assistant, s.settings.values)
         for key in move desktop.settings.key_jobs(mut s.settings) { let _ = queue.assistant.send(.Key(move key)) }
@@ -455,16 +468,19 @@ priv fn run(mut measure: desktop.shell.Measurement, sync_home: str, move given: 
     defer assistant.release()
     let brain = ai.provider.Desk.new()
     defer brain.release()
-    let queue = Queue { assistant, syncs, fetching, files, sends, folders, loads, stop, runs, halts, scripts, replies, cookies, gits, terminals, bell, mocks, lines, transfer, reader, writer }
+    let lookup = desktop.search.Worker.new()
+    defer lookup.release()
+    let queue = Queue { lookup, assistant, syncs, fetching, files, sends, folders, loads, stop, runs, halts, scripts, replies, cookies, gits, terminals, bell, mocks, lines, transfer, reader, writer }
     scope {
-        let checks = fork { synchronise(queue, sync_home) }
+        let quiet = fork { beside(queue, sync_home) }
         let desk = fork { worker(files, replies, writer) }
         // One more, which carries the connections of HTTP/2.
         let couriers = [fork { courier(hub)? } for _ in 0..SENDS + 1]
         let names = [fork { request.send.resolve(hub) } for _ in 0..2]
         let others = fork { watcher(folders, replies, writer) }
         let crews = fork { crews(queue, stop, hub.home) }
-        let outcome = try assisted(mut s, queue, mut measure, hub, brain)
+        let outcome = try assisted(mut s, queue, mut measure, hub, brain, queue.replies)
+        lookup.stop()
         fetching.stop(std.u64.MAX)
         syncs.close()
         desktop.shell.shutdown(mut s)
@@ -480,7 +496,7 @@ priv fn run(mut measure: desktop.shell.Measurement, sync_home: str, move given: 
         files.close()
         sends.close()
         hub.stop()
-        checks.join_ok()
+        quiet.join_ok()
         desk.join_ok()
         others.join_ok()
         crews.join_ok()
@@ -504,10 +520,17 @@ priv fn mocker(calls: std.sync.Channel<desktop.mock.Call>, replies: std.sync.Cha
 
 priv fn synchronise(q: Queue, home: str)
     needs { model.contract.Files, std.sys.Clock, std.sys.Net, request.send.Sends, std.tasks.Tasks } {
-    desktop.openapi.sync.work(.{ folder: home.clone() }, q.syncs, q.fetching) { move done =>
-        if q.replies.send(.Synced(move done)) is .Err(_) { return }
-        // A full pipe has already woken the window.
-        if (try std.sys.Net.send(q.writer, [1u8])) is .Err(_) { return }
+    checking(q, home, q.replies)
+}
+
+priv fn checking(q: Queue, home: str, replies: std.sync.Channel<desktop.shell.Completion>)
+    needs { model.contract.Files, std.sys.Clock, std.sys.Net, request.send.Sends, std.tasks.Tasks } {
+    provide { Attended(replies, .Some(.Description)) } {
+        desktop.openapi.sync.work(.{ folder: home.clone() }, q.syncs, q.fetching) { move done =>
+            if replies.send(.Synced(move done)) is .Err(_) { return }
+            // A full pipe has already woken the window.
+            if (try std.sys.Net.send(q.writer, [1u8])) is .Err(_) { return }
+        }
     }
 }
 
@@ -642,5 +665,39 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Ne
             if benchmark { return measured(mut measure, hub, sockets) }
             live(mut measure, hub, sockets)
         } }
+    }
+}
+
+priv fn wake_search(writer: std.os.Fd) needs { std.sys.Net } {
+    // A full nonblocking pipe already has a wakeup waiting.
+    std.sys.Net.send(writer, [1u8]) ?? return
+}
+
+/// The work that no page waits for. Blood 0.0.26 refuses to build a scope with one more task than `run` has.
+priv fn beside(queue: Queue, sync_home: str) needs { model.contract.Files, std.sys.Clock, std.sys.Net, std.sys.Fs, request.send.Sends, std.tasks.Tasks } {
+    scope {
+        let searches = fork { searching(queue.lookup, queue.writer) }
+        synchronise(queue, sync_home)
+        searches.join_ok()
+    }
+}
+
+priv fn searching(w: desktop.search.Worker, writer: std.os.Fd)
+    needs { std.sys.Net, std.sys.Fs, model.contract.Files, std.tasks.Tasks } {
+    let sources: Vec<collection.search.Source> = []
+    while (try w.work.recv()) is .Ok(job) {
+        match move job {
+            .Sources(items) => sources = move items
+            .Walk { number, folder } => {
+                let skipped = collection.discover.walk(.{ folder, number, current: w.current }) { move pick =>
+                    if w.replies.send(.Found { number, pick: move pick }) is .Ok(_) { wake_search(writer) }
+                }
+                if w.current.load(.Acquire) == number {
+                    let _ = w.replies.send(.Done { number, skipped })
+                    wake_search(writer)
+                }
+            }
+            query => desktop.search.contents(w, sources, query) { wake_search(writer) }
+        }
     }
 }

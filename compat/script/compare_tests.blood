@@ -1,0 +1,157 @@
+namespace checks
+
+priv struct Counts {
+    scripts: u64 = 0
+    plain: u64 = 0
+    different: u64 = 0
+    shared: u64 = 0
+    skipped: u64 = 0
+    tests: u64 = 0
+    assertions: u64 = 0
+    requests: u64 = 0
+    machine_tests: u64 = 0
+    machine_assertions: u64 = 0
+    machine_requests: u64 = 0
+    worker_ok: bool = false
+    flagged: u64 = 0
+    output: str = ""
+}
+
+priv fn trouble(o: Observation) -> str {
+    let lines = o.problems.clone()
+    if o.result.starts_with("failed") { lines.push(o.result.split("\n")[0].clone()) }
+    for t in o.outcome.tests {
+        if !(t.status is .Passed) { lines.push("${t.name}: ${t.message.split("\n")[0]} [${t.actual}]") }
+    }
+    for a in o.assertions {
+        if !(a.status is .Passed) { lines.push("${a.expression} ${a.expected}: ${a.actual} ${a.message}") }
+    }
+    let n = lines.len()
+    if n > 2 { lines.truncate(2); lines.push("and ${n-2} more") }
+    std.text.join(lines, " | ")
+}
+
+priv fn difference(a: Observation, b: Observation) -> str {
+    let parts: Vec<str> = []
+    if a.result != b.result { parts.push("${a.result.split("\n")[0]} vs ${b.result.split("\n")[0]}") }
+    if a.outcome.error.is_some() != b.outcome.error.is_some() { parts.push("script error") }
+    if a.body != b.body { parts.push("response") }
+    if a.wire != b.wire { parts.push("wire ${a.wire.len()} vs ${b.wire.len()}") }
+    if a.problems != b.problems { parts.push("problems") }
+    if a.assertions != b.assertions { parts.push("assertions") }
+    let left = a.outcome.clone()
+    let right = b.outcome.clone()
+    if left.changes != right.changes { parts.push("variables ${std.text.show(left.changes)} vs ${std.text.show(right.changes)}") }
+    if left.skip != right.skip || left.stop != right.stop || left.next != right.next { parts.push("runner") }
+    for t in mut left.tests { t.line = 0 }
+    for t in mut right.tests { t.line = 0 }
+    if left.tests != right.tests {
+        parts.push("tests ${left.tests.len()} vs ${right.tests.len()}")
+        for i in 0..std.num.min(left.tests.len(), right.tests.len()) {
+            if left.tests[i] != right.tests[i] { parts.push("${left.tests[i].name} vs ${right.tests[i].name}"); break }
+        }
+    }
+    std.text.join(parts, ", ")
+}
+
+priv fn report(mut counts: Counts, row: Case, pair: (Observation, Observation)) {
+    let a = pair.0
+    let b = pair.1
+    if row.hand.request.script.lua.is_empty() { counts.plain += 1 } else { counts.scripts += 1 }
+    if a.result == "skipped" { counts.skipped += 1 }
+    counts.tests += a.outcome.tests.len()
+    counts.assertions += a.assertions.len()
+    counts.requests += a.wire.len()
+    counts.machine_tests += b.outcome.tests.len()
+    counts.machine_assertions += b.assertions.len()
+    counts.machine_requests += b.wire.len()
+    if row.path == "scripting/api/req/setHeaders" || row.path.contains("/form-urlencoded/") {
+        for request in a.wire {
+            for line in request.split("\r\n") {
+                if std.text.lower(line).starts_with("content-type:") { counts.output.push("HEADER ${row.path} $line\n") }
+            }
+        }
+    }
+    if !row.issues.is_empty() {
+        counts.flagged += 1
+        counts.output.push("ISSUE ${row.path} ${row.issues.len()} ${row.issues[0]}\n")
+    }
+    let diff = difference(a,b)
+    let why = trouble(a)
+    if !diff.is_empty() {
+        counts.different += 1
+        counts.output.push("DIFF ${row.path} $diff\n  hand $why\n  turned ${trouble(b)}\n")
+    } else if !why.is_empty() {
+        counts.shared += 1
+        counts.output.push("BOTH ${row.path} $why\n")
+    }
+}
+
+priv fn compare(server: Server, rows: Vec<Case>) -> Counts needs {
+    std.sys.Clock, request.send.Sends, runner.pipeline.Outside, std.tasks.Tasks, request.cookie.Cookies, model.contract.FilesControl
+} {
+    let counts = Counts {}
+    let left = Prior {}
+    let right = Prior {}
+    for row in rows {
+        if row.path == "ping" { continue }
+        if row.path.starts_with("scripting/api/bru/runRequest") {
+            for i in 0u64..2 { save(rows[i].path, rows[i].hand) }
+        }
+        let a = one(server, mut left, (row.path.clone(), row.hand.clone()))
+        if row.path.starts_with("scripting/api/bru/runRequest") {
+            for i in 0u64..2 { save(rows[i].path, rows[i].machine) }
+        }
+        let b = one(server, mut right, (row.path.clone(), row.machine.clone()))
+        report(mut counts, row, (move a, move b))
+    }
+    counts
+}
+
+priv fn measured(hub: request.send.Hub, server: Server, rows: Vec<Case>) -> Counts needs {
+    std.sys.Clock, std.tasks.Tasks, request.cookie.Cookies, model.contract.Files, model.contract.FilesControl
+} {
+    provide { request.send.Sends.Live(hub), Loopback(server.capture.port), runner.pipeline.Outside.Live } {
+        compare(server, rows)
+    }
+}
+
+@timeout(ms: 120000)
+test "D18 handwritten and converted scripts agree across real trusted sends" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, model.contract.Files.Fake, request.cookie.Cookies.Memory } {
+        let rows = corpus() catch { e => { std.r#test.fail_msg(e.file); return } }
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let kit = runner.pipeline.Kit.new()?
+        let capture = Capture { wire: std.sync.Mutex.new(Vec.new<str>()), port }
+        let hub = request.send.Hub.new(1)
+        let counts = scope {
+            let patterns = fork { kit.serve() }
+            let names = fork { request.send.resolve(hub) }
+            let worker = fork { courier(hub) }
+            let servers = [fork { attend(listener, capture) } for _ in 0u64..3]
+            let result = measured(hub, .{ kit, capture }, rows)
+            hub.stop()
+            kit.stop()
+            result.worker_ok = worker.join_ok()
+            names.join_ok()
+            patterns.join_ok()
+            for task in move servers { task.cancel() }
+            move result
+        }
+        hub.release()
+        kit.release()
+        let Capture { wire, .. } = move capture
+        let _ = wire.into_inner()
+        let n = counts.scripts + counts.plain
+        std.sys.Stdio.write_out(counts.output)?
+        std.sys.Stdio.write_out("D18 files=$n scripted=${counts.scripts} plain=${counts.plain} skipped=${counts.skipped} converter-issues=${counts.flagged}\n")?
+        std.sys.Stdio.write_out("D18 hand tests=${counts.tests} assertions=${counts.assertions} requests=${counts.requests}\n")?
+        std.sys.Stdio.write_out("D18 turned tests=${counts.machine_tests} assertions=${counts.machine_assertions} requests=${counts.machine_requests}\n")?
+        std.sys.Stdio.write_out("D18 same=${n-counts.different} different=${counts.different} shared-failures=${counts.shared}\n")?
+        assert counts.worker_ok
+        assert n == 159 && counts.scripts == 132 && counts.skipped == 13
+        assert counts.different == 0
+    }
+}

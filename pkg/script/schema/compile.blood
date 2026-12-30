@@ -1,0 +1,137 @@
+namespace script.schema
+
+priv const KEYWORDS: str = r##"
+local types={object=1,array=1,number=1,integer=1,string=1,boolean=1,null=1}
+local keys={}
+local function group(code,names)
+  for k in string.gmatch(names,"%S+") do keys[k]=code end
+end
+group("string","$schema $ref $id id $comment $anchor $dynamicAnchor $dynamicRef $recursiveRef title description contentEncoding contentMediaType pattern format")
+group("number","minimum maximum multipleOf")
+group("integer","minProperties maxProperties minItems maxItems minLength maxLength minContains maxContains")
+group("boolean","uniqueItems deprecated readOnly writeOnly nullable $recursiveAnchor")
+group("schema","additionalProperties additionalItems unevaluatedProperties unevaluatedItems propertyNames contains not if then else contentSchema")
+group("schemas","oneOf anyOf allOf prefixItems")
+group("map","definitions $defs properties patternProperties dependentSchemas")
+group("special","type enum const default examples required dependencies dependentRequired exclusiveMinimum exclusiveMaximum items $vocabulary")
+local function bad(why) raise("JSON schema compile error: "..why,0) end
+local function list(t,what)
+  if shape(t)~="array" and not (kind(t)=="table" and each(t)==nil) then bad(what.." must be an array") end
+end
+local function names(t,what,check)
+  list(t,what)
+  local seen={}
+  for i=1,#t do
+    local name=t[i]
+    if kind(name)~="string" or seen[name] or check and not types[name] then bad("invalid "..what) end
+    seen[name]=true
+  end
+end
+local function pattern(p)
+  if not try(search,"",p) then bad("invalid pattern") end
+end
+local function dialect(s)
+  local uri=kind(s)=="table" and s["$schema"]
+  if not uri then return 7 end
+  if kind(uri)~="string" then bad("invalid $schema") end
+  local version=match(uri,"^https?://json%-schema%.org/draft%-?/?([%d%-]+)/schema#?$")
+  local d=({["04"]=4,["06"]=6,["07"]=7,["2019-09"]=2019,["2020-12"]=2020})[version]
+  if not d then bad("unsupported $schema") end
+  return d
+end
+local function options(o)
+  if o==nil then return {} end
+  if shape(o)~="object" then bad("expected options") end
+  local allowed={coerceTypes="array",useDefaults="empty",removeAdditional="all",validateFormats=true,allErrors=true,strict=true}
+  for k,v in each,o do
+    if not allowed[k] or kind(v)~="boolean" and v~=allowed[k] and not (k=="removeAdditional" and v=="failing") then bad("invalid option "..text(k)) end
+  end
+  return o
+end
+"##
+
+priv const COMPILE: str = r##"
+local function prepare(schema,opts)
+  local o=options(opts)
+  local root=copy(schema,0)
+  local draft=dialect(root)
+  local nodes,refs,paths,simple={},{},{},{}
+  local ids,anchors,scope={[""]="#"},{},{}
+  local function inspect(s,path,base)
+    if kind(s)=="boolean" then
+      if draft==4 and not match(path,"/additional%a+$") then bad("draft 4 expects an object") end
+      nodes[path]=s
+      return
+    end
+    if shape(s)~="object" then bad(path.." must be a schema") end
+    nodes[path],paths[s]=s,path
+    local id=s["$id"] or s.id
+    if kind(id)=="string" and id~="" and sub(id,1,1)~="#" then
+      id=gsub(id,"#$","")
+      if ids[id] then bad("duplicate schema id "..id) end
+      base,ids[id]=path,path
+    end
+    scope[s]=base
+    local function anchor(name)
+      if not name then return end
+      local a=anchors[base] or {}
+      if a[name] then bad("duplicate anchor "..text(name)) end
+      a[name],anchors[base]=path,a
+    end
+    if kind(id)=="string" and sub(id,1,1)=="#" and #id>1 then anchor(sub(id,2)) end
+    anchor(s["$anchor"])
+    anchor(s["$dynamicAnchor"])
+    local count=0
+    for k,v in each,s do
+      count=count+1
+      local code=keys[k]
+      if not code then bad("unknown keyword "..text(k)) end
+      local p=path.."/"..k
+      if k=="items" then code=shape(v)=="array" and draft~=2020 and "schemas" or "schema" end
+      if k=="exclusiveMinimum" or k=="exclusiveMaximum" then code=draft==4 and "boolean" or "number" end
+      if code=="map" or k=="dependencies" or k=="dependentRequired" then
+        if shape(v)~="object" then bad(p.." must be an object") end
+        for name,child in each,v do
+          if kind(name)~="string" then bad("expected property name") end
+          if k=="patternProperties" then pattern(name) end
+          if k=="dependentRequired" or k=="dependencies" and shape(child)=="array" then names(child,k)
+          else inspect(child,p.."/"..pointer(name),base) end
+        end
+      elseif code=="schemas" then
+        list(v,k)
+        if #v==0 then bad(p.." cannot be empty") end
+        for i=1,#v do inspect(v[i],p.."/"..(i-1),base) end
+      elseif code=="schema" then inspect(v,p,base)
+      elseif code=="integer" then
+        if not is(v,"integer") or v<0 then bad(p.." must be a non-negative integer") end
+      elseif code~="special" and not is(v,code) then bad(p.." must be "..code)
+      elseif k=="required" then
+        names(v,k)
+        if draft==4 and #v==0 then bad("empty required") end
+      elseif k=="type" then
+        if kind(v)=="string" then if not types[v] then bad("unknown type "..v) end
+        else names(v,k,true) if #v==0 then bad("empty type") end end
+      elseif k=="enum" then list(v,k) if #v==0 then bad("empty enum") end
+      elseif k=="pattern" then pattern(v)
+      elseif k=="format" and o.validateFormats~=false and not formats[v] then bad("unknown format "..v)
+      elseif k=="multipleOf" and v<=0 then bad("multipleOf must be positive")
+      elseif k=="$ref" or k=="$dynamicRef" or k=="$recursiveRef" then refs[s]=v end
+    end
+    if count==1 and kind(s.type)=="string" then simple[s]=s.type end
+  end
+  inspect(root,"#","#")
+  for s,ref in each,refs do
+    local id,frag=match(ref,"^([^#]*)#?(.*)$")
+    local key=scope[s]
+    if id~="" then key=ids[id] end
+    frag=gsub(frag,"%%(%x%x)",function(h) return string.char(num(h,16)) end)
+    if key and frag~="" then
+      if sub(frag,1,1)=="/" then key=key..frag
+      else key=anchors[key] and anchors[key][frag] end
+    end
+    if not key or nodes[key]==nil then bad("unresolved local reference "..ref) end
+    refs[s]=key
+  end
+  return {root=root,opts=o,nodes=nodes,refs=refs,paths=paths,simple=simple,draft=draft}
+end
+"##

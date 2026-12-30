@@ -1,0 +1,26 @@
+-- Check header membership, predicates and positions.
+function tests()
+  local h = res.headerList
+  local expected = {key="x-powered-by",value="Express"}
+  test("res.headerList.has(name)", function()
+    expect(h.has(expected.key)).to.be.True()
+    expect(h.has("nonexistent")).to.be.False()
+  end)
+  test("res.headerList.has(name, value)", function()
+    expect(h.has(expected.key,expected.value)).to.be.True()
+    expect(h.has(expected.key,"wrong")).to.be.False()
+  end)
+  test("res.headerList.find(predicate)", function()
+    expect(h.find(function(e) return e.key==expected.key end)).to.eql(expected)
+    expect(h.find(function(e) return e.key=="nonexistent" end)).to.be.Undefined()
+  end)
+  test("res.headerList.filter(predicate)", function()
+    local rows = h.filter(function(e) return e.key:sub(1,2)=="x-" end)
+    expect(rows).to.be.an("array")
+    expect(#rows).to.be.at.least(1)
+  end)
+  test("res.headerList.indexOf(item)", function()
+    expect(h.indexOf(expected)).to.be.at.least(1)
+    expect(h.indexOf({key="nonexistent",value="nope"})).to.equal(-1)
+  end)
+end

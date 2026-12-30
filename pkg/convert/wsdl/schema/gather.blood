@@ -1,0 +1,113 @@
+// Follows import and include from the WSDL to the files that came with it.
+namespace convert.wsdl
+
+/// A document that has to be looked at, and the namespace that it gets when it has none.
+priv struct Visit { tree: u32, place: str, adopted: u32 = 0 }
+
+priv struct Gathering {
+    l: Library
+    notes: Notes = Notes {}
+    files: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    /// The number of the document at a place. `None` when it could not be read.
+    opened: std.BTreeMap<str, Option<u32>> = std.BTreeMap.new()
+    visits: Vec<Visit> = []
+    seen: std.BTreeSet<str> = std.BTreeSet.new()
+    room: u64 = convert.source.MOST_TEXT
+    /// How often a schema got the namespace of another one.
+    guests: u64 = 0
+}
+
+priv fn gather(move main: Tree, move spaces: Spaces, included: Vec<Included>) -> Gathering {
+    let g = Gathering { l: Library { spaces, trees: [main] }, visits: [Visit { tree: 0, place: "" }] }
+    g.room -= std.num.min(g.room, g.l.trees[0].text.len())
+    for i in 0..included.len() { if !g.files.contains(included[i].place) { g.files.insert(included[i].place.clone(), i) } }
+    let i: u64 = 0
+    while i < g.visits.len() {
+        let v = g.visits[i].clone()
+        look(mut g, included, v)
+        i += 1
+    }
+    g
+}
+
+priv fn look(mut g: Gathering, included: Vec<Included>, v: Visit) {
+    let root = local(g.l.trees[v.tree.to_u64()], 0).to_owned()
+    if root == "schema" { add_schema(mut g, included, v, 0); return }
+    if root != "definitions" { warn(mut g.notes, "", "the file ${convert.postman.shown(v.place)} is neither a schema nor a WSDL"); return }
+    if !g.seen.insert("${v.tree}") { return }
+    let target = number_of(mut g.l.spaces, word(g.l.trees[v.tree.to_u64()], 0, "targetNamespace"))
+    let section = g.l.sections.len().to_u32()
+    g.l.sections.push(.{ tree: v.tree, node: 0, target })
+    learn_prefixes(mut g.l, v.tree, 0)
+    for (tag, sort) in [("message", Sort.Message), ("portType", .PortType), ("binding", .Binding)] { register(mut g.l, section, tag, sort) }
+    let t = g.l.trees[v.tree.to_u64()]
+    let services = children(t, 0, "service")
+    let imports = [ word(t, n, "location") for n in children(t, 0, "import") ]
+    let schemas: Vec<u32> = []
+    for types in children(t, 0, "types") { schemas.append_move(extensions(t, types, "schema")) }
+    let has_policy = !extensions(t, 0, "Policy").is_empty()
+    for node in services { g.l.services.push(.{ section, node }) }
+    if has_policy { warn(mut g.notes, "", "the policies of this WSDL are not applied; add the security headers that the service asks for") }
+    for node in schemas { add_schema(mut g, included, v, node) }
+    for location in imports { follow(mut g, included, v, location, 0) }
+}
+
+priv fn add_schema(mut g: Gathering, included: Vec<Included>, v: Visit, node: u32) {
+    let t = g.l.trees[v.tree.to_u64()]
+    let own = word(t, node, "targetNamespace")
+    let qualified = word(t, node, "elementFormDefault") == "qualified"
+    let qualified_attributes = word(t, node, "attributeFormDefault") == "qualified"
+    let inner = [ word(t, n, "schemaLocation") for n in children(t, node, "import") ]
+    let same = [ word(t, n, "schemaLocation") for n in children(t, node, "include") ]
+    let changed = [ word(t, n, "schemaLocation") for n in children(t, node, "redefine") ]
+    changed.append_move([ word(t, n, "schemaLocation") for n in children(t, node, "override") ])
+    let target = if own.is_empty() { v.adopted } else { number_of(mut g.l.spaces, own) }
+    if !g.seen.insert("${v.tree}:$node:$target") { return }
+    if own.is_empty() && target != 0 {
+        g.guests += 1
+        if g.guests > MOST_FILES { warn(mut g.notes, "", "a schema without a namespace is included by more than $MOST_FILES others, the rest of them do not get it"); return }
+    }
+    let section = g.l.sections.len().to_u32()
+    g.l.sections.push(.{ tree: v.tree, node, target, is_guest: own.is_empty() && target != 0, qualified, qualified_attributes })
+    if node != 0 || v.tree != 0 { learn_prefixes(mut g.l, v.tree, node) }
+    let sorts = [("element", Sort.Element), ("complexType", .Type), ("simpleType", .Type), ("group", .Group), ("attribute", .Attribute), ("attributeGroup", .AttributeGroup)]
+    for (tag, sort) in sorts { register(mut g.l, section, tag, sort) }
+    for location in inner { follow(mut g, included, v, location, 0) }
+    for location in same { follow(mut g, included, v, location, target) }
+    for location in changed {
+        warn(mut g.notes, "", "the changes to ${shown_address(location)} in xsd:redefine or xsd:override are not applied, its types are used as they were")
+        follow(mut g, included, v, location, target)
+    }
+}
+
+/// A place without a location is fine: the namespace may be in another document.
+priv fn follow(mut g: Gathering, included: Vec<Included>, v: Visit, location: str, adopted: u32) {
+    if location.is_empty() { return }
+    let .Some(place) = beside(v.place, location) else {
+        warn(mut g.notes, "", "the schema at ${shown_address(location)} is not a file beside the WSDL and was not fetched; save it there and name it in the WSDL")
+        return
+    }
+    if !g.opened.contains(place) {
+        let tree = open_file(mut g, included, place)
+        g.opened.insert(place.clone(), tree)
+    }
+    if g.opened.get_cloned(place) is .Some(.Some(tree)) { g.visits.push(.{ tree, place, adopted }) }
+}
+
+priv fn open_file(mut g: Gathering, included: Vec<Included>, place: str) -> Option<u32> {
+    let name = convert.postman.shown(place)
+    let .Some(i) = g.files.get_cloned(place) else { warn(mut g.notes, "", "the file $name is not beside the WSDL"); return .None }
+    if !included[i].why.is_empty() { warn(mut g.notes, "", "the file $name was left out: ${included[i].why}"); return .None }
+    if g.l.trees.len() > MOST_FILES { warn(mut g.notes, "", "the file $name was left out: more than $MOST_FILES files"); return .None }
+    let size = included[i].text.len()
+    if size > g.room { warn(mut g.notes, "", "the file $name was left out: the files are too large together"); return .None }
+    g.room -= size
+    match try build(convert.source.clean(included[i].text).to_owned(), mut g.l.spaces) {
+        .Ok(tree) => { g.l.trees.push(move tree); .Some((g.l.trees.len() - 1).to_u32()) }
+        .Err(fault) => {
+            let p = explained(convert.source.clean(included[i].text).to_owned(), fault)
+            warn(mut g.notes, "", "the file $name could not be read: line ${p.line}, ${p.detail}")
+            .None
+        }
+    }
+}

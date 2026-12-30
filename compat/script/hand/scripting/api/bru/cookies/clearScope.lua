@@ -1,0 +1,25 @@
+-- Contrast clearing the current URL with clearing the entire jar.
+local other = "https://other.example.com"
+function pre_request()
+  local jar = bru.cookies.jar()
+  jar.clear()
+  jar.setCookies(bru.getEnvVar("localhost"),{{key="a",value="1",path="/"},{key="b",value="2",path="/"}})
+  jar.setCookie(other,{key="c",value="3",path="/",secure=true})
+end
+function tests()
+  local jar,host = bru.cookies.jar(),bru.getEnvVar("localhost")
+  test("bru.cookies.clear() only clears cookies for current URL", function()
+    expect(#jar.getCookies(host)).to.be.at.least(1)
+    bru.cookies.clear()
+    expect(#jar.getCookies(host)).to.equal(0)
+    local rest = jar.getCookies(other)
+    expect(#rest).to.be.at.least(1)
+    expect(rest[1].key).to.equal("c")
+  end)
+  test("jar.clear() clears ALL cookies globally", function()
+    jar.setCookie(host,{key="d",value="4",path="/"})
+    jar.clear()
+    expect(#jar.getCookies(host)).to.equal(0)
+    expect(#jar.getCookies(other)).to.equal(0)
+  end)
+end
