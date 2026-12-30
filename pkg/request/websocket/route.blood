@@ -2,8 +2,9 @@ namespace request.websocket
 
 priv fn proxy_error(detail: str) -> model.contract.Failure { .{ kind: .Proxy, phase: .Connect, detail: detail.clone() } }
 
-priv fn via_for(w: model.contract.WireRequest, stop: std.sync.Atomic<bool>) -> Option<net.proxy.Via>
+priv fn via_for(mut client: net.h1.Client, worker: Worker, w: model.contract.WireRequest) -> Option<net.proxy.Via>
     needs { net.r#loop.Transport, std.sys.Fs } fails { model.contract.Failure } {
+    if w.options.proxy is .Direct { return .None }
     let url = std.url.parse(w.url) ?? fail invalid("Invalid WebSocket address.")
     let secure = url.scheme == "https"
     let port = url.port ?? (if secure { 443u16 } else { 80u16 })
@@ -23,23 +24,35 @@ priv fn via_for(w: model.contract.WireRequest, stop: std.sync.Atomic<bool>) -> O
         .Direct => return .None
         .Through(s) => move s
         .Script(at) => {
-            if !at.starts_with("file://") { fail proxy_error("A local PAC file is required for WebSocket.") }
-            let script = std.sys.Fs.read_text(at[7..].clone()) ?? fail proxy_error("Cannot read the proxy script.")
+            let script = script_text(mut client, worker.link, .{ at, options: w.options })?
             if net.proxy.unanswered(script) is .Some(_) { fail proxy_error("Unsupported PAC protocol.") }
-            match net.r#loop.Transport.consult(script, "${url.origin()}/", stop) {
+            match net.r#loop.Transport.consult(script, "${url.scheme}://${net.proxy.joined(url.host, port)}/", worker.hub.flags[worker.desk]) {
                 .Direct => return .None
                 .Through(text) => net.proxy.Server.parse(text) ?? fail proxy_error("Invalid PAC result.")
-                _ => { fail proxy_error("Cannot evaluate the proxy script.") }
+                .Failed(why) => { fail proxy_error("Cannot evaluate the proxy script: $why") }
+                .Stopped => { fail model.contract.Failure { kind: .Cancelled } }
             }
         }
     }
     .Some(.{ server: move server, tunnel: true })
 }
 
+priv fn sign_address(mut w: model.contract.WireRequest, mut p: Plan) fails { model.contract.Failure } {
+    let url = std.url.parse(w.url) ?? fail invalid("Invalid WebSocket address.")
+    if url.userinfo.is_empty() { return }
+    let login = request.send.login(url.userinfo)
+    let password = login[std.bytes.find_byte(login, 0, login.len(), 58) + 1..]
+    if password.len() >= 8 { p.scope.filled.push(model.Secret.new(password.clone())) }
+    if !w.headers.any({ h => std.text.eq_ignore_ascii_case(h.name, "authorization") }) {
+        w.headers.push(.{ name: "Authorization", value: "Basic ${std.enc.base64_str(login, .Standard)}" })
+    }
+}
+
 priv fn offer(mut w: model.contract.WireRequest, job: request.send.Job, mut p: Plan)
     needs { model.contract.Secrets, request.cookie.Cookies, std.sys.Clock, std.sys.Random, model.contract.Keys }
     fails { model.contract.Failure } {
     let same = request.redirect.same_site(p.origin, w.url)
+    if w.url.contains("@") { sign_address(mut w, mut p)? }
     if !same { w.options.certificate = .None; w.options.passphrase = model.Secret.new("") }
     let config = job.context.collection.config
     request.send.offer(mut w.options, .{ url: w.url, root: job.context.root, certificates: config.certificates }, mut p.scope)?

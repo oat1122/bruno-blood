@@ -44,8 +44,8 @@ pub shareable service Sockets {
     fn enqueue(id: model.contract.SendId, move message: Said) -> Result<(), Refusal>
     /// Wait until there is something to display, or return None after the end.
     fn next(id: model.contract.SendId) -> Option<Event>
-    /// Start closing after accepted messages.
-    fn close(id: model.contract.SendId, code: u16, reason: str)
+    /// Refuse invalid or duplicate Close. Abort an upgrade or close after queued messages.
+    fn close(id: model.contract.SendId, code: u16, reason: str) -> bool
     /// Discard unread events and wake both reader and worker.
     fn cancel(id: model.contract.SendId)
 }
@@ -64,15 +64,22 @@ pub layer Sockets.Live(hub: Hub): Sockets {
 
     fn next(id: model.contract.SendId) -> Option<Event> { read_next(hub, id.number()) }
 
-    fn close(id: model.contract.SendId, code: u16, reason: str) {
-        let wake = hub.board.with { mut b =>
-            let .Some(i) = find(b, id.number()) else { return Option<std.sys.Waker>.None }
-            if b.lines[i].ended || b.lines[i].closing { return .None }
-            b.lines[i].closing = true
-            b.lines[i].out.push_back(.Close { code: if reason.len() <= 123 { code } else { 0 }, reason: if reason.len() <= 123 { reason.clone() } else { "" } })
-            alarm(b.lines[i])
+    fn close(id: model.contract.SendId, code: u16, reason: str) -> bool {
+        if !net.websocket.valid_close(code, reason) { return false }
+        let (accepted, wake) = hub.board.with { mut b =>
+            let .Some(i) = find(b, id.number()) else { return (false, Option<std.sys.Waker>.None) }
+            if b.lines[i].state is .Ended | .Closing { return (false, .None) }
+            if b.lines[i].state is .Open {
+                b.lines[i].state = .Closing
+                b.lines[i].out.push_back(.Close { code, reason: reason.clone() })
+            } else {
+                if b.lines[i].desk is .Some(d) { hub.flags[d].store(true, .Release) }
+                deliver(mut b.lines[i], .Closed { code, reason: reason.clone(), by_us: true })
+            }
+            (true, alarm(b.lines[i]))
         }
         ring(move wake)
+        accepted
     }
 
     fn cancel(id: model.contract.SendId) { cancel_one(hub, id.number()) }
@@ -87,12 +94,12 @@ priv fn submit(hub: Hub, id: u64, move message: Said) -> Result<(), Refusal> {
     if n > net.websocket.LIMIT { return .Err(.TooLarge) }
     let result: Result<Option<std.sys.Waker>, Refusal> = hub.board.with { mut b =>
         let .Some(i) = find(b, id) else { return .Err(.Closed) }
-        if b.lines[i].ended || b.lines[i].closing { return .Err(.Closed) }
-        if b.lines[i].bytes + n > net.websocket.LIMIT || b.lines[i].out.len() >= 65536 { return .Err(.Full) }
+        if b.lines[i].state is .Ended | .Closing { return .Err(.Closed) }
+        if b.lines[i].bytes + n > net.websocket.LIMIT || b.lines[i].out.len() + b.lines[i].said_count >= 65536 { return .Err(.Full) }
         b.lines[i].bytes += n
-        let first = b.lines[i].out.len() == 0
+        let wake = b.lines[i].waiting && b.lines[i].out.is_empty()
         b.lines[i].out.push_back(.Send(move payload))
-        .Ok(if first { alarm(b.lines[i]) } else { .None })
+        .Ok(if wake { alarm(b.lines[i]) } else { .None })
     }
     match move result {
         .Ok(w) => { ring(move w); .Ok(()) }

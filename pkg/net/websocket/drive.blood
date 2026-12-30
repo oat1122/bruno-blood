@@ -4,7 +4,9 @@ priv struct Line {
     id: std.sys.Token
     ws: WsClient = WsClient {}
     watch: Watch
-    pending: Vec<Update> = []
+    pending: std.VecDeque<Pending> = std.VecDeque.new<Pending>()
+    ping: Option<PendingPing> = .None
+    writable: bool = true
     offset: u64 = 0
     end: Option<End> = .None
     failure: Option<model.contract.Failure> = .None
@@ -15,7 +17,7 @@ priv fn incoming(mut line: Line, bytes: [u8]) needs { Port } {
     if (try receive(mut line.ws, bytes, mut events)) is .Err(e) {
         line.failure = .Some(protocol_error("The server sent an invalid frame ($e)."))
     }
-    let batch: Vec<Update> = []
+    let batch = Vec.with_capacity<Update>(events.len())
     let at = std.perf.now_ns()
     for event in move events {
         match move event {
@@ -37,24 +39,41 @@ priv fn incoming(mut line: Line, bytes: [u8]) needs { Port } {
     }
     if !batch.is_empty() { Port.post(move batch) }
     if line.ws.phase == WS_PHASE_CLOSED {
-        line.watch.ping = std.u64.MAX
-        line.watch.until = std.perf.now_ns().saturating_add(CLOSE_NS)
+        line.watch = Watch { ours: line.watch.ours, until: std.perf.now_ns().saturating_add(CLOSE_NS) }
     }
 }
 
-priv fn flush(mut io: net.r#loop.Connections, mut line: Line) -> bool needs { net.r#loop.Transport, Port } {
+priv fn flush(mut io: net.r#loop.Connections, mut line: Line) needs { net.r#loop.Transport, Port } {
     while line.offset < line.ws.tx.len() {
-        if Port.stopped() || std.perf.now_ns() >= line.watch.until { return false }
+        if Port.stopped() || std.perf.now_ns() >= deadline(line.watch) { return }
+        let left = line.ws.tx.len() - line.offset
         match net.r#loop.Transport.write(mut io, line.id, line.ws.tx.view_of()[line.offset..]) {
-            .Bytes(n) if n > 0 && n <= line.ws.tx.len() - line.offset => line.offset += n
-            .Wait => return true
-            _ => return false
+            .Bytes(n) if n > 0 && n <= left => line.offset += n
+            .Wait => return
+            .Stopped(n) if n <= left => { line.offset += n; line.writable = false }
+            _ => line.writable = false
+        }
+        if !line.pending.is_empty() || line.ping.is_some() { written(mut line) }
+        if !line.writable {
+            line.pending.clear()
+            line.watch = Watch { ours: line.watch.ours }
+            break
         }
     }
     line.offset = 0
     if line.ws.tx.cap() > 131072 { line.ws.tx = [] } else { line.ws.tx.clear() }
-    if !line.pending.is_empty() { written(mut line) }
-    true
+}
+
+priv fn send_ready(mut io: net.r#loop.Connections, mut line: Line) -> bool
+    needs { net.r#loop.Transport, std.sys.Random, Port } fails { model.contract.Failure } {
+    if !line.writable { return false }
+    if line.ws.tx.is_empty() {
+        replies(mut line.ws)?
+        if !line.watch.ours && line.ws.tx.is_empty() { outgoing(mut line)? }
+    }
+    if line.ws.tx.is_empty() { return false }
+    flush(mut io, mut line)
+    line.ws.tx.is_empty()
 }
 
 priv fn drive(mut io: net.r#loop.Connections, mut line: Line, first: [u8]) -> End
@@ -62,39 +81,51 @@ priv fn drive(mut io: net.r#loop.Connections, mut line: Line, first: [u8]) -> En
     let events = Vec.with_capacity<std.sys.PollEvent>(std.sys.POLL_BATCH)
     let rx = std.bytes.Bytes.with_capacity(16384)
     if !first.is_empty() { incoming(mut line, first) }
-    loop {
+    while line.ws.phase != WS_PHASE_CLOSED {
         if Port.stopped() { fail model.contract.Failure { kind: .Cancelled } }
-        if std.perf.now_ns() >= line.watch.until { return expired(line.watch) }
-        let closed = line.ws.phase == WS_PHASE_CLOSED
-        if closed || line.ws.tx.is_empty() { replies(mut line.ws)? }
-        if !closed && !line.watch.ours && line.ws.tx.is_empty() {
-            if std.perf.now_ns() >= line.watch.ping || Port.room(std.num.min(line.watch.ping, line.watch.until)) {
-                outgoing(mut line)?
-            }
+        let sent = send_ready(mut io, mut line)?
+        let room = Port.room()
+        reading(mut line.watch, room)
+        let until = deadline(line.watch)
+        if std.perf.now_ns() >= until { return expired(line.watch) }
+        if !room {
+            if sent { continue }
+            // TCP keeps reporting unread bytes even when only the writer can progress.
+            if !line.ws.tx.is_empty() { until = std.num.min(until, std.perf.now_ns() + 10_000_000) }
+            Port.wait(until)
+            continue
         }
-        let sent = !line.ws.tx.is_empty()
-        if sent && !flush(mut io, mut line) { return lost("The write failed.", line.watch) }
-        if closed && line.ws.tx.is_empty() {
-            if !line.watch.ours && (io.via.is_some() || io.route is .Some(k) && k.scheme is .Https) {
-                await_fin(mut io, line.id)
-            }
-            if line.failure is .Some(f) { fail f.clone() }
-            if line.end is .Some(e) { return e.clone() }
+        rx.clear()
+        match net.r#loop.Transport.read(mut io, line.id, mut rx) {
+            .Bytes(n) if n > 0 => { incoming(mut line, rx.view_of()); continue }
+            .Wait => {}
+            .Reset => return lost("The connection was reset.", line.watch)
+            .Eof => return lost("End of stream without a Close frame.", line.watch)
+            _ => return lost("The connection failed.", line.watch)
         }
-        let until = if line.ws.tx.is_empty() { std.num.min(line.watch.ping, line.watch.until) } else { line.watch.until }
-        if !closed && Port.room(until) {
-            rx.clear()
-            match net.r#loop.Transport.read(mut io, line.id, mut rx) {
-                .Bytes(n) if n > 0 => { incoming(mut line, rx.view_of()); continue }
-                .Wait => {}
-                .Reset => return lost("The connection was reset.", line.watch)
-                .Eof => return lost("End of stream without a Close frame.", line.watch)
-                _ => return lost("The connection failed.", line.watch)
-            }
-        }
-        if Port.stopped() || (sent && line.ws.tx.is_empty()) { continue }
+        if sent || Port.stopped() { continue }
+        if line.ws.tx.is_empty() { until = std.num.min(line.watch.ping, until) }
         let ns = until.saturating_sub(std.perf.now_ns())
         if (try net.r#loop.Transport.poll(mut io, mut events, ns)) is .Err(_) { return lost("The socket wait failed.", line.watch) }
+    }
+    finish(mut io, mut line)
+    if line.failure is .Some(f) { fail f.clone() }
+    if line.end.take() is .Some(end) { return move end }
+    lost("No Close frame.", line.watch)
+}
+
+priv fn finish(mut io: net.r#loop.Connections, mut line: Line) needs { net.r#loop.Transport, std.sys.Random, Port } {
+    if !line.writable || (try replies(mut line.ws)) is .Err(_) { return }
+    let events = Vec.with_capacity<std.sys.PollEvent>(std.sys.POLL_BATCH)
+    while !line.ws.tx.is_empty() && !Port.stopped() && std.perf.now_ns() < line.watch.until {
+        flush(mut io, mut line)
+        if !line.writable { return }
+        if line.ws.tx.is_empty() { break }
+        let ns = line.watch.until.saturating_sub(std.perf.now_ns())
+        if (try net.r#loop.Transport.poll(mut io, mut events, ns)) is .Err(_) { return }
+    }
+    if !line.watch.ours && (io.via.is_some() || io.route is .Some(k) && k.scheme is .Https) {
+        await_fin(mut io, line.id)
     }
 }
 

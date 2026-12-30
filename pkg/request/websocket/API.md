@@ -29,18 +29,19 @@ Sockets.open(move job: request.send.Job) -> model.contract.SendId
 Sockets.say(id: model.contract.SendId, move message: Said) -> bool
 Sockets.enqueue(id: model.contract.SendId, move message: Said) -> Result<(), Refusal>
 Sockets.next(id: model.contract.SendId) -> Option<Event>
-Sockets.close(id: model.contract.SendId, code: u16, reason: str)
+Sockets.close(id: model.contract.SendId, code: u16, reason: str) -> bool
 Sockets.cancel(id: model.contract.SendId)
 Event.is_last(e: Event) -> bool
 ```
 
 ## One line
 
-- Pass the request and its normal HTTP context, layers and supplied secrets to `open`. A missing scheme uses ws for localhost, its subdomains, 127.0.0.1 and [::1], wss elsewhere. HTTP(S) maps to WS(S). Offer comma-separated protocols in `Sec-WebSocket-Protocol`. No extensions are offered. An inherited timeout of zero defaults to 30 seconds. Explicit zero disables the deadline.
-- Send `Said.Text(str)` or `Said.Binary(Vec<u8>)`. For a saved message call `fill` just before `say` using the current scope. Only JSON uses JSON escaping. The queue accepts messages before the handshake. A false return means refusal. Use `enqueue` to distinguish `TooLarge`, `Full` and `Closed`. The limits are 64 MiB per message, 64 MiB of outstanding payload and 65,536 queued commands.
+- Pass the request and its normal HTTP context, layers and supplied secrets to `open`. A missing scheme uses ws for localhost, its subdomains, 127.0.0.1 and [::1], wss elsewhere. HTTP(S) maps to WS(S). Offer comma-separated protocols in `Sec-WebSocket-Protocol`. The handshake supplies its own upgrade headers and ignores empty protocol fields. No extensions are offered. A login in the address supplies Basic authentication when no Authorization header was set. An inherited timeout of zero defaults to 30 seconds. Explicit zero disables the deadline.
+- Send `Said.Text(str)` or `Said.Binary(Vec<u8>)`. For a saved message call `fill` just before `say` using the current scope. Only JSON uses JSON escaping. The queue accepts messages before the handshake. A false return means refusal. Use `enqueue` to distinguish `TooLarge`, `Full` and `Closed`. The limits are 64 MiB per message, 64 MiB of outstanding payload and 65,536 queued commands. Unread Said items count against the output limits until the reader takes their batch.
 - One reader per ID calls `next` until the unique terminal event. A later call returns `None`. Drain even if the window hides the line. `Started` precedes connection attempts, `Connected` and possibly `TlsDone` precede `Opened { status, headers, protocol, timing }`. Empty protocol means none selected. A refusal emits `Refused { status, headers, body }` followed by `Failed`. Body preview is at most 64 KiB.
-- `Batch(Vec<Item>)` groups `Said` after transport acceptance, `Heard`, `Ping` and `Pong`. Timestamps and optional Pong round trips are monotonic nanoseconds. A backlog of 1 MiB or 4,096 items pauses reads at the next read boundary. Messages contain their actual bytes and can contain secrets.
-- Zero `keep_alive_ms` leaves the connection idle without a timer. Otherwise one Ping at a time waits up to ten seconds for a matching Pong. Close takes a valid wire code and up to 123 UTF-8 bytes of reason. A local Close waits five seconds for the peer. `Closed { code, reason, by_us }` uses 1005 for a Close without status and 1006 for transport loss or timeout. Protocol violations end with `Failed`. Cancel discards the unread backlog and wakes both sides with `Cancelled`.
+- `Batch(Vec<Item>)` groups `Said` after transport acceptance, `Heard`, `Ping` and `Pong`. Timestamps and optional Pong round trips are monotonic nanoseconds. A backlog of 1 MiB or 4,096 items pauses reads at the next read boundary. Output and Close can still be sent. Messages contain their actual bytes and can contain secrets.
+- Zero `keep_alive_ms` leaves the connection idle without a timer. Otherwise one Ping at a time waits up to ten seconds for a matching Pong while reads are enabled.
+- `close` returns false for an invalid code, a reason longer than 123 UTF-8 bytes, or a line already closing or gone. A refusal leaves queued messages alone. Codes 1000–1003, 1007–1014 and 3000–4999 are valid. On success before Opened, the opening is interrupted immediately with `Closed` and the supplied code and reason. After Opened, accepted messages precede Close and the reply has a five-second deadline. `Closed { code, reason, by_us }` uses 1005 for a Close without status and 1006 for transport loss or timeout. The peer’s Close reason passes through the same veil as the upgrade response. Protocol violations end with `Failed`. Cancel discards the unread backlog and wakes both sides with `Cancelled`.
 
 ## Wire
 
@@ -51,8 +52,29 @@ net.websocket.run(mut client: net.h1.Client, first: [u8], keep_alive_ms: u64) ->
 
 Both can fail with `model.contract.Failure`. Handshake uses an HTTP(S) URL and a tunneled proxy or none. On an accepted 101 pass `answer.body` to `run` as the first frame bytes. Provide [Port](../../net/websocket/port.blood) for commands, activity, capacity and cancellation. Always close the client. The frame machine is adapted from Blood v0.0.26. Its original `http` package is a test dependency for comparison.
 
-## Integration gaps
+The worker checks capacity before each read. It waits on the inbox only while full, with an absolute monotonic deadline in nanoseconds.
+
+```blood
+net.websocket.valid_close(code: u16, reason: str) -> bool
+net.websocket.Port.take() -> Option<net.websocket.Command>
+net.websocket.Port.post(move updates: Vec<net.websocket.Update>)
+net.websocket.Port.room() -> bool
+net.websocket.Port.wait(until: u64)
+net.websocket.Port.stopped() -> bool
+```
+
+The handshake and PAC loader use these HTTP functions.
+
+```blood
+request.send.written_out(scope: request.vars.Scope, text: str) -> bool
+request.send.login(userinfo: str) -> str
+request.send.plain(move text: str) -> str
+request.send.address(url: str, options: model.contract.WireOptions) -> Address needs { std.sys.Fs } fails { model.contract.Failure }
+request.send.lines(headers: Vec<model.contract.Header>, login: str) -> Vec<net.h1.Header>
+```
+
+## Integration notes
 
 - Use the HTTP sign-in flow first for OAuth 2.0. A fresh stored token works in either location. Refresh and interactive sign-in need a public counterpart of `request.send.admit`. To load an AWS profile or an OAuth 1 key file, expose the signer and path portion of `request.send.furnish`. For the full HTTP secret inventory, expose a `Veil` from `request.send.mask_of` and `conceal` for a prepared request. Inline signing uses `request.auth.sign`.
-- Direct routes, manual proxies, this Mac and file PAC use the HTTP transport. Remote PAC needs a public form of `request.send.ask_script` taking the script URL, target, wire options and stop flag without the private HTTP job state. The macOS CONNECT failure only provides text. Status and the text preview can be recovered for a recognized refusal, headers cannot. The transport needs to expose the CONNECT head and body and signal completion of asynchronous writes. For a peer Close over TLS or a tunnel the client waits up to 250 ms for the peer to finish.
-- The macOS integration tests need an incoming test dependency grant for `request` with `allow_ffi: true`. The existing test edge in `pkg/mac/package.blood` is the proposed place to grant it. Run the release timing tests with `tools/queue.sh alone tools/blood.sh test pkg/request/websocket/speed_tests.blood --release --show-output`. CPU time is process-wide in 10 ms steps. RSS is the first connection's process delta including its loopback peer with workers already started.
+- Direct routes, manual proxies and this Mac use the HTTP transport. PAC accepts file, HTTP and HTTPS addresses. Web scripts are fetched directly with the HTTP connection and trust settings, without the target’s credentials or client certificate. Each opening fetches its own script. The macOS CONNECT failure only provides text. Status and the text preview can be recovered for a recognized refusal, headers cannot. The transport needs to expose the CONNECT head and body and signal completion of asynchronous writes. For a peer Close over TLS or a tunnel the client waits up to 250 ms for the peer to finish.
+- Run the release timing tests separately with `tools/queue.sh alone tools/blood.sh test pkg/request/websocket/speed_tests.blood --tag slow --release --show-output` and the filter `-k "with 1 in flight"`, `-k "with 64 in flight"` or `-k "eight idle sockets"`. The first test preserves the baseline order of 10,000 echoes at depth one followed by 10,000 at depth 64. The second starts directly at depth 64 in a fresh process. CPU time is process-wide in 10 ms steps. RSS is the first connection's process delta including its loopback peer with workers already started.
