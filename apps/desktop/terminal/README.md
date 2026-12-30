@@ -1,6 +1,6 @@
 # desktop.terminal
 
-The panel keeps its histories in the window. Shells live in one worker, which sends a single block of output at a time and waits for `Next`.
+The panel keeps its histories in the window. Shells live in one worker, which sends a single block of output at a time and waits for `Next`. Closing sends `Look`; the host hands the `Jobs` that comes back to `on` as `Answered`, which closes shells with nothing under them and asks about the others.
 
 ## Public API
 
