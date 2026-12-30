@@ -1,0 +1,238 @@
+// A disk that loses its power. What was only written or sent may be gone then, any of it, whatever came after it; what a flush of
+// the whole disk has seen stays. Nothing is really flushed here, as that takes long and shows nothing.
+namespace collection.edit
+
+/// Something that the disk was told, about the thing `id`.
+priv struct Act {
+    id: u64
+    /// Its new place: the folder and the name in it. `None` when this is about its content.
+    to: Option<Spot> = .None
+    /// What went the other way in the same step.
+    swapped: Option<(u64, Spot)> = .None
+    /// The bytes that were added.
+    old: u64 = 0
+    new: u64 = 0
+    /// The things that must be sent before a flush counts for this.
+    waits: Vec<u64> = []
+    lasts: bool = false
+}
+
+@derive(Eq)
+priv struct Spot { folder: u64, name: str }
+
+priv struct Sea {
+    /// How many more calls go through.
+    left: u64
+    rng: std.rand.Rng
+    /// Where deleted things go, as the power cut may bring them back.
+    limbo: str
+    acts: Vec<Act> = []
+    open: Map<i32, u64> = Map.new()
+    /// The paths of folders that were there before.
+    roots: Map<u64, str> = Map.new()
+    first: Map<u64, Spot> = Map.new()
+    flushes: u64 = 0
+}
+
+priv fn tick(sea: Shared<Mutex<Sea>>) fails { std.sys.IoError } {
+    let alive = sea.with_mutex { mut s => if s.left == 0 { false } else { s.left -= 1; true } }
+    if !alive { fail std.sys.io_of(std.os.EIO, "") }
+}
+
+priv fn inode(path: str) -> u64 needs { store.disk.Renames } { if (try store.disk.Renames.look(path)) is .Ok(stat) { stat.inode } else { 0 } }
+
+priv fn spot_of(sea: Shared<Mutex<Sea>>, path: str) -> Spot needs { store.disk.Renames } {
+    let folder = inode(above(path))
+    let place = above(path)
+    sea.with_mutex { mut s => if !s.acts.any({ act => act.id == folder && act.to.is_some() }) { s.roots.insert(folder, place.clone()) } }
+    Spot { folder, name: last_part(path) }
+}
+
+priv fn named(sea: Shared<Mutex<Sea>>, id: u64, from: Option<Spot>, to: Spot, swapped: Option<(u64, Spot)>) {
+    sea.with_mutex { mut s =>
+        let waits: Vec<u64> = [to.folder]
+        if from is .Some(old) {
+            waits.push(old.folder)
+            if !s.acts.any({ act => act.id == id && act.to.is_some() }) && !s.first.contains(id) { s.first.insert(id, old.clone()) }
+        }
+        if swapped is .Some(other) && !s.first.contains(other.0) && !s.acts.any({ act => act.id == other.0 && act.to.is_some() }) { s.first.insert(other.0, to.clone()) }
+        s.acts.push(Act { id, to: .Some(to.clone()), swapped: swapped.clone(), waits })
+    }
+}
+
+priv fn sent(sea: Shared<Mutex<Sea>>, id: u64) { sea.with_mutex { mut s => for act in mut s.acts { act.waits.retain { one => one != id } } } }
+
+priv fn flushed(sea: Shared<Mutex<Sea>>) {
+    sea.with_mutex { mut s =>
+        s.flushes += 1
+        for act in mut s.acts { if act.waits.is_empty() { act.lasts = true } }
+    }
+}
+
+priv layer PowerNames(sea: Shared<Mutex<Sea>>): store.disk.Renames needs { store.disk.Renames } {
+    fn swap(a: str, b: str) fails { std.sys.IoError } {
+        tick(sea)?
+        let (at_a, at_b) = (spot_of(sea, a), spot_of(sea, b))
+        let (id_a, id_b) = (inode(a), inode(b))
+        store.disk.Renames.swap(a, b)?
+        named(sea, id_a, .Some(at_a.clone()), at_b, .Some((id_b, at_a)))
+    }
+    fn place(from: str, to: str) fails { std.sys.IoError } {
+        tick(sea)?
+        let id = inode(from)
+        let (old, new) = (spot_of(sea, from), spot_of(sea, to))
+        store.disk.Renames.place(from, to)?
+        named(sea, id, .Some(old), new, .None)
+    }
+    fn open(place: str, how: i32) -> std.os.Fd fails { std.sys.IoError } {
+        tick(sea)?
+        let fd = store.disk.Renames.open(place, how)?
+        let id = inode(place)
+        let raw = fd.borrow().raw_fd()
+        sea.with_mutex { mut s => s.open.insert(raw, id) }
+        if how & std.os.O_CREAT != 0 { named(sea, id, .None, spot_of(sea, place), .None) }
+        fd
+    }
+    fn unlink(place: str) fails { std.sys.IoError } {
+        tick(sea)?
+        gone(sea, place)?
+    }
+    fn remove_folder(place: str) fails { std.sys.IoError } {
+        tick(sea)?
+        let id = inode(place)
+        let old = spot_of(sea, place)
+        store.disk.Renames.remove_folder(place)?
+        // It cannot come back here, so it counts as gone for good.
+        sea.with_mutex { mut s =>
+            s.acts.retain { act => act.id != id }
+            let _ = s.first.remove(id)
+        }
+        let _ = old
+    }
+    fn make_folder(place: str) fails { std.sys.IoError } {
+        tick(sea)?
+        store.disk.Renames.make_folder(place)?
+        named(sea, inode(place), .None, spot_of(sea, place), .None)
+    }
+    fn send(file: std.os.Fd) fails { std.sys.IoError } {
+        tick(sea)?
+        let raw = file.borrow().raw_fd()
+        sent(sea, sea.with_mutex { mut s => s.open.lookup(raw) ?? 0 })
+    }
+    ..
+}
+
+priv fn gone(sea: Shared<Mutex<Sea>>, place: str) needs { store.disk.Renames } fails { std.sys.IoError } {
+    let id = inode(place)
+    let old = spot_of(sea, place)
+    let grave = sea.with_mutex { mut s => "${s.limbo}/$id" }
+    let new = spot_of(sea, grave)
+    store.disk.Renames.place(place, grave)?
+    named(sea, id, .Some(old), new, .None)
+    sent(sea, new.folder)
+}
+
+priv layer PowerFiles(sea: Shared<Mutex<Sea>>): std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        tick(sea)?
+        let raw = fd.borrow().raw_fd()
+        let old = std.sys.Fs.stat_fd(fd)?.len
+        std.sys.Fs.write_all(fd, bytes)?
+        sea.with_mutex { mut s =>
+            let id = s.open.lookup(raw) ?? 0
+            s.acts.push(Act { id, old, new: old + bytes.len(), waits: [id] })
+        }
+    }
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } { tick(sea)?; std.sys.Fs.truncate(fd, len)? }
+    fn sync(fd: std.os.Fd, _how: std.os.SyncMode) fails { std.sys.IoError } {
+        tick(sea)?
+        let raw = fd.borrow().raw_fd()
+        sent(sea, sea.with_mutex { mut s => s.open.lookup(raw) ?? 0 })
+        flushed(sea)
+    }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        tick(sea)?
+        let id = std.sys.Fs.stat(dir.to_str_lossy())?.inode
+        sent(sea, id)
+        flushed(sea)
+    }
+    ..
+}
+
+/// An app without power puts nothing in the Trash either.
+priv layer PowerTrash(sea: Shared<Mutex<Sea>>): store.disk.Trash needs { store.disk.Trash } {
+    fn put(path: str) fails { model.contract.FileError } {
+        if (try tick(sea)) is .Err(_) { fail model.contract.FileError { kind: .Other, path: path.clone(), detail: "the power is gone" } }
+        store.disk.Trash.put(path)?
+    }
+}
+
+/// Flushes nothing, for what the next start does.
+priv layer Unflushed: std.sys.Fs needs { std.sys.Fs } {
+    fn sync(_fd: std.os.Fd, _how: std.os.SyncMode) fails { std.sys.IoError } {}
+    fn sync_dir_os(_dir: std.path.OsPath) fails { std.sys.IoError } {}
+    ..
+}
+
+/// Where everything is after the acts that are `kept`. Of two things in one place the later one has it.
+priv fn places(s: Sea, kept: Vec<bool>) -> Map<u64, Spot> {
+    let out = s.first.clone()
+    for i in 0..s.acts.len() {
+        let act = s.acts[i]
+        if !kept[i] { continue }
+        let .Some(to) = act.to else { continue }
+        for (id, spot) in if act.swapped is .Some(other) { [(act.id, to.clone()), other.clone()].to_vec() } else { [(act.id, to.clone())].to_vec() } {
+            for old in [one for one in out.keys_view() if one != id && out.lookup(one) == .Some(spot.clone())] { let _ = out.remove(old) }
+            out.insert(id, spot.clone())
+        }
+    }
+    out
+}
+
+/// `None` for what is in a folder that is gone.
+priv fn path_in(s: Sea, all: Map<u64, Spot>, id: u64) -> Option<str> {
+    let parts: Vec<str> = []
+    let at = id
+    while all.lookup(at) is .Some(spot) {
+        parts.push(spot.name.clone())
+        at = spot.folder
+    }
+    let .Some(root) = s.roots.lookup(at) else { return .None }
+    let path = root.clone()
+    for i in 0..parts.len() { path = "$path/${parts[parts.len() - 1 - i]}" }
+    .Some(path)
+}
+
+/// Cuts the power, and leaves the disk as the next start finds it.
+priv fn cut(sea: Shared<Mutex<Sea>>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let moves: Vec<(u64, str, Option<str>)> = []
+    let losses: Vec<(str, Vec<(u64, u64, bool)>)> = []
+    let limbo = sea.with_mutex { mut s =>
+        // One time in three all is lost that can be, else one thing in two.
+        let harsh = s.rng.next() % 3 == 0
+        let kept: Vec<bool> = []
+        for i in 0..s.acts.len() { kept.push(s.acts[i].lasts || (!harsh && s.rng.next() % 2 == 0)) }
+        let now = places(s, [true for _ in 0..s.acts.len()])
+        let then = places(s, kept)
+        for id in [one for one in now.keys_view()] {
+            let .Some(path) = path_in(s, now, id) else { continue }
+            if now.lookup(id) != then.lookup(id) { moves.push((id, path.clone(), path_in(s, then, id))) }
+            let parts = [(s.acts[i].old, s.acts[i].new, kept[i]) for i in 0..s.acts.len() if s.acts[i].id == id && s.acts[i].to.is_none()]
+            if parts.any({ part => !part.2 }) { losses.push((path, parts)) }
+        }
+        s.limbo.clone()
+    }
+    for (path, parts) in losses {
+        let bytes = std.sys.Fs.read(path)?
+        let end = parts[0].0
+        for (old, new, kept) in parts {
+            if kept { end = new; continue }
+            for i in old..new { if i < bytes.len() { bytes[i] = 0 } }
+        }
+        write_into(path, std.text.from_utf8_lossy(bytes[..std.num.min(end, bytes.len())]))?
+    }
+    moves.sort_by { a, b => b.1.len().cmp(a.1.len()) }
+    for (id, path, _) in moves { std.sys.Fs.rename(path, "$limbo/lost $id")? }
+    moves.sort_by { a, b => (a.2 ?? "").len().cmp((b.2 ?? "").len()) }
+    for (id, _, to) in moves { if to is .Some(path) { let _ = (try std.sys.Fs.rename("$limbo/lost $id", path)).is_ok() } }
+}
