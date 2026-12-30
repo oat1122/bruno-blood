@@ -31,6 +31,8 @@ Sockets.enqueue(id: model.contract.SendId, move message: Said) -> Result<(), Ref
 Sockets.next(id: model.contract.SendId) -> Option<Event>
 Sockets.close(id: model.contract.SendId, code: u16, reason: str) -> bool
 Sockets.cancel(id: model.contract.SendId)
+Sockets.is_over(id: model.contract.SendId) -> bool   // nothing more goes over it; events may still be unread
+address(job: request.send.Job) -> str                // where it goes, for people: filled in, not encoded, secrets hidden
 Event.is_last(e: Event) -> bool
 ```
 

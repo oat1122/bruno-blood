@@ -239,3 +239,8 @@ The Examples section edits the saved answers of an HTTP or GraphQL request (`mod
 - The request of an example is edited by the same page as any other: `State.inner` holds a second `State` for it, and its messages come wrapped in `.Sample(.Asked(...))`. After each of them its fields go back into the example. It has no auth, scripts, checks or settings.
 - `State.tried()` is the request that a try sends: the one of the tab with method, address, parameters, headers and body of the example, without the scripts and checks of the request. Those of the collection and its folders run as usual. `State.trying` says that the keyboard is in that part, so Send means the example.
 - A status is written as `201 Created`. A line that is not a number from 100 to 999 and a reason stays on screen marked, and the example keeps the last good one.
+
+## The messages of a WebSocket
+
+- The message on screen is the one that is sent. `Message.selected` marks it when there are several. To look at another one is no edit, so the mark reaches the file with the next change that is saved.
+- Every message has its own editor and its own undo, for as long as the request is open. One that was changed from elsewhere starts a new one.
