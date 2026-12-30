@@ -1,0 +1,127 @@
+// The rules that go from an operation through its fragments: which variables it needs, and fragments that nobody uses or that
+// are in themselves.
+namespace request.graphql
+
+/// How many fragments and variables are looked at. Past that nothing more is judged here.
+priv const MOST_REACHED: u64 = 200_000
+
+/// Judges fragments and variables. False when the fragments are in each other, so that nobody can lay them out.
+priv fn through_fragments(mut c: Check, s: Schema, o: Outline) -> bool {
+    let holds = std.mem.take(mut c.holds)
+    let places: Map<str, u64> = Map.new()
+    for i in 0..o.operations.len() { if o.operations[i].word == "fragment" && !places.contains(o.operations[i].name) { places.insert(o.operations[i].name.clone(), i) } }
+    for i in 0..holds.len() {
+        for k in 0..holds[i].spreads.len() {
+            let to = places.lookup(holds[i].spreads[k].name)
+            holds[i].spreads[k].to = to
+            let p = holds[i].spreads[k]
+            let .Some(at) = to else {
+                if !o.open && !is_open(p.name) { let meant = closest(mut c, p.name, [x.name.clone() for x in o.operations if x.word == "fragment"]); add(mut c, p.at, .Fragment, p.name, "", meant) }
+                holds[i].open = true
+                continue
+            }
+            let to_type = o.operations[at].of
+            if s.has_parts(to_type) && !meets(mut c.kin, s, p.of, to_type) { add(mut c, p.at, .Apart, to_type, p.of, "") }
+        }
+    }
+    let is_sound = cycles(mut c, holds)
+    let work: u64 = 0
+    let reached = [false for _ in 0..holds.len()]
+    let open = o.open
+    let has_any = false
+    for i in 0..holds.len() {
+        if holds[i].open { open = true }
+        if o.operations[i].word == "fragment" { continue }
+        has_any = true
+        variables(mut c, s, o.operations[i], holds, i, mut reached, mut work)
+    }
+    if has_any && !open && work < MOST_REACHED {
+        for i in 0..holds.len() { if o.operations[i].word == "fragment" && !reached[i] { add(mut c, o.operations[i].name_at, .Idle, o.operations[i].name, "", "") } }
+    }
+    c.holds = move holds
+    is_sound
+}
+
+priv fn cycles(mut c: Check, holds: Vec<Holding>) -> bool {
+    // 1 is on the way that is being walked, 2 is done.
+    let state: Vec<u8> = [0u8 for _ in 0..holds.len()]
+    let way: Vec<(u64, u64)> = []
+    let is_sound = true
+    for first in 0..holds.len() {
+        if state[first] != 0 { continue }
+        state[first] = 1u8
+        way.push((first, 0))
+        while way.try_pop() is .Some((at, k)) {
+            if k == holds[at].spreads.len() { state[at] = 2u8; continue }
+            way.push((at, k + 1))
+            let p = holds[at].spreads[k]
+            let .Some(to) = p.to else { continue }
+            if state[to] == 1 { is_sound = false; add(mut c, p.at, .Cycle, p.name, "", "") }
+            if state[to] == 0 { state[to] = 1u8; way.push((to, 0)) }
+        }
+    }
+    is_sound
+}
+
+/// The variables of one operation, in it and in every fragment that it reaches.
+priv fn variables(mut c: Check, s: Schema, one: Operation, holds: Vec<Holding>, at: u64, mut reached: Vec<bool>, mut work: u64) {
+    let places: Map<str, u64> = Map.new()
+    let open = false
+    let more = false
+    for i in 0..one.variables.len() {
+        let v = one.variables[i]
+        if is_open(v.name) { more = true; continue }
+        if places.contains(v.name) { add(mut c, v.at, .Twice, v.name, "", "") } else { places.insert(v.name.clone(), i) }
+    }
+    let seen = [false for _ in 0..one.variables.len()]
+    let been = [false for _ in 0..holds.len()]
+    let way: Vec<u64> = [at]
+    been[at] = true
+    while way.try_pop() is .Some(i) {
+        reached[i] = true
+        let here = holds[i]
+        open = open || here.open
+        work += 1 + here.spreads.len() + here.uses.len()
+        if work > MOST_REACHED { return }
+        for p in here.spreads { if p.to is .Some(to) && !been[to] { been[to] = true; way.push(to) } }
+        for u in here.uses {
+            if is_open(u.name) { continue }
+            let .Some(k) = places.lookup(u.name) else {
+                if !more { let meant = closest(mut c, u.name, [v.name.clone() for v in one.variables]); add(mut c, u.at, .Undeclared, u.name, "", meant) }
+                continue
+            }
+            seen[k] = true
+            let v = one.variables[k]
+            if u.of.is_empty() || is_open(v.value) || s.type_of(named(v.value)).is_none() || s.type_of(named(u.of)).is_none() { continue }
+            let has_default = v.read.at.to > 0 && c.text[v.read.at.from..v.read.at.to] != "null"
+            if !can_stand(v.value, has_default, u.of, u.filled) { add(mut c, u.at, .Value, "$$${u.name}", u.of, "") }
+        }
+    }
+    if open { return }
+    for k in 0..seen.len() { if !seen[k] && !is_open(one.variables[k].name) && places.lookup(one.variables[k].name) == .Some(k) { add(mut c, one.variables[k].at, .Unused, one.variables[k].name, "", "") } }
+}
+
+/// Which types can be the same thing, as far as that was asked.
+priv struct Kin { known: Map<str, bool> = Map.new(), work: u64 = 0 }
+
+/// Whether something can be both an `a` and a `b`. True as well when nobody can say.
+priv fn meets(mut k: Kin, s: Schema, a: str, b: str) -> bool {
+    if a == b { return true }
+    let (.Some(x), .Some(y)) = (s.type_of(a), s.type_of(b)) else { return true }
+    let key = "$a $b"
+    if k.known.lookup(key) is .Some(can) { return can }
+    if k.work > MOST_REACHED { return true }
+    k.work += x.members.len() + y.members.len() + 1
+    let (mine, theirs) = (objects_of(s, x), objects_of(s, y))
+    let names: Map<str, bool> = Map.new()
+    for name in mine { names.insert(name.clone(), true) }
+    let can = mine.is_empty() || theirs.is_empty() || theirs.any({ name => names.contains(name) })
+    k.known.insert(key, can)
+    can
+}
+
+/// The types that a thing of this type can really have.
+priv fn objects_of(s: Schema, t: Type) -> Vec<str> {
+    if t.shape is .Object { return [t.name.clone()] }
+    [name.clone() for name in t.members if s.type_of(name) is .Some(x) && x.shape is .Object]
+}

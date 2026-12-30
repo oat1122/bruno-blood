@@ -244,3 +244,21 @@ The Examples section edits the saved answers of an HTTP or GraphQL request (`mod
 
 - The message on screen is the one that is sent. `Message.selected` marks it when there are several. To look at another one is no edit, so the mark reaches the file with the next change that is saved.
 - Every message has its own editor and its own undo, for as long as the request is open. One that was changed from elsewhere starts a new one.
+## GraphQL
+
+`desktop.request.graphql` draws the panel with the schema. It owns neither the query nor the schema: it gets both with each message and answers with a wish.
+
+```blood
+initial() -> State
+on(mut s: State, known: Option<view Known>, paper: Paper, move msg: Msg) -> Wish
+settle<M>(mut s: State, mut scene: ui.Scene<M>, scope: ui.Id)
+draw(s: State, mut v: ui.View<Msg>, t: widget.theme.Theme, size: ui.Size, known: Option<view Known>, paper: Paper)
+told(f: request.graphql.Fault) -> str                    // a fault in the words of the page
+unread(p: model.Problem) -> str                          // why a schema could not be read
+```
+
+- `Wish.Change` has the new query and variables. `Wish.Refused` has the reason why a tick was declined; nothing changes then.
+- When the schema changes, the panel searches again and leaves the types that are gone.
+- On the page (`desktop.request.http`), `rewrite` puts a change in as one step of undo. When the variables changed with the query, Cmd+Z and Cmd+Shift+Z take both along, on whichever side the person is. A text that was changed by hand since stays.
+- `judge` compares the query with a schema. `unjudge` forgets that, for a server without a schema, and says whether something was shown.
+- The shell asks for a schema per tab. A stop, a closed tab or another folder drops the question at any step. What a server says in an error passes the veil of that send and `desktop.response.pane.safe_text`.
