@@ -1,0 +1,100 @@
+namespace desktop.terminal
+
+priv fn fake_login(dir: str) -> Login fails { std.Malformed } {
+    let env = std.sys.EnvMap.from([("HOME", dir.clone()), ("SHELL", "/bin/sh"), ("PATH", "/bin:/usr/bin"), ("BRUNO_SECRET", "never")])?
+    provide { std.sys.Env.Fixed(move env) } { login() }
+}
+
+@derive(Copy)
+priv struct Wire {
+    jobs: view std.sync.Channel<Order>
+    events: view std.sync.Channel<Event>
+    writer: view std.os.Fd
+}
+
+priv fn send_order(w: Wire, move order: Order) needs { std.os.Libc } {
+    let _ = w.jobs.send(move order)
+    wake(w.writer)
+}
+
+priv fn type_line(w: Wire, id: u64, line: str) needs { std.os.Libc } {
+    send_order(w, .Write { id, data: std.bytes.Bytes.from_vec(std.bytes.of_str(line)) })
+}
+
+priv fn until(w: Wire, marker: str) -> str needs { std.os.Libc } fails { std.sys.IoError } {
+    let start = std.perf.now_ns()
+    let text = ""
+    while std.perf.now_ns() - start < 5_000_000_000 {
+        let .Ok(.Bytes { data, .. }) = w.events.recv_timeout(5_000_000_000) else { break }
+        send_order(w, .Next)
+        text.push(std.text.from_utf8_lossy(data.view_of()))
+        if text.contains(marker) { return text }
+    }
+    fail std.sys.io(.TimedOut, marker)
+}
+
+priv fn finish(w: Wire) needs { std.os.Libc } { w.jobs.close(); wake(w.writer) }
+
+@inline priv fn with_worker(run: |Wire, str| -> () fails E)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Unix, std.os.Libc, pty.PtySys, Groups, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed, E } {
+    let tmp = std.r#test.TempDir.with_prefix("x8")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let dir = tmp.path()
+    let user = fake_login(dir)?
+    let (reader, writer) = std.sys.Unix.pair_nonblocking()?
+    defer std.sys.Net.close_quiet(move reader)
+    defer std.sys.Net.close_quiet(move writer)
+    let jobs = std.sync.Channel.new<Order>(32)
+    let events = std.sync.Channel.new<Event>(0)
+    defer jobs.release()
+    defer events.release()
+    let w = Wire { jobs, events, writer }
+    scope {
+        let task = fork { work(user, jobs, reader) { move e => let _ = events.send(move e) } }
+        defer { finish(w); task.join_ok() }
+        run(w, dir)?
+    }
+}
+
+test "real login, folder, resize, environment and exit status" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, Groups, std.tasks.PoolTasks } {
+        with_worker { w, dir =>
+            send_order(w, .Start { id: 7, folder: dir.clone() })
+            send_order(w, .Size { id: 7, size: vt.GridSize.new(29, 97) })
+            type_line(w, 7, "pwd; echo home=$$HOME; stty size; echo secret=$${BRUNO_SECRET-empty}; echo done-$$TERM\r")
+            let got = until(w, "done-xterm-256color")?
+            assert got.contains("$dir\r\n") && got.contains("home=$dir") && got.contains("29 97") && got.contains("secret=empty")
+            type_line(w, 7, "exit 7\r")
+            let ended = false
+            while w.events.recv_timeout(3_000_000_000) is .Ok(event) {
+                if event is .End { id: 7, status: .Exited(7) } { ended = true; break }
+                send_order(w, .Next)
+            }
+            assert ended
+        }?
+    }
+}
+
+test "a job ignoring hangup and terminate is gone after two seconds, even when its shell exits" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, Groups, std.tasks.PoolTasks } {
+        with_worker { w, dir =>
+            send_order(w, .Start { id: 7, folder: dir.clone() })
+            type_line(w, 7, "/bin/sh -c 'trap \"\" HUP TERM; echo job=$$$$-ready; exec /bin/sleep 15'\r")
+            let got = until(w, "-ready\r\n")?
+            let row = got.split_once("\r\njob=")?
+            let number = row.after.split_once("-ready")?
+            let pid = (std.num.parse_i64(number.before)?).to_i32()
+            assert pid > 1 && Groups.signal(pid, 0) == 0
+            let start = std.perf.now_ns()
+            send_order(w, .Stop(7))
+            assert w.events.recv_timeout(5_000_000_000) is .Ok(.End { id: 7, .. })
+            assert std.perf.now_ns() - start >= GRACE
+            for _ in 0..50 {
+                if Groups.signal(pid, 0) != 0 { break }
+                assert w.events.recv_timeout(10_000_000) is .Err(.Timeout)
+            }
+            assert Groups.signal(pid, 0) != 0
+        }?
+    }
+}
