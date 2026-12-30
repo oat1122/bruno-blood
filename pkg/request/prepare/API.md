@@ -15,7 +15,7 @@ request.prepare.challenge(r: model.Request, ctx: Context, move scope: request.va
 
 Use one scope per send. The sender supplies the folders in `scope.folder` and `scope.workspace`, any preloaded `(model.contract.SecretKey, model.Secret)` pairs in `scope.secrets`, and a function `unlock: fn(model.Sensitive) -> Option<str>` that opens an Unsaved value only for dispatch. The default denies access. Leave the callback unset for UI inspection. A secret counts only under its whole key, and a variable that needs one `secrets` does not have adds the key to `scope.lacking`. A missing named credential fails authentication. An unresolved template reference remains in the text. Expanded credentials and secret variables are retained in `scope.filled: Vec<model.Secret>` for redaction. Keep the resulting WireRequest away from logs and history.
 
-An edited, nonempty query table replaces the URL query. A bare row expands its name as query text. Other rows stay one parameter when the address is encoded, also with `&` in the value. Automatic headers advertise gzip, deflate, br and zstd. Host and framing are left to the transport. For HTTP/2 negotiated under Auto, the transport must remove Connection. Files stay as paths and multipart parts stay separate until upload.
+An edited, nonempty query table replaces the URL query. A bare row expands its name as query text. Other rows stay one parameter when the address is encoded, also with `&` in the value. Automatic headers advertise gzip, deflate, br and zstd. Host and framing are left to the transport. Over HTTP/2 the transport leaves out `Connection` and says so when a person typed it. Files stay as paths and multipart parts stay separate until upload.
 
 ## Variables and mock data
 

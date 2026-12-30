@@ -48,14 +48,10 @@ priv fn exchange(mut c: net.h1.Client, post: Post, step: Step) -> Passage
     out
 }
 
-priv fn supported(options: model.contract.WireOptions) fails { model.contract.Failure } {
-    if options.version == .Http2 { fail refuse("B17: sending only over HTTP/2 is not built yet.") }
-}
-
 priv fn pass(mut c: net.h1.Client, post: Post, step: Step, mut out: Passage)
     needs { net.r#loop.Transport, std.sys.Net, std.sys.Poll, std.sys.Fs, std.tasks.Tasks } fails { model.contract.Failure } {
-    supported(step.request.options)?
     let to = address(step.request.url, step.request.options)?
+    let way = way_of(post.hub, step.request.options, to)?
     out.url = to.text.clone()
     let body = if step.request.body is .Whole(.Bytes(_)) { Load {} } else { load(step.request.body)? }
     let memory: [u8] = if step.request.body is .Whole(.Bytes(data)) { data }
@@ -88,8 +84,6 @@ priv fn pass(mut c: net.h1.Client, post: Post, step: Step, mut out: Passage)
         options.certificate = .None
         options.passphrase = model.Secret.new("")
     }
-    post.link.options.with { mut o => o = options.clone() }
-    while post.link.report.try_recv() is .Ok(_) {}
     post.trace.with { mut t =>
         t.phase = .Resolve
         t.body = out.asked_size
@@ -97,27 +91,10 @@ priv fn pass(mut c: net.h1.Client, post: Post, step: Step, mut out: Passage)
         if to.via is .Some(v) { t.proxy = v.server.text() }
         t.tunnel = !whole_address
     }
-    let pieces = std.sync.Channel.new<Vec<u8>>(4)
-    defer pieces.release()
     let heard = std.sync.Mutex.new(Answer { quiet: step.quiet })
-    let ear = Ear {
-        post, answer: heard, step, pieces: if body.from_disk { .Some(pieces) } else { .None }
-        deadline: std.u64.checked_add(std.perf.now_ns(), limit) ?? std.u64.MAX
-    }
-    let unread: Option<model.contract.Failure> = .None
-    let outcome = net.h1.Outcome {}
-    if body.from_disk {
-        scope {
-            let reader = fork { read_ahead(body, pieces) }
-            outcome = provide { Tap(post) } { c.send(request, mut ear) }
-            pieces.close()
-            unread = reader.join_ok()
-        }
-    } else {
-        outcome = provide { Tap(post) } { c.send(request, mut ear) }
-    }
+    let deadline = std.u64.checked_add(std.perf.now_ns(), limit) ?? std.u64.MAX
+    let (outcome, unread) = carry_out(mut c, post, Outgoing { request, body, step, heard, deadline }, options, way)
     let end = std.perf.now_ns()
-    let deadline = ear.deadline
     let answer = std.sync.Mutex.into_inner(move heard)
     if outcome.fault is .None { close_body(mut answer, post, deadline, outcome.bytes) }
     out.failure = verdict(post, outcome, answer.failure, unread).map { move f => by_proxy(to.via, f) }
@@ -127,6 +104,7 @@ priv fn pass(mut c: net.h1.Client, post: Post, step: Step, mut out: Passage)
     if out.failure is .None && to.via is .Some(v) && whole_address && answer.head.status == 407 {
         out.failure = .Some(.{ kind: .Proxy, phase: .Receive, detail: net.proxy.unknown(v.server) })
     }
+    describe(post, request)
     measured(mut out, post, outcome, end)
     out.head = if answer.complete { .Some(move answer.head) } else { .None }
     out.turn = move answer.turn
@@ -135,52 +113,6 @@ priv fn pass(mut c: net.h1.Client, post: Post, step: Step, mut out: Passage)
     out.size = answer.size
     out.trailers = move answer.trailers
 }
-
-/// The most precise reason why the exchange broke, if it did.
-priv fn verdict(post: Post, outcome: net.h1.Outcome, undecoded: Option<model.contract.Failure>, unread: Option<model.contract.Failure>)
-    -> Option<model.contract.Failure> needs { std.sys.Net, std.sys.Poll } {
-    let .Some(fault) = outcome.fault else { return undecoded.clone() }
-    let (phase, target, secure) = post.trace.with { mut t => (t.phase, t.target, t.secure) }
-    if stopped(post) { return .Some(explain(.Cancelled, phase)) }
-    if undecoded is .Some(_) { return undecoded.clone() }
-    if unread is .Some(_) { return unread.clone() }
-    let late = fault is .Timeout | .ConnectTimeout && phase == .Connect
-    if late || fault is .Connect | .Transport | .Poll | .Disconnected {
-        if reported(post, late) is .Some(why) { return .Some(why) }
-    }
-    if !(fault is .Connect) { return .Some(explain(fault, phase)) }
-    if secure {
-        return .Some(model.contract.Failure { kind: .Tls(.Handshake), phase: .Tls, detail: "No TLS layer took the connection." })
-    }
-    .Some(unreachable(target, post.hub.stops[post.desk]))
-}
-
-/// What the TLS layer said. A host can have several addresses: one that spoke TLS tells more than one that
-/// refused the connection. Attempts given up on in their handshake count only when the time was over.
-priv fn reported(post: Post, late: bool) -> Option<model.contract.Failure> {
-    let why: Option<model.contract.Failure> = .None
-    while post.link.report.try_recv() is .Ok(event) {
-        let .Failed { failure, .. } = event else { continue }
-        if late != (failure.kind is .Timeout | .Proxy && failure.phase == .Tls) { continue }
-        if !(why is .Some(known) && known.kind is .Tls(_)) { why = .Some(failure.clone()) }
-    }
-    why
-}
-
-priv fn measured(mut out: Passage, post: Post, outcome: net.h1.Outcome, end: u64) {
-    out.wire_size = outcome.bytes
-    let times = outcome.times
-    post.trace.with { mut t =>
-        out.timing = model.contract.Timing {
-            resolve: times.resolve, connect: times.connect, tls: times.tls
-            send: span(t.sending_since, t.sent_at), wait: span(t.sent_at, t.first_at), receive: span(t.first_at, end)
-        }
-        if !t.asked.is_empty() { out.asked = written(t.asked.view_of()) }
-        out.log = lines_of(t, outcome)
-    }
-}
-
-priv fn span(from: u64, to: u64) -> u64 { if from == 0 || to < from { 0 } else { to - from } }
 
 /// The `login` of the address counts only when nothing else signs the request in.
 priv fn lines(headers: Vec<model.contract.Header>, login: str) -> Vec<net.h1.Header> {
