@@ -1,0 +1,116 @@
+// The second half of a send with scripts: captured variables, `post_response`, assertions and `tests`.
+namespace runner.pipeline
+
+/// What the answer led to. Scripts may have replaced its body in `result`. In a run an answer whose scripts were stopped
+/// counts as cancelled, because nobody knows whether it passed.
+pub fn after(kit: Kit, move p: Passage, mut result: model.contract.SendResult, v: Visit) -> runner.batch.Review
+    needs { std.tasks.Tasks, std.sys.Clock } {
+    let Passage { outcome, levels, state, flow, captures, assertions, cover, .. } = move p
+    let out = runner.batch.Review { outcome: move outcome, problems: levels.problems.clone() }
+    add_error(mut out.outcome, .PreRequest)
+    let .Some(s) = move state else { return out }
+    if !(result.outcome is .Answered(_)) { return out }
+    if std.mem.replace(mut result.outcome, .Skipped) is .Answered(answer) { s.response = .Some(move answer) }
+    let covers = std.sync.Mutex.new(move cover)
+    let shade = Shade { cover: covers, heard: v.veil, stop: v.stop }
+    let known = s.secrets.len()
+    let share = share_of(levels.all, body_of(s).len() + s.request.body.len())
+    let whole = wait_turn(kit, share, v.stop)
+    if whole {
+        defer kit.space.release(share)
+        if touches_request(levels) { put_sent(mut s.request, result.timeline) }
+        whole = examine(mut s, mut out, .{ act: .{ kit, levels: levels.all, phase: 1, flow, shade }, captures, assertions })
+    }
+    if s.secrets.len() > known || v.veil.is_some() { conceal(mut out.outcome, shade) }
+    let _ = std.sync.Mutex.into_inner(move covers)
+    if s.response.take() is .Some(answer) { result.outcome = .Answered(move answer) }
+    if !whole {
+        if v.mode is .Single { out.problems.push("หยุดก่อนรันสคริปต์และตรวจผลครบ") }
+        else { result.outcome = .Failed(.{ kind: .Cancelled }) }
+    }
+    out
+}
+
+@derive(Copy)
+priv struct Examination { act: Act, captures: view Vec<model.Variable>, assertions: view Vec<model.Assertion> }
+
+/// False when it was stopped on the way.
+priv fn examine(mut s: script.api.http.State, mut out: runner.batch.Review, e: Examination) -> bool needs { std.tasks.Tasks, std.sys.Clock } {
+    let shade = e.act.shade
+    let known = script.check.Known {}
+    let checks = !e.captures.is_empty() || !e.assertions.is_empty()
+    if checks && s.response is .Some(r) { known.answer = reading(r, s, e) }
+    if !e.captures.is_empty() {
+        known.layers = s.context.layers.clone()
+        let taken = script.check.capture(e.captures, mut known)
+        for why in taken.problems { out.problems.push(shaded(shade, why, false)) }
+        runner.batch.set(mut s.context.layers, taken.changes)
+        taken.changes.retain { change => !e.captures.any({ row => row.local && row.name == change.name }) }
+        out.outcome.changes.append_move(move taken.changes)
+    }
+    let broken = perform(mut s, e.act)
+    join(mut out.outcome, take_outcome(mut s), .PostResponse)
+    if broken is .Some(.Cancelled) { return false }
+    if !e.assertions.is_empty() {
+        if !(s.replacement is .Original) && s.response is .Some(r) { known.answer = reading(r, s, e) }
+        known.layers = s.context.layers.clone()
+        out.assertions = check(known, e.assertions, shade)
+        s.assertions = out.assertions.clone()
+    }
+    if raised(shade.stop) { return false }
+    let failed = perform(mut s, .{ phase: 2, ..e.act })
+    join(mut out.outcome, take_outcome(mut s), .Tests)
+    !(failed is .Some(.Cancelled))
+}
+
+priv fn body_of(s: script.api.http.State) -> view Vec<u8> from { s } {
+    if s.response is .Some(r) { r.body } else { s.request.body }
+}
+
+/// The answer as captures and assertions read it, with the body that a script gave it.
+priv fn reading(r: model.contract.Response, s: script.api.http.State, e: Examination) -> script.check.Answer {
+    let text = match s.replacement {
+        .Original => net.decode.text(r.body, r.head.header("content-type") ?? "")
+        .Null => "null"
+        .Json | .Text => std.text.from_utf8_lossy(r.body)
+    }
+    // A text stays one, also when it looks like JSON.
+    let raw = s.replacement is .Text || s.replacement is .Original && s.request.disable_json
+    if raw && (try std.json.Value.parse(text)) is .Ok(_) { text = std.json.encode(text) }
+    script.check.reading(r, move text, .{ assertions: e.assertions, captures: e.captures, stop: e.act.shade.stop })
+}
+
+priv fn check(known: script.check.Known, rows: Vec<model.Assertion>, shade: Shade) -> Vec<model.contract.AssertionResult> {
+    let scope = request.vars.Scope { layers: known.layers.clone() }
+    script.check.review(.{ rows, known, stop: shade.stop }, { move piece =>
+        scope.uses.clear()
+        let filled = scope.render(move piece, .Text)
+        let secret = scope.uses.any { used =>
+            known.layers.any({ layer => layer.variables.any({ v => v.name == used.name && v.secret.is_some() }) })
+        }
+        script.check.Filled { text: move filled, secret }
+    }, { text => shaded(shade, text, false) })
+}
+
+priv fn take_outcome(mut s: script.api.http.State) -> model.contract.ScriptOutcome {
+    std.mem.replace(mut s.outcome, model.contract.ScriptOutcome {})
+}
+
+/// What a script broke with is one more failed test.
+priv fn add_error(mut o: model.contract.ScriptOutcome, phase: model.ScriptPhase) {
+    let .Some(e) = o.error else { return }
+    let name = match phase { .PreRequest => "Pre-Request Script Error", .PostResponse => "Post-Response Script Error", _ => "Test Script Error" }
+    o.tests.push(.{ name, phase, status: .Failed, script_error: true, line: e.line, message: e.message.clone() })
+}
+
+/// Of two that name a next request the later one counts, and of two errors the first.
+priv fn join(mut all: model.contract.ScriptOutcome, move more: model.contract.ScriptOutcome, phase: model.ScriptPhase) {
+    add_error(mut more, phase)
+    let model.contract.ScriptOutcome { changes, next, stop, tests, printed, error, .. } = move more
+    all.changes.append_move(move changes)
+    all.tests.append_move(move tests)
+    all.printed.append_move(move printed)
+    if !(next is .Following) { all.next = move next }
+    all.stop = all.stop || stop
+    if all.error.is_none() { all.error = move error }
+}

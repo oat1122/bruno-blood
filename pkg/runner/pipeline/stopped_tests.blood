@@ -1,0 +1,132 @@
+// Scripts that are stopped, or that would never end by themselves.
+namespace runner.pipeline
+
+priv struct Halt { stop: std.sync.Atomic<bool>, raised_at: std.sync.Atomic<u64> }
+
+priv fn raise_after(h: Halt, ms: i64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(ms))
+    h.raised_at.store(std.perf.now_ns(), .Release)
+    h.stop.store(true, .Release)
+}
+
+/// Sends with these scripts and stops them after `ms`. Gives what came out and how long it took from the stop to the end.
+priv fn halted_send(t: Town, move j: request.send.Job, ms: i64, mode: model.contract.RunMode) -> (Sent, u64)
+    needs { std.tasks.Tasks, std.sys.Clock } {
+    let h = Halt { stop: std.sync.Atomic.new(false), raised_at: std.sync.Atomic.new(0u64) }
+    scope {
+        let hand = fork { raise_after(h, ms) }
+        let sent = send_with(t, move j, .{ path: "get.api", stop: h.stop, mode })
+        let ended = std.perf.now_ns()
+        hand.join_ok()
+        (move sent, (ended - std.num.min(h.raised_at.load(.Acquire), ended)) / 1_000_000)
+    }
+}
+
+priv const ENDLESS: [(str, str); 6] = [
+    ("a loop", "while true do end")
+    ("a loop that catches errors", "while true do pcall(function() while true do end end) end")
+    ("a sleep", "bru.sleep(60000)")
+    ("a search", "expect(('a'):rep(40) .. '!').to.match('^(a+)+$')")
+    ("a loop in a test", "test('x', function() while true do end end) while true do end")
+    ("a growing table", "local t = {} while true do t[#t % 1000 + 1] = {} end")
+]
+
+@timeout(ms: 60000)
+test "a stop ends whatever a script does within 50 ms, before the send and after the answer" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        town(2) { t =>
+            for (what, code) in ENDLESS {
+                for phase in 0u64..3 {
+                    let s = halted_send(t, job(t, "function ${PHASES[phase].function()}() bru.setVar('go', 1) $code end"), 60, .Single)
+                    assert s.1 < 50
+                    let o = s.0.review.outcome
+                    assert o.error is .Some(e) && (e.message.contains("cancelled") || what == "a search")
+                    assert o.tests.any({ row => row.script_error && row.status is .Failed })
+                    std.test.assert_eq_str("kept", changes_of(s.0), "go=1")
+                    if phase == 0 { assert s.0.result.outcome is .Failed(f) && (f.kind is .Cancelled || what == "a search") && heard(t).is_empty() }
+                    else { assert s.0.result.outcome is .Answered(_) && heard(t).len() == 1 }
+                }
+            }
+        }?
+    }
+}
+
+priv const NOTE: str = "หยุดก่อนรันสคริปต์และตรวจผลครบ"
+
+@timeout(ms: 20000)
+test "a stop between the phases leaves nothing that looks as if it had passed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        town(2) { t =>
+            let lua = "function pre_request() test('first', function() end) end function tests() test('second', function() end) end"
+            for mode in [model.contract.RunMode.Single, .Runner] {
+                let early = std.sync.Atomic.new(true)
+                let s = send_with(t, job(t, lua), .{ path: "get.api", stop: early, mode })
+                assert s.result.outcome is .Failed(f) && f.kind is .Cancelled && heard(t).is_empty() && s.review.outcome.tests.is_empty()
+
+                let stop = std.sync.Atomic.new(false)
+                let v = Visit { path: "get.api", stop, mode }
+                let j = job(t, lua)
+                j.request.assertions = [.{ expression: "res.status", value: "200" }]
+                let p = before(t.kit, mut j, v)
+                let result = through(t.hub, move j)
+                stop.store(true, .Release)
+                let review = after(t.kit, move p, mut result, v)
+                assert review.outcome.tests.len() == 1 && review.outcome.tests[0].name == "first" && heard(t).len() == 1
+                if mode is .Single { assert result.outcome is .Answered(_) && review.problems == [NOTE] }
+                else { assert result.outcome is .Failed(f) && f.kind is .Cancelled && review.problems.is_empty() }
+            }
+        }?
+    }
+}
+
+@timeout(ms: 20000)
+test "scripts wait for their share of the memory, and can be stopped while they wait" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        town(2) { t =>
+            assert take_all(t.kit)
+            let s = halted_send(t, job(t, "function pre_request() end"), 30, .Single)
+            assert s.1 < 50 && s.0.result.outcome is .Failed(f) && f.kind is .Cancelled
+            scope {
+                let late = fork { release_after(t.kit, 40) }
+                assert body(send(t, job(t, "function pre_request() end"))).contains("/echo")
+                late.join_ok()
+            }
+            assert take_all(t.kit)
+            release_after(t.kit, 0)
+        }?
+    }
+}
+
+/// Only works when every script gave back what it took.
+priv fn take_all(kit: Kit) -> bool { kit.space.acquire_timeout(MEGABYTES, std.time.millis(1000)) }
+
+priv fn release_after(kit: Kit, ms: i64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(ms))
+    kit.space.release(MEGABYTES)
+}
+
+@timeout(ms: 20000)
+test "a script that takes too much memory or calls itself for ever ends by itself" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        town(2) { t =>
+            for (code, why) in [("local t = {} while true do t[#t + 1] = ('x'):rep(1000) .. #t end", "memory"), ("local function f() return f() + 1 end f()", "stack overflow")] {
+                let s = send(t, job(t, "function tests() test('kept', function() end) $code end"))
+                assert s.review.outcome.tests.len() == 2 && s.review.outcome.tests[0].status is .Passed
+                assert s.review.outcome.tests[1].script_error && s.review.outcome.tests[1].message.contains(why)
+            }
+        }?
+    }
+}
+
+@tag("slow")
+@timeout(ms: 280000)
+test "a loop that nobody stops ends at the limit of steps" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        town(2) { t =>
+            let began = std.perf.now_ns()
+            let s = send(t, job(t, "function pre_request() while true do end end"))
+            let _ = dbg("ended by itself after ${(std.perf.now_ns() - began) / 1_000_000} ms")
+            assert s.result.outcome is .Failed(f) && f.kind is .InvalidRequest && f.detail.contains("maximum execution steps") && heard(t).is_empty()
+        }?
+    }
+}
