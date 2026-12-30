@@ -29,7 +29,7 @@ pub fn open(at: Place) -> Opened needs { model.contract.Files, std.tasks.Tasks }
 pub struct Opened { config: model.OpenapiSync, broken: Vec<Broken>, has_text: bool, is_current: bool }
 pub fn compare(o: Opened, now: Option<str>) -> Compared fails { Error }
 pub struct Compared { result: convert.openapi.sync.Comparison }
-pub fn apply(at: Place, o: Opened, mut c: Compared, decision: Decision) -> Applied needs { model.contract.Files } fails { Error }
+pub fn apply(at: Place, o: Opened, mut c: Compared, decision: Decision) -> Applied needs { model.contract.Files, std.tasks.Tasks } fails { Error }
 pub struct Decision { mode: convert.openapi.sync.Mode, choices: Vec<convert.openapi.sync.Choice> = [], date: str }
 pub struct Applied { changed, created, removed, left: Vec<str>, is_remembered: bool }
 
@@ -57,6 +57,8 @@ collection: it holds the answer about the source and the description of the last
    before and after with `convert.openapi.sync.result(mut c.result, row, choice)`, the file being `Keep`.
 6. **`apply`** with the mode, one choice for each row and the time now. Then `open` again. Show the paths of `removed` as being in the
    Trash, `left` as those that could not go there, and when `is_remembered` is false that the next comparison starts from the older one.
+   With something `left` it always is: only the older description knows those requests, so they show as `Gone` again and can be tried
+   again. `is_current` is false until then.
 
 To give requests back what the description of the last sync says, apply the comparison of step 3 with `Restore` or `Reset` for the
 rows that were picked, `Take` for `Missing` and `Remove` for `Own`. That does not change the date of the last sync.
@@ -97,7 +99,11 @@ removed from the app call `forget`.
 All files of a sync, `collection.api` with the date and the fingerprint among them, are written in one journal of `collection.edit`: all or
 none, also when the app stops in the middle. What is removed goes to the Trash right after that. If the app stops in between, the
 requests that should go are still there and the next comparison shows them as `Gone` again, because the description is remembered
-last. While nothing is in the Trash yet a refusal takes all writes back; later ones are in `left`.
+last. While nothing is in the Trash yet a refusal takes all writes back; later ones are in `left`, and come back the same way.
 
-A file that is not what was compared stops everything, and all of them are told. A new file never takes the name of another one: it gets
+Every HTTP and GraphQL request that was compared has to be as it was, also one that stays, and so have the files beside it with the same name:
+`.lua` and `.js` by their content, others by size, time and identity. So has `collection.api`. A request file that came or went counts too.
+Otherwise nothing is written, in any mode, and all of them are told as `Changed`, each by the path of its request. The check reads all
+requests once more, right before the first write. A program that writes a file which the sync does not touch after that check is not noticed;
+one that is written or removed is checked again at that moment. A new file never takes the name of another one: it gets
 `-2`. The names of tags become folder names that are safe; `environments`, `node_modules` and the like go beside `collection.api`.
