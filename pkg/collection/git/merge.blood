@@ -1,0 +1,82 @@
+namespace collection.git
+
+/// Only Merge permits a non-fast-forward pull.
+@derive(Copy)
+pub enum Policy { FastForward, Merge }
+
+/// A clean-start conflict carries the evidence required by abort_merge.
+pub enum Pull { Updated, Conflicted(AbortProof) }
+
+/// Opaque snapshot tied to this worktree, merge and untouched result.
+@derive(Eq)
+pub struct AbortProof {
+    priv root: str
+    priv head: str
+    priv other: str
+    priv index: str
+    priv files: Vec<(str, Option<std.sys.Stat>)>
+}
+
+priv fn clean_start(repo: Repo) -> Status needs { Git, std.sys.Fs } fails { Problem } {
+    let s = whole(repo)?
+    if !s.files.is_empty() || s.merging || s.rebasing || s.cherry_picking { fail dirty() }
+    s
+}
+
+/// Fetch the upstream then integrate FETCH_HEAD, independent of pull.rebase.
+pub fn pull(repo: Repo, policy: Policy, t: Transfer) -> Pull needs { Git, std.sys.Fs } fails { Problem } {
+    stopped(t)?
+    let dest = target(repo, .Fetch)?
+    let before = clean_start(repo)?
+    let source = "${dest.branch}:refs/remotes/${dest.remote}/${dest.branch[11..]}"
+    download(repo, [dest.remote.clone(), source], t)?
+    stopped(t)?
+    let ready = clean_start(repo)?
+    if before.oid != ready.oid || before.branch != ready.branch { fail dirty() }
+    let ff = if policy is .Merge { "--ff" } else { "--ff-only" }
+    let c = base(repo.root)
+    c.reading = false
+    for arg in ["-c", "branch.${ready.branch}.mergeOptions=", "-c", "rerere.enabled=false",
+        "merge", "--no-edit", "--no-autostash", "--no-overwrite-ignore", ff, "FETCH_HEAD"] {
+        c.args.push(arg.clone())
+    }
+    let r = Git.run(c, t)?
+    if r.cut { fail cut_problem() }
+    if r.code == 0 { return .Updated }
+    let after = whole(repo)?
+    if after.merging && after.oid == ready.oid && after.files.any({ f => f.conflict }) {
+        return .Conflicted(snapshot(repo, after)?)
+    }
+    fail rejected(r)
+}
+
+priv fn snapshot(repo: Repo, s: Status) -> AbortProof needs { Git, std.sys.Fs } fails { Problem } {
+    let index = read(repo, ["ls-files", "-z", "--stage"])?
+    let other = read(repo, ["rev-parse", "--verify", "MERGE_HEAD"])?
+    let files: Vec<(str, Option<std.sys.Stat>)> = []
+    for f in s.files {
+        file_path(f.path)?
+        let stat: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat("${repo.root}/${f.path}")?) } catch {
+            std.sys.IoError { kind: .NotFound, .. } => .None,
+            _ => fail io_problem()
+        }
+        files.push((f.path.clone(), stat))
+    }
+    AbortProof { root: repo.root.clone(), head: s.oid.clone(), index, other, files }
+}
+
+/// Refuse unknown, dirty-start, changed or already resolved merges.
+pub fn abort_merge(repo: Repo, proof: Option<AbortProof>) needs { Git, std.sys.Fs } fails { Problem } {
+    let .Some(p) = proof else { fail issue(.Dirty, "Cannot verify a clean start. Keep the files and finish the merge.") }
+    let s = whole(repo)?
+    if !s.merging || snapshot(repo, s)? != p { fail issue(.Dirty, "Merge state changed. Preserve your edits before aborting.") }
+    change(repo.root, ["merge", "--abort"])?
+}
+
+/// Finish the entire resolved merge without staging any more paths.
+pub fn finish_merge(repo: Repo, message: str) -> Commit needs { Git, std.sys.Fs } fails { Problem } {
+    let s = whole(repo)?
+    if !s.merging || s.files.any({ f => f.conflict }) { fail issue(.Conflict, "Resolve all merge conflicts first.") }
+    change(repo.root, ["commit", "-m", message.clone()])?
+    latest(repo)?
+}
