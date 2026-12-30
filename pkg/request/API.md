@@ -125,7 +125,7 @@ A send whose sign-in is OAuth 2.0 looks for its token first: in memory, then in 
 
 A token that ran out is renewed (`auto_refresh`), or a new one is asked for (`auto_fetch`). When the server refuses to renew and `auto_fetch` is off, the send ends and the old token stays. Sends that need the same token wait for the first of them. When there is no token of the kind that was chosen (`token_source`), the request is not sent.
 
-The token request is in the timeline as an exchange with the cause `Oauth2`. None of its events is passed on. When it fails, the request is not sent and `Failure.kind` is `SignIn`, also when the token server refused the connection, closed it or did not answer in time: `detail` names its host and the reason then.
+The token request is in the timeline as an exchange with the cause `Oauth2`. None of its events is passed on. When it fails, the request is not sent and `Failure.kind` is `SignIn` (`Proxy` when the proxy on the way failed), also when the token server refused the connection, closed it or did not answer in time: `detail` names its host and the reason then.
 
 What the token server answered is in the timeline, with its secrets hidden, only when all of it arrived and it reads as an answer of OAuth 2.0 in JSON or as a form. Of every other one the timeline says how many bytes came. `Location` and other headers with an address are shown without sign-in, query and fragment.
 
