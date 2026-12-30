@@ -1,0 +1,131 @@
+/// AWS Signature Version 4, as `aws4` makes it in the original.
+namespace request.auth.sign
+
+pub struct Aws {
+    id: str
+    secret: model.Secret
+    session: model.Secret = model.Secret.new("")
+    service: str = ""
+    /// The region.
+    place: str = ""
+    /// The name of a profile that has the keys instead, read by the sender.
+    profile: str = ""
+}
+
+priv const CONTENT_HASH: str = "x-amz-content-sha256"
+priv const HOME_REGION: str = "us-east-1"
+priv const STORAGE: [str; 4] = ["s3", "s3-outposts", "s3-object-lambda", "s3express"]
+
+/// What stations on the way may change, and what the connection writes itself.
+priv const UNSIGNED: [str; 12] = [
+    "authorization", "connection", "x-amzn-trace-id", "user-agent", "expect", "presigned-expires", "range",
+    "content-length", "transfer-encoding", "accept-encoding", "te", "keep-alive",
+]
+
+priv fn aws_of(a: model.AwsV4, mut scope: request.vars.Scope) -> Aws {
+    let secret = scope.credential(a.secret_access_key) ?? ""
+    let session = scope.credential(a.session_token) ?? ""
+    Aws {
+        id: scope.render(a.access_key_id.clone(), .Text).trim(), secret: model.Secret.new(secret.trim()), session: model.Secret.new(session.trim())
+        service: scope.render(a.service.clone(), .Text).trim(), place: scope.render(a.region_name.clone(), .Text).trim()
+        profile: scope.render(a.profile.clone(), .Text).trim()
+    }
+}
+
+/// `at` is the moment as `20261230T010203Z`. An `X-Amz-Date` of the request comes first.
+priv fn aws(keys: Aws, subject: Subject, at: str) -> Signed fails { Gap } {
+    if keys.id.is_empty() || keys.secret.open().is_empty() { fail .AwsKeys }
+    let url = std.url.parse(subject.request.url) ?? { fail .Address }
+    let (service, place) = scope_of(keys, url.host)
+    if service.is_empty() { fail .AwsService }
+    let storage = STORAGE.any({ s => s == service })
+    let headers = subject.headers.to_owned()
+    let time = value_of(headers, "x-amz-date") ?? at.clone()
+    if time.len() < 8 { fail .Header }
+    let hash = value_of(headers, CONTENT_HASH) ?? std.enc.hex_str(subject.hash)
+    write(mut headers, "X-Amz-Date", time.clone())?
+    if !keys.session.open().is_empty() && value_of(headers, "x-amz-security-token") is .None {
+        write(mut headers, "X-Amz-Security-Token", keys.session.open().to_owned())?
+    }
+    if storage || service == "aoss" { write(mut headers, "X-Amz-Content-Sha256", hash.clone())? }
+
+    let (rows, names) = signed_headers(headers, url)
+    let query = sorted(pairs_of(url.query ?? ""))
+    let whole = "${subject.request.method.text()}\n${path(url.path, storage)}\n$query\n$rows\n$names\n$hash"
+    let day = "${time[..8]}/$place/$service/aws4_request"
+    let text = "AWS4-HMAC-SHA256\n$time\n$day\n${std.enc.hex_str(std.crypto.sha256(whole))}"
+    let key = std.crypto.hmac_sha256("AWS4${keys.secret.open()}", time[..8])
+    for part in [place.clone(), service.clone(), "aws4_request"] { key = std.crypto.hmac_sha256(key, part) }
+    let signature = std.enc.hex_str(std.crypto.hmac_sha256(key, text))
+    write(mut headers, "Authorization", "AWS4-HMAC-SHA256 Credential=${keys.id}/$day, SignedHeaders=$names, Signature=$signature")?
+    Signed { headers }
+}
+
+/// Every signed header on a line of its own, and their names.
+priv fn signed_headers(headers: Vec<model.contract.Header>, url: std.url.Url) -> (str, str) {
+    let rows: Vec<(str, str)> = []
+    for h in headers {
+        let name = std.text.ascii_lower_str(h.name)
+        if UNSIGNED.any({ s => s == name }) { continue }
+        let value = std.text.join(std.text.split_whitespace(h.value), " ")
+        if rows.find_index({ r => r.0 == name }) is .Some(i) { rows[i].1.push(",$value") } else { rows.push((move name, move value)) }
+    }
+    if !rows.any({ r => r.0 == "host" }) { rows.push(("host", host_of(url))) }
+    rows.sort_by { a, b => a.0.cmp(b.0) }
+    let lines = ""
+    for r in rows { lines.push("${r.0}:${r.1}\n") }
+    (lines, std.text.join([r.0.clone() for r in rows], ";"))
+}
+
+/// The `Host` that the connection writes.
+priv fn host_of(url: std.url.Url) -> str {
+    let origin = url.origin()
+    origin[std.bytes.find(origin, 0, origin.len(), "://") + 3..].clone()
+}
+
+/// Storage signs the path once and as it is. Every other service signs the encoded path encoded again, without `.`,
+/// `..` and empty steps.
+priv fn path(raw: str, storage: bool) -> str {
+    let steps: Vec<str> = []
+    for step in std.text.split_views(raw, "/") {
+        if storage {
+            let plain = ""
+            std.enc.push_percent_decode_lossy(mut plain, step)
+            steps.push(escaped(plain))
+        } else if step == ".." { let _ = try steps.pop() } else if !step.is_empty() && step != "." { steps.push(escaped(step)) }
+    }
+    if !storage && raw.ends_with("/") && !steps.is_empty() { steps.push("") }
+    let out = std.text.join(steps, "/")
+    if out.starts_with("/") { out } else { "/$out" }
+}
+
+/// The service and the region: as filled in, else out of a host of Amazon.
+priv fn scope_of(keys: Aws, host: str) -> (str, str) {
+    let (service, place) = told_by(std.text.ascii_lower_str(host))
+    // Mail has another name in its address.
+    if service == "email" { service = "ses" }
+    if !keys.service.is_empty() { service = keys.service.clone() }
+    if !keys.place.is_empty() { place = keys.place.clone() }
+    if place.is_empty() { place = HOME_REGION.clone() }
+    (service, place)
+}
+
+/// `service.region.amazonaws.com`, with what else stands before it left out.
+priv fn told_by(host: str) -> (str, str) {
+    let names = host.split(".")
+    if host.ends_with(".on.aws") {
+        let last = names.len() - 3
+        if last > 0 && names[last - 1] == "lambda-url" { return ("lambda", names[last].clone()) }
+        return ("", "")
+    }
+    let zone = if host.ends_with(".amazonaws.com.cn") { 3u64 } else if host.ends_with(".amazonaws.com") { 2u64 } else { return ("", "") }
+    names.truncate(names.len() - zone)
+    let second = names.pop() ?? ""
+    let first = names.pop() ?? ""
+    // Old addresses of storage: `s3-eu-west-1`, and without a region.
+    for name in [first.clone(), second.clone()] { if name.starts_with("s3-") { return ("s3", name[3..].clone()) } }
+    if second == "s3" { return ("s3", "") }
+    // Search writes the region first.
+    if second == "es" || second == "aoss" { return (second, first) }
+    if first.is_empty() { (second, "") } else { (first, second) }
+}

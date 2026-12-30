@@ -1,0 +1,89 @@
+namespace request.send
+
+/// Reads what the signature of this send needs from the disk: the profile of AWS that is named instead of keys.
+priv fn furnish(mut trip: Trip, home: str) needs { std.sys.Fs } fails { model.contract.Failure } {
+    if !(trip.signer is .Some(.Aws(named)) && !named.profile.is_empty()) { return }
+    let .Some(.Aws(keys)) = std.mem.replace(mut trip.signer, .None) else { return }
+    let files: Vec<str> = []
+    for name in request.auth.sign.PROFILE_FILES {
+        let raw = std.sys.Fs.read_regular_bounded("$home$name", FEW) ?? std.bytes.Bytes.new()
+        files.push(std.text.from_utf8_lossy(raw.view_of()))
+    }
+    match try keys.look_up(files) {
+        .Ok(_) => {}
+        .Err(.Profile) => { fail refuse("There is no AWS profile named ${keys.profile} in ~/.aws/credentials or ~/.aws/config.") }
+        .Err(.Keys) => { fail refuse("The AWS profile ${keys.profile} has no access key of its own. Signing in with SSO, a role or a program is not supported: fill in the keys here instead.") }
+    }
+    hide(mut trip.mask, keys.secret.open().to_owned())
+    hide(mut trip.mask, keys.session.open().to_owned())
+    trip.signer = .Some(.Aws(move keys))
+}
+
+/// Longer than any file of keys.
+priv const FEW: u64 = 1_048_576
+
+/// Signs one exchange. `None` when nothing signs it. Each one is signed anew, because the address, the method and the
+/// moment are part of the signature.
+priv fn signature(trip: Trip, leg: Leg, headers: Vec<model.contract.Header>) -> Option<request.auth.sign.Signed>
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { model.contract.Failure } {
+    let .Some(signer) = trip.signer else { return .None }
+    let home = request.redirect.same_site(trip.request.url, trip.origin)
+    if !home && !(leg.job.request.settings.forward_auth && signer.travels()) { return .None }
+    let hash = digest(leg.post, trip.request.body, signer.hash(headers))?
+    match try signer.sign(.{ request: trip.request, headers, hash }) {
+        .Ok(signed) => .Some(move signed)
+        .Err(gap) => { fail refuse(unsealed(gap)) }
+    }
+}
+
+/// The hash of a body as it travels. A file is read for it before it is sent.
+priv fn digest(post: Post, body: model.contract.WireBody, kind: request.auth.sign.Hash) -> Vec<u8>
+    needs { std.sys.Fs } fails { model.contract.Failure } {
+    if kind is .None { return [] }
+    let meter = request.auth.sign.Meter.new(kind)
+    if body is .Whole(.Bytes(data)) {
+        meter.add(data)
+        return meter.finish()
+    }
+    let whole = load(body)?
+    for piece in whole.pieces {
+        match piece {
+            .Bytes(data) => meter.add(data)
+            .File { path, size } => {
+                match try measure(post, path, size, mut meter) {
+                    .Ok(_) => {}
+                    .Err(e) => { fail unreadable(path, "${e.kind}") }
+                }
+                if stopped(post) { fail explain(.Cancelled, .Prepare) }
+            }
+        }
+    }
+    meter.finish()
+}
+
+priv fn measure(post: Post, path: str, size: u64, mut meter: request.auth.sign.Meter) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let left = size
+    let block = std.bytes.Bytes.with_capacity(BLOCK)
+    while left > 0 && !stopped(post) {
+        block.clear()
+        let n = std.sys.Fs.read_some_max(fd, mut block, std.num.min(BLOCK, left))?
+        if n == 0 { fail std.sys.IoError { kind: .UnexpectedEof, path: "" } }
+        meter.add(block.view_of())
+        left -= n
+    }
+}
+
+priv fn unsealed(gap: request.auth.sign.Gap) -> str {
+    match gap {
+        .AwsKeys => "Signing for AWS needs an access key ID and a secret access key, or a profile."
+        .AwsService => "The AWS service cannot be told from this address. Fill it in."
+        .Consumer => "OAuth 1.0 needs a consumer key."
+        .PrivateKey => "Signing with an RSA key is not built yet."
+        .Address => "The address cannot be read, so it cannot be signed."
+        .Body => "OAuth 1.0 goes into the body only when that is a form, and a form cannot come from a file."
+        .Header => "The signature has characters that cannot be sent. Look for a line break in the keys."
+        .Entropy => "This Mac gave no random numbers."
+    }
+}

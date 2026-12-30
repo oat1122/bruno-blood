@@ -1,0 +1,152 @@
+/// OAuth 1.0 as in RFC 5849.
+namespace request.auth.sign
+
+pub struct Oauth1 {
+    consumer: str
+    consumer_secret: model.Secret
+    token: str = ""
+    token_secret: model.Secret = model.Secret.new("")
+    callback: str = ""
+    verifier: str = ""
+    method: model.Oauth1Method = .HmacSha1
+    /// Made up for each exchange when empty.
+    timestamp: str = ""
+    nonce: str = ""
+    version: str = "1.0"
+    realm: str = ""
+    place: model.Oauth1Place = .Header
+    with_hash: bool = false
+}
+
+priv const FORM: str = "application/x-www-form-urlencoded"
+priv const LETTERS: str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+
+priv fn oauth1_of(o: model.Oauth1, mut scope: request.vars.Scope) -> Oauth1 {
+    let secret = scope.credential(o.consumer_secret) ?? ""
+    let token_secret = scope.credential(o.token_secret) ?? ""
+    let version = scope.render(o.version.clone(), .Text)
+    Oauth1 {
+        consumer: scope.render(o.consumer_key.clone(), .Text), consumer_secret: model.Secret.new(secret)
+        token: scope.render(o.access_token.clone(), .Text), token_secret: model.Secret.new(token_secret)
+        callback: scope.render(o.callback_url.clone(), .Text), verifier: scope.render(o.verifier.clone(), .Text)
+        timestamp: scope.render(o.timestamp.clone(), .Text), nonce: scope.render(o.nonce.clone(), .Text)
+        version: if version.is_empty() { "1.0" } else { version }, realm: scope.render(o.realm.clone(), .Text)
+        method: o.method, place: o.place, with_hash: o.body_hash
+    }
+}
+
+priv fn strength(method: model.Oauth1Method) -> Hash {
+    match method {
+        .HmacSha256 | .RsaSha256 => .Sha256
+        .HmacSha512 | .RsaSha512 => .Sha512
+        .HmacSha1 | .RsaSha1 | .Plaintext => .Sha1
+    }
+}
+
+priv fn title(method: model.Oauth1Method) -> str {
+    match method {
+        .HmacSha1 => "HMAC-SHA1"
+        .HmacSha256 => "HMAC-SHA256"
+        .HmacSha512 => "HMAC-SHA512"
+        .RsaSha1 => "RSA-SHA1"
+        .RsaSha256 => "RSA-SHA256"
+        .RsaSha512 => "RSA-SHA512"
+        .Plaintext => "PLAINTEXT"
+    }
+}
+
+priv fn is_form(headers: Vec<model.contract.Header>) -> bool {
+    let .Some(kind) = value_of(headers, "content-type") else { return false }
+    std.text.eq_ignore_ascii_case(kind[..std.bytes.find_byte(kind, 0, kind.len(), 59)].trim(), FORM)
+}
+
+priv fn oauth1(o: Oauth1, subject: Subject) -> Signed needs { std.sys.Random, std.sys.Clock } fails { Gap } {
+    if o.consumer.is_empty() { fail .Consumer }
+    let url = std.url.parse(subject.request.url) ?? { fail .Address }
+    let form = is_form(subject.headers)
+    let body = match subject.request.body {
+        .Empty => ""
+        .Whole(.Bytes(data)) if form => std.text.from_utf8_lossy(data)
+        // What is in a file or not a form cannot be signed, nor be put into.
+        _ => { if form || o.place is .Body { fail .Body }
+            ""
+        }
+    }
+    let own = own_pairs(o, subject.hash)?
+    // A value of the same name would stand there twice.
+    let query = url.query.clone() ?? ""
+    if o.place is .Query { query = without(query, own) }
+    if o.place is .Body { body = without(body, own) }
+    let pairs = own.clone()
+    pairs.append_move(pairs_of(query))
+    pairs.append_move(pairs_of(body))
+    let path = if url.path.is_empty() { "/" } else { url.path.clone() }
+    let base = "${subject.request.method.text()}&${escaped("${url.origin()}$path")}&${escaped(sorted(pairs))}"
+    own.push(("oauth_signature", signature(o, base)?))
+    let signed = Signed { headers: subject.headers.to_owned() }
+    match o.place {
+        .Header => write(mut signed.headers, "Authorization", header_of(o.realm, own))?
+        .Query => signed.url = .Some("${url.origin()}$path?${added(query, own)}")
+        .Body => {
+            if !form { write(mut signed.headers, "Content-Type", FORM.clone())? }
+            let form: Vec<u8> = []
+            form.push_bytes(added(body, own))
+            signed.body = .Some(form)
+        }
+    }
+    signed
+}
+
+/// The values of the protocol without the signature.
+priv fn own_pairs(o: Oauth1, hash: [u8]) -> Vec<(str, str)> needs { std.sys.Random, std.sys.Clock } fails { Gap } {
+    let nonce = if o.nonce.is_empty() { made_up()? } else { o.nonce.clone() }
+    let time = if o.timestamp.is_empty() { "${std.sys.Clock.wall().ns / 1_000_000_000}" } else { o.timestamp.clone() }
+    let out: Vec<(str, str)> = [
+        ("oauth_consumer_key", o.consumer.clone()), ("oauth_nonce", nonce), ("oauth_signature_method", title(o.method))
+        ("oauth_timestamp", time), ("oauth_version", o.version.clone()),
+    ]
+    if !o.token.is_empty() { out.push(("oauth_token", o.token.clone())) }
+    if !o.callback.is_empty() { out.push(("oauth_callback", o.callback.clone())) }
+    if !o.verifier.is_empty() { out.push(("oauth_verifier", o.verifier.clone())) }
+    if hash.len > 0 { out.push(("oauth_body_hash", std.enc.base64_str(hash, .Standard))) }
+    out
+}
+
+priv fn made_up() -> str needs { std.sys.Random } fails { Gap } {
+    let raw = std.sys.Random.bytes(32) ?? { fail .Entropy }
+    std.text.from_utf8_lossy([LETTERS.byte(b.to_u64() % LETTERS.len()) for b in raw])
+}
+
+priv fn signature(o: Oauth1, base: str) -> str fails { Gap } {
+    let key = "${escaped(o.consumer_secret.open())}&${escaped(o.token_secret.open())}"
+    match o.method {
+        .Plaintext => key
+        .HmacSha1 => std.enc.base64_str(std.crypto.hmac_sha1(key, base), .Standard)
+        .HmacSha256 => std.enc.base64_str(std.crypto.hmac_sha256(key, base), .Standard)
+        .HmacSha512 => std.enc.base64_str(std.crypto.hmac_sha512(key, base), .Standard)
+        .RsaSha1 | .RsaSha256 | .RsaSha512 => { fail .PrivateKey }
+    }
+}
+
+priv fn header_of(realm: str, own: Vec<(str, str)>) -> str {
+    let rows = own.clone()
+    rows.sort()
+    let parts = ["${r.0}=\"${escaped(r.1)}\"" for r in rows]
+    if !realm.is_empty() { parts.insert(0, "realm=\"${realm.replace("\\", "\\\\").replace("\"", "\\\"")}\"") ?? {} }
+    "OAuth ${std.text.join(parts, ", ")}"
+}
+
+/// A query or a form without the values that are about to be added. The rest stays as it was written.
+priv fn without(text: str, own: Vec<(str, str)>) -> str {
+    let kept: Vec<str> = []
+    for item in std.text.split_views(text, "&") {
+        let name = pair_of(item).0
+        if name != "oauth_signature" && !own.any({ p => p.0 == name }) { kept.push(item.to_owned()) }
+    }
+    std.text.join(kept, "&")
+}
+
+priv fn added(text: str, own: Vec<(str, str)>) -> str {
+    let more = std.text.join(["${p.0}=${escaped(p.1)}" for p in own], "&")
+    if text.is_empty() { more } else { "$text&$more" }
+}
