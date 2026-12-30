@@ -1,0 +1,169 @@
+namespace convert.openapi
+
+test "merge lists prefer earlier sources and explicit values in either position" {
+    let found = read(r#"openapi: 3.0.0
+x-a: &a {summary: A, description: first, parameters: [{in: query, name: a}]}
+x-b: &b {summary: B, description: second, parameters: [{in: query, name: b}]}
+paths:
+  /:
+    get:
+      summary: local
+      <<: [*a, *b]
+      description: mine
+    put: {<<: [*b, *a]}
+"#, .{}, mut model.Ids.new())?
+    assert found.warnings.is_empty()
+    assert found.entries[0].document is .Request(q) && q.name == "local" && q.docs == "mine" && q.query_params[0].name == "a"
+    assert found.entries[1].document is .Request(p) && p.name == "B" && p.docs == "second"
+}
+
+test "YAML repeats warn once and quoted merge keys are data" {
+    let found = read(r#"openapi: 3.0.0
+paths:
+  /: {get: {}}
+  /:
+    post:
+      requestBody:
+        content:
+          application/json: {example: {'<<': yes, x: before, x: after}}
+"#, .{}, mut model.Ids.new())?
+    assert found.warnings.len() == 1 && found.entries.len() == 1
+    assert found.entries[0].document is .Request(q) && q.body.json == "{\n  \"<<\": \"yes\",\n  \"x\": \"after\"\n}"
+}
+
+test "detection agrees with the last version" {
+    assert is_spec(r#"{"openapi":"2.0","openapi":"3.0.0","paths":{}}"#)
+    assert !is_spec("openapi: 3.0.0\nopenapi: 2.0\npaths: {}")
+}
+
+test "scheme, request and response media types ignore parameters and case" {
+    let q = single(r#"openapi: 3.0.0
+components:
+  securitySchemes: {key: {type: http, scheme: 'Bearer; demo'}}
+paths:
+  /:
+    post:
+      security: [{key: []}]
+      requestBody:
+        content:
+          Application/JSON; charset=utf-8: {example: [1, 2]}
+      responses:
+        200:
+          content:
+            Application/Problem+Json; charset=UTF-8: {example: {a: b}}
+"#)?
+    assert q.auth.mode == .Bearer && q.body.json == "[\n  1,\n  2\n]"
+    assert q.examples[0].response.format == .Json
+    assert q.examples[0].response.headers[0].value == "Application/Problem+Json; charset=UTF-8"
+}
+
+test "Swagger multipart accepts a boundary" {
+    let q = single("swagger: 2.0\nconsumes: ['Multipart/Form-Data; boundary=demo']\npaths:\n  /: {post: {parameters: [{name: t, in: formData, default: [1, 2]}]}}")?
+    assert q.body.parts.len() == 1 && q.body.parts[0].value == .Text("1,2")
+}
+
+test "XML arrays keep their item names in both directions" {
+    let q = single(r#"openapi: 3.0.3
+paths:
+  /:
+    post:
+      requestBody:
+        content:
+          application/xml: &xml
+            schema: {type: array, xml: {name: Pets}, items: {type: string, xml: {name: Pet}}}
+            example: [cat, dog]
+      responses:
+        200: {content: {application/xml: *xml}}
+"#)?
+    for s in [q.body.xml.clone(), q.examples[0].response.body.clone()] {
+        assert s.contains("<Pets>") && s.contains("<Pet>cat</Pet>") && s.contains("<Pet>dog</Pet>")
+    }
+}
+
+test "different first tags keep separate folders and their own docs" {
+    let found = read("openapi: 3.0.0\ntags: [{name: a/b, description: slash}, {name: a_b, description: under}]\npaths:\n  /: {get: {tags: [a/b]}, put: {tags: [a_b]}}", .{}, mut model.Ids.new())?
+    assert found.entries.len() == 4
+    assert found.entries[0].document is .Folder(a) && a.docs == "slash"
+    assert found.entries[2].document is .Folder(b) && b.docs == "under"
+    assert found.entries[1].parent != found.entries[3].parent
+}
+
+test "warnings cover multipart fields, path variables and nested reply examples without disclosing values" {
+    let found = read(r#"openapi: 3.0.0
+paths:
+  /{token}.json:
+    post:
+      parameters:
+        - {in: path, name: token, example: made-up-path}
+        - {in: header, name: Authorization, example: 'Bearer {{token}}'}
+      requestBody:
+        content:
+          multipart/form-data: {example: {password: made-up-form}}
+      responses:
+        200:
+          content:
+            application/json: {example: [{client_secret: made-up-answer}]}
+"#, .{}, mut model.Ids.new())?
+    assert found.warnings.len() == 3
+    for name in ["token", "password", "client_secret"] {
+        assert found.warnings.any { w => w.problem.detail.contains(".$name looks like a sign-in, and its value stays in the file as text") }
+    }
+    assert found.warnings.all { w => !w.problem.detail.contains("made-up") }
+}
+
+test "external references with secrets in their address are safe to report" {
+    let found = read("openapi: 3.0.0\npaths:\n  /a: {$$ref: '//a:demo@localhost/private?demo#demo'}\n  /b: {$$ref: 'x.yml?demo#/Pet'}\n  /c: {$$ref: 'http://localhost/demo#token=demo'}", .{}, mut model.Ids.new())?
+    assert found.warnings.len() == 3 && found.warnings.all { w => !w.problem.detail.contains("demo") }
+}
+
+test "merged required fields grow with their count" {
+    let times: Vec<u64> = []
+    for size in [250u64, 1000] {
+        let a = listed(size, "\"a", "\"")
+        let b = listed(size, "\"b", "\"")
+        let source = "openapi: 3.0.0\npaths:\n  /: {post: {requestBody: {content: {application/json: {schema: {allOf: [{required: [$a]}, {required: [$b]}]}}}}}}"
+        times.push(taken_us(source))
+    }
+    provide { std.sys.Host } { grows("required", times[0], times[1])? }
+}
+
+test "URL, path, query, server variables, forms and copies are all charged" {
+    let value = "x".repeat(10000)
+    for mime in ["application/x-www-form-urlencoded", "multipart/form-data", "application/sparql-query"] {
+        let body = if mime == "application/sparql-query" { "\"$value\"" } else { "{\"note\":\"$value\"}" }
+        let path = "{\"openapi\":\"3.0.3\",\"paths\":{\"/$value/{id}\":{\"post\":{"
+        let server = "\"servers\":[{\"url\":\"http://localhost/{stage}\",\"variables\":{\"stage\":{\"default\":\"$value\"}}}],"
+        let params = "\"parameters\":[{\"name\":\"id\",\"in\":\"path\",\"example\":\"$value\"},{\"name\":\"term\",\"in\":\"query\",\"example\":\"$value\"}],"
+        let request = "\"requestBody\":{\"content\":{\"$mime\":{\"example\":$body}}},"
+        let (q, bytes) = made("$path$server$params$request\"responses\":{\"200\":{\"description\":\"ok\"},\"400\":{\"description\":\"error\"}}}}}}")?
+        assert q.examples.len() == 2 && q.pre_vars.len() == 2 && bytes >= 130000
+    }
+}
+
+test "nested array text, object text and named example secrets" {
+    let found = read(r#"openapi: 3.0.3
+paths:
+  /:
+    post:
+      parameters:
+        - {name: opts, in: header, example: [{a: [1, 2]}, [3, 4]]}
+      requestBody:
+        content:
+          text/plain: {example: [1, [2, 3]]}
+      responses:
+        200:
+          content:
+            application/json:
+              examples:
+                token: {value: made-up}
+                session: {value: {api_key: [made-up]}}
+"#, .{}, mut model.Ids.new())?
+    let .Request(q) = found.entries[0].document else { assert false; return }
+    assert q.headers[0].value == "{\"a\":[1,2]},3,4" && q.body.text == "1,2,3"
+    assert found.warnings.len() == 2 && found.warnings.all { w => !w.problem.detail.contains("made-up") }
+}
+
+test "a replaced reference is ignored even when it is external" {
+    let found = read(r#"{"openapi":"3.0.3","paths":{"/a":{"$ref":"x.yaml"},"/a":{"get":{}}}}"#, .{}, mut model.Ids.new())?
+    assert found.entries.len() == 1 && found.warnings.is_empty()
+}
