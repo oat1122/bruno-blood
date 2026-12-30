@@ -1,0 +1,88 @@
+namespace script.expect
+
+priv struct Job {
+    input: str
+    pattern: str
+    reply: std.sync.Sink<Result<bool, str>>
+    deadline: u64
+}
+
+priv fn dispose(move job: Job) { job.reply.release() }
+
+/// Match off the script thread so cancellation never waits for a backtracking search.
+pub fn Library.serve(lib: Library) {
+    loop {
+        let job = lib.inbox.recv() ?? return
+        respond(move job)
+    }
+}
+
+priv fn respond(move job: Job) {
+    defer dispose(move job)
+    if std.perf.now_ns() >= job.deadline { return }
+    let head = model.contract.ResponseHead { status: 200 }
+    let known = script.check.Known { answer: script.check.answer(head, "", 0, job.input) }
+    let rows: Vec<model.Assertion> = [.{ expression: "res.url", operator: .Matches, value: "/${job.pattern}/" }]
+    let got = script.check.run(rows, known, { move text => script.check.Filled { text } })
+    let r = got[0]
+    let _ = job.reply.try_send(if r.message.is_empty() { .Ok(r.status is .Passed) } else { .Err(r.message.clone()) })
+}
+
+/// Close the queue before joining workers.
+pub fn Library.stop(lib: Library) { lib.inbox.close() }
+
+/// Free the queue after the workers return.
+pub fn Library.release(move lib: Library) { lib.inbox.close_drain(dispose) }
+
+priv fn pattern(raw: str) -> str fails { script.engine.Failure } {
+    if !raw.starts_with("/") { return raw.clone() }
+    let end = raw.len()
+    while end > 1 && raw.byte(end - 1) != '/' { end -= 1 }
+    if end == 1 { return raw.clone() }
+    let flags = ""
+    let seen = ""
+    for i in end..raw.len() {
+        let b = raw.byte(i)
+        if !std.text.is_ascii_alpha(b) { fail script.engine.refusal("invalid regular expression flag") }
+        let f = raw[i..i + 1]
+        if seen.contains(f) || !"gimsuyd".contains(f) { fail script.engine.refusal("invalid regular expression flag '$f'") }
+        seen.push(f)
+        if "ims".contains(f) { flags.push(f) }
+    }
+    let body = raw[1..end - 1]
+    let prefix = if seen.contains("y") { "\\A" } else { "" }
+    if flags.is_empty() && prefix.is_empty() { return body.clone() }
+    "$prefix(?$flags:$body)"
+}
+
+priv fn search(lib: Library, run: script.engine.Run, args: [lua.Value]) -> Vec<lua.Value> fails { script.engine.Failure } {
+    let input = args[1].to_str() ?? fail script.engine.refusal("match expects UTF-8 text")
+    let raw = args[2].to_str() ?? fail script.engine.refusal("match expects a pattern")
+    let regex_text = pattern(raw)?
+    let reply = std.sync.Channel.new<Result<bool, str>>(1)
+    defer reply.release()
+    let deadline = std.perf.now_ns() + 250_000_000
+    let job = Job { input, pattern: regex_text, reply: reply.sink(), deadline }
+    match lib.inbox.try_send(move job) {
+        .Ok(_) => (),
+        .Err(.Full { item }) => { dispose(move item); fail exhausted() },
+        .Err(.Closed { item }) => { dispose(move item); fail exhausted() },
+    }
+    while !run.stopped() && std.perf.now_ns() < deadline {
+        match reply.recv_timeout(2_000_000) {
+            .Ok(.Ok(found)) => return [.Bool(found)],
+            .Ok(.Err(message)) => fail script.engine.refusal(message),
+            .Err(.Closed) => break,
+            .Err(.Timeout) => continue,
+        }
+    }
+    let failure = exhausted()
+    if run.stopped() { failure.kind = .Cancelled }
+    fail failure
+}
+
+priv fn exhausted() -> script.engine.Failure {
+    let failure = script.engine.refusal("regular expression budget exceeded")
+    failure.kind = .Limit
+    failure
+}

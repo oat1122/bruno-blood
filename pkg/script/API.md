@@ -128,3 +128,80 @@ Release measurements on Apple M4, 2026-12-30. Reproduce with `QUEUE_WAIT=600 too
 | `at` last count in 10,695,815 bytes | 5.789 ms | 5.735–7.378 ms |
 
 The module delta uses 21 alternating pairs of 500 fresh runs of `local x=1`. The other measurements cover the Blood functions over 11 runs with synthetic product records. They exclude VM handover and the Lua walkers.
+
+## script.expect
+
+Install after `script.value.module()`. Compile both libraries once. Each run uses its own list and its own `Tests` layer.
+
+```blood
+fn module() -> script.engine.Module
+fn library() -> Library fails { script.engine.Failure }
+fn Library.serve(lib: Library)
+fn Library.stop(lib: Library)
+fn Library.release(move lib: Library)
+layer Tests(lib: view Library, results: view std.sync.Mutex<Vec<model.contract.TestResult>>, phase: model.ScriptPhase): script.engine.Host needs { script.engine.Host }
+```
+
+```blood
+let template = script.engine.Template.new([script.value.module(), script.expect.module()], seed)?
+let json = script.value.library()?
+let lib = script.expect.library()?
+let rows = std.sync.Mutex.new(Vec.new<model.contract.TestResult>())
+let ran = scope {
+    let worker = fork { lib.serve() }
+    let out = provide { script.engine.Host.Nothing, script.value.Json(json), script.expect.Tests(lib, rows, .Tests) } {
+        try script.engine.run(template, program, how)
+    }
+    lib.stop()
+    std.tasks.Task.join_ok(move worker)
+    move out
+}
+lib.release()
+let tests = rows.into_inner()
+```
+
+Keep the worker scope open across requests under `std.tasks.PoolTasks`. Shut it down only when the app exits. The example shows one run. Consume `tests` even if `ran` is an error. The first use loads `script.expect` via `require`. More complex comparisons and diagnostic messages load `script.expect.checks` on demand.
+
+### Lua
+
+```lua
+test("status and body", function()
+  expect(res.status, "status").to.equal(200)
+  expect(res.json()).to.have.property("flag", false).And.be.False()
+  expect(res.json()).to.have.jsonBody('items[0]["a.b"]', null)
+end)
+```
+
+- `test(name, fn)` records completed calls in order. Assertion failures and ordinary errors both have status `Failed`. Only ordinary errors set `script_error`. The line comes from the caught error or the call to `test` on success. An assertion outside a test propagates to `script.trace.text`. Bruno's `test.js` has no `test.skip`.
+- `expect(value [, message])`, `expect.fail([message])` and `expect.fail(actual, expected [, message])`. Every chain ends with a call. Lua reserves `not`, `and`, `true`, `false` and `nil`. Write `Not`, `And`, `True()`, `False()` and `Nil()`. Unknown words suggest the nearest spelling.
+
+| Use | Words and aliases |
+|---|---|
+| Reading a chain | `to be been is that which And has have with at of same but does still also` |
+| Modifiers | `Not deep own nested any all ordered itself` |
+| Equality and kind | `equal equals eq eql eqls a an` |
+| Values | `True False Null null Nil Undefined undefined ok exist exists empty NaN finite json` |
+| Contents | `include includes contain contains key keys property ownProperty haveOwnProperty oneOf members jsonBody` |
+| Length and order | `length lengthOf above gt greaterThan least gte greaterThanOrEqual below lt lessThan most lte lessThanOrEqual within closeTo approximately` |
+| Text | `string startWith startsWith endWith endsWith match matches` |
+| Functions | `satisfy satisfies throw throws Throw respondTo respondsTo` |
+
+- `property` changes the subject. `own` ignores metatable lookup. `nested.property` and `jsonBody` read dotted and bracketed paths, including quoted keys. Assertion indices count from zero, Lua array access from one. `jsonBody()` checks for an object or list, one table checks deep equality, one path checks existence, and a path with a value checks deep equality there.
+- `include` also modifies `keys`, `members` and `oneOf`. `have.all.keys` requires an exact set, `include.all.keys` allows extras, and `Not` inverts the selected condition. Both length words can precede order checks. String length counts UTF-16 units.
+- `a("array")` recognizes dense lists and marked arrays. Plain `{}` is an object. `Nil` and `Undefined` mean Lua nil. `Null` means JSON null. `ok` uses JavaScript truthiness. Numeric comparisons use the nearest double for boxed numbers, as in `script.value`. Reports preserve their digits. Deep equality tracks pairs of tables to handle cycles.
+- `throw([substring])` checks a Lua error message. Lua has no JS error classes or RegExp objects. `match` accepts a JavaScript pattern string, bare or delimited like `"/a.c/i"`. It uses `script.check.run` with `Matches`. Flags `i m s` affect matching, `y` anchors the start, `d g u` need no extra state for a single UTF-8 search. Missing values never match. JS class assertions and `assert.*` are outside D4. `jsonSchema` belongs to D5.
+
+### Limits and cost
+
+- At most 5,000 results per list. Result 5,001 ends the run with `Limit`. Names use at most 256 bytes, messages 1,024. Invalid UTF-8 becomes U+FFFD. Values in a message use up to 40 characters. Each report side is JSON from `script.value.encode` up to 1,024 bytes. Cycles, depth over 128 and over-budget trees use `"[truncated]"`. Unencodable values use `"[unserializable]"`. The checks themselves can compare 1,000 levels.
+- Paths and patterns take up to 4,096 bytes, match input up to 1 MiB. The queue holds 16 jobs. A full queue, a 250 ms search deadline or more than one second total spent matching in a layer ends the run with `Limit`. The caller checks cancellation every 2 ms. The regex library has no cancellation callback, so a worker can finish a bounded search after the script returns. It holds its own input and reply channel, with no reference to the VM.
+- Apple M4, release, 2026-12-30. Run `QUEUE_WAIT=600 tools/queue.sh alone tools/blood.sh test --release --show-output pkg/script/expect/*_tests.blood`. The benchmark uses 21 rounds of 500 fresh VMs after warmup. It alternates the unused module with the JSON-only baseline. Times for five passing checks include the VM and result list. They exclude compilation, JSON decoding and the worker lifetime.
+
+| Operation | Median | Range |
+|---|---:|---:|
+| Additional time without calls | 465 ns | 419–493 ns |
+| Additional heap without calls | 2,432 bytes | 2,432–2,432 bytes |
+| One test with equal, True, a, least, below | 20.453 µs | 20.299–21.054 µs |
+| One test with equal, property, a, False, Not.equal | 20.412 µs | 20.283–20.839 µs |
+
+Stopping during a backtracking search took 1,002 µs from raising the flag to return from the script in the same release run.
