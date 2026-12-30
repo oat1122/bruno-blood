@@ -38,7 +38,7 @@ Follow.place(s: Self) -> str
 | sends more than 64 KiB or 2000 fields of headers | that request ends |
 | sends more than 64 CONTINUATION frames, or 100,000 frames in a row that bring nothing forward | the connection ends |
 | answers in HTTP/1 where HTTP/2 was forced | `Foreign` |
-| takes nothing but sends on and on | the connection ends when 2 MiB wait for it |
+| sends on and on but does not read | the connection ends when 2 MiB of our answers wait for it |
 
 ## Headers
 
@@ -69,9 +69,10 @@ Line.ready(mut l)
 Line.waiting(l) -> u64
 ```
 
-- `owner` is any number; events come back with it. After each read: `look` once, then `next` until it is `None`. `Body` points into the buffer that was handed in.
+- `owner` is any number; events come back with it. After each read: `look` once, which `Line.fill` has already done, then `next` until it is `None`. `Body` points into the buffer that was handed in.
 - Every request ends exactly once: with `end`, `Trailers` or `Over`, or among the owners that `abandon` gives after `Failed` or when the connection is gone.
 - Call `release` for body bytes that were dealt with, or the server stops after 4 MiB.
+- `fill` gives `Deaf` when the server sends on and on but does not read what we answer. End the line then.
 - Before closing: `leave`, then `flush` until nothing is waiting and `Transport.flushed` says yes.
 
 ## Load run
