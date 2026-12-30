@@ -1,0 +1,133 @@
+namespace net.websocket
+
+priv fn chunks(bytes: [u8], seed: u64) -> Vec<WsEvent> fails { WsError } {
+    let rng = std.rand.seeded(seed)
+    let ws = WsClient {}
+    let events: Vec<WsEvent> = []
+    let at = 0u64
+    while at < bytes.len {
+        let end = std.num.min(bytes.len, at + 1 + rng.next() % 149)
+        receive(mut ws, bytes[at..end], mut events)?
+        at = end
+    }
+    events
+}
+
+test "any cuts give the same messages, including ping between Thai and emoji fragments" (seed: u64) {
+    let bytes = std.bytes.Bytes.new()
+    let text: [u8] = "สวัสดี🌻"
+    let expected: Vec<WsEvent> = []
+    for _ in 0u64..100 {
+        http.ws_encode_frame_into(mut bytes, false, 1, text[..1], .None)
+        http.ws_encode_frame_into(mut bytes, true, 9, "x", .None)
+        http.ws_encode_frame_into(mut bytes, false, 0, text[1..text.len-1], .None)
+        http.ws_encode_frame_into(mut bytes, true, 0, text[text.len-1..], .None)
+        http.ws_encode_frame_into(mut bytes, true, 2, [], .None)
+        expected.push(.Ping(b"x"))
+        expected.push(.Message(.Text("สวัสดี🌻")))
+        expected.push(.Message(.Binary([])))
+    }
+    assert chunks(bytes.view_of(), seed)? == expected
+}
+
+test "damage produces the same masked control replies as the pinned client" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for _ in 0u64..128 {
+        let bytes = http.ws_encode_frame(true, 1, "testing", .None).into_vec()
+        bytes[rng.next() % bytes.len()] = rng.next().to_u8()
+        let gold = opened(http.WsClientConfig { max_frame_bytes: LIMIT, max_message_bytes: LIMIT })?
+        let events: Vec<http.WsEvent> = []
+        let result = try gold.receive(bytes, mut events)
+        while gold.has_pending_reply() { assert gold.encode_next_reply([0u8; 4]) }
+        let ws = WsClient {}
+        let actual: Vec<WsEvent> = []
+        let outcome = try receive(mut ws, bytes, mut actual)
+        while encode_next_reply(mut ws, [0u8; 4]) {}
+        assert result.is_ok() == outcome.is_ok()
+        assert actual.len() == events.len()
+        assert std.bytes.eq(gold.tx_view(), ws.tx)
+        assert ws.rx.len() <= bytes.len()
+    }
+}
+
+test "invalid frames queue 1002, 1007 and 1009 before returning" {
+    for (text, code) in [("c100", 1002u16), ("8102c328", 1007u16), ("827f0000000004000001", 1009u16)] {
+        let ws = WsClient {}
+        let events: Vec<WsEvent> = []
+        assert (try receive(mut ws, raw(text)?, mut events)) is .Err(_)
+        assert encode_next_reply(mut ws, [1u8; 4])
+        let .Frame { frame, .. } = http.ws_decode_frame(ws.tx, LIMIT) else { fail std.Malformed { at: 0 } }
+        assert frame.opcode == 8 && frame.masked && frame.payload == [(code >> 8).to_u8(), code.to_u8()]
+    }
+}
+
+@tag("slow")
+@timeout(ms: 60000)
+test "16 MiB single frame and one-byte continuations" {
+    let size = 16_777_216u64
+    let payload = Vec.filled<u8>(size, 97)
+    let data = http.ws_encode_frame(true, 2, payload, .None)
+    let ws = WsClient {}
+    let events: Vec<WsEvent> = []
+    for i in 0u64..1024 { receive(mut ws, data.view_of()[i*16384..(i+1)*16384], mut events)? }
+    receive(mut ws, data.view_of()[size..], mut events)?
+    assert events.len() == 1 && events[0] is .Message(.Binary(b)) && b == payload
+    events.clear()
+    let block = std.bytes.Bytes.new()
+    for _ in 0u64..4096 { block.push_bytes([0u8,1u8,97u8]) }
+    block.set(0, 2)
+    receive(mut ws, block.view_of(), mut events)?
+    block.set(0, 0)
+    for _ in 1u64..4095 { receive(mut ws, block.view_of(), mut events)? }
+    block.set(block.len()-3, 128)
+    receive(mut ws, block.view_of(), mut events)?
+    assert events.len() == 1 && events[0] is .Message(.Binary(b)) && b == payload
+}
+
+test "text cut anywhere, also inside a character and in fragments of nothing" {
+    let text: [u8] = "aé€🌻ก"
+    for i in 0u64..=text.len {
+        for j in i..=text.len {
+            let b = std.bytes.Bytes.new()
+            http.ws_encode_frame_into(mut b, false, 1, text[..i], .None)
+            http.ws_encode_frame_into(mut b, true, 9, [], .None)
+            http.ws_encode_frame_into(mut b, false, 0, text[i..j], .None)
+            http.ws_encode_frame_into(mut b, true, 10, "late", .None)
+            http.ws_encode_frame_into(mut b, true, 0, text[j..], .None)
+            let bytes = b.into_vec()
+            for cut in 0u64..=bytes.len() {
+                let ws = WsClient {}
+                let events: Vec<WsEvent> = []
+                receive(mut ws, bytes.view_of()[..cut], mut events)?
+                receive(mut ws, bytes.view_of()[cut..], mut events)?
+                assert events == [WsEvent.Ping([]), .Pong(std.bytes.of_str("late")), .Message(.Text("aé€🌻ก"))]
+            }
+        }
+    }
+}
+
+test "UTF-8 that is wrong ends with 1007, whole or in fragments" {
+    let wrong: Vec<Vec<u8>> = [[192u8, 128], [237, 160, 128], [244, 144, 128, 128], [240, 128, 128, 128], [255], [128], [226, 130], [240, 159, 140]]
+    for bad in wrong {
+        let (_, failed, code) = outcome(http.ws_encode_frame(true, 1, bad, .None).view_of())
+        assert failed && code == 1007
+        for i in 0u64..=bad.len() {
+            let b = std.bytes.Bytes.new()
+            http.ws_encode_frame_into(mut b, false, 1, bad.view_of()[..i], .None)
+            http.ws_encode_frame_into(mut b, true, 0, bad.view_of()[i..], .None)
+            let (events, cut, answer) = outcome(b.view_of())
+            assert cut && answer == 1007 && events.is_empty()
+        }
+        let reason: Vec<u8> = [3, 232]
+        reason.push_bytes(bad)
+        let (_, closed, told) = outcome(http.ws_encode_frame(true, 8, reason, .None).view_of())
+        assert closed && told == 1007
+    }
+}
+
+test "a new message inside another, and a continuation of nothing, end with 1002" {
+    for bytes in [[1u8, 1, 97, 129, 1, 98], [2u8, 1, 97, 130, 1, 98], [1u8, 1, 97, 1, 1, 98], [128u8, 1, 97, 0, 0, 0], [129u8, 0, 128, 0, 0, 0]] {
+        let (_, failed, code) = outcome(bytes)
+        assert failed && code == 1002
+    }
+}

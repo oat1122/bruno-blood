@@ -30,6 +30,15 @@ that uses `Disk` needs a chain of `allow_ffi: true` in the manifests from a pack
   with `Changed`. If it cannot be put back, the error says which hidden file beside it has that text.
 - A plan has a name that no other one ever gets, and its file is locked while a window works on it. `claim` answers `false`
   then, so a window that opens the collection leaves such a change alone. The system drops the lock when the app ends.
+- `follow` tells a plan what its first steps made and where the next ones begin, and `done` after each of those adds a line to
+  its file: the inode, size and times of what the step put there. That is the only sign that the app did a step, as the same
+  text or name may be from anybody. Before a step is undone its line says `undoing`.
+- `expect` ties a path to a thing as it was seen. What is moved or deleted from there gets a name first that nobody else knows,
+  is looked at, and goes back if it is not that thing. What goes to the Trash is looked at right before. On a volume that does
+  not keep the inode of a file it never is that thing.
+- `supersede` puts the file that is there in the Trash as it is and a new one in its place. `trash` and `supersede` change
+  nothing when there is no Trash.
+- `forget` deletes the plan file that is locked, never one that another program put at its path.
 
 Tests use `model.contract.Files.Fake`.
 
@@ -39,7 +48,8 @@ Tests use `model.contract.Files.Fake`.
 pub struct Tree { folder: str, name: str, problem: Option<model.Problem>, items: Vec<model.Item>,
                   environments: Vec<EnvironmentItem>, links: Vec<str>, left: Vec<Leftover>, read: u64 }
 pub struct EnvironmentItem { name: str, path: str, problem: Option<model.Problem> }
-pub struct Leftover { path: str, error: Option<model.contract.FileError> }
+pub enum Fate { Kept, Trashed, Replaced, Settled }
+pub struct Leftover { path: str, fate: Fate, error: Option<model.contract.FileError> }
 pub struct Index
 pub fn Index.empty() -> Index
 pub fn recall(shelf: store.disk.Shelf, folder: str) -> Index needs { model.contract.Files }
@@ -54,9 +64,10 @@ pub fn secret_names(folder: str, skip: str) -> Vec<str> needs { model.contract.F
 
 - Opening: `let index = recall(shelf, folder)`, `collection.edit.open(folder, mut index, [], mut ids)`, then `remember` when
   `tree.read > 0`. `scan` is for looking again at a collection that is open.
-- `left` is what `collection.edit.open` could not put right after a change was cut off. With an `error` the disk refused, and
-  the next opening tries again; then the tree has a `problem` too. Without one another program was at that file since, so it
-  stays as it is. Show both.
+- `left` is what became of a change that was cut off: every path that `collection.edit.open` changed, or is unsure about. With
+  an `error` the disk refused, and the next opening tries again; then the tree has a `problem` too. Without one it is told
+  once: `Kept` is not as the app noted it, so nothing of that change was touched, `Trashed` is in the Trash now, `Replaced`
+  has the new version and the old one is in the Trash, and `Settled` was moved or written to that path. Show all of them.
 - `secret_names` fails when any file cannot be read, because a name in it could be given away. Then store no secret. It also
   looks at what the collection ignores, but not into hidden folders and `node_modules`.
 - `items` are top to bottom as on screen; a folder is followed by what is in it. `item.path` is relative to `folder`.
@@ -122,6 +133,7 @@ pub struct Duplicate { path: str, secrets: Vec<collection.format.SecretCopy> }
 pub fn duplicate(path: str, name: str, taken: Vec<str>) -> Duplicate needs { model.contract.Files } fails { Error }
 pub fn duplicate_bare(path: str, name: str) -> Duplicate needs { model.contract.Files } fails { Error }
 pub fn delete(path: str) needs { model.contract.Files } fails { Error }
+pub fn clear_drafts(folder: str) -> Vec<collection.open.Leftover> needs { model.contract.Files }
 pub fn file_name(name: str) -> str
 ```
 
@@ -132,6 +144,11 @@ pub fn file_name(name: str) -> str
 - `create_at` is `create` for a collection with content, at the path that `place_for` answered. `fill` gets the folder under a
   hidden name. In between, ask the Keychain what it has for that path: an older collection there may have left something.
   When another program takes the path meanwhile, `create_at` fails and nothing stays behind.
+- `open` deletes nothing and writes over nothing: what must leave its place goes to the Trash as it is, and without a Trash
+  that step waits. It puts a change right only when the disk is as the plan has it at every step. Otherwise all of the change
+  stays as it is and the plan goes. Whatever it does or leaves is in `left`.
+- `clear_drafts(folder)` puts new collections in the Trash that never got their name, and answers which. `create_at` does
+  so too but cannot tell, so an import calls it first.
 - `Changed` means another program made, changed or deleted the file since it was read. Nothing was written; ask the user.
 - A password that belongs to a file is replaced in the `last` of `replace_then`: when the Keychain refuses it, the files go
   back and the answer is `(0, .None)`. `obstacle` says beforehand what would stop them.

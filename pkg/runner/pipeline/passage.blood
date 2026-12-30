@@ -1,0 +1,106 @@
+// The two halves of a send with scripts: `before` it goes out, and `after` its answer came.
+namespace runner.pipeline
+
+/// The time of day at some moment. Scripts count on from there.
+@derive(Copy)
+pub struct Time { priv wall_ms: u64, priv since: u64 }
+
+pub fn now() -> Time needs { std.sys.Clock } { .{ wall_ms: (std.time.wall_ns() / 1_000_000).to_u64(), since: std.perf.now_ns() } }
+
+/// How a request is sent, for its scripts.
+@derive(Copy)
+pub struct Visit {
+    /// Its file, relative to the collection folder.
+    path: view str
+    /// Raise it on any thread to end the scripts.
+    stop: view std.sync.Atomic<bool>
+    /// From `now`, for each send or once for a run.
+    time: Time
+    mode: model.contract.RunMode = .Single
+    /// Whether the person lets the scripts of this collection read secrets.
+    trusted: bool = false
+    /// Counted from 0.
+    iteration: u32 = 0
+    iterations: u32 = 1
+    /// What the send itself found out that must not be shown, from `Sends.veil` or `Sends.take_reply`.
+    veil: Option<view request.send.Veil> = .None
+}
+
+/// What a send carries from `before` to `after`.
+pub struct Passage {
+    /// What `pre_request` set, tested, printed and asked for. `after` puts it in front of the rest, unless it was taken out.
+    outcome: model.contract.ScriptOutcome = model.contract.ScriptOutcome {}
+    /// Set when the request must not be sent, with the reason.
+    refused: Option<model.contract.Outcome> = .None
+    priv state: Option<script.api.http.State> = .None
+    priv levels: Levels = Levels {}
+    priv flow: model.ScriptFlow = .Sandwich
+    priv captures: Vec<model.Variable> = []
+    priv assertions: Vec<model.Assertion> = []
+    /// To hide in what comes out.
+    priv cover: Cover = Cover {}
+}
+
+/// What the person should know about script files that do nothing. `after` says it too.
+pub fn Passage.problems(p: Passage) -> Vec<str> { p.levels.problems.clone() }
+
+/// Runs `pre_request` on every level and changes the job as the scripts asked. Then send the job, unless `refused` is set.
+pub fn before(kit: Kit, mut job: request.send.Job, v: Visit) -> Passage needs { std.tasks.Tasks } {
+    let path = v.path.to_owned()
+    let p = Passage { levels: levels_of(kit, job, path), captures: runner.plan.captures(job), flow: job.context.collection.config.flow }
+    p.assertions = [a.clone() for a in job.request.assertions if a.enabled]
+    if p.levels.all.is_empty() && p.captures.is_empty() && p.assertions.is_empty() { return p }
+    let state = script.api.http.State.new(context_of(job, v))
+    let private = state.context.layers.any({ l => l.level is .Process && l.variables.any({ row => row.secret.is_some() }) })
+    let reads = if private { process_reads(job, access(kit, job)) } else { [] }
+    p.cover = cover_of(secrets_of(job, state.context.layers, reads))
+    if touches_request(p.levels) { state.request = request_of(job) }
+    if p.levels.all.any({ l => l.facts.has[0] }) { prepare(mut job, mut p, mut state, kit, v) }
+    if private && p.refused.is_none() { trim(mut job, runner.plan.inspect(job, runner.plan.Access {})) }
+    p.state = .Some(move state)
+    p
+}
+
+priv fn touches_request(l: Levels) -> bool { l.all.any({ level => level.facts.touched.request }) }
+
+/// Runs `pre_request` and puts into the job what came of it.
+priv fn prepare(mut job: request.send.Job, mut p: Passage, mut state: script.api.http.State, kit: Kit, v: Visit)
+    needs { std.tasks.Tasks } {
+    let share = share_of(p.levels.all, state.request.body.len())
+    if !wait_turn(kit, share, v.stop) { p.refused = .Some(.Failed(.{ kind: .Cancelled })); return }
+    defer kit.space.release(share)
+    let cover = std.sync.Mutex.new(std.mem.replace(mut p.cover, Cover {}))
+    let shade = Shade { cover, heard: v.veil, stop: v.stop }
+    let given = state.request.clone()
+    let broken = perform(mut state, .{ kit, levels: p.levels.all, phase: 0, flow: p.flow, shade, time: v.time })
+    p.refused = refusal(broken, state.outcome, v.mode)
+    if p.refused.is_none() && touches_request(p.levels) {
+        let got = state.request.clone()
+        if (try write_back(mut job, given, move got)) is .Err(e) { p.refused = .Some(.Failed(.{ kind: .InvalidRequest, detail: e.message })) }
+    }
+    if p.refused.is_none() {
+        runner.batch.take_in(mut job, state.outcome.changes)
+        job.private_values.append_move(state.secrets.clone())
+    }
+    p.outcome = take_outcome(mut state)
+    if !state.secrets.is_empty() { conceal(mut p.outcome, shade) }
+    p.cover = std.sync.Mutex.into_inner(move cover)
+}
+
+/// Of the variables that the program was started with, the ones that a request and its scripts name.
+priv fn process_reads(job: request.send.Job, move access: runner.plan.Access) -> Vec<str> {
+    let needs = runner.plan.inspect(job, move access)
+    if !needs.unknown { return needs.access.reads.clone() }
+    let out: Vec<str> = []
+    for layer in job.layers { if layer.level is .Process { for row in layer.variables { out.push(row.name.clone()) } } }
+    out
+}
+
+/// Why a request is not sent after its scripts, if so.
+priv fn refusal(broken: Option<script.engine.Kind>, o: model.contract.ScriptOutcome, mode: model.contract.RunMode) -> Option<model.contract.Outcome> {
+    if broken is .Some(.Cancelled) { return .Some(.Failed(.{ kind: .Cancelled })) }
+    if o.error is .Some(e) { return .Some(.Failed(.{ kind: .InvalidRequest, detail: e.message.clone() })) }
+    // Only a run can end. A request that is sent alone has none around it.
+    if o.skip || (o.stop && !(mode is .Single)) { return .Some(.Skipped) }
+    .None
+}

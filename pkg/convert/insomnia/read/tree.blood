@@ -1,0 +1,139 @@
+// The folders of an export, and what is in them. Version 4 is one flat list where everything names its parent.
+namespace convert.insomnia
+
+@derive(Copy, Eq)
+priv enum Version { Four, Five }
+
+@derive(Copy, Eq)
+priv enum Kind { Folder, Http, Grpc, WebSocket, SocketIo, Unknown }
+
+/// Where the things of version 4 are: those with the same parent are linked, from the first to the last. A thing is taken
+/// once, so parents that form a loop end, and so do two folders with the same number.
+priv struct Tree {
+    next: Vec<u64> = []
+    first: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    left: u64 = 0
+}
+
+priv fn tree_of(all: Vec<std.json.DocNode>) -> Tree {
+    let t = Tree { next: Vec.filled(all.len(), all.len()) }
+    for k in 0..all.len() {
+        let i = all.len() - 1 - k
+        if kind_of(all[i], .Four) is .Unknown { continue }
+        let parent = text_at(all[i], "parentId")
+        t.next[i] = t.first.get_cloned(parent) ?? all.len()
+        t.first.insert(parent, i)
+        t.left += 1
+    }
+    t
+}
+
+/// The numbers in `all` of what is directly in the folder with this number: folders first, as in Bruno.
+priv fn take(mut t: Tree, all: Vec<std.json.DocNode>, id: str) -> Vec<u64> {
+    let folders: Vec<u64> = []
+    let rest: Vec<u64> = []
+    let i = t.first.remove(id) ?? all.len()
+    while i < all.len() {
+        t.left -= 1
+        if kind_of(all[i], .Four) is .Folder { folders.push(i) } else { rest.push(i) }
+        i = t.next[i]
+    }
+    folders.append_move(move rest)
+    folders
+}
+
+priv fn these(all: Vec<std.json.DocNode>, at: Vec<u64>) -> Vec<std.json.DocNode> from { all } {
+    let out: Vec<std.json.DocNode> = Vec.with_capacity(at.len())
+    for i in at {
+        let n = all[i]
+        out.push(move n)
+    }
+    out
+}
+
+priv fn kind_of(n: std.json.DocNode, version: Version) -> Kind {
+    if version is .Four {
+        return match text_at(n, "_type") {
+            "request_group" => .Folder, "request" => .Http, "grpc_request" => .Grpc, "websocket_request" => .WebSocket
+            "socketio_request" => .SocketIo, _ => .Unknown
+        }
+    }
+    let id = text_in(n, "meta", "id")
+    if id.starts_with("greq_") { return .Grpc }
+    if id.starts_with("ws-req_") { return .WebSocket }
+    if id.starts_with("socketio-req_") { return .SocketIo }
+    if !text_at(n, "method").is_empty() { return .Http }
+    if n.get("children") is .Some(list) && list.is_array() || id.starts_with("fld_") { return .Folder }
+    if field(n, "protoMethodName").is_some() { .Grpc } else { .Unknown }
+}
+
+/// The folder that things are in.
+priv struct Above { parent: model.Id = model.Id.none(), place: str = "", inherits: bool = false, depth: u64 = 0 }
+
+/// The second `a` in a folder becomes `a_1`. In version 4 folders and requests count apart, in version 5 together, and a
+/// folder keeps its name.
+priv struct Names { requests: std.BTreeMap<str, u64> = std.BTreeMap.new(), folders: std.BTreeMap<str, u64> = std.BTreeMap.new() }
+
+priv fn unique(mut names: Names, move name: str, kind: Kind, version: Version) -> str {
+    let is_apart = version is .Four && kind is .Folder
+    let count = if is_apart { names.folders.get_cloned(name) ?? 0 } else { names.requests.get_cloned(name) ?? 0 }
+    if is_apart { names.folders.insert(name.clone(), count + 1) } else { names.requests.insert(name.clone(), count + 1) }
+    if count > 0 && (is_apart || !(kind is .Folder)) { "${name}_$count" } else { name }
+}
+
+/// Adds these things to `out`, a folder before what is in it. `DEEPEST` limits how often it calls itself.
+priv fn walk(
+    mut r: Reader, mut t: Tree, all: Vec<std.json.DocNode>, version: Version, inside: Vec<std.json.DocNode>, above: Above, mut out: Vec<convert.postman.Entry>
+) {
+    if above.depth > DEEPEST { r.full = true }
+    let names = Names {}
+    let seq: u32 = 0
+    for n in inside {
+        if r.full { return }
+        seq += 1
+        let kind = kind_of(n, version)
+        let usual = named(n, match kind { .Folder => "Untitled Folder", .Unknown => "Item $seq", _ => "Untitled Request" })
+        let name = unique(mut names, usual, kind, version)
+        let place = convert.postman.joined(above.place, convert.postman.shown(name))
+        enter(mut r, place)
+        let id = match kind {
+            .Folder => add_folder(mut r, n, name, seq, above.parent, mut out)
+            .Http => { add_request(mut r, n, name, seq, above, mut out); model.Id.none() }
+            .Grpc => { warn(mut r, "a gRPC request cannot be imported from Insomnia yet and was left out"); model.Id.none() }
+            .WebSocket => { warn(mut r, "a WebSocket request cannot be imported from Insomnia yet and was left out"); model.Id.none() }
+            .SocketIo => { warn(mut r, "a Socket.IO request cannot be imported and was left out"); model.Id.none() }
+            .Unknown => { warn(mut r, "this is neither a folder nor a request and was left out"); model.Id.none() }
+        }
+        leave(mut r)
+        if !(kind is .Folder) { continue }
+        let below = Above { parent: id, place, inherits: above.inherits || has_sign_in(n), depth: above.depth + 1 }
+        if version is .Five { walk(mut r, mut t, all, version, elements(list_in(n, "children")), below, mut out); continue }
+        let at = take(mut t, all, text_at(n, "_id"))
+        walk(mut r, mut t, all, version, these(all, at), below, mut out)
+    }
+}
+
+priv fn add_folder(mut r: Reader, n: std.json.DocNode, name: str, seq: u32, parent: model.Id, mut out: Vec<convert.postman.Entry>) -> model.Id {
+    r.folders += 1
+    if r.folders > MOST_REQUESTS { r.full = true }
+    if !charge(mut r, std.mem.size_of<convert.postman.Entry>()) { return model.Id.none() }
+    let f = folder(mut r, n)
+    f.id = r.ids.next()
+    f.name = name.clone()
+    f.seq = model.Seq.new(seq)
+    let id = f.id
+    out.push(.{ document: .Folder(f), parent })
+    id
+}
+
+priv fn add_request(mut r: Reader, n: std.json.DocNode, name: str, seq: u32, above: Above, mut out: Vec<convert.postman.Entry>) {
+    if text_at(n, "method").trim().is_empty() { warn(mut r, "this request has no method and was left out"); return }
+    r.requests += 1
+    if r.requests > MOST_REQUESTS { r.full = true }
+    if !charge(mut r, std.mem.size_of<convert.postman.Entry>()) { return }
+    let q = request(mut r, n, above.inherits)
+    q.id = r.ids.next()
+    q.name = name.clone()
+    q.seq = model.Seq.new(seq)
+    out.push(.{ document: .Request(q), parent: above.parent })
+}

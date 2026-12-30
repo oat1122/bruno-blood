@@ -12,6 +12,8 @@ pub struct Source {
     workspace: str = ""
     send_cookies: bool = true
     store_cookies: bool = true
+    /// The person lets the scripts of this collection read secrets.
+    trusted: bool = false
 }
 
 pub enum Job {
@@ -19,7 +21,7 @@ pub enum Job {
     List { run: u64, items: Vec<model.Item>, selection: runner.plan.Selection }
     /// Reads the files.
     Load { run: u64, source: Source, selection: runner.plan.Selection }
-    Fire { run: u64, suite: runner.plan.Suite, options: runner.batch.Options }
+    Fire { run: u64, suite: runner.plan.Suite, options: runner.batch.Options, trusted: bool }
     /// Ends the run under way. The window does it, because the worker is busy.
     Halt(u64)
 }
@@ -30,7 +32,7 @@ pub enum Done {
     Loaded { run: u64, suite: runner.plan.Suite, names: Vec<str> }
     /// What happened since the last one. It also comes when nothing did, so that the bars grow.
     Progress { run: u64, now: u64, steps: Vec<Step> }
-    /// The run is over. `changes` are the variables that its answers gave.
+    /// The run is over. `changes` are the variables that its answers and scripts gave, at every level.
     Ended { run: u64, now: u64, total: Total, changes: Vec<model.contract.VarChange> }
 }
 
@@ -48,20 +50,42 @@ priv const CREW: u64 = 32
 /// On the channel of the halts it says that the run is over. No run has this number.
 priv const OVER: u64 = 0
 
-/// Does one job. `post` hands the results to the window as they come. The number of a run on `halts` ends it early. `home` has the AWS profiles.
-pub fn work(move job: Job, halts: std.sync.Channel<u64>, home: str = "", post: |move Done| -> ()) needs {
+/// What a run gets from the app. `kit` is being served; without it no script can run, so nothing is sent.
+@derive(Copy)
+pub struct Tools {
+    kit: Option<view runner.pipeline.Kit>
+    /// The number of a run on it ends that run early.
+    halts: view std.sync.Channel<u64>
+    /// Has the AWS profiles.
+    home: view str
+}
+
+/// Does one job. `post` hands the results to the window as they come.
+pub fn work(move job: Job, tools: Tools, post: |move Done| -> ()) needs {
     mac.tls.System, model.contract.Files, model.contract.Secrets, request.cookie.Cookies
     std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Dns, std.sys.Random, std.sys.Clock, std.tasks.Tasks
 } {
     match move job {
         .Halt(_) => {}
-        .Fire { run, suite, options } => crewed(Order { run, suite, options, home }, halts, post)
+        .Fire { run, suite, options, trusted } => {
+            let .Some(kit) = tools.kit else {
+                post(.Ended { run, now: 0, total: .{ stopped: true, problems: ["เตรียมตัวรันสคริปต์ไม่สำเร็จ ปิดแล้วเปิดแอปใหม่"] }, changes: [] })
+                return
+            }
+            crewed(.{ run, suite, options, home: tools.home, kit, rights: .{ time: runner.pipeline.now(), trusted } }, tools.halts, post)
+        }
         other => { if answer(move other) is .Some(done) { post(move done) } }
     }
 }
 
-@derive(Copy)
-priv struct Order { run: u64, suite: view runner.plan.Suite, options: view runner.batch.Options, home: view str }
+priv struct Order {
+    run: u64
+    suite: view runner.plan.Suite
+    options: view runner.batch.Options
+    home: view str
+    kit: view runner.pipeline.Kit
+    rights: runner.batch.Rights
+}
 
 // Workers of its own, so that a run neither waits for the sends of the tabs nor holds them up.
 priv fn crewed(order: Order, halts: std.sync.Channel<u64>, post: |move Done| -> ()) needs {
@@ -150,7 +174,7 @@ priv fn fire(order: Order, halts: std.sync.Channel<u64>, post: |move Done| -> ()
     let summary = watched(order, halts, stop, board, start, post)
     let now = std.perf.now_ns() - start
     post(.Progress { run: order.run, now, steps: std.sync.Mutex.into_inner(move board) })
-    post(.Ended { run: order.run, now, total: total_of(summary), changes: changes(order.options.layers, summary.layers) })
+    post(.Ended { run: order.run, now, total: total_of(summary, order.suite), changes: move summary.changes })
 }
 
 /// Tells how the run goes until it is over. It is a function of its own because Blood 0.0.26 refuses `post` after a `scope`.
@@ -176,7 +200,9 @@ priv fn watched(order: Order, halts: std.sync.Channel<u64>, stop: runner.batch.S
 
 priv fn reported(order: Order, stop: runner.batch.Stop, board: std.sync.Mutex<Vec<Step>>, start: u64) -> runner.batch.Summary
     needs { request.send.Sends, request.cookie.Cookies, std.tasks.Tasks } {
-    provide { runner.batch.Steps.Checks, Log(board, start, order.suite.entries.len()) } { runner.batch.run(order.suite, order.options, stop) }
+    provide { runner.batch.Steps.Scripts(order.kit, order.rights), Log(board, start, order.suite.entries.len()) } {
+        runner.batch.run(order.suite, order.options, stop)
+    }
 }
 
 priv fn taken(board: std.sync.Mutex<Vec<Step>>) -> Vec<Step> { board.with { mut steps => std.mem.take(mut steps) } }
@@ -190,7 +216,7 @@ priv layer Log(board: std.sync.Mutex<Vec<Step>>, start: u64, count: u64): runner
             .State(_) | .Waiting { why: .Queue, .. } => return
             .Waiting { at, why } => (at, What.Waiting(why))
             .Running(at) => (at, What.Running)
-            .Result { at, result, reason } => (at, What.Over(row_of(move result, reason)))
+            .Result { at, result, reason, printed } => (at, What.Over(row_of(move result, reason, move printed)))
         }
         board.with { mut steps => steps.push(Step { row: at.round.to_u64() * count + at.index, now, what: move what }) }
     }
@@ -199,10 +225,10 @@ priv layer Log(board: std.sync.Mutex<Vec<Step>>, start: u64, count: u64): runner
 /// The longest piece of a body that is kept.
 priv const PIECE: u64 = 2000
 
-priv fn row_of(move result: model.contract.SendResult, reason: str) -> Row {
+priv fn row_of(move result: model.contract.SendResult, reason: str, move printed: Vec<str>) -> Row {
     let passed = result.passed()
     let model.contract.SendResult { outcome, timeline, tests, assertions, .. } = move result
-    let report = Report { reason: reason.clone(), tests: move tests, assertions: move assertions }
+    let report = Report { reason: reason.clone(), found: .{ tests, assertions, printed } }
     let row = Row { mark: if passed { .Passed } else { .Failed } }
     // The answer itself still has the keys that the address was sent with; the timeline has them hidden.
     for x in timeline.exchanges { if x.cause is .Request | .Redirect { report.url = x.sent.url.clone() } }
@@ -225,27 +251,10 @@ priv fn row_of(move result: model.contract.SendResult, reason: str) -> Row {
     row
 }
 
-priv fn total_of(s: runner.batch.Summary) -> Total {
+priv fn total_of(s: runner.batch.Summary, suite: runner.plan.Suite) -> Total {
     Total {
+        tests: s.tests, tests_passed: s.tests_passed
         elapsed: s.elapsed_ns, beside: s.overlap_percent, serial: s.serial
-        stopped: s.stopped == "cancelled", bailed: s.stopped == "bail", problems: s.problems.clone()
+        stopped: s.stopped == "cancelled", bailed: s.stopped == "bail", problems: ["${suite.entries[p.at.index].request.name}: ${p.message}" for p in s.issues]
     }
-}
-
-/// The variables of a run that are not what they were before it.
-priv fn changes(before: Vec<model.contract.VarLayer>, after: Vec<model.contract.VarLayer>) -> Vec<model.contract.VarChange> {
-    let (old, new) = (runtime(before), runtime(after))
-    let out: Vec<model.contract.VarChange> = []
-    for v in new {
-        if old.any({ o => o.name == v.name && o.value == v.value && o.data_type == v.data_type }) { continue }
-        out.push(.{ level: .Runtime, name: v.name.clone(), value: .Some(.Plain(v.value.clone())), data_type: v.data_type })
-    }
-    for v in old { if !new.any({ n => n.name == v.name }) { out.push(.{ level: .Runtime, name: v.name.clone(), value: .None }) } }
-    out
-}
-
-priv fn runtime(layers: Vec<model.contract.VarLayer>) -> Vec<model.Variable> {
-    let out: Vec<model.Variable> = []
-    for layer in layers { if layer.level is .Runtime { for v in layer.variables { out.push(v.clone()) } } }
-    out
 }

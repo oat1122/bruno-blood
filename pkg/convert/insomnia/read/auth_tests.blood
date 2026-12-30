@@ -1,0 +1,80 @@
+namespace convert.insomnia
+
+priv fn signed(fields: str) -> Read fails { model.Problem } { read(one_with("\"authentication\":{$fields}"), mut model.Ids.new())? }
+
+priv fn hides(s: model.Sensitive, want: str) -> bool { s is .Unsaved(secret) && secret.open() == want }
+
+test "every kind of sign-in comes along, and what is secret is on its way to the Keychain" {
+    let basic = only(signed(r#""type":"basic","username":"{{ _.u }}","password":"demo-pass""#)?).auth
+    assert basic.mode is .Basic && basic.basic.username == "{{u}}" && hides(basic.basic.password, "demo-pass")
+    let digest = only(signed(r#""type":"digest","username":"u","password":"demo-pass""#)?).auth
+    assert digest.mode is .Digest && digest.digest.username == "u" && hides(digest.digest.password, "demo-pass")
+    let ntlm = only(signed(r#""type":"ntlm","username":"u","password":"demo-pass""#)?).auth
+    assert ntlm.mode is .Ntlm && hides(ntlm.ntlm.password, "demo-pass")
+    let key = only(signed(r#""type":"apikey","key":"X-Key","value":"demo-key","addTo":"queryParams""#)?).auth
+    assert key.mode is .ApiKey && key.api_key.name == "X-Key" && key.api_key.place is .Query && hides(key.api_key.value, "demo-key")
+    let iam = only(signed(r#""type":"iam","accessKeyId":"demo-id","secretAccessKey":"demo-secret","sessionToken":"demo-session","region":"r","service":"s""#)?).auth
+    assert iam.mode is .AwsV4 && iam.aws.access_key_id == "demo-id" && iam.aws.region_name == "r" && iam.aws.service == "s"
+    assert hides(iam.aws.secret_access_key, "demo-secret") && hides(iam.aws.session_token, "demo-session")
+    let plain = only(signed(r#""type":"bearer","token":"{{ _.token }}""#)?).auth
+    assert plain.mode is .Bearer && plain.bearer == .Plain("{{token}}")
+}
+
+test "OAuth 1 and OAuth 2" {
+    let one = signed(r#""type":"oauth1","signatureMethod":"HMAC-SHA256","consumerKey":"ck","consumerSecret":"demo-cs","tokenKey":"demo-tk","tokenSecret":"demo-ts","realm":"r","includeBodyHash":true"#)?
+    let o = only(one).auth.oauth1
+    assert only(one).auth.mode is .Oauth1 && o.method is .HmacSha256 && o.version == "1.0" && o.realm == "r" && o.body_hash
+    assert hides(o.consumer_secret, "demo-cs") && hides(o.token_secret, "demo-ts") && o.access_token == "demo-tk"
+    assert details(one) == "auth.oauth1.tokenKey is a sign-in, and its value stays in the file as text"
+    let two = signed(r#""type":"oauth2","grantType":"authorization_code","authorizationUrl":"http://localhost/a","accessTokenUrl":"http://localhost/t","clientId":"c",
+"clientSecret":"demo-secret","redirectUrl":"http://localhost/cb","scope":"s","state":"x","usePkce":true,"credentialsInBody":true,"tokenPrefix":"NO_PREFIX","audience":"demo","accessToken":"demo-old""#)?
+    let t = only(two).auth.oauth2
+    assert only(two).auth.mode is .Oauth2 && t.grant is .AuthorizationCode && t.pkce && t.credentials is .Body && t.token_prefix.is_empty()
+    assert t.token_url == "http://localhost/t" && t.callback_url == "http://localhost/cb" && hides(t.client_secret, "demo-secret")
+    assert t.authorization_extras[0].name == "audience" && t.token_extras.is_empty()
+    assert details(two) == "auth.oauth2.accessToken cannot be kept"
+    let machine = only(signed(r#""type":"oauth2","grantType":"client_credentials","resource":"demo""#)?).auth.oauth2
+    assert machine.grant is .ClientCredentials && machine.credentials is .BasicHeader && machine.token_extras[0].place is .Body && machine.token_prefix == "Bearer"
+}
+
+test "a kind that is not here says so and never repeats what it was given" {
+    for (kind, name) in [("hawk", "hawk"), ("asap", "asap"), ("netrc", "netrc"), ("hidden-kind", "unknown")] {
+        let found = signed("\"type\":\"$kind\",\"id\":\"hidden-id\",\"key\":\"hidden-key\"")?
+        assert only(found).auth.mode is .None && details(found) == "auth of the kind $name is not in this app, so there is no sign-in"
+    }
+}
+
+test "a sign-in that is off is not used, and hides or leaves out what it had" {
+    let off = signed(r#""type":"basic","disabled":true,"username":"u","password":"demo-pass""#)?
+    assert only(off).auth.mode is .None && hides(only(off).auth.basic.password, "demo-pass") && off.warnings.is_empty()
+    let old = signed(r#""type":"oauth1","disabled":true,"tokenKey":"demo-tk""#)?
+    assert only(old).auth.oauth1.access_token.is_empty() && details(old).contains("its value was left out")
+}
+
+test "what a kind cannot keep is said" {
+    assert details(signed(r#""type":"bearer","token":"{{ _.t }}","prefix":"Token""#)?) == "auth.bearer.prefix cannot be kept, Bearer is sent"
+    assert details(signed(r#""type":"apikey","key":"k","value":"{{ _.t }}","addTo":"cookie""#)?).contains("cannot be a cookie")
+    assert details(signed(r#""type":"basic","username":"u","password":"{{ _.p }}","useISO88591":true"#)?) == "auth.basic.useISO88591 cannot be kept"
+    assert details(signed(r#""type":"basic","username":"demo-token","password":"""#)?).contains("may be a token")
+}
+
+test "a sign-in typed as a header moves to its place, and one made of variables stays" {
+    let bearer = only(read(one_with(r#""headers":[{"name":"authorization","value":"Bearer demo-bearer"},{"name":"X","value":"1"}]"#), mut model.Ids.new())?)
+    assert bearer.auth.mode is .Bearer && hides(bearer.auth.bearer, "demo-bearer") && bearer.headers.len() == 1
+    let basic = only(read(one_with(r#""headers":[{"name":"Authorization","value":"Basic dTpkZW1vLXBhc3M="}]"#), mut model.Ids.new())?)
+    assert basic.auth.mode is .Basic && basic.auth.basic.username == "u" && hides(basic.auth.basic.password, "demo-pass")
+    for value in ["Bearer {{ _.token }}", "Bearer {% response 'body', 'req_1' %}"] {
+        let found = read(one_with("\"headers\":[{\"name\":\"Authorization\",\"value\":\"$value\"}]"), mut model.Ids.new())?
+        assert only(found).auth.mode is .None && only(found).headers.len() == 1 && !details(found).contains("sign-in")
+    }
+    let url = only(read(four_of(r#"{"_id":"r","_type":"request","parentId":"w","name":"One","method":"GET","url":"http://u:demo%2Dpass@localhost/a"}"#), mut model.Ids.new())?)
+    assert url.url == "http://localhost/a" && url.auth.mode is .Basic && hides(url.auth.basic.password, "demo-pass")
+}
+
+test "a sign-in that stays as text gets its warning in every place, without the value" {
+    let found = read(four_of(r#"{"_id":"r","_type":"request","parentId":"w","name":"One","method":"POST","url":"http://localhost/?api_key=hidden-a","headers":[{"name":"X-Api-Key","value":"hidden-b"}],
+"pathParameters":[{"name":"token","value":"hidden-c"}],"body":{"mimeType":"multipart/form-data","params":[{"name":"password","value":"hidden-d"}]}}"#), mut model.Ids.new())?
+    let said = details(found)
+    for place in ["url.query", "headers", "pathParameters", "body.params"] { assert said.contains(place) }
+    assert !said.contains("hidden-") && found.warnings.len() == 4
+}

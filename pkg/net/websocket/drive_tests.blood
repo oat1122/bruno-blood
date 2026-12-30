@@ -1,0 +1,62 @@
+namespace net.websocket
+
+priv struct HalfClosed {
+    commands: Vec<Command> = [.Send(.Text("go"))]
+    writes: u64 = 0
+    reads: u64 = 0
+    heard: Vec<Message> = []
+    tail: Vec<u8>
+}
+
+priv layer BrokenWriter(state: view std.sync.Mutex<HalfClosed>): net.r#loop.Transport needs { net.r#loop.Transport } {
+    fn write(mut _io: net.r#loop.Connections, _id: std.sys.Token, _src: [u8]) -> net.r#loop.Flow {
+        state.with { mut s => s.writes += 1 }
+        .Reset
+    }
+
+    fn read(mut _io: net.r#loop.Connections, _id: std.sys.Token, mut dst: std.bytes.Bytes) -> net.r#loop.Flow {
+        state.with { mut s =>
+            s.reads += 1
+            if s.reads == 1 { dst.push_bytes([129u8, 1, 97, 130]) }
+            else if s.reads == 2 { dst.push_bytes([1u8, 98]) }
+            else if s.reads == 3 { dst.push_bytes(s.tail) }
+            else { return .Eof }
+            .Bytes(dst.len())
+        }
+    }
+    ..
+}
+
+priv layer Record(state: view std.sync.Mutex<HalfClosed>): Port {
+    fn take() -> Option<Command> { state.with { mut s => s.commands.try_remove(0) } }
+    fn room() -> bool { true }
+    fn wait(_until: u64) {}
+    fn stopped() -> bool { false }
+    fn post(move updates: Vec<Update>) {
+        state.with { mut s =>
+            for update in move updates {
+                match move update { .Heard { message, .. } => s.heard.push(move message), _ => {} }
+            }
+        }
+    }
+}
+
+test "a reset on write still drains multiple reads through Close or a protocol violation" {
+    provide { std.sys.Host } {
+        let tails: Vec<Vec<u8>> = [[136u8, 5, 3, 241, 98, 105, 103], [193u8, 0]]
+        for tail in tails {
+            let io = net.r#loop.Connections.open(std.sys.SocketAddr.localhost(0), 1)?
+            let state = std.sync.Mutex.new(HalfClosed { tail: tail.clone() })
+            let line = Line { id: .{ raw: 0 }, watch: watch(0) }
+            let result = provide { net.r#loop.Tcp, BrokenWriter(state), Record(state) } {
+                try drive(mut io, mut line, [])
+            }
+            let seen = std.sync.Mutex.into_inner(move state)
+            io.shutdown()?
+            assert seen.writes == 1 && seen.reads == 3
+            assert seen.heard == [Message.Text("a"), .Binary([98u8])]
+            if tail[0] == 136 { assert result is .Ok(end) && end.code == 1009 && end.reason == "big" }
+            else { assert result is .Err(f) && f.kind is .Protocol }
+        }
+    }
+}

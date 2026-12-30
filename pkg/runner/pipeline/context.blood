@@ -1,0 +1,110 @@
+// What scripts know about their request, and how `{{variables}}` get their values inside of a script.
+namespace runner.pipeline
+
+priv fn context_of(job: request.send.Job, v: Visit) -> model.contract.ScriptContext {
+    let ctx = job.context
+    let tags: Vec<str> = []
+    for f in ctx.folders { for tag in f.tags { add(mut tags, tag) } }
+    for tag in job.request.tags { add(mut tags, tag) }
+    let out = model.contract.ScriptContext {
+        phase: .PreRequest, mode: v.mode, trusted: v.trusted, collection: ctx.collection.name.clone(), folder: ctx.root.clone()
+        environment: ctx.environment.name.clone(), request: job.request.id, request_name: job.request.name.clone()
+        request_path: v.path.to_owned(), tags, iteration: v.iteration, iterations: v.iterations
+        layers: request.prepare.visible(job.request, ctx, job.layers)
+    }
+    for layer in out.layers { if layer.level is .Global && !layer.name.is_empty() { out.global_environment = layer.name.clone() } }
+    if v.trusted { unlock(mut out.layers, job) }
+    out
+}
+
+/// The name in the store of a secret variable.
+priv fn key_of(job: request.send.Job, layer: model.contract.VarLayer, name: str) -> model.contract.SecretKey {
+    let folder = if layer.level is .Global { job.workspace.clone() } else { job.context.root.clone() }
+    .{ folder, environment: if layer.level is .Global | .Environment { layer.name.clone() } else { "" }, name: name.clone() }
+}
+
+/// Puts in the secrets that the job holds. One that it lacks stays closed, and reading it is an error.
+priv fn unlock(mut layers: Vec<model.contract.VarLayer>, job: request.send.Job) {
+    for i in 0..layers.len() {
+        for j in 0..layers[i].variables.len() {
+            let .Some(.Stored(name)) = layers[i].variables[j].secret else { continue }
+            let key = key_of(job, layers[i], name)
+            for pair in job.secrets { if pair.0 == key { layers[i].variables[j].secret = .Some(.Unsaved(pair.1.clone())) } }
+        }
+    }
+}
+
+/// The secrets that the scripts of a job may read and that it does not hold. Fetch them into `job.secrets` before `before`.
+/// None without trust, because then no script may read any.
+pub fn wanted(kit: Kit, job: request.send.Job, v: Visit) -> Vec<model.contract.SecretKey> {
+    let out: Vec<model.contract.SecretKey> = []
+    if !v.trusted || silent(job) { return out }
+    let needs = runner.plan.inspect(job, access(kit, job))
+    for layer in request.prepare.visible(job.request, job.context, job.layers) {
+        for row in layer.variables {
+            let .Some(.Stored(name)) = row.secret else { continue }
+            if !needs.access.opaque && !needs.access.reads.contains(row.name) && !needs.access.writes.contains(row.name) { continue }
+            let key = key_of(job, layer, name)
+            if !out.contains(key) && !job.secrets.any({ pair => pair.0 == key }) { out.push(move key) }
+        }
+    }
+    out
+}
+
+/// What the program was started with and the request does not read would only make its answer hard to read, because the
+/// sender hides every secret in the variables of a job.
+priv fn trim(mut job: request.send.Job, needs: runner.plan.Needs) {
+    if needs.unknown { return }
+    for layer in mut job.layers {
+        if layer.level is .Process { layer.variables.retain { row => row.secret.is_none() || needs.access.reads.contains(row.name) } }
+    }
+}
+
+/// `fill` gets nothing but the context, so the clock travels there, as the name of a layer without variables.
+priv fn set_clock(mut ctx: model.contract.ScriptContext, clock: Clock) {
+    let name = "${clock.wall_ms} ${clock.since} ${clock.seed}"
+    for layer in mut ctx.layers {
+        if layer.level is .Process && layer.variables.is_empty() { layer.name = move name; return }
+    }
+    ctx.layers.insert(0, .{ level: .Process, name }) ?? ()
+}
+
+priv fn clock_in(ctx: model.contract.ScriptContext) -> Clock {
+    for layer in ctx.layers {
+        if !(layer.level is .Process) || !layer.variables.is_empty() { continue }
+        let parts = [std.num.parse_u64(part) ?? 0 for part in std.text.split_views(layer.name, " ")]
+        if parts.len() == 3 { return .{ wall_ms: parts[0], since: parts[1], seed: parts[2] } }
+    }
+    .{ wall_ms: 0, since: std.perf.now_ns(), seed: 0 }
+}
+
+priv fn opened(value: model.Sensitive) -> Option<str> { if value is .Unsaved(secret) { .Some(secret.open().to_owned()) } else { .None } }
+
+/// The most that variables may add to a text of a script.
+priv const ROOM: u64 = 8_388_608
+
+/// Fills in a text of a script as the sender does it with those of the request.
+priv fn fill(ctx: model.contract.ScriptContext, text: str, format: script.api.bru.Format)
+    -> Result<script.api.bru.Filled, script.engine.Failure> {
+    let clock = clock_in(ctx)
+    let scope = request.vars.Scope {
+        layers: ctx.layers.clone(), unlock: opened, room: ROOM
+        rng: std.rand.seeded(clock.seed ^ std.perf.now_ns()), unix_ms: now_ms(clock)
+    }
+    let filled = scope.render(text.clone(), match format { .Text => request.vars.Mode.Text, .Json => .Json })
+    if scope.overflown { return .Err(script.engine.refusal("The text is longer than 8 MiB with its variables filled in.")) }
+    // Without trust it does not matter which secret it is.
+    if !ctx.trusted && (scope.revealed > 0 || !scope.lacking.is_empty()) { return .Err(script.engine.refusal("untrusted secret access")) }
+    if !scope.lacking.is_empty() { return .Err(script.engine.refusal("This Mac has no value for the secret '${scope.lacking[0].name}'.")) }
+    let secrets = std.mem.take(mut scope.filled)
+    if scope.revealed > 0 {
+        for layer in ctx.layers {
+            for row in layer.variables {
+                let name = if layer.level is .Process { "process.env.${row.name}" } else { row.name.clone() }
+                if !scope.uses.any({ u => u.name == name }) { continue }
+                if secret_in(row) is .Some(secret) { secrets.push(move secret) }
+            }
+        }
+    }
+    .Ok(.{ text: filled, secrets })
+}

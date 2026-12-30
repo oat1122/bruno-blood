@@ -1,0 +1,159 @@
+namespace net.websocket
+
+priv const PREVIEW: u64 = 65536
+
+/// One upgrade attempt, including a refusal or bytes of frames read with the HTTP headers.
+pub struct Answer {
+    head: model.contract.ResponseHead = model.contract.ResponseHead { status: 0 }
+    body: Vec<u8> = []
+    protocol: str = ""
+    timing: model.contract.Timing = model.contract.Timing {}
+    failure: Option<model.contract.Failure> = .None
+    complete: bool = false
+}
+
+impl net.h1.Stream for Answer {
+    fn event(mut a: Self, event: net.h1.Event) -> bool {
+        match event {
+            .Status(status) => a.head = .{ status }
+            .Header(h) => a.head.headers.push(.{
+                name: std.text.from_utf8_lossy(h.name), value: std.text.from_utf8_lossy(std.bytes.trim_ascii(h.value))
+            })
+            .Headers(status) => a.complete = status == 101 || status >= 200
+            .Body(bytes) => {
+                a.body.push_bytes(bytes[..std.num.min(bytes.len, PREVIEW - a.body.len())])
+                return a.body.len() < PREVIEW
+            }
+            .Trailer(_) => {}
+        }
+        true
+    }
+
+    fn upload(mut _a: Self, mut _chunk: std.bytes.Bytes) -> bool { false }
+}
+
+priv fn invalid(detail: str) -> model.contract.Failure { .{ kind: .InvalidRequest, detail: detail.clone() } }
+
+priv fn offers(headers: Vec<model.contract.Header>) -> Vec<str> fails { model.contract.Failure } {
+    let names: Vec<str> = []
+    for h in headers {
+        if !std.text.eq_ignore_ascii_case(h.name, "Sec-WebSocket-Protocol") || h.value.trim().is_empty() { continue }
+        for part in std.text.split_views(h.value, ",") {
+            let token = part.trim()
+            if token.is_empty() || names.contains(token) { fail invalid("Empty or repeated WebSocket protocol.") }
+            let bytes: [u8] = token
+            let separators = r#"()<>@,;:\"/[]?={}"#
+            for b in bytes {
+                if b <= 32 || b >= 127 || std.bytes.find_byte(separators, 0, separators.len(), b) < separators.len() {
+                    fail invalid("Invalid WebSocket protocol name.")
+                }
+            }
+            names.push(token.clone())
+        }
+    }
+    names
+}
+
+priv fn fields(headers: Vec<model.contract.Header>, key: str) -> Vec<net.h1.Header> fails { model.contract.Failure } {
+    let out: Vec<net.h1.Header> = [
+        .{ name: "Connection", value: "Upgrade" }, .{ name: "Upgrade", value: "websocket" }
+        .{ name: "Sec-WebSocket-Key", value: key }, .{ name: "Sec-WebSocket-Version", value: "13" }
+    ]
+    for h in headers {
+        match std.text.ascii_lower_str(h.name) {
+            "connection" | "upgrade" | "proxy-authorization" | "accept-encoding" => continue
+            "sec-websocket-protocol" if h.value.trim().is_empty() => continue
+            "sec-websocket-key" | "sec-websocket-version" | "sec-websocket-extensions" | "sec-websocket-accept" => continue
+            "transfer-encoding" | "content-length" => { fail invalid("Reserved header in a WebSocket handshake.") }
+            _ => out.push(.{ name: h.name, value: h.value })
+        }
+    }
+    out
+}
+
+priv fn protocol_error(detail: str) -> model.contract.Failure { .{ kind: .Protocol, phase: .Receive, detail: detail.clone() } }
+
+priv fn accepted(head: model.contract.ResponseHead, key: str, offered: Vec<str>) -> str fails { model.contract.Failure } {
+    let upgrade = false
+    let connection = false
+    let accept = false
+    let chosen = ""
+    for h in head.headers {
+        match std.text.ascii_lower_str(h.name) {
+            "upgrade" => {
+                if upgrade || !std.text.eq_ignore_ascii_case(h.value, "websocket") { fail protocol_error("Invalid Upgrade header.") }
+                upgrade = true
+            }
+            "connection" => for token in std.text.split_views(h.value, ",") {
+                if std.text.eq_ignore_ascii_case(token.trim(), "close") { fail protocol_error("Connection included close.") }
+                if std.text.eq_ignore_ascii_case(token.trim(), "upgrade") { connection = true }
+            }
+            "sec-websocket-accept" => {
+                let expected = std.enc.base64_str(std.crypto.sha1("${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11"), .Standard)
+                if accept || h.value != expected { fail protocol_error("Invalid Sec-WebSocket-Accept.") }
+                accept = true
+            }
+            "sec-websocket-extensions" => { fail protocol_error("The server selected an unoffered extension.") }
+            "sec-websocket-protocol" => {
+                if !chosen.is_empty() || !offered.contains(h.value) { fail protocol_error("Unexpected WebSocket protocol.") }
+                chosen = h.value.clone()
+            }
+            _ => {}
+        }
+    }
+    if !upgrade || !connection || !accept { fail protocol_error("Missing WebSocket upgrade headers.") }
+    chosen
+}
+
+priv fn failed(fault: net.h1.Fault) -> model.contract.Failure {
+    let kind: model.contract.FailureKind = match fault {
+        .ConnectTimeout | .Timeout => model.contract.FailureKind.Timeout
+        .Connect => .Refused
+        .Resolve => .Resolve
+        .Cancelled => .Cancelled
+        .Request => .InvalidRequest
+        .Disconnected | .Transport | .Poll => .Closed
+        _ => .Protocol
+    }
+    .{ kind, phase: if fault is .Resolve { .Resolve } else if fault is .Connect | .ConnectTimeout { .Connect } else { .Wait }
+        detail: "WebSocket handshake failed ($fault)." }
+}
+
+/// Ask for a switch over HTTP/1.1. The caller owns redirects and must close the client.
+pub fn handshake(mut client: net.h1.Client, w: model.contract.WireRequest, via: Option<net.proxy.Via>) -> Answer
+    needs { net.r#loop.Transport, std.sys.Random } fails { model.contract.Failure } {
+    if via is .Some(v) && !v.tunnel { fail invalid("WebSocket requires a proxy tunnel.") }
+    let url = std.url.parse(w.url) ?? fail invalid("Invalid WebSocket address.")
+    let secure = url.scheme == "https"
+    if !secure && url.scheme != "http" { fail invalid("Unsupported WebSocket scheme.") }
+    let target = if url.path.is_empty() { "/" } else { url.path.clone() }
+    if url.query is .Some(q) { target.push("?$q") }
+    let nonce = std.sys.Random.bytes(16) ?? fail invalid("Cannot generate a WebSocket key.")
+    if nonce.len() != 16 { fail invalid("Incomplete WebSocket key.") }
+    let key = std.enc.base64_str(nonce, .Standard)
+    let offered = offers(w.headers)?
+    let route = net.pool.Key {
+        host: url.host.clone(), port: url.port ?? (if secure { 443u16 } else { 80u16 }), scheme: if secure { .Https } else { .Http }
+        proxy: if via is .Some(v) { v.server.identity() } else { "" }
+    }
+    let limit = if w.options.timeout_ms == 0 { std.u64.MAX } else { w.options.timeout_ms.saturating_mul(1000000) }
+    let r = net.h1.Request {
+        method: "GET", target, key: route, via: via.clone(), headers: fields(w.headers, key)?, connect_ns: limit, timeout_ns: limit
+    }
+    let a = Answer {}
+    let result = client.upgrade(r, mut a)
+    let t = result.times
+    a.timing = .{ resolve: t.resolve, connect: t.connect, tls: t.tls, wait: t.first_byte.saturating_sub(t.resolve + t.connect + t.tls),
+        receive: t.total.saturating_sub(t.first_byte), total: t.total }
+    if result.fault is .Some(f) && !(a.complete && a.head.status >= 200) { a.failure = .Some(failed(f)) }
+    else if a.head.status == 101 {
+        match try accepted(a.head, key, offered) {
+            .Ok(name) => a.protocol = name.clone()
+            .Err(f) => {
+                a.failure = .Some(f.clone())
+                client.switched { mut _io, _id => () }
+            }
+        }
+    }
+    a
+}

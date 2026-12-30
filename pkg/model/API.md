@@ -79,7 +79,7 @@ tests: `provide { model.contract.Files.Fake } { ... }`.
 
 | Service | Operations | Fake, and what drives it |
 |---|---|---|
-| `Files` | `read` `write` `create` `replace` `remove` `info` `list` `make_folder` `move_to` `trash` `enter` `real_path` `was_empty` · plans: `remember` `unfinished` `forget` `claim` `release` | `Files.Fake` · `FilesControl`: `put` `text_of` `fail_next` `trashed` |
+| `Files` | `read` `write` `create` `replace` `supersede` `remove` `info` `list` `make_folder` `move_to` `trash` `enter` `real_path` `was_empty` · plans: `remember` `unfinished` `forget` `claim` `release` `follow` `done` `progress` `expect` | `Files.Fake` · `FilesControl`: `put` `text_of` `fail_next` `trashed` `trash_to` |
 | `Transport` | `start` `next` `cancel` | `Transport.Fake` · `TransportControl`: `reply` `reply_once` `requests`; build events with `answer(status, body)` and `refusal(kind, phase)` |
 | `Clock` | `now` `wall` `sleep` | `Clock.Fake` · `ClockControl`: `advance` |
 | `Secrets` | `get` `put` `remove` `keys` | `Secrets.Fake` · `SecretsControl`: `fail_next` |

@@ -26,16 +26,17 @@ let summary = runner.batch.run(suite, options, stop)
 - ทุกครั้งที่ส่งใช้ `Job.snapshot` แยกกัน แถวที่ออกพร้อมแถวอื่นหรือแซงแถวก่อนหน้า (รวมแถวที่รอ Keychain) ต้องเทียบ cookie ทุก hop ณ เวลาที่ส่งกับ jar หลังรวมผลแถวก่อนหน้าตามลำดับ รวม cookie จาก redirect ของตัวเองด้วย ถ้าต่างกันให้ทิ้งผลแล้วส่ง GET, HEAD หรือ OPTIONS ซ้ำ การหมดอายุระหว่างรอรายงานอย่างเดียวไม่ทำให้ส่งซ้ำ และไม่นับเวลารอนี้ใน `Max-Age` บวกของคำตอบที่รอคิว
 - การลองซ้ำรอเฉพาะงานของ host เดียวกัน แถวที่อ่านตัวแปรยังรอผู้เขียน และแถวที่ต้องส่งเดี่ยวยังรอแถวก่อนหน้าทั้งหมด รายงานตามลำดับเสมอ เมื่อหยุดให้เก็บผลที่สิ้นสุดแล้วและทิ้ง cookie ของผลที่ต้องยกเลิก
 - หลังได้ session ครั้งแรก ถ้าลองซ้ำแล้ว cookie ไม่เปลี่ยน ให้แถวที่ค้างส่งซ้ำพร้อมกันได้ ถ้าในช่วงที่ส่งซ้อนหรือลองใหม่ host เปลี่ยน cookie ที่ส่งไปด้วยครบสองครั้ง ให้ส่งทีละแถวตลอดการรันที่เหลือ คำตอบที่ไม่เปลี่ยนค่าไม่ล้างตัวนับ
-- ให้ `runner.batch.Steps.Checks` เก็บตัวแปรแล้วทำ assertion เมื่อเพิ่มสคริปต์ให้แทนด้วย layer ของ `Steps` ที่บอกชื่อที่อ่านและเขียนผ่าน `access`
-- `Access.checks_only: bool` ให้ `Steps.Checks` ตรวจคำตอบบนงานที่รับข้อมูล สคริปต์ที่ต้องเรียก `Steps.after` ใช้ค่าเริ่มต้น `false`
+- `runner.batch.Steps.Scripts(kit, rights)` เก็บตัวแปร ทำ assertion และรันสคริปต์ ดู [`runner.pipeline`](#runnerpipeline-สคริปต์ของ-request) · `Steps.Checks` เหมือนกันแต่ไม่รันสคริปต์
+- `Access.checks_only: bool` คือตัวที่มีแต่ assertion กับตัวแปรจากคำตอบ ตัวรันตรวจให้บนงานที่รับข้อมูล layer ที่ต้องได้เรียก `Steps.after` ใช้ค่าเริ่มต้น `false`
 - ระบุ `opaque` เมื่อไม่รู้ชื่อ เปลี่ยน cookie ส่งเอง หรือควบคุมลำดับ ใช้ `step.stop.requested()` ตรวจการยกเลิกในสคริปต์
 - `Steps.after(job: request.send.Job, reply: Reply, step: Step) -> Review` ยืมคำตอบจริงผ่าน `reply.answer` รวมถึง URL, header, body และ trailer เช่นเดียวกับ `Steps.Checks` ที่ใช้ `script.check.reading`, `capture` และ `run` ก่อนปิดบังค่า
-- `Reports.emit(.Result)` ได้คำตอบที่ปิดบังค่าแล้ว รวมข้อความของ assertion, test, reason และชื่อคำขอถัดไป `Summary.issues` กับ `Summary.problems` ปิดบังค่าเช่นกัน ส่วน `Summary.layers` และ `Summary.changes` เก็บค่าจริงที่เก็บจากคำตอบเพื่อใช้ต่อ ห้ามส่งสองฟิลด์นี้เข้า log หรือรายงาน โดย changes เก็บการแก้ไขล่าสุดต่อระดับและชื่อ รวมการลบ
+- `Reports.emit(.Result)` ได้คำตอบที่ปิดบังค่าแล้ว รวมข้อความของ assertion, test, reason และชื่อคำขอถัดไป `Summary.issues` กับ `Summary.problems` ปิดบังค่าเช่นกัน ส่วน `Summary.layers` และ `Summary.changes` เก็บค่าจริงจากคำตอบและสคริปต์เพื่อใช้ต่อ ห้ามส่งสองฟิลด์นี้เข้า log หรือรายงาน โดย changes เก็บการแก้ไขล่าสุดต่อระดับและชื่อทุกระดับ รวมการลบ ค่าลับยังเป็น `Sensitive.Unsaved`
 - `script.check.review(input: Inspection, fill: |move str| -> Filled, hide: |str| -> str) -> Vec<model.contract.AssertionResult>` รับ `Inspection { rows, known, stop }` ที่ยืมรายการ assertion, คำตอบจริงกับตัวแปร และสัญญาณหยุด ใช้ `fill` เติมตัวแปรก่อนเปรียบเทียบและ `hide` ปิดค่าลับเมื่อทำข้อความแสดงผล
 - ข้อความ assertion ปิดค่าลับก่อนตัดที่ 200 ไบต์ รวมค่าลับที่อยู่ใน JSON, form หรือ query ของตัวแปรที่เก็บจากคำตอบ เมื่อหยุดระหว่างปิดบัง body ให้ดูข้อความใน `reason` กับ body ที่ได้แทนข้อมูลส่วนที่อ่านไม่ครบ ขนาดใช้ `Response.wire_size` เสมอเมื่อมีค่านี้
 - ให้ layer ของ `runner.batch.Reports` รับ `emit(move event: runner.batch.Event)` แล้วส่งต่อทันที การรอใน layer นี้จะถ่วงการยกเลิก
 - `run(suite: runner.plan.Suite, options: Options, stop: Stop) -> Summary` เติมช่องว่างทันทีเมื่อมีงานที่พร้อม เก็บคำตอบที่รอรายงานได้ 96 ตัว เมื่อขนาด body ที่รอรวมกับค่าประมาณของตัวที่กำลังส่ง (ใช้ขนาดล่าสุด) ถึง 256 MB งดเริ่มงานเพิ่มจนกว่าจะรายงานได้
 - GET, HEAD และ OPTIONS ที่ส่งซ้อนกันแล้วไม่ผ่านจะลองเดี่ยวอีกครั้ง รวม 429 กับ 5xx ยกเว้นมีการตรวจและผ่านทุกข้อ
+- ผลที่ล้มเพราะ proxy (`FailureKind.Proxy`) ไม่ถูกส่งซ้ำเองไม่ว่าเพราะอะไร รวมกรณี cookie เปลี่ยน เพราะรหัส proxy ที่ผิดนับทุกครั้งและอาจทำให้บัญชีถูกล็อก
 - `State` บอกช่วงของการรัน `Waiting` บอกสาเหตุ `Running` แจ้งทุกครั้งที่ส่ง รวมครั้งที่ลองใหม่ `at` มี request id, round และ index เริ่มที่ 0
 - `Waiting { at: Place, why: Wait, variable: str, waits_for: Option<u64> }` มีชื่อใน `variable` เมื่อรอค่า และตำแหน่ง request ที่รอใน `waits_for` โดย `why` ยังใช้ `Variable(model.Id)` หรือ `Barrier` ได้เหมือนเดิม
 - `Result` มี `next_request_name: str` (ว่างเมื่อไม่ได้สั่งข้ามไปชื่ออื่น) กับ `should_stop_runner_execution: bool` และส่ง `model.contract.SendResult` ตามลำดับพร้อม `reason` เมื่อข้าม ผู้รับเป็นเจ้าของ body เลือกเก็บหรือทิ้งได้
@@ -45,6 +46,72 @@ let summary = runner.batch.run(suite, options, stop)
 - `issues: Vec<Problem>` เก็บ `at: Place` และ `message: str` ทุกปัญหา ส่วน `problems: Vec<str>` เป็นข้อความเดิมสำหรับหน้ารัน
 - `overlap_percent` นับช่วงที่ worker ทำงานจริงของครั้งที่นำมารายงาน หารด้วยจำนวนที่ผ่าน ไม่ผ่าน หรือเกิดข้อผิดพลาด ไม่รวมตัวที่ยกเลิกหรือข้าม
 - เก็บ `summary.alone` ใส่ `options.alone` ครั้งหน้าเมื่อ id ยังตรงกัน ถ้าเปิดใหม่ให้จับคู่ id กับ path ก่อนบันทึก
+
+## `runner.pipeline` สคริปต์ของ request
+
+```blood
+let kit = runner.pipeline.Kit.new()?                              // ชุดเดียวทั้งแอป
+let searches = fork { kit.serve() }                               // จนกว่าจะ kit.stop()
+
+let v = runner.pipeline.Visit { path: "auth/login.api", stop, time: runner.pipeline.now() }
+let p = runner.pipeline.before(kit, mut job, v)                   // pre_request ทุกระดับ แล้วแก้ job ตามนั้น
+let result = if p.refused is .Some(why) { model.contract.SendResult { request: id, outcome: why.clone() } }
+    else { request.send.collect(id, request.send.Sends.send(move job)) }
+let review = runner.pipeline.after(kit, move p, mut result, v)    // ตัวแปรจากคำตอบ, post_response, assertion, tests
+```
+
+- `Kit.new() -> Kit needs { std.sys.Random } fails { script.engine.Failure }` ใช้พร้อมกันได้จากทุก thread ผ่าน view ปิดด้วย `stop()` รอ `serve` จบ แล้ว `release()`
+- `before(kit: Kit, mut job: request.send.Job, v: Visit) -> Passage` และ `after(kit: Kit, move p: Passage, mut result: model.contract.SendResult, v: Visit) -> runner.batch.Review` ใช้ `std.tasks.Tasks` รันบนงานเบื้องหลัง ถือ `Passage` ข้ามการส่งโดยไม่ต้องเปิดดู
+- `Visit` มี `path` ของไฟล์ `.api` นับจากโฟลเดอร์ collection, `stop: view std.sync.Atomic<bool>` ที่ยกจาก thread ไหนก็ได้ (สคริปต์จบใน 50 ms), `time` จาก `now()`, `mode`, `trusted`, `iteration`, `iterations` และ `veil` ซึ่งรู้ค่าลับที่ได้ระหว่างส่ง เช่น token ของ OAuth 2 การส่งทีละตัวขอจาก `Sends.veil(id)` แล้วใส่ก่อน `after` และใช้ตัวเดิมต่อกับ `Keepsake.covered` ได้
+- `Passage.refused: Option<model.contract.Outcome>` มีค่าเมื่อห้ามส่ง: `.Skipped` จาก `skipRequest` (หรือ `stopExecution` ในการรันทั้งชุด), `.Failed(.InvalidRequest)` เมื่อสคริปต์พังหรือตั้งค่าที่ส่งไม่ได้, `.Failed(.Cancelled)` เมื่อถูกหยุด เรียก `after` ต่อเสมอ ผลเทสต์กับข้อความที่ได้ก่อนนั้นจะอยู่ครบ
+- `Review.outcome.changes` คือตัวแปรที่คำตอบและสคริปต์เปลี่ยน ทุกระดับ ตามลำดับ ใส่ใน job ถัดไปด้วย `runner.batch.take_in(mut job, changes)` · `tests` รวมแถวของสคริปต์ที่พัง · `printed` และ `error` พร้อมแสดง · `next` กับ `stop` มีผลเฉพาะตอนรันทั้งชุด · `Review.problems` บอกสคริปต์ที่ไม่ได้รัน เช่น JavaScript ที่ยังไม่ได้แปลง · `Review.replaced` คือ body ที่สคริปต์วางแทนของจริง มีเฉพาะเมื่อสคริปต์เปลี่ยน
+- `runner.batch.unseal(mut job, keys, stop)` อ่านค่าลับที่ `wanted` บอกจาก Keychain ลงใน job ก่อนเรียก `before` ใช้บนงานเบื้องหลังเพราะ Keychain อาจถามรหัสผู้ใช้
+- `res.setBody` เปลี่ยน body ใน `result` ให้แสดง body นั้นแทน โดยปิดค่าลับแล้ว ส่วนคำตอบที่สคริปต์ไม่ได้แก้คืนตามที่ได้มา
+- ข้อความจากสคริปต์ปิดค่าลับก่อนตัดเสมอ รวมค่าลับที่ขาดครึ่งหรืออยู่ใน JSON
+- `wanted(kit: Kit, job: request.send.Job, v: Visit) -> Vec<model.contract.SecretKey>` คือค่าลับที่สคริปต์อ่านแต่ job ยังไม่มี ให้เปิดใส่ `job.secrets` ก่อน `before` คืนว่างเมื่อไม่ได้เชื่อถือ collection
+- `access(kit: Kit, job: request.send.Job) -> runner.plan.Access` อ่านจากตัวสคริปต์ว่าแตะตัวแปรชื่อไหน ชื่อที่คำนวณ, `bru` ที่ถูกส่งต่อ, การควบคุมลำดับ และการเปลี่ยน method เป็นตัวที่ไม่ใช่ GET, HEAD, OPTIONS ได้ `opaque` เมื่อไม่แน่ใจก็ `opaque`
+- ไฟล์หนึ่งใช้ VM ใหม่ต่อหนึ่งช่วง โค้ดนอกฟังก์ชันรันทุกช่วงที่ไฟล์นั้นมีฟังก์ชัน พังระดับไหนหยุดระดับที่เหลือของช่วงนั้น แต่ `post_response` ที่พังไม่หยุด assertion และ `tests`
+- สคริปต์ที่รันพร้อมกันใช้หน่วยความจำรวมไม่เกิน 448 MB ตัวที่เกินรอคิว จึงไม่พังเพราะตัวข้าง ๆ
+- เพิ่มโมดูลใหม่ที่ `modules()` ใน `kit.blood` และวาง layer ใน `start` ของ `play.blood` ชื่อที่ต้องรันเดี่ยวเพิ่มใน `touched.blood`
+
+### ตอนรันทั้งชุด
+
+```blood
+provide { request.send.Sends.Live(hub), runner.batch.Steps.Scripts(kit, .{ time: runner.pipeline.now() }), Log(board) } {
+    runner.batch.run(suite, options, stop)
+}
+```
+
+- `runner.batch.Rights { time, mode: .Runner, trusted: false }` · CLI ใช้ `mode: .CommandLine` · `trusted` คือผู้ใช้ยอมให้สคริปต์ของ collection นี้อ่านค่าลับ
+- สคริปต์รันบน thread ที่รอคำตอบของ request นั้น ตัวที่ส่งพร้อมกันจึงรันสคริปต์พร้อมกัน `Steps.lend` คือทางที่ layer ให้ยืม `Tools` layer อื่นไม่ต้องเขียน · `Running` แจ้งก่อน `pre_request`
+- รอกันเฉพาะตัวที่อ่านชื่อที่ตัวก่อนหน้าเขียน ตัวที่อ่านและเขียนชื่อเดียวกันรอทุกตัวก่อนหน้า ตัวที่ `opaque` ส่งเดี่ยว ถ้าสคริปต์อ่านเวลาตอบ การรันทั้งชุดจะส่งทีละตัว
+- **แถวที่ถูกส่งซ้ำเริ่มใหม่ทั้งหมด**: job ใหม่ แล้วรัน `pre_request` และทุกช่วงอีกครั้ง ตัวแปร ผลเทสต์ ข้อความที่พิมพ์ และ cookie ของรอบแรกถูกทิ้ง มีแค่เซิร์ฟเวอร์ที่เห็นสองครั้ง ส่งซ้ำได้หรือไม่ดูจาก method ที่สคริปต์ตั้งไว้ ตัวที่ส่งเดี่ยวหรือถูกสคริปต์ห้ามส่งไม่ส่งซ้ำ
+- `Event.Result.printed: Vec<str>` คือสิ่งที่สคริปต์ของแถวนั้นพิมพ์ ปิดค่าลับแล้ว
+- `runner.plan.Needs.optional` คือค่าลับที่มีแต่สคริปต์เอ่ยชื่อ ตัวรันเปิดให้ครั้งเดียวต่อการรัน ถ้าไม่มี request ยังส่งได้
+
+### ราคา
+
+Apple M4, release, 2026-12-30 · `QUEUE_WAIT=600 tools/queue.sh alone tools/blood.sh test --release --show-output --tag slow pkg/runner/pipeline/cost_tests.blood` · เวลาของ `before` รวม `after` ไม่รวมการส่ง ค่ากลางของ 21 รอบ รอบละ 200 ครั้ง
+
+| งาน | เวลา |
+|---|---:|
+| ไม่มีสคริปต์ | 0.1 µs |
+| ฟังก์ชันว่างหนึ่งช่วง | 13.2 µs |
+| ฟังก์ชันว่างหนึ่งช่วง ในไฟล์ที่มี `require("js")` | 19.5 µs |
+| `test` เดียว ตรวจห้าข้อ | 41.2 µs |
+| เหมือนข้อบน และอีก `test` ที่ใช้ `Nil()` | 86.2 µs |
+| `pre_request` สามระดับ ระดับละ `setHeader`, `getEnvVar`, `setVar` | 91.7 µs |
+
+- รันทั้งชุด GET 1,000 ตัว เซิร์ฟเวอร์ตอบใน 20 ms ตัวละหนึ่ง `test` ห้าข้อ ใช้ 1425 ms ไม่มีสคริปต์ใช้ 1393 ms ถ้าเซิร์ฟเวอร์ตอบทันทีใช้ 26.3 กับ 23.6 ms ดู [V7](batch/v7.md#scripts-2026-12-30)
+- `Kit.new` ใช้ 2.5 ms ครั้งเดียว
+- แม่แบบของ VM มีสองตัว ไฟล์ที่เรียก `require("js")` จริงใช้ตัวใหญ่ คำนี้ในคอมเมนต์หรือในข้อความไม่นับ
+
+| แม่แบบ | เวลาสร้าง | หน่วยความจำ | เวลาเพิ่มต่อหนึ่งช่วง |
+|---|---:|---:|---:|
+| ปกติ | 0.34 ms | 66 KiB | – |
+| มี `js` | 0.55 ms | 77 KiB | 6.3 µs |
+
+- `Nil()`, `a("table")` และการเทียบที่ซับซ้อนโหลดส่วนที่สองของ `script.expect` เพิ่มราว 45 µs ต่อหนึ่งช่วง
 
 ## `runner.load.stats` สถิติของการยิงโหลด
 

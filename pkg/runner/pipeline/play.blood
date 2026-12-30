@@ -1,0 +1,110 @@
+// Runs the scripts of one phase.
+namespace runner.pipeline
+
+@derive(Copy)
+priv struct Act {
+    kit: view Kit
+    levels: view Vec<Level>
+    /// Its place in `PHASES`.
+    phase: u64
+    flow: model.ScriptFlow
+    shade: view Shade
+    time: Time
+}
+
+/// Runs the function of the phase in every file that has it, on an outcome of its own. When one breaks, the ones after it do
+/// not run, and what was done until then stays.
+priv fn perform(mut s: script.api.http.State, act: Act) -> Option<script.engine.Kind> needs { std.tasks.Tasks } {
+    s.outcome = model.contract.ScriptOutcome {}
+    s.clears = []
+    if !act.levels.any({ l => l.facts.has[act.phase] }) { return .None }
+    s.context.phase = PHASES[act.phase]
+    let broken = in_order(mut s, act)
+    learn(act.shade, s.secrets)
+    if s.context.trusted { close(mut s.outcome.changes, act.shade) }
+    broken
+}
+
+priv fn in_order(mut s: script.api.http.State, act: Act) -> Option<script.engine.Kind> needs { std.tasks.Tasks } {
+    let count = act.levels.len()
+    for i in 0..count {
+        // The request comes last before it is sent, and first with its answer.
+        let inward = act.phase == 0 || act.flow is .Sequential
+        let level = act.levels[if inward { i } else { count - 1 - i }]
+        if !level.facts.has[act.phase] { continue }
+        let broken = play(mut s, act, level)
+        if broken.is_some() { return broken }
+    }
+    .None
+}
+
+priv fn play(mut s: script.api.http.State, act: Act, level: Level) -> Option<script.engine.Kind> needs { std.tasks.Tasks } {
+    let clock = clock_of(act.kit, act.time)
+    set_clock(mut s.context, clock)
+    let state = std.sync.Mutex.new(std.mem.replace(mut s, script.api.http.State.new(.{ phase: .PreRequest })))
+    let rows = std.sync.Mutex.new(Vec.new<model.contract.TestResult>())
+    let begun = std.sync.Atomic.new(false)
+    let ended = try start(level, .{ kit: act.kit, phase: act.phase, state, rows, begun, shade: act.shade, clock })
+    s = std.sync.Mutex.into_inner(move state)
+    s.outcome.tests.append_move(std.sync.Mutex.into_inner(move rows))
+    let .Err(failure) = move ended else { return .None }
+    let kind = failure.kind
+    learn(act.shade, s.secrets)
+    s.outcome.error = .Some(explained(move failure, level, begun.load(.Acquire), act.shade))
+    .Some(kind)
+}
+
+priv fn never() -> f64 { 0.0 }
+
+priv fn start(level: Level, scene: Scene) needs { std.tasks.Tasks } fails { script.engine.Failure } {
+    let kit = scene.kit
+    let how = script.engine.Run.new(scene.shade.stop, kit.memory)
+    let program = program_in(kit.shelf, level.text, how)?
+    defer program.release()
+    let filler = script.api.bru.Interpolation { fill: fill }
+    // `Stage` answers both, because these cannot see the clock.
+    let inputs = script.ported.Inputs { now: never, random: never }
+    let template: view script.engine.Template = if level.facts.touched.ported { kit.ported } else { kit.plain }
+    provide {
+        script.engine.Host.Nothing, script.value.Json(kit.json), script.api.http.Http(scene.state, kit.http)
+        script.api.bru.Bru(scene.state, filler), script.expect.Tests(kit.expect, scene.rows, PHASES[scene.phase])
+        script.ported.Runtime(kit.js, inputs), Stage(scene)
+    } {
+        let ended = program.with { ready => try script.api.http.run(template, ready, .{ how, state: scene.state }) }
+        ended?
+    }
+}
+
+/// The VM ends a longer message without saying so.
+priv const LONGEST: u64 = 4000
+
+/// What went wrong, in the words of the person's own file.
+priv fn explained(move f: script.engine.Failure, level: Level, begun: bool, s: Shade) -> model.contract.ScriptError {
+    // Two calls that nobody wrote: the one of the file, and the one that the file makes at its end.
+    leave_out(mut f.calls, 1)
+    if begun { leave_out(mut f.calls, call_line(level.text, level.facts)) }
+    let last = line_at(level.text, level.text.len())
+    place_in(mut f.at, level.file, last)
+    for call in mut f.calls { place_in(mut call, level.file, last) }
+    let end = f.message.floor_char_boundary(std.num.min(f.message.len(), LONGEST))
+    let cut = end < f.message.len()
+    f.message = shaded(s, f.message[..end].clone(), cut)
+    if cut { f.message.push(CUT) }
+    let code = shaded(s, level.text, false)
+    // A secret of many lines would move all that come after it.
+    let source: Option<str> = if line_at(code, code.len()) == last { .Some(move code) } else { .None }
+    let message = script.trace.text(f, { name => if name == level.file { source.clone() } else { .None } })
+    .{ message, file: f.at.script.clone(), line: f.at.line }
+}
+
+/// The outermost call, if it is this one. Of very many calls the outer ones are missing.
+priv fn leave_out(mut calls: Vec<script.engine.Place>, line: u32) {
+    let count = calls.len()
+    if count > 0 && calls[count - 1].script == FILE && calls[count - 1].line == line { calls.truncate(count - 1) }
+}
+
+priv fn place_in(mut p: script.engine.Place, file: str, last: u32) {
+    if p.script != FILE { return }
+    p.script = file.clone()
+    p.line = std.num.min(p.line, last)
+}

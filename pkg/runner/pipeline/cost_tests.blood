@@ -1,0 +1,99 @@
+// What scripts cost. The numbers in API.md come from here, in release and with the machine to itself.
+namespace runner.pipeline
+
+priv const CHECKS: str = """
+    function tests()
+      test("is ready", function()
+        expect(res.status).to.equal(200)
+        expect(res.body).to.have.property("ok", true)
+        expect(res.body.ok).to.be.True()
+        expect(res.body.ok).to.be.a("boolean")
+        expect(res.status).to.Not.equal(404)
+      end)
+    end
+    """
+
+priv const CHANGES: str = """
+    function pre_request()
+      req.setHeader("X-Place", bru.getEnvVar("place"))
+      bru.setVar("seen", "yes")
+    end
+    """
+
+priv fn priced_job(scripts: [str]) -> request.send.Job {
+    let ids = model.Ids.new()
+    let out = request.send.Job { request: .{ id: ids.next(), name: "get", url: "http://127.0.0.1:1/slow" } }
+    out.context.folders = [.{ id: ids.next(), name: "outer" }]
+    out.context.environment = .{ id: ids.next(), name: "local", variables: [.{ name: "place", value: "here" }] }
+    if scripts.len > 0 { out.request.script.lua = scripts[0].clone() }
+    if scripts.len > 1 { out.context.folders[0].defaults.script.lua = scripts[1].clone() }
+    if scripts.len > 2 { out.context.collection.defaults.script.lua = scripts[2].clone() }
+    out
+}
+
+priv fn ready_answer(id: model.Id) -> model.contract.SendResult {
+    let head = model.contract.ResponseHead { status: 200, headers: [.{ name: "Content-Type", value: "application/json" }] }
+    .{ request: id, outcome: .Answered(.{ head: move head, body: std.bytes.of_str("{\"ok\":true}") }) }
+}
+
+/// Microseconds that `before` and `after` take together, in the middle of 21 rounds.
+priv fn price(kit: Kit, scripts: [str]) -> str needs { std.tasks.Tasks, std.sys.Clock } {
+    let stop = std.sync.Atomic.new(false)
+    let v = Visit { path: "outer/get.api", stop, time: now() }
+    let rounds: Vec<u64> = []
+    for _ in 0..21 {
+        let jobs = [priced_job(scripts) for _ in 0..200]
+        let results = [ready_answer(j.request.id) for j in jobs]
+        let start = std.perf.now_ns()
+        for i in 0..jobs.len() {
+            let p = before(kit, mut jobs[i], v)
+            let review = after(kit, move p, mut results[i], v)
+            assert went_well(review)
+        }
+        rounds.push((std.perf.now_ns() - start) / jobs.len())
+    }
+    rounds.sort()
+    std.text.fmt_f64_fixed(rounds[10].to_f64() / 1000.0, 1)
+}
+
+priv fn went_well(r: runner.batch.Review) -> bool { r.outcome.error.is_none() && r.outcome.tests.all({ t => t.status is .Passed }) }
+
+/// Milliseconds to make a template and the memory that one takes, from 200 of them.
+priv fn template_price(ported: bool) -> (str, str) fails { script.engine.Failure } {
+    let all = modules()
+    if ported { all.push(script.ported.module()) }
+    let made: Vec<script.engine.Template> = []
+    for seed in 0u64..40 { made.push(script.engine.Template.new(all, seed)?) }
+    let (start, size) = (std.perf.now_ns(), std.perf.rss_bytes() ?? 0)
+    for seed in 0u64..200 { made.push(script.engine.Template.new(all, seed)?) }
+    let (end, full) = (std.perf.now_ns(), std.perf.rss_bytes() ?? 0)
+    (std.text.fmt_f64_fixed((end - start).to_f64() / 200e6, 2), std.text.fmt_f64_fixed((full - size).to_f64() / 200.0 / 1024.0, 0))
+}
+
+@tag("slow")
+test "what a send costs with and without scripts" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (ms, size) = template_price(false)?
+        let (longer, bigger) = template_price(true)?
+        let told = "plain template: $ms ms, $size KiB\ntemplate with js: $longer ms, $bigger KiB\n"
+        let start = std.perf.now_ns()
+        let kit = Kit.new()?
+        told.push("Kit.new: ${(std.perf.now_ns() - start) / 1000} us\n")
+        scope {
+            let searches = fork { kit.serve() }
+            let cases: Vec<(str, Vec<str>)> = [
+                ("no script", [])
+                ("an empty function", ["function tests() end"])
+                ("an empty function with js", ["local js = require('js') function tests() end"])
+                ("one test of five checks", [CHECKS.clone()])
+                ("the same and Nil", [CHECKS.replace("test(", "test('late', function() expect(res.body.late).to.be.Nil() end) test(")])
+                ("pre_request on three levels", [CHANGES.clone(), CHANGES.clone(), CHANGES.clone()])
+            ]
+            for (name, scripts) in cases { told.push("$name: ${price(kit, scripts)} us\n") }
+            kit.stop()
+            searches.join_ok()
+        }
+        kit.release()
+        std.sys.Stdio.write_out(told)?
+    }
+}

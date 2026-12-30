@@ -1,0 +1,90 @@
+// Secrets in the scripts of a run.
+namespace runner.pipeline
+
+/// Requests with scripts in a collection whose variable `key` is a secret in the store.
+priv fn sealed_suite(t: Town, rows: Vec<(str, str)>) -> runner.plan.Suite {
+    let suite = suite_of(t, rows)
+    suite.context.environment.variables.push(.{ name: "key", secret: .Some(.Stored("key")) })
+    suite
+}
+
+priv fn store_key(text: str) needs { model.contract.Secrets } {
+    let key = model.contract.SecretKey { folder: "/made/up", environment: "local", name: "key" }
+    assert (try model.contract.Secrets.put(key, model.Secret.new(text.clone()))) is .Ok(_)
+}
+
+priv fn trusted_walk(t: Town, suite: runner.plan.Suite) -> Tale needs { request.cookie.Cookies, std.tasks.Tasks, std.sys.Clock } {
+    let stop = runner.batch.Stop.new()
+    defer stop.release()
+    let options = runner.batch.Options {}
+    walk_with(t, suite, .{ options, stop, trusted: true })
+}
+
+/// Everything that a person sees of a run.
+priv fn all_of(tale: Tale) -> str {
+    let out = [told_of(line.result, line.printed) for line in tale.lines]
+    for why in tale.summary.problems { out.push(why.clone()) }
+    std.text.join(out, "\n")
+}
+
+@timeout(ms: 20000)
+test "scripts of a run read a secret with trust only, and nobody sees it afterwards" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        store_key(KEY)
+        town(4) { t =>
+            let code = "function pre_request() local k = bru.getEnvVar('key') req.setHeader('X-Key', k) bru.setVar('copy', 'a' .. k) print(k) test(k, function() error(k) end) end
+function tests() print(res.body.head) bru.setVar('part', k) expect(bru.getVar('copy')).to.equal(1) end"
+            let suite = sealed_suite(t, [("/one", code), ("/two?x={{copy}}", "function tests() print(bru.getVar('copy'), res.body.path) end")])
+            let tale = trusted_walk(t, suite)
+            let got = heard(t)
+            assert got[0].contains("X-Key: $KEY\r\n") && got[got.len() - 1].contains("/two?x=a$KEY ")
+            let seen = all_of(tale)
+            std.test.assert_eq_str("no piece of it", leak(seen, KEY), "")
+            assert seen.contains("Test Script Error") && seen.contains("> <hidden>")
+            assert tale.summary.layers[0].variables.any({ v => v.name == "copy" && v.secret is .Some(.Unsaved(s)) && s.open() == "a$KEY" })
+
+            let safe = walk(t, suite, .{})
+            let first = safe.lines[0].result
+            assert first.outcome is .Failed(f) && f.detail.contains("untrusted secret access") && !all_of(safe).contains("Zk9")
+        }?
+    }
+}
+
+@timeout(ms: 20000)
+test "a request waits for the names inside of a secret that only its script names" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        store_key("made-up-{{raw}}")
+        town(4) { t =>
+            let rows: Vec<(str, str)> = [("/slow/40", "function post_response() bru.setVar('raw', 'new') end")]
+            for i in 0u64..6 { rows.push(("/item/$i", "function pre_request() req.setHeader('X-Token', '{{key}}') end")) }
+            let suite = sealed_suite(t, rows)
+            suite.context.collection.defaults.pre_vars = [.{ name: "raw", value: "old" }]
+            let tale = walk(t, suite, .{})
+            let got = heard(t)
+            assert tale.summary.passed == 7 && got.len() == 7
+            for text in got[1..] { std.test.assert_eq_str("token", line_after(text, "x-token:"), "made-up-new") }
+            // They waited for the first one, not for each other.
+            assert tale.summary.overlapped >= 4 && tale.summary.serial is .None
+        }?
+    }
+}
+
+@timeout(ms: 20000)
+test "a script fills a secret variable that has no value yet, and only with trust" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        town(4) { t =>
+            let rows: Vec<(str, str)> = [("/login", "function post_response() bru.setEnvVar('key', res.body.token) end"), ("/item", "function pre_request() req.setHeader('X-Token', '{{key}}') end")]
+            let suite = sealed_suite(t, rows)
+            let tale = trusted_walk(t, suite)
+            assert tale.summary.passed == 2 && heard(t).len() == 2
+            assert tale.summary.changes.len() == 1 && tale.summary.changes[0].value is .Some(.Unsaved(s)) && s.open() == "made-up-1"
+            // The answer of the login is shown as it came.
+            let sent = tale.lines[1].result.timeline.exchanges[0].sent.headers.clone()
+            assert sent.any({ h => h.name == "X-Token" && h.value == "<hidden>" })
+
+            let safe = walk(t, suite, .{})
+            assert safe.lines[0].result.tests.any({ row => row.script_error && row.message.contains("untrusted secret access") })
+            assert safe.lines[1].result.outcome is .Failed(_) && safe.summary.changes.is_empty()
+        }?
+    }
+}

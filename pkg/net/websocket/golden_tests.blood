@@ -1,0 +1,116 @@
+namespace net.websocket
+
+priv fn opened(cfg: http.WsClientConfig) -> http.WsClient fails { http.WsError, std.Malformed } {
+    let nonce = [0u8; 16]
+    let text = b"the sample nonce"
+    for i in 0u64..16 { nonce[i] = text[i] }
+    let ws = http.WsClient.connect("server.example.com", "/chat", nonce, [], .None, cfg)?
+    let req = std.text.from_utf8_slice(ws.tx_view())?
+    assert req.contains("\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n")
+    ws.consume_tx(ws.tx_view().len())
+    let events: Vec<http.WsEvent> = []
+    ws.receive("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n", mut events)?
+    assert events.len() == 1 && events[0] is .Opened { .. }
+    ws
+}
+
+priv struct Fed { events: Vec<http.WsEvent>, error: Option<http.WsError>, reply: Vec<u8> }
+
+priv fn feed(wire: str) -> Fed fails { http.WsError, std.Malformed } {
+    let ws = opened(http.WsClientConfig {})?
+    let events: Vec<http.WsEvent> = []
+    let bytes = raw(wire)?
+    let error: Option<http.WsError> = try { ws.receive(bytes, mut events)?; .None } catch { e => .Some(e) }
+    while ws.has_pending_reply() { let _ = ws.encode_next_reply([0u8; 4]) }
+    let reply: Vec<u8> = []
+    reply.push_bytes(ws.tx_view())
+    Fed { events, error, reply }
+}
+
+priv fn only(r: Fed, want: http.WsEvent) -> bool { r.events.len() == 1 && r.events[0] == want }
+
+priv fn close_reply(code_hex: str) -> Vec<u8> fails { std.Malformed } {
+    raw("888200000000$code_hex")?
+}
+
+test "golden ws: RFC 6455 section 5.7 examples and handshake key" {
+    assert http.websocket_accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    assert only(feed("810548656c6c6f")?, .Message(.Text("Hello")))
+    assert only(feed("010348656c80026c6f")?, .Message(.Text("Hello")))
+    let ping = feed("890548656c6c6f")?
+    assert only(ping, .Ping(b"Hello"))
+    assert ping.reply == raw("8a850000000048656c6c6f")?
+    let big = "827e0100"
+    for _ in 0u64..256 { big.push("61") }
+    assert only(feed(big)?, .Message(.Binary(Vec.filled<u8>(256, 'a'))))
+    let huge = "827f0000000000010000"
+    for _ in 0u64..65536 { huge.push("62") }
+    assert only(feed(huge)?, .Message(.Binary(Vec.filled<u8>(65536, 'b'))))
+    let ws = opened(http.WsClientConfig {})?
+    ws.send_text("Hello", [0x37u8, 0xfau8, 0x21u8, 0x3du8])?
+    assert std.bytes.eq(ws.tx_view(), raw("818537fa213d7f9f4d5158")?)
+}
+
+test "golden ws: masked server frame, reserved bits and opcodes fail with Close 1002" {
+    let masked = feed("818537fa213d7f9f4d5158")?
+    assert masked.error == .Some(.MaskedServerFrame) && masked.events.len() == 0
+    assert masked.reply == close_reply("03ea")?
+    for wire in ["c10141", "a10141", "910141", "8300", "8b00", "0900", "897e007e", "817e0005"] {
+        let r = feed(wire)?
+        assert r.error is .Some(_) && r.events.len() == 0 && r.reply == close_reply("03ea")?
+    }
+}
+
+test "golden ws: UTF-8 is checked across fragments and a bad text closes with 1007" {
+    assert feed("0101e080")?.error is .None
+    let split = feed("0101e08002b8aa")?
+    assert only(split, .Message(.Text("ส")))
+    for wire in ["8114cebae1bdb9cf83cebcceb5eda080656469746564", "0103eda0808000", "8102c328"] {
+        let r = feed(wire)?
+        assert r.error == .Some(.InvalidUtf8) && r.reply == close_reply("03ef")?
+    }
+}
+
+test "golden ws: codes 1005, 1006, 1015, 999 and a one-byte body are refused; empty close is 1005 to the user" {
+    for wire in ["880203ed", "880203ee", "880203f7", "880203e7", "880203ec", "8802ffff", "880103"] {
+        let r = feed(wire)?
+        assert r.error == .Some(.MalformedFrame) && r.events.len() == 0 && r.reply == close_reply("03ea")?
+    }
+    let empty = feed("8800")?
+    assert only(empty, .Closed(.Clean(.NoStatus))) && empty.reply == raw("888000000000")?
+    let own = feed("88050bb8627965")?
+    assert only(own, .Closed(.Clean(.Status { code: 3000, reason: "bye" }))) && own.reply == close_reply("0bb8")?
+    assert (try http.WsClose.try_new(1005, "")) is .Err(_) && (try http.WsClose.try_new(1006, "")) is .Err(_)
+}
+
+test "golden ws: a fragmented message with two pings inside, one byte at a time" {
+    let ws = opened(http.WsClientConfig {})?
+    let bytes = raw("010348656c890131000089013280026c6f")?
+    let events: Vec<http.WsEvent> = []
+    for i in 0u64..bytes.len() { ws.receive(bytes[i..i + 1], mut events)? }
+    assert events.len() == 3 && events[0] == .Ping(b"1") && events[1] == .Ping(b"2") && events[2] == .Message(.Text("Hello"))
+}
+
+test "limits ws: frame and message limits are ours to set, several subprotocols at once are not" {
+    let small = opened(http.WsClientConfig { max_frame_bytes: 4 })?
+    let events: Vec<http.WsEvent> = []
+    let five = raw("810548656c6c6f")?
+    let r = try small.receive(five, mut events)
+    assert r is .Err(e) && e is .TooLarge { .. }
+    let two = try http.WsClient.connect("localhost", "/", [0u8; 16], [], .Some("soap, wamp"), http.WsClientConfig {})
+    assert two is .Err(_)
+    let version = try http.WsClient.connect("localhost", "/", [0u8; 16], [("Sec-WebSocket-Version", "8")], .None, http.WsClientConfig {})
+    assert version is .Err(_)
+}
+
+test "attack ws: an upgrade refused with 401 tells the user the status, headers and body" {
+    let ws = http.WsClient.connect("localhost", "/", [0u8; 16], [], .None, http.WsClientConfig {})?
+    let events: Vec<http.WsEvent> = []
+    let r = try ws.receive("HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer realm=\"x\"\r\nContent-Length: 5\r\n\r\ntoken", mut events)
+    assert r is .Err(e) && e is .BadUpgrade { status: 401, .. }
+}
+priv fn raw(wire: str) -> Vec<u8> fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    let _ = out.push_hex_decoded(wire)?
+    out.into_vec()
+}

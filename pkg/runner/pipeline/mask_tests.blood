@@ -1,0 +1,186 @@
+namespace runner.pipeline
+
+priv const KEY: str = "Zk9-made-up-secret-Qw7"
+
+/// All that a person gets to see of a send, but for the answer.
+priv fn shown_of(s: Sent) -> str {
+    let o = s.review.outcome
+    let out = ["${t.name}|${t.message}|${t.expected}|${t.actual}" for t in o.tests]
+    for line in o.printed { out.push(line.clone()) }
+    for a in s.review.assertions { out.push("${a.expression}|${a.expected}|${a.actual}|${a.message}") }
+    for why in s.review.problems { out.push(why.clone()) }
+    if o.error is .Some(e) { out.push(e.message.clone()) }
+    if s.result.outcome is .Failed(f) { out.push(f.detail.clone()) }
+    std.text.join(out, "\n")
+}
+
+/// A piece of the secret that is long enough to help somebody, or its beginning right before a cut.
+priv fn leak(text: [u8], secret: [u8]) -> str {
+    for i in 0..secret.len - 4 { if holds(text, secret[i..i + 5]) { return "piece $i" } }
+    for n in 2u64..5 {
+        let end = secret[..n].to_vec()
+        end.append_move(std.bytes.of_str(CUT))
+        if holds(text, end) { return "beginning $n" }
+    }
+    ""
+}
+
+priv fn holds(text: [u8], piece: [u8]) -> bool { std.bytes.find(text, 0, text.len, piece) < text.len }
+
+priv fn secret_job(t: Town, lua: str, key: str) -> request.send.Job {
+    let j = job(t, lua)
+    j.context.environment.variables.push(.{ name: "key", secret: .Some(.Unsaved(model.Secret.new(key.clone()))) })
+    j
+}
+
+priv fn trusted_send(t: Town, move j: request.send.Job) -> Sent needs { std.tasks.Tasks, std.sys.Clock } {
+    let stop = std.sync.Atomic.new(false)
+    send_with(t, move j, .{ path: "get.api", stop, time: now(), trusted: true })
+}
+
+@timeout(ms: 60000)
+test "no secret and no piece of one is left in what scripts print, name, compare or break with" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        town(2) { t =>
+            let codes: Vec<str> = [
+                "print(k)", "print('a', { k }, k .. k)", "print(json.encode({ a = { k } }, 2))", "error(k)", "error('x ' .. k, 0)", "error({ message = k })"
+                "test('name ' .. k, function() end)", "test('t', function() error('no ' .. k) end)", "test('t', function() expect(k).to.equal('other') end)"
+                "test('t', function() expect({ a = k }).to.equal({ b = 1 }) end)", "test('t', function() expect(1, k).to.equal(2) end)"
+                "test('t', function() expect({ { { k } } }).to.include(k .. 'x') end)", "test('t', function() expect(k).to.match('^$') end)"
+                "test('t', function() expect.fail(k) end)", "expect(k).to.equal(1)", "bru.setVar(k .. '!', 1)", "req.setHeader(k .. '\\n', 1)"
+                "local s = bru.interpolate('<{{key}}>') print(s)", "print(json.encode(bru.getAllEnvVars()))", "print(res.getBody and k or k)"
+            ]
+            // At every place where a text can be cut.
+            for limit in [256u64, 1024, 164, 40, 38, 4000, 4096, 200] {
+                for less in [3u64, 9, 20] {
+                    let pad = "('.'):rep(${limit - less})"
+                    for code in ["test($pad .. k, function() end)", "error($pad .. k)", "error($pad .. k .. $pad)", "print($pad .. k)"
+                        "test('t', function() expect($pad .. k).to.equal('') end)", "test('t', function() expect(1, $pad .. k .. 'yy').to.equal(2) end)"
+                        "test('t', function() expect({ $pad .. k .. $pad }).to.equal({}) end)", "test('t', function() error($pad .. k .. $pad) end)"] {
+                        codes.push(code.clone())
+                    }
+                }
+            }
+            for key in [KEY, "Zk9\"made\\up\nsecret ไทย"] {
+                for i in 0..codes.len() {
+                    let phase = PHASES[i % 3].function()
+                    let s = trusted_send(t, secret_job(t, "function $phase()\n  local k = bru.getEnvVar('key')\n  ${codes[i]}\nend", key))
+                    let text = shown_of(s)
+                    let end = text.floor_char_boundary(std.num.min(text.len(), 300))
+                    std.test.assert_eq_str("${codes[i]} shows ${text[..end]}", leak(text, key), "")
+                }
+            }
+        }?
+    }
+}
+
+@timeout(ms: 20000)
+test "without trust a script cannot read a secret, and one that the answer repeats is hidden all the same" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        town(2) { t =>
+            for code in ["bru.getVar('key')", "bru.getEnvVar('key')", "bru.getAllEnvVars()", "bru.interpolate('{{key}}')"] {
+                let s = send(t, secret_job(t, "function pre_request() $code end", KEY))
+                assert s.result.outcome is .Failed(f) && f.kind is .InvalidRequest && f.detail.contains("untrusted secret access")
+                assert heard(t).is_empty()
+            }
+            let j = secret_job(t, "function tests() print(res.body.head) test(res.body.head, function() error(res.body.head) end) end", KEY)
+            j.request.headers = [.{ name: "X-Key", value: "{{key}}" }]
+            let s = send(t, move j)
+            std.test.assert_eq_str("arrived", line_after(heard(t)[0], "x-key:"), KEY)
+            assert s.review.outcome.tests.len() == 1 && printed(s).contains("X-Key: <hidden>")
+            std.test.assert_eq_str("leak", leak(shown_of(s), KEY), "")
+        }?
+    }
+}
+
+@timeout(ms: 20000)
+test "a stored secret comes from the job, and a missing one is an error that names it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        town(2) { t =>
+            for code in ["req.setHeader('X-Key', bru.getEnvVar('key'))", "req.setHeader('X-Key', bru.interpolate('{{key}}'))"] {
+                let j = job(t, "function pre_request() $code end")
+                j.context.environment.variables.push(.{ name: "key", secret: .Some(.Stored("store name")) })
+                let stop = std.sync.Atomic.new(false)
+                let v = Visit { path: "get.api", stop, time: now(), trusted: true }
+                let keys = wanted(t.kit, j, v)
+                assert keys.len() == 1 && keys[0].folder == "/made/up" && keys[0].environment == "local" && keys[0].name == "store name"
+                assert wanted(t.kit, j, .{ trusted: false, ..v }).is_empty()
+                let lacking = send_with(t, j.clone(), v)
+                assert lacking.result.outcome is .Failed(f) && f.detail.contains("secret") && f.detail.contains("get.lua:1")
+                assert heard(t).is_empty()
+                j.secrets.push((keys[0].clone(), model.Secret.new(KEY.clone())))
+                assert wanted(t.kit, j, v).is_empty()
+                let s = send_with(t, move j, v)
+                std.test.assert_eq_str("arrived", line_after(heard(t)[0], "x-key:"), KEY)
+                std.test.assert_eq_str("leak", leak(shown_of(s), KEY), "")
+            }
+        }?
+    }
+}
+
+@timeout(ms: 20000)
+test "what a script writes into a secret stays one, and so does a variable that gets its text" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        town(2) { t =>
+            let s = trusted_send(t, secret_job(t, "function pre_request()
+  bru.setEnvVar('key', 'made-up-new-value-77')
+  bru.setVar('copy', 'Bearer ' .. bru.getEnvVar('key'))
+  bru.setVar('plain', 'nothing')
+  req.setHeader('X-Key', '{{copy}}')
+end
+function tests() print(bru.getVar('copy')) end", KEY))
+            std.test.assert_eq_str("changes", changes_of(s), "key=secret copy=secret plain=nothing")
+            for c in s.review.outcome.changes {
+                if c.name == "copy" { assert c.value is .Some(.Unsaved(secret)) && secret.open() == "Bearer made-up-new-value-77" }
+            }
+            std.test.assert_eq_str("arrived", line_after(heard(t)[0], "x-key:"), "Bearer made-up-new-value-77")
+            std.test.assert_eq_str("printed", printed(s), "Bearer <hidden>")
+        }?
+    }
+}
+
+@timeout(ms: 20000)
+test "a secret that a script opens after it showed the same text is hidden there too" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        town(2) { t =>
+            // Only the whole of it is a secret once the variables are filled in.
+            let j = secret_job(t, "function pre_request()
+  print('id-7-made-up') test('id-7-made-up', function() end) test(('.'):rep(250) .. 'id-7-made-up', function() end)
+end
+function tests() bru.interpolate('{{whole}}') end", KEY)
+            j.context.environment.variables.push(.{ name: "whole", secret: .Some(.Unsaved(model.Secret.new("id-{{n}}-made-up"))) })
+            j.context.environment.variables.push(.{ name: "n", value: "7" })
+            let s = trusted_send(t, move j)
+            assert s.review.outcome.tests.len() == 2 && !printed(s).is_empty()
+            std.test.assert_eq_str("leak", leak(shown_of(s), "id-7-made-up"), "")
+        }?
+    }
+}
+
+@timeout(ms: 20000)
+test "a secret that somebody wrote into a script is not shown with the lines around an error" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        town(2) { t =>
+            let s = send(t, secret_job(t, "function pre_request()\n  local k = '$KEY'\n  error('no luck')\nend", KEY))
+            assert shown_of(s).contains("local k = '<hidden>'")
+            std.test.assert_eq_str("leak", leak(shown_of(s), KEY), "")
+            let far = "x".repeat(190)
+            let long = send(t, secret_job(t, "function pre_request()\n  local x, k = '$far', '$KEY'\n  error('no luck')\nend", KEY))
+            std.test.assert_eq_str("leak", leak(shown_of(long), KEY), "")
+        }?
+    }
+}
+
+@timeout(ms: 20000)
+test "a secret in a body that a script wrote is hidden from the person, and not from the scripts after it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        town(2) { t =>
+            let j = secret_job(t, "function post_response() res.setBody({ text = 'a ' .. bru.getProcessEnv('LOCK') }) end
+function tests() test('whole', function() expect(res.body.text).to.equal('a ' .. bru.getProcessEnv('LOCK')) end) end", KEY)
+            j.layers = [.{ level: .Process, variables: [.{ name: "LOCK", secret: .Some(.Unsaved(model.Secret.new("Zk9-made-up-lock-55"))) }] }]
+            let s = trusted_send(t, move j)
+            std.test.assert_eq_str("tests", tests_of(s), "CheckStatus.Passed whole")
+            std.test.assert_eq_str("body", body(s), "{\"text\":\"a <hidden>\"}")
+        }?
+    }
+}
