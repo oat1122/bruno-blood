@@ -355,6 +355,11 @@ apart. Handwritten lines in the same file, or in a file that it loads, read the 
 A script of another level has a VM of its own. The Lua of a module takes `jsHost`, which has the
 same functions and changes nothing. It gets an error for `require("js")`.
 
+`json.encode`, `req.setBody`, `res.setBody`, `bru.interpolate`, `bru.utils.minifyJson` and what sets a
+variable write a table with values of `js` as `JSON.stringify` does: a date as its text, and nothing
+where something is undefined. `print` shows them the same way. Looking for them costs about 0.25 us
+for each field, so a table of 45,000 fields takes 26 ms instead of 14. `ported/leaving.blood` names them.
+
 Mistakes fail as in JavaScript instead of giving nothing: `js.iter` and `js.spread` of what is
 no list, `js.get` and `js.len` of null, an unknown method. A `catch` gets `js.caught(e)`: an error
 of Lua or of a host becomes a `js.Error` with `name` and `message`, a thrown text stays a text.
