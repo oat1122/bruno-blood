@@ -1,0 +1,118 @@
+/// What a server may change in the middle, and answers that look incomplete but are not.
+namespace net.h2
+
+test "SETTINGS in the middle change how many requests start and how much of a body goes out, also below nothing" {
+    // SETTINGS_MAX_CONCURRENT_STREAMS 3 and SETTINGS_INITIAL_WINDOW_SIZE 100.
+    let s = ready(limits(), hex("000300000003000400000064")?)
+    assert s.settled() && s.most() == 3 && s.room() == 3
+    let id = s.start(1, asked("POST", "/up"), false)?
+    let other = s.start(2, asked("GET", "/"), true)?
+    assert s.room() == 1 && s.credit(id) == 100 && s.push(id, Vec.filled<u8>(100, 'u'), false) && s.credit(id) == 0
+    for (settings, room, credit) in [("000300000001", 0u64, 0u64), ("000300000064000400000014", 98, 0), ("0004000000c8", 98, 100), ("000300000000", 0, 100), ("0003000000ff", 253, 100)] {
+        let peer = std.bytes.Bytes.new()
+        put_frame(mut peer, 4, 0, 0, hex(settings)?)
+        assert heard_all(mut s, peer).is_empty()
+        assert s.room() == room && s.credit(id) == credit
+    }
+    assert s.push(id, Vec.filled<u8>(100, 'u'), true)
+    let peer = std.bytes.Bytes.new()
+    put_frame(mut peer, 1, 5, other, [0x88u8])
+    put_frame(mut peer, 1, 5, id, [0x88u8])
+    assert heard_all(mut s, peer) == ["2 head 200 :status=200| end", "1 head 200 :status=200| end"]
+}
+
+test "an answer to HEAD and a 304 announce a length that never comes" {
+    let s = ready(limits(), b"")
+    let a = s.start(1, asked("HEAD", "/"), true)?
+    let b = s.start(2, asked("GET", "/"), true)?
+    let c = s.start(3, asked("GET", "/"), true)?
+    let peer = std.bytes.Bytes.new()
+    for (id, code, end) in [(a, 0x88u8, true), (b, 0x8bu8, true), (c, 0x88u8, true)] {
+        let block = std.bytes.Bytes.new()
+        block.push_byte(code)
+        put_field(mut block, "content-length", "50")
+        put_frame(mut peer, 1, if end { 5 } else { 4 }, id, block.view_of())
+    }
+    assert heard_all(mut s, peer) == ["1 head 200 :status=200|content-length=50| end", "2 head 304 :status=304|content-length=50| end", "3 over Fault.Header"]
+}
+
+test "20,000 requests that the server resets one by one cost it its answers, not us the line" {
+    let s = ready(limits(), b"")
+    let peer = std.bytes.Bytes.new()
+    let wrong: u64 = 0
+    for i in 0u64..20_000 {
+        let id = s.start(i, asked("GET", "/"), true)?
+        peer.clear()
+        put_number(mut peer, 3, id, 11)
+        if heard_all(mut s, peer) != ["$i over reset 11"] { wrong += 1 }
+        if i % 100 == 0 { s.out.clear() }
+    }
+    assert wrong == 0 && s.active() == 0 && s.room() > 0
+}
+
+test "answers that nobody reads stop alone, also when five of them are more than the line may carry, and the others go on" {
+    let s = ready(limits(), b"")
+    let part = Vec.filled<u8>(16_384, 'x')
+    let stuck: Vec<u32> = []
+    for n in 0u64..5 {
+        let id = s.start(100 + n, asked("GET", "/large"), true)?
+        stuck.push(id)
+        let peer = std.bytes.Bytes.new()
+        put_frame(mut peer, 1, 4, id, [0x88u8])
+        // The whole window of the stream: 4 MiB.
+        for _ in 0u64..256 { put_frame(mut peer, 0, 0, id, part) }
+        let count: u64 = 0
+        let rx = peer.view_of().to_vec()
+        s.look(mut rx)
+        let at: u64 = 0
+        while s.next(rx, mut at) is .Some(event) { if event is .Body { .. } | .Piece { .. } { count += 1 } }
+        assert count == 256
+    }
+    // Room for the line only.
+    assert frames_of(s.out.view_of(), 8, 0) <= 3
+    s.out.clear()
+    let peer = std.bytes.Bytes.new()
+    for i in 2u64..50 {
+        let id = s.start(i, asked("GET", "/small"), true)?
+        peer.clear()
+        put_frame(mut peer, 1, 4, id, [0x88u8])
+        put_frame(mut peer, 0, 1, id, part[0..100])
+        let all = heard_all(mut s, peer)
+        assert all.len() == 2 && all[1].ends_with(" end")
+    }
+    s.release(stuck[0], 4_194_304)
+    peer.clear()
+    put_frame(mut peer, 0, 1, stuck[0], "last")
+    assert heard_all(mut s, peer) == ["100 body last end"]
+    // One byte more than the window ends that answer only.
+    peer.clear()
+    put_frame(mut peer, 0, 0, stuck[1], "x")
+    assert heard_all(mut s, peer) == ["101 over Fault.Framing"] && s.active() == 3
+}
+
+test "a path with a prefix, 6 MiB of a message and 600 PINGs are ours to have, as gRPC needs them" {
+    // SETTINGS_INITIAL_WINDOW_SIZE 32 MiB, and as much for the line.
+    let s = ready(limits(), hex("000402000000")?)
+    let fields = asked("POST", "/Api/V1/local.Echo/Unary")
+    for (name, value) in [("content-type", "application/grpc"), ("te", "trailers"), ("grpc-timeout", "5S")] { fields.push(http.H2Field.new(name, value)) }
+    let id = s.start(1, move fields, false)?
+    let head = std.bytes.Bytes.new()
+    head.push_str("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+    put_frame(mut head, 4, 0, 0, b"")
+    head.push_bytes(s.out.view_of())
+    let answers = std.bytes.Bytes.new()
+    let server = http.H2Conn.open(.Server, http.H2Config.streaming(), mut answers)
+    let from: u64 = 0
+    let first = server.receive_stream(head.view_of(), mut from, mut answers)?
+    assert first is .Some(.Headers { headers, .. }) && line(headers).contains("|:path=/Api/V1/local.Echo/Unary|") && line(headers).contains("|te=trailers|")
+    let peer = std.bytes.Bytes.new()
+    put_number(mut peer, 8, 0, 33554432)
+    for _ in 0u64..600 { put_frame(mut peer, 6, 0, 0, b"12345678") }
+    assert heard_all(mut s, peer).is_empty() && s.credit(id) >= 6_291_456
+    s.out.clear()
+    let ended = false
+    assert s.push(id, Vec.filled<u8>(6_291_456, 'q'), false) && sent_data(s.out, mut ended) == 6_291_456
+    peer.clear()
+    put_frame(mut peer, 1, 4, id, [0x88u8])
+    assert heard_all(mut s, peer) == ["1 head 200 :status=200|"]
+}

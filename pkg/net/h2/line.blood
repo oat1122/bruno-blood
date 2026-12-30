@@ -1,0 +1,80 @@
+/// A session on a connection: writes what waits and reads what came. One worker owns it.
+namespace net.h2
+
+/// Bytes that wait here for the connection before no more of a body is put in.
+priv const WAITING: u64 = 262_144
+/// Answers that may wait for a server that sends on and on but does not read them.
+priv const DEAF: u64 = 2_097_152
+
+pub struct Line {
+    pub id: std.sys.Token
+    pub session: Session
+    /// Bytes at the start of `session.out` that are written.
+    priv at: u64 = 0
+    /// Bytes written ever.
+    pub gone: u64 = 0
+    priv blocked: bool = false
+    /// Whether the connection takes nothing any more. What the server sent before that can still be read.
+    pub mute: bool = false
+    /// `session.answers` at two moments. All that waited at the older one is written, and the next moment comes when
+    /// `gone` reaches `until`.
+    priv older: u64 = 0
+    priv newer: u64 = 0
+    priv until: u64 = 0
+}
+
+/// What one read brought. `Deaf`: the server sends on and on but does not read, so the line has to end.
+@derive(Copy, Eq)
+pub enum Fill { Bytes, Wait, Closed, Deaf }
+
+pub fn Line.open(id: std.sys.Token) -> Line { Line { id, session: Session.open() } }
+
+/// Bytes for the server that are not written yet.
+pub fn Line.waiting(l: Line) -> u64 { l.session.out.len() - l.at }
+
+/// Everything ever put into the line, written or not. `gone` reaches it when all of that is written.
+priv fn end_of(l: Line) -> u64 { l.gone + l.waiting() }
+
+/// Writes as much as the connection takes now.
+pub fn Line.flush(mut l: Line, mut io: net.r#loop.Connections) needs { net.r#loop.Transport } {
+    while !l.blocked && !l.mute && l.waiting() > 0 {
+        let whole = l.waiting()
+        let flow = net.r#loop.Transport.write(mut io, l.id, l.session.out.view_of()[l.at..l.at + whole])
+        let count = match flow {
+            .Bytes(n) | .Stopped(n) => std.num.min(n, whole)
+            _ => 0u64
+        }
+        l.at += count
+        l.gone += count
+        if flow is .Stopped(_) | .Failed | .Reset | .Eof { l.mute = true }
+        l.blocked = count < whole
+    }
+    if l.waiting() == 0 || l.at > WAITING {
+        l.session.out.consume(l.at)
+        l.at = 0
+    }
+    if l.gone >= l.until {
+        l.older = l.newer
+        l.newer = l.session.answers
+        l.until = end_of(l)
+    }
+}
+
+/// The connection takes bytes again.
+pub fn Line.ready(mut l: Line) { l.blocked = false }
+
+/// Reads once into `buf`. After `Bytes`: `session.next` until it has nothing.
+pub fn Line.fill(mut l: Line, mut io: net.r#loop.Connections, mut buf: std.bytes.Bytes) -> Fill needs { net.r#loop.Transport } {
+    buf.clear()
+    if l.session.answers - l.older > DEAF { return .Deaf }
+    match net.r#loop.Transport.read(mut io, l.id, mut buf) {
+        .Bytes(_) => {
+            if buf.is_empty() { return .Closed }
+            let n = buf.len()
+            l.session.look(mut buf.slice_mut(0, n))
+            .Bytes
+        }
+        .Wait => .Wait
+        _ => .Closed
+    }
+}

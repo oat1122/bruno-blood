@@ -1,0 +1,73 @@
+/// The driver by itself, against the server of `net.h2.peer`. Runs through the engine are tested in `runner.load.engine`.
+namespace net.h2.load
+
+/// GETs of `path` for so many nanoseconds, `at_once` at a time.
+priv fn one_run(path: str, at_once: u64, streams: u64, ns: u64) -> net.pool.Report
+    needs { net.r#loop.Transport, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError } {
+    hasty_run(path, at_once, streams, ns, 5_000_000_000)?
+}
+
+/// The same with a time limit for each.
+priv fn hasty_run(path: str, at_once: u64, streams: u64, ns: u64, timeout_ns: u64) -> net.pool.Report
+    needs { net.r#loop.Transport, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError } {
+    let stand = net.h2.peer.Stand.open(.{})?
+    defer stand.release()
+    let wire = "GET $path HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    let (stop, next, source) = (std.sync.Atomic.new(false), std.sync.Atomic.new(0u64), std.sync.Channel.new<Vec<u8>>(1))
+    defer source.release()
+    let io = net.r#loop.Connections.open(std.sys.SocketAddr.localhost(stand.port), 64)?
+    defer { let _ = try io.shutdown() }
+    let report = scope {
+        let server = fork { let _ = try stand.serve() }
+        let start = std.perf.now_ns()
+        let schedule = net.pool.Schedule { start, next, count: 0, rate: 0.0, source: .None, tls: .None, socket_errors: .None }
+        let plan = net.pool.Plan {
+            request: .{ wire: std.bytes.of_str(wire), status: 200, length: 0 }, connections: at_once, batch: 8
+            until: start + ns, deadline: std.u64.MAX, timeout_ns, schedule: .Some(schedule)
+        }
+        let count: u64 = 0
+        let r = try drive(mut io, Load { plan, streams }, stop) { samples => count += samples.len }
+        stand.stop()
+        server.join_ok()
+        (move r, count)
+    }
+    let r = report.0?
+    if r.success + r.errors != report.1 { fail std.sys.IoError { kind: .Invalid, path: "samples" } }
+    r
+}
+
+@timeout(ms: 20000)
+test "every request of a run is a sample, and as many connections open as they need" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks, std.sys.Clock.Live, net.r#loop.Tcp } {
+        for (at_once, streams, lines) in [(1u64, 0u64, 1u64), (120, 0, 2), (30, 7, 5)] {
+            let r = one_run("/bytes/300", at_once, streams, 60_000_000)?
+            assert r.errors == 0 && r.success > at_once && r.lines == lines && r.dials == lines && r.cancelled == 0
+        }
+    }
+}
+
+test "a server that asks a connection to be calm gets another" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks, std.sys.Clock.Live, net.r#loop.Tcp } {
+        let r = one_run("/once/0000040300ssssssss0000000b", 10, 0, 60_000_000)?
+        assert r.errors == 1 && r.success > 10 && r.dials == 2
+    }
+}
+
+@timeout(ms: 20000)
+test "a connection that dies without a word costs a run one time limit, not the rest of it" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks, std.sys.Clock.Live, net.r#loop.Tcp } {
+        let r = hasty_run("/once/mute", 10, 0, 800_000_000, 200_000_000)?
+        assert r.errors == 10 && r.success > 10 && r.dials == 2
+    }
+}
+
+test "a connection that takes nothing any more does not count when the next one is needed" {
+    let c = Crowd {
+        shots: [], free: [], held: std.VecDeque.with_capacity<u64>(1), report: net.pool.Report.new(), order: Order { fields: [], from: 0, to: 0 }
+    }
+    for raw in [1u64, 2, 3] { c.lanes.push(Lane { line: net.h2.Line.open(std.sys.Token { raw }), open: true }) }
+    assert usable(c) == 3
+    c.lanes[0].line.mute = true
+    c.lanes[1].line.session.leaving = true
+    assert usable(c) == 1
+}

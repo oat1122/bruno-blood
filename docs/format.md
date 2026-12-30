@@ -176,7 +176,7 @@ key ที่ไม่มีในไฟล์ใช้ค่าเริ่ม�
 | `vars.pre` `vars.post` | ตารางตัวแปรก่อนส่งและหลังได้ response |
 | `assert` | ตาราง `นิพจน์: ตัวเทียบ ค่า` เช่น `res.status: eq 200` ต้องขึ้นต้นด้วยตัวเทียบหนึ่งใน 28 ตัวเสมอ |
 | `javascript.<ช่วง>` | T · สคริปต์จาก Bruno ที่ยังไม่แปลง ช่วงคือชื่อฟังก์ชัน Lua เช่น `javascript.tests` |
-| `settings` | `encode_url` `follow_redirects` `max_redirects` `timeout` `forward_auth` `omit_headers` `keep_alive_ms` |
+| `settings` | `encode_url` `follow_redirects` `max_redirects` `timeout` `http_version` `forward_auth` `omit_headers` `keep_alive_ms` |
 | `app` | `enabled` และ T |
 | `docs` | T |
 | `example` (ซ้ำได้) | `name` `description` `method` `url` `rpc` `stream` `proto` `body` แล้วตามด้วย `example.query` `example.path` `example.headers` `example.body.…` `example.message` |
@@ -186,6 +186,7 @@ key ที่ไม่มีในไฟล์ใช้ค่าเริ่ม�
 - `body` คือ `none` (ไม่เขียน) หรือชื่อท้ายหมวด: `json` `text` `xml` `sparql` `graphql` `form` `multipart` `file` · ของ `graphql` ไม่เขียนคือ `graphql`
 - `method` ไม่เขียนคือ `GET` ของ `graphql` คือ `POST`
 - `parallel: yes` คือส่งพร้อมตัวอื่นได้ `no` คือต้องรันเดี่ยว ไม่เขียนคือดูโฟลเดอร์แล้วดู method
+- `http_version` คือ `auto` `1.1` `2` ไม่เขียนคือใช้ของคอลเลกชัน (`[http]`) แล้วของแอป ซึ่งคือ `auto`
 - `timeout` เป็นมิลลิวินาทีหรือ `never` (`0` อ่านเป็น `never`) ไม่เขียนคือใช้ของแอป · `stream` คือ `unary` `client_stream` `server_stream` `bidi_stream`
 - `seq` เป็นเลขทศนิยมได้ถึง 6 ตำแหน่ง ย้าย request ไปแทรกระหว่าง 2 กับ 3 จะได้ 2.5 และแก้ไฟล์เดียว · ลำดับบนจอคือโฟลเดอร์, app, request แต่ละพวกเรียงตาม `seq` แล้วชื่อ ตัวที่ไม่มี `seq` อยู่ท้ายพวก (`Item.order`)
 - สคริปต์ Lua ไม่อยู่ในไฟล์นี้ อยู่ใน `.lua` ชื่อเดียวกัน

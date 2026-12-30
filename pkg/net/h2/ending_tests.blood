@@ -1,0 +1,72 @@
+/// Requests that end before their answer: by the person, with their line or because of a slow neighbour.
+namespace net.h2
+
+test "a cancel in every phase ends one request within 50 ms and tells the server, and the others never notice" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Dns.Live } {
+        let large = Vec.filled<u8>(3_000_000, 'u')
+        let calls: Vec<Call> = [
+            // Waits for the answer; is stuck in the middle of its body; reads an answer slowly; and is asked to wait.
+            .{ path: "/hang", stop_ms: 150 }, .{ path: "/hang", method: "POST", body: large.clone(), stop_ms: 150 }
+            .{ path: "/hang", method: "POST", pieces: 1000, stop_ms: 150 }, .{ path: "/bytes/50000000", slow: 5, stop_ms: 150 }
+            .{ path: "/hang", method: "POST", body: large.clone(), headers: [("Expect", "100-continue")], stop_ms: 150 }
+        ]
+        for _ in 0u64..5 { calls.push(.{ path: "/wait/300/70000" }) }
+        for _ in 0u64..5 { calls.push(.{ path: "/bytes/3" }) }
+        let (papers, seen) = play(.{}, calls, 10)?
+        let wrong: Vec<str> = []
+        for i in 0u64..5 {
+            if papers[i].ended != "Fault.Cancelled" || papers[i].late == 0 || papers[i].late > 50_000_000 { wrong.push("$i ${papers[i].ended} ${papers[i].late}") }
+        }
+        for i in 5u64..15 { if papers[i].ended != "done" || papers[i].outcome.retried { wrong.push("$i ${papers[i].ended}") } }
+        assert std.text.join(wrong, "\n") == ""
+        assert count_of(seen, "reset 8") == 5 && count_of(seen, " open") == 1
+    }
+}
+
+test "a time limit ends a request like a cancel" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Dns.Live } {
+        let (papers, seen) = play(.{}, [.{ path: "/hang", timeout_ms: 80 }, .{ path: "/bytes/9", abort_at: 1 }, .{ path: "/bytes/2" }], 1)?
+        assert papers[0].ended == "Fault.Timeout" && papers[0].outcome.times.total < 200_000_000
+        assert papers[1].ended == "Fault.Cancelled" && papers[2].ended == "done"
+        assert count_of(seen, "reset 8") >= 1 && count_of(seen, " open") == 1
+    }
+}
+
+test "a line that dies takes its 50 requests with it, each with a reason, and the next one gets a new line" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Dns.Live } {
+        let calls: Vec<Call> = [Call { path: if i % 2 == 0 { "/hang" } else { "/wait/2000/9" }, method: if i % 3 == 0 { "POST" } else { "GET" } } for i in 0u64..49]
+        calls.push(.{ path: "/wait/2000/9", method: "POST", body: Vec.filled<u8>(100_000, 'b') })
+        // Comes last, because a worker takes it only when the 50 others are taken.
+        calls.push(.{ path: "/drop", method: "POST" })
+        calls.push(.{ path: "/bytes/2" })
+        let (papers, seen) = play(.{}, calls, 51)?
+        let wrong: Vec<str> = []
+        for i in 0u64..51 { if papers[i].ended != "Fault.Disconnected" && !papers[i].outcome.retried { wrong.push("$i ${papers[i].ended} ${papers[i].notes.len()}") } }
+        assert std.text.join(wrong, "\n") == "" && papers[51].ended == "done"
+        // Nothing that changes something at the server was sent twice.
+        for i in 0u64..51 { if papers[i].call.method == "POST" { assert !papers[i].outcome.retried } }
+        assert count_of(seen, " open") >= 2
+    }
+}
+
+test "a GET on a line that was there before goes out once more when the line dies, a POST does not" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Dns.Live } {
+        let (papers, seen) = play(.{}, [.{}, .{ path: "/drop" }, .{}, .{ path: "/drop", method: "POST" }, .{}], 1)?
+        assert papers[0].ended == "done" && papers[2].ended == "done" && papers[4].ended == "done"
+        assert papers[1].ended == "Fault.Disconnected" && papers[1].outcome.retried && count_of(seen, "GET /drop") == 2
+        assert papers[3].ended == "Fault.Disconnected" && !papers[3].outcome.retried && count_of(seen, "POST /drop") == 1
+    }
+}
+
+test "a slow reader keeps nobody waiting" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Dns.Live } {
+        let calls: Vec<Call> = [.{ path: "/bytes/12000000", slow: 1 }]
+        for _ in 0u64..200 { calls.push(.{ path: "/bytes/100000" }) }
+        let (papers, seen) = play(.{}, calls, 4)?
+        assert papers.all({ p => p.ended == "done" }) && papers[0].size == 12_000_000 && count_of(seen, " open") == 1
+        let longest: u64 = 0
+        for i in 1u64..201 { longest = std.num.max(longest, papers[i].outcome.times.total) }
+        // The slow one takes at least 700 ms.
+        assert papers[0].outcome.times.total > 700_000_000 && longest < 300_000_000
+    }
+}
