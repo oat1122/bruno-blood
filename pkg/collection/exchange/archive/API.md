@@ -2,12 +2,16 @@
 
 ```blood
 pub fn list(bytes: [u8]) -> Vec<Entry> fails { Error }
+pub fn read(bytes: [u8]) -> Vec<File> fails { Error }
 pub fn unpack(bytes: [u8], destination: str)
     needs { std.sys.Fs, std.sys.Random, store.disk.Renames } fails { Error }
 pub struct Entry { path: str, folder: bool, size: u64, packed: u64 }
+pub struct File { path: str, data: Vec<u8> }
 ```
 
 Use `list` for a preview. It validates the central directory, local records and payloads independently of extraction. The result is sorted by folded destination path and reports uncompressed and compressed bytes. A directory can be implicit. The list and unpacker omit `__MACOSX`, `.DS_Store` and Git metadata, then remove one common enclosing directory. They check skipped entries too.
+
+`read` gives the files of the same list in memory, for a preview or an import that never leaves the archive on the disk.
 
 Call `unpack` on a worker with the original bytes and a new, canonical absolute path under an existing directory. Provide `std.sys.Host`, `store.disk.LibSystem` and `store.disk.Renames.Mac`. The unpacker creates a random private sibling and uses the macOS no-follow flags in `store.disk.Renames` for every file and folder creation. It publishes with exclusive rename. A failure removes the staging tree without following links inside it. `Cleanup` reports a failure of that removal. Choose an app-controlled parent. A process with the same account can still move or remove files the account owns.
 
