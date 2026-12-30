@@ -1,0 +1,141 @@
+namespace net.grpc.schema
+
+/// Decode one unframed answer, listing unknown tag numbers under @unknown.
+pub fn decode(book: Book, message: str, bytes: [u8]) -> str fails { model.Problem } {
+    if bytes.len() > MAX_BYTES { fail problem("message too large") }
+    let budget = Budget { remaining: 65536 + bytes.len() * 48 }
+    let value = read_message(Reader { book }, mut budget, Body { kind: message, bytes })?
+    value.encode()
+}
+
+@derive(Copy) priv struct Budget { remaining: u64, values: u64 = 0 }
+
+priv fn charge(mut budget: Budget, cost: u64) fails { model.Problem } {
+    if cost > budget.remaining || budget.values >= 1200000 { fail problem("decoded message too large") }
+    budget.remaining -= cost
+    budget.values += 1
+}
+
+@derive(Copy) priv struct Reader { book: view Book, depth: u64 = 0 }
+@derive(Copy) priv struct Body { kind: view str, bytes: [u8] }
+@derive(Copy) priv struct Occurrences { f: view Field, tags: [Tag], data: [u8] }
+priv struct Element { kind: view str, tag: Tag, data: [u8] }
+
+priv fn read_message(r: Reader, mut budget: Budget, body: Body) -> std.json.Value fails { model.Problem } {
+    if r.depth >= MAX_DEPTH { fail problem("message too deep") }
+    let kind = body.kind
+    let .Some(.Msg(i)) = r.book.types.get_cloned(kind) else { fail problem("unknown message $kind") }
+    let m = r.book.messages[i]
+    let next = Reader { book: r.book, depth: r.depth + 1 }
+    charge(mut budget, m.fields.len() * 3)?
+    let slots = Vec.filled<Vec<Tag>>(m.fields.len(), [])
+    let groups = std.BTreeMap.new<str, u64>()
+    let unknown = std.buf.new<std.json.Value>()
+    let at = 0u64
+    while at < body.bytes.len() {
+        let t = take_tag(body.bytes, mut at)?
+        charge(mut budget, 1)?
+        let .Some(j) = m.tags.get_cloned(t.number) else {
+            unknown.push(std.json.Value.from_u64(t.number))
+            continue
+        }
+        let f = m.fields[j]
+        if !f.oneof.is_empty() {
+            if groups.get_cloned(f.oneof) is .Some(prev) && prev != j { slots[prev].clear() }
+            groups.insert(f.oneof.clone(), j)
+        }
+        slots[j].push(t)
+    }
+    let keys = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    for j in 0u64..m.fields.len() {
+        let f = m.fields[j]
+        if slots[j].is_empty() {
+            if f.required { fail problem("missing required field ${f.name}") }
+            if !f.oneof.is_empty() { continue }
+            if f.presence && f.default_value.is_none() && !f.repeated && f.map_key.is_empty() { continue }
+        }
+        charge(mut budget, f.name.len() + 1)?
+        let items = Occurrences { f, tags: slots[j].view_of(), data: body.bytes }
+        let value = read_field(next, mut budget, items) catch { e => fail problem("${f.name}: ${e.detail}") }
+        keys.push(f.name.clone())
+        values.push(move value)
+    }
+    if unknown.len() > 0 {
+        let ids = std.json.Value.List { items: unknown }
+        if special(kind) { fail problem("unknown fields in $kind: ${ids.encode()}") }
+        keys.push("@unknown")
+        values.push(move ids)
+    }
+    let v = std.json.Value.Object { keys, values }
+    if special(kind) { return from_fields(next, mut budget, BodyValue { kind, v })? }
+    v
+}
+
+priv fn read_field(r: Reader, mut budget: Budget, items: Occurrences) -> std.json.Value fails { model.Problem } {
+    let f = items.f
+    let tags = items.tags
+    let kind = f.kind
+    let data = items.data
+    if !f.map_key.is_empty() { return read_map(r, mut budget, items)? }
+    let wire = wire_type(r.book, kind)
+    if f.repeated {
+        let values = std.buf.new<std.json.Value>()
+        for t in tags {
+            if t.wire == 2 && wire != 2 {
+                let bytes = payload(data, t)?
+                let at = 0u64
+                while at < bytes.len() {
+                    charge(mut budget, 1)?
+                    values.push(show_number(r.book, kind, numeric(bytes, mut at, wire)?))
+                }
+            } else { values.push(read_element(r, mut budget, Element { kind, data, tag: t })?) }
+        }
+        return .List { items: values }
+    }
+    if tags.len() == 0 { return default_field(r.book, mut budget, f)? }
+    if tags.len() > 1 && r.book.types.get_cloned(kind) is .Some(.Msg(_)) {
+        let merged = std.bytes.Bytes.new()
+        for t in tags { merged.push_bytes(payload(data, t)?) }
+        return read_message(r, mut budget, Body { kind, bytes: merged.view_of() })?
+    }
+    read_element(r, mut budget, Element { kind, data, tag: tags[tags.len() - 1] })?
+}
+
+priv fn read_element(r: Reader, mut budget: Budget, item: Element) -> std.json.Value fails { model.Problem } {
+    let kind = item.kind
+    let t = item.tag
+    if t.wire != wire_type(r.book, kind) { fail problem("wrong wire type for field ${t.number}") }
+    if t.wire != 2 { return show_number(r.book, kind, t.bits) }
+    let bytes = payload(item.data, t)?
+    if kind == "string" { return string_value(text_of(item.data, t)?) }
+    if kind == "bytes" { return string_value(std.enc.base64_str(bytes, .Standard)) }
+    read_message(r, mut budget, Body { kind, bytes })?
+}
+
+priv fn read_map(r: Reader, mut budget: Budget, items: Occurrences) -> std.json.Value fails { model.Problem } {
+    let keys = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    let seen = std.BTreeMap.new<str, u64>()
+    for t in items.tags {
+        let data = payload(items.data, t)?
+        let at = 0u64
+        let key = default_scalar(r.book, items.f.map_key)
+        let value = default_scalar(r.book, items.f.kind)
+        while at < data.len() {
+            let tag = take_tag(data, mut at)?
+            if tag.number != 1 && tag.number != 2 { fail problem("unknown map entry field ${tag.number}") }
+            let kind = if tag.number == 1 { items.f.map_key } else { items.f.kind }
+            let item = read_element(r, mut budget, Element { kind, tag, data })?
+            if tag.number == 1 { key = item } else { value = item }
+        }
+        let name = key.as_str() ?? key.encode()
+        if seen.get_cloned(name) is .Some(i) { values.set(i, move value) }
+        else {
+            seen.insert(name.clone(), keys.len())
+            keys.push(name)
+            values.push(move value)
+        }
+    }
+    .Object { keys, values }
+}
