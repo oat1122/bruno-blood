@@ -1,0 +1,85 @@
+namespace runner.pipeline
+
+// A name that a script puts together is not known from its text. It has to show before the request goes out.
+test "computed header names for interpolation must be known, opaque or seen before the send" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        town(1) { t =>
+            let misses: Vec<str> = []
+            for expr in ["('{{x}}'):upper()", "string.char(120+3,120+3)..'X}}'", "string['char'](123,123)..'X}}'"] {
+                let j = job(t, "function pre_request() req.setHeader('X-Read', $expr) end")
+                j.context.environment.variables.push(.{ name: "X", value: "current" })
+                let a = access(t.kit, j)
+                let stop = std.sync.Atomic.new(false)
+                let again = j.clone()
+                let seen = before(t.kit, mut again, .{ path: "get.api", stop, time: now() }).strayed(a.reads)
+                let s = send(t, move j)
+                assert s.review.outcome.error.is_none()
+                std.test.assert_eq_str(expr, line_after(heard(t)[0], "x-read:"), "current")
+                if !a.opaque && !seen && !a.reads.contains("X") { misses.push("$expr reads ${std.text.join(a.reads, ",")}") }
+            }
+            std.test.assert_eq_str("missed", std.text.join(misses, " / "), "")
+        }?
+    }
+}
+
+test "folder script can read a shadowed environment template" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        town(3) { t =>
+            let suite = suite_of(t, [("/slow/10", "function tests() bru.setVar('source','fresh') end"), ("/read", "")])
+            suite.context.environment.variables.push(.{ name: "urlPart", value: "{{source}}" })
+            suite.folders.push(.{ id: model.Id.none(), name: "sub" })
+            suite.folders[0].defaults.script.lua = "function pre_request() req.setHeader('X-Part',bru.getEnvVar('urlPart')) end"
+            suite.entries[1].parents = [0]
+            suite.entries[1].request.pre_vars = [.{ name: "urlPart", value: "request" }]
+            let _ = one_by_one(t, suite)
+            let expected = line_after(heard(t)[1], "x-part:")
+            assert expected == "fresh"
+            let tale = walk(t, suite, .{})
+            assert tale.summary.passed == 2
+            let got = [line_after(row, "x-part:") for row in heard(t) if path_of(row) == "/read"]
+            std.test.assert_eq_str("parallel", std.text.join(got, ","), expected)
+        }?
+    }
+}
+
+priv fn observations(t: Town, tale: Tale) -> str {
+    let wires = heard(t)
+    wires.sort()
+    let checks: Vec<str> = []
+    for line in tale.lines { for row in line.result.tests { checks.push(row.name.clone()) } }
+    "${std.text.join(wires, "\n")}\n${std.text.join(checks, ",")}\n${story(tale)}\n${left_of(tale.summary.layers)}"
+}
+
+@timeout(ms: 30000)
+test "parallel overwrites preserve newly secret variables just like serial" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        town(4) { t =>
+            let d = Dice { rng: std.rand.seeded(1137) }
+            let differences = 0u64
+            let first = ""
+            for i in 0u64..24 {
+                let name = some_name(mut d)
+                let phase = PHASES[d.rng.below(3)].function()
+                let later = PHASES[d.rng.below(3)].function()
+                let suite = suite_of(t, [
+                    ("/slow/5", "function $phase() bru.setVar('$name',bru.getEnvVar('key')) end")
+                    ("/write", "function $later() bru.setVar('$name','replacement$i') end")
+                    ("/check", "function tests() test(bru.getVar('$name'),function() expect(res.status).to.equal(200) end) end")
+                ])
+                suite.context.environment.variables.push(.{ name: "key", secret: .Some(.Unsaved(model.Secret.new(KEY.clone()))) })
+                let serial = runner.batch.Options { serial: true }
+                let stop = runner.batch.Stop.new()
+                defer stop.release()
+                let one = walk_with(t, suite, .{ options: serial, stop, trusted: true })
+                let expected = observations(t, one)
+                let many = trusted_walk(t, suite)
+                let actual = observations(t, many)
+                if actual != expected {
+                    differences += 1
+                    if first.is_empty() { first = "$phase/$later: ${story(many)} ${left_of(many.summary.layers)} vs ${story(one)} ${left_of(one.summary.layers)}" }
+                }
+            }
+            std.test.assert_eq_str("parallel vs serial ($differences differences)", first, "")
+        }?
+    }
+}

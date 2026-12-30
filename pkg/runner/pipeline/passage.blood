@@ -39,15 +39,26 @@ pub struct Passage {
     priv assertions: Vec<model.Assertion> = []
     /// To hide in what comes out.
     priv cover: Cover = Cover {}
+    /// The names in what `pre_request` wrote into the request and into variables.
+    priv names: Vec<str> = []
 }
 
 /// What the person should know about script files that do nothing. `after` says it too.
 pub fn Passage.problems(p: Passage) -> Vec<str> { p.levels.problems.clone() }
 
+/// Whether `pre_request` brought in a variable that is not among `reads`, the ones that a run knew of when it chose what may
+/// go side by side.
+pub fn Passage.strayed(p: Passage, reads: Vec<str>) -> bool { p.names.any({ name => !reads.contains(name) }) }
+
+/// Hides what the scripts knew, for a request that is not sent. `conclude` gives it for the others.
+pub fn Passage.veil(mut p: Passage) -> Option<request.send.Veil> { p.cover.veil.take() }
+
 /// Runs `pre_request` on every level and changes the job as the scripts asked. Then send the job, unless `refused` is set.
 pub fn before(kit: Kit, mut job: request.send.Job, v: Visit) -> Passage needs { std.tasks.Tasks } {
+    if raised(v.stop) { return halted_passage() }
     let path = v.path.to_owned()
-    let p = Passage { levels: levels_of(kit, job, path), captures: runner.plan.captures(job), flow: job.context.collection.config.flow }
+    let p = Passage { levels: levels_of(kit, job, path, .Some(v.stop)), captures: runner.plan.captures(job), flow: job.context.collection.config.flow }
+    if raised(v.stop) { return halted_passage() }
     p.assertions = [a.clone() for a in job.request.assertions if a.enabled]
     if p.levels.all.is_empty() && p.captures.is_empty() && p.assertions.is_empty() { return p }
     let state = script.api.http.State.new(context_of(job, v))
@@ -57,42 +68,88 @@ pub fn before(kit: Kit, mut job: request.send.Job, v: Visit) -> Passage needs { 
     if touches_request(p.levels) { state.request = request_of(job) }
     if p.levels.all.any({ l => l.facts.has[0] }) { prepare(mut job, mut p, mut state, kit, v) }
     if private && p.refused.is_none() { trim(mut job, runner.plan.inspect(job, runner.plan.Access {})) }
+    if raised(v.stop) { p.refused = .Some(.Failed(.{ kind: .Cancelled })) }
     p.state = .Some(move state)
     p
 }
+
+priv fn halted_passage() -> Passage { Passage { refused: .Some(.Failed(.{ kind: .Cancelled })) } }
 
 priv fn touches_request(l: Levels) -> bool { l.all.any({ level => level.facts.touched.request }) }
 
 /// Runs `pre_request` and puts into the job what came of it.
 priv fn prepare(mut job: request.send.Job, mut p: Passage, mut state: script.api.http.State, kit: Kit, v: Visit)
     needs { std.tasks.Tasks } {
-    let share = share_of(p.levels.all, state.request.body.len())
-    if !wait_turn(kit, share, v.stop) { p.refused = .Some(.Failed(.{ kind: .Cancelled })); return }
-    defer kit.space.release(share)
+    let notes = notes_with(share_of(p.levels.all, state.request.body.len()))
+    if !take_share(kit, notes, v.stop) { p.refused = .Some(.Failed(.{ kind: .Cancelled })); return }
+    defer give_back(kit, notes)
     let cover = std.sync.Mutex.new(std.mem.replace(mut p.cover, Cover {}))
     let shade = Shade { cover, heard: v.veil, stop: v.stop }
     let given = state.request.clone()
-    let broken = perform(mut state, .{ kit, levels: p.levels.all, phase: 0, flow: p.flow, shade, time: v.time })
+    let act = Act { kit, levels: p.levels.all, phase: 0, flow: p.flow, shade, time: v.time, notes: .Some(notes) }
+    let broken = perform(mut state, act)
     p.refused = refusal(broken, state.outcome, v.mode)
-    if p.refused.is_none() && touches_request(p.levels) {
-        let got = state.request.clone()
-        if (try write_back(mut job, given, move got)) is .Err(e) { p.refused = .Some(.Failed(.{ kind: .InvalidRequest, detail: e.message })) }
-    }
     if p.refused.is_none() {
-        runner.batch.take_in(mut job, state.outcome.changes)
-        job.private_values.append_move(state.secrets.clone())
+        p.names = names_in(given, state)
+        let how = Adoption { given, shared: touches_request(p.levels), wrote: raised(notes.wrote), trusted: v.trusted }
+        if adopt(mut job, mut state, how) is .Some(why) {
+            why.detail = shaded(shade, why.detail, false)
+            p.refused = .Some(.Failed(move why))
+        } else if v.mode is .Single { p.refused = unasked(p, job) }
     }
     p.outcome = take_outcome(mut state)
-    if !state.secrets.is_empty() { conceal(mut p.outcome, shade) }
+    if learned(shade) > 0 { conceal(mut p.outcome, shade) }
     p.cover = std.sync.Mutex.into_inner(move cover)
 }
 
-/// Of the variables that the program was started with, the ones that a request and its scripts name.
+@derive(Copy)
+priv struct Adoption {
+    given: view script.api.http.Request
+    /// Whether the scripts had the request at all, and wrote its body.
+    shared: bool
+    wrote: bool
+    trusted: bool
+}
+
+/// Puts into the job what scripts made of the request and of variables, or says why it must not be sent that way.
+priv fn adopt(mut job: request.send.Job, mut state: script.api.http.State, how: Adoption) -> Option<model.contract.Failure> {
+    let written = !state.outcome.changes.is_empty() || (how.shared && differs(how.given, state.request))
+    let guarded = !how.trusted && written && (signs_in(job) || has_secret(state.context.layers))
+    let was = if guarded { reach_of(job) } else { Reach {} }
+    if how.shared && (try write_back(mut job, how.given, state.request.clone())) is .Err(e) {
+        return .Some(.{ kind: .InvalidRequest, detail: e.message })
+    }
+    if how.wrote { drop_parts(mut job, state.request) }
+    runner.batch.take_in(mut job, state.outcome.changes)
+    job.private_values.append_move(state.secrets.clone())
+    if !guarded { return .None }
+    let why = misuse(was, reach_of(job))
+    // Sent once more, the request would already be what they made of it.
+    if why.is_some() { state.outcome.changes = [] }
+    why
+}
+
+/// A prompt without an answer, when a script put its name together. Whoever sends one request looks only for those that are
+/// written out.
+priv fn unasked(p: Passage, job: request.send.Job) -> Option<model.contract.Outcome> {
+    let composed = p.names.any({ name => name.starts_with("?") && !p.levels.all.any({ l => l.facts.touched.reads.contains(name) }) })
+    let open = if composed { request.prepare.prompts(job.request, job.context, job.layers) } else { [] }
+    if open.is_empty() { return .None }
+    .Some(.Failed(.{ kind: .InvalidRequest, detail: "Missing prompt ${open[0]}" }))
+}
+
+/// Of the variables that the program was started with, the ones to hide: those that a request and its scripts name, and when
+/// nobody can tell which these are, all that the sender hides too.
 priv fn process_reads(job: request.send.Job, move access: runner.plan.Access) -> Vec<str> {
     let needs = runner.plan.inspect(job, move access)
-    if !needs.unknown { return needs.access.reads.clone() }
-    let out: Vec<str> = []
-    for layer in job.layers { if layer.level is .Process { for row in layer.variables { out.push(row.name.clone()) } } }
+    let out = needs.access.reads.clone()
+    if !needs.unknown { return out }
+    for layer in job.layers {
+        if !(layer.level is .Process) { continue }
+        for row in layer.variables {
+            if secret_in(row) is .Some(secret) && request.vars.is_long(secret.open()) { out.push(row.name.clone()) }
+        }
+    }
     out
 }
 

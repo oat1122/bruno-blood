@@ -1,0 +1,153 @@
+// The class "secret" of what scripts write, as if no request had run beside another.
+namespace runner.batch
+
+/// A script that gives a secret variable a new value makes that one a secret too. When a request before it made the variable
+/// one only while this request was under way, its scripts could not know.
+priv struct Classes {
+    /// The variables as the requests before this one left them.
+    layers: Vec<model.contract.VarLayer>
+    /// Whether a variable that was changed is a secret now, by its level and name.
+    now: std.SecureMap<str, bool> = dictionary<bool>()
+    /// The values that they had and got.
+    secrets: Vec<model.Secret> = []
+}
+
+priv fn classify(mut a: Attempt, run: Run, s: State) {
+    let .Some(tools) = run.tools else { return }
+    if !a.scripted { return }
+    let input = Input { suite: run.suite, index: a.at.index, state: s }
+    if !tools.rights.trusted { bar(mut a, input); return }
+    if !touches_secrets(a.before.changes, input) && !touches_secrets(a.checked.outcome.changes, input) { return }
+    let job = template(input)
+    let names = dictionary<bool>()
+    for change in a.before.changes { let _ = names.ensure_str(change.name, true) }
+    for change in a.checked.outcome.changes { let _ = names.ensure_str(change.name, true) }
+    for name in names.keys_view() { let _ = bind(mut job, input, name) }
+    shadow(mut job, s.summary.changes)
+    let c = Classes { layers: request.send.levels(job) }
+    c.walk(mut a.before.changes, 0)
+    // The sender would have known them.
+    let sent = c.secrets.len()
+    c.walk(mut a.checked.outcome.changes, a.captured)
+    let all = request.send.Veil.new(c.secrets)
+    spread(mut a.before.changes, 0, all)
+    spread(mut a.checked.outcome.changes, a.captured, all)
+    if sent > 0 && a.result.take() is .Some(result) {
+        hide_in(mut result, request.send.Veil.new(c.secrets.slice(0, sent)))
+        a.result = .Some(move result)
+    }
+    if a.veil.take() is .Some(veil) {
+        for secret in c.secrets[..sent] { veil.add(secret) }
+        a.veil = .Some(move veil)
+    }
+    if c.secrets.is_empty() { return }
+    let cover = if a.cover.take() is .Some(known) { known.take() } else { request.send.Veil.new([]) }
+    for secret in c.secrets { cover.add(secret) }
+    a.cover = .Some(Box.new(move cover))
+}
+
+priv fn touches_secrets(changes: Vec<model.contract.VarChange>, input: Input) -> bool {
+    changes.any { change =>
+        change.value is .Some(.Unsaved(_)) ||
+            (input.state.vars.names.get_view(change.name) is .Some(rows) && rows.any({ b => sealed_at(input, b) }))
+    }
+}
+
+/// Gives the changes their class in the order in which they were made. The first `captured` are the person's own.
+priv fn Classes.walk(mut c: Classes, mut changes: Vec<model.contract.VarChange>, captured: u64) {
+    for i in 0..changes.len() {
+        let key = "${changes[i].level} ${changes[i].name}"
+        let secret = if c.now.get_cloned(key) is .Some(known) { known } else { c.found(changes[i]) }
+        let plain: Option<str> = if changes[i].value is .Some(.Plain(text)) { .Some(text.clone()) } else { .None }
+        secret = secret && i >= captured && changes[i].value.is_some()
+        if secret && move plain is .Some(text) { changes[i].value = .Some(.Unsaved(model.Secret.new(move text))) }
+        if changes[i].value is .Some(.Unsaved(value)) { c.secrets.push(value.clone()) }
+        c.now.insert(move key, secret)
+    }
+}
+
+/// Whether a variable is a secret before the first change of it. What it held until then stays one.
+priv fn Classes.found(mut c: Classes, change: model.contract.VarChange) -> bool {
+    let old: Vec<model.Secret> = []
+    let level: Vec<model.contract.VarLayer> = []
+    for layer in c.layers {
+        for row in layer.variables {
+            if row.enabled && row.name == change.name && row.secret is .Some(.Unsaved(secret)) { old.push(secret.clone()) }
+        }
+        if layer.level == change.level { level.push(layer.clone()) }
+    }
+    c.secrets.append_move(move old)
+    let scope = request.vars.Scope { layers: move level }
+    let .Some(at) = scope.place(change.name) else { return false }
+    scope.layers[at.0].variables.get_view(at.1) is .Some(row) && row.secret.is_some()
+}
+
+/// A variable that got the text of a secret is one too.
+priv fn spread(mut changes: Vec<model.contract.VarChange>, captured: u64, veil: request.send.Veil) {
+    for i in captured..changes.len() {
+        let plain: Option<str> = if changes[i].value is .Some(.Plain(text)) { .Some(text.clone()) } else { .None }
+        if move plain is .Some(text) && veil.finds(text) { changes[i].value = .Some(.Unsaved(model.Secret.new(move text))) }
+    }
+}
+
+/// Hides in all that went over the network what the sender did not know. It goes by the values alone: `Veil.response` would
+/// hide cookies too.
+priv fn hide_in(mut result: model.contract.SendResult, veil: request.send.Veil) {
+    for e in mut result.timeline.exchanges {
+        e.sent.url = veil.text(e.sent.url)
+        hide_in_headers(mut e.sent.headers, veil)
+        e.sent.body = veil.bytes(e.sent.body)
+        e.body = veil.bytes(e.body, if e.head is .Some(head) { (head.header("content-type") ?? "").to_owned() } else { "" })
+        if e.head.take() is .Some(head) { hide_in_head(mut head, veil); e.head = .Some(move head) }
+        if e.failure.take() is .Some(f) { f.detail = veil.text(f.detail); e.failure = .Some(move f) }
+        for line in mut e.log { line.text = veil.text(line.text) }
+    }
+    match std.mem.replace(mut result.outcome, .Skipped) {
+        .Answered(a) => {
+            a.body = veil.bytes(a.body, a.head.header("content-type") ?? "")
+            hide_in_head(mut a.head, veil)
+            hide_in_headers(mut a.trailers, veil)
+            a.url = veil.text(a.url)
+            result.outcome = .Answered(move a)
+        }
+        .Failed(f) => {
+            f.detail = veil.text(f.detail)
+            result.outcome = .Failed(move f)
+        }
+        .Skipped => {}
+    }
+}
+
+priv fn hide_in_head(mut head: model.contract.ResponseHead, veil: request.send.Veil) {
+    head.status_text = veil.text(head.status_text)
+    head.remote = veil.text(head.remote)
+    hide_in_headers(mut head.headers, veil)
+}
+
+priv fn hide_in_headers(mut headers: Vec<model.contract.Header>, veil: request.send.Veil) {
+    for h in mut headers {
+        h.name = veil.text(h.name)
+        h.value = veil.text(h.value)
+    }
+}
+
+/// Without trust no variable may lead to a secret. When a script put the name together, that shows only here, where all
+/// variables are at hand.
+priv fn bar(mut a: Attempt, input: Input) {
+    if !a.before.changes.any({ c => names_any(c) }) && !a.checked.outcome.changes.any({ c => names_any(c) }) { return }
+    let job = input.suite.job(input.index, input.state.summary.layers)
+    shadow(mut job, input.state.summary.changes)
+    a.before.changes.retain { change => !runner.pipeline.betrays(job, change) }
+    let gone: Vec<str> = []
+    let at = 0u64
+    let captured = a.captured
+    a.checked.outcome.changes.retain { change =>
+        at += 1
+        let bad = at > captured && runner.pipeline.betrays(job, change)
+        if bad { gone.push(change.name.clone()) }
+        !bad
+    }
+    for name in gone { a.checked.problems.push("untrusted secret access: a script made the variable '$name' lead to a secret") }
+}
+
+priv fn names_any(change: model.contract.VarChange) -> bool { change.value is .Some(.Plain(text)) && text.contains("{{") }

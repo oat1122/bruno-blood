@@ -11,26 +11,26 @@ priv struct Lane {
     began: u64 = 0
     /// Shots whose bodies are not out yet. One that is on no line any more is dropped in passing.
     loads: Vec<u64> = []
-    /// Bytes read since the last answer, and written until then.
-    heard: u64 = 0
-    counted: u64 = 0
     /// The turn in which the server last said something.
     last: u64 = 0
 }
 
-/// Bytes written and read since it was asked last.
-priv fn traffic(mut l: Lane) -> (u64, u64) {
-    let sent = l.line.gone - l.counted
-    l.counted = l.line.gone
-    (sent, std.mem.replace(mut l.heard, 0))
+/// Notes how many lines are open, when there never were so many.
+priv fn count_lines(mut c: Crowd, load: Load) {
+    let open = c.lanes.count({ l => l.open && l.up })
+    if open <= c.report.lines { return }
+    if load.lines is .Some(all) { add(all, open - c.report.lines) }
+    c.report.lines = open
 }
+
+priv fn add(all: std.sync.Atomic<u64>, more: u64) { let _ = all.fetch_add(more, .Relaxed) }
 
 /// Lets go who can, and makes lines for the others.
 priv fn place(mut c: Crowd, mut io: net.r#loop.Connections, load: Load, now: u64) needs { net.r#loop.Transport } {
     while !c.held.is_empty() {
         let k = emptiest(c, load) ?? break
         let i = c.held.pop_front() ?? break
-        if c.shots[i].busy && c.shots[i].line == 0 { set_off(mut c, load, k, i) }
+        set_off(mut c, load, k, i)
     }
     while !c.held.is_empty() && c.starting < load.plan.batch && usable(c) < wanted(c, load) {
         if !dial(mut c, mut io, load, now) { return }
@@ -71,15 +71,17 @@ priv fn wanted(c: Crowd, load: Load) -> u64 {
 /// Starts a request on a line.
 priv fn set_off(mut c: Crowd, load: Load, k: u64, i: u64) {
     let own = !c.shots[i].own.is_empty()
-    let order = if own { read_back(c.shots[i].own, load.secure) ?? return done(mut c, i, .Some(.InvalidRequest), .None) }
-        else { Order { fields: c.order.fields.clone(), from: c.order.from, to: c.order.to } }
-    let Order { fields, from, to } = move order
+    let order = if own { read_back(c.shots[i].own, load.secure) ?? return done(mut c, i, .Some(.InvalidRequest)) }
+        else { Order { fields: c.order.fields.clone(), from: c.order.from, to: c.order.to, expect: c.order.expect } }
+    let Order { fields, from, to, expect } = move order
     match try c.lanes[k].line.session.start(i, move fields, from == to) {
         .Ok(stream) => {
             c.shots[i].line = c.lanes[k].line.id.raw
             c.shots[i].stream = stream
             c.shots[i].at = from
             c.shots[i].to = to
+            c.shots[i].tries += 1
+            c.shots[i].asks = if expect { c.turn + net.h2.ASKED } else { 0 }
             if from < to { c.lanes[k].loads.push(i) }
         }
         // The line takes nobody any more, and nobody saw the request.
@@ -87,7 +89,7 @@ priv fn set_off(mut c: Crowd, load: Load, k: u64, i: u64) {
             c.lanes[k].line.session.leaving = true
             c.held.push_front(i)
         }
-        .Err(_) => done(mut c, i, .Some(.InvalidRequest), .None)
+        .Err(_) => done(mut c, i, .Some(.InvalidRequest))
     }
 }
 
@@ -138,28 +140,26 @@ priv fn lose(mut c: Crowd, mut io: net.r#loop.Connections, load: Load, k: u64, k
         if why is .Some(known) { reason = known }
     }
     if short(mut c, load) { return }
-    for i in c.lanes[k].line.session.abandon() { done(mut c, i, .Some(reason), .Some(k)) }
+    for i in c.lanes[k].line.session.abandon() { done(mut c, i, .Some(reason)) }
     if !c.lanes[k].up {
         c.starting -= 1
         let left = if load.streams > 0 { load.streams } else { SHARED }
-        while left > 0 && c.held.pop_front() is .Some(i) {
-            if !c.shots[i].busy || c.shots[i].line != 0 { continue }
-            done(mut c, i, .Some(reason), .None)
-            left -= 1
+        for _ in 0u64..left {
+            let i = c.held.pop_front() ?? break
+            done(mut c, i, .Some(reason))
         }
     }
     net.r#loop.Transport.close(mut io, c.lanes[k].line.id)
     c.lanes[k].open = false
 }
 
-/// Says goodbye, as far as the connections take it at once, and closes them.
+/// Closes what is still open.
 priv fn close_all(mut c: Crowd, mut io: net.r#loop.Connections) needs { net.r#loop.Transport } {
-    for k in 0u64..c.lanes.len() {
-        if !c.lanes[k].open { continue }
-        if c.lanes[k].up {
-            c.lanes[k].line.session.leave()
-            c.lanes[k].line.flush(mut io)
-        }
-        net.r#loop.Transport.close(mut io, c.lanes[k].line.id)
+    let lines: Vec<net.h2.Line> = []
+    let lanes = std.mem.take(mut c.lanes)
+    for lane in move lanes {
+        let Lane { line, open, up, .. } = move lane
+        if up && open { lines.push(move line) } else if open { net.r#loop.Transport.close(mut io, line.id) }
     }
+    net.h2.part(mut io, move lines)
 }
