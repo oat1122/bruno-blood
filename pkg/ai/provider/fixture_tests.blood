@@ -1,0 +1,187 @@
+namespace ai.provider
+
+/// No real key. It is searched for in everything that comes out.
+priv const KEY: str = "test-key-0123456789-abcdef"
+
+/// One thing the local server does after it has read a request.
+priv enum Act { Say(str), Drip(str), Pause(i64), Hold }
+
+@derive(Copy)
+priv struct Stage { hub: view request.send.Hub, desk: view Desk, port: u16 }
+
+@derive(Copy)
+priv struct Door {
+    listener: view std.os.Fd
+    log: view std.sync.Channel<Vec<u8>>
+    /// The connection the plan expects next.
+    turn: view std.sync.Atomic<u64>
+    over: view std.sync.Atomic<bool>
+}
+
+priv fn nap(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.Duration { ns: ms * 1_000_000 }) }
+
+priv fn raised(flag: std.sync.Atomic<bool>) -> bool { flag.load(.Acquire) }
+
+priv fn count(n: std.sync.Atomic<u64>) -> u64 { n.load(.Acquire) }
+
+priv fn add_one(n: std.sync.Atomic<u64>) { let _ = n.fetch_add(1, .AcqRel) }
+
+/// Reads one request with its body.
+priv fn hear(fd: std.os.Fd) -> Option<Vec<u8>> needs { std.sys.Net } {
+    let rx = std.bytes.Bytes.new()
+    loop {
+        let data = rx.view_of()
+        let head = std.bytes.find(data, 0, data.len, "\r\n\r\n") + 4
+        if head <= data.len && data.len - head >= announced(std.text.from_utf8_lossy(data[..head])) { return .Some(data.to_vec()) }
+        match try std.sys.Net.recv_upto(fd, mut rx, 65536) {
+            .Ok(n) if n > 0 => {}
+            _ => return .None
+        }
+    }
+}
+
+priv fn announced(head: str) -> u64 {
+    for line in head.lines() { if line.starts_with("Content-Length: ") { return std.num.parse_u64(line[16..].trim()) ?? 0 } }
+    0
+}
+
+priv fn perform(fd: std.os.Fd, acts: Vec<Act>) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    for act in acts {
+        match act {
+            .Say(text) => std.sys.Net.send(fd, text)?
+            .Drip(text) => for b in std.bytes.of_str(text) { std.sys.Net.send(fd, [b])? }
+            .Pause(ms) => nap(ms)
+            .Hold => { let _ = hear(fd) }
+        }
+    }
+}
+
+/// Serves one connection of the plan. Each is good for one request.
+priv fn attend(door: Door, index: u64, acts: Vec<Act>) needs { std.sys.Net, std.sys.Clock } {
+    while !raised(door.over) {
+        if count(door.turn) == index && (try std.sys.Net.accept_nonblocking(door.listener)) is .Ok(fd) {
+            add_one(door.turn)
+            defer std.sys.Net.close_quiet(move fd)
+            let _ = try std.sys.Net.set_nonblocking(fd, false)
+            let .Some(request) = hear(fd) else { return }
+            let _ = door.log.send(move request)
+            let _ = try perform(fd, acts)
+            return
+        }
+        nap(1)
+    }
+}
+
+priv fn staff(hub: request.send.Hub) needs {
+    std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks
+    model.contract.Secrets, request.cookie.Cookies
+} {
+    let link = request.send.Link.new()
+    defer link.release()
+    provide { net.r#loop.Tcp, model.contract.Keys.None } { let _ = try request.send.work(hub, link) }
+}
+
+priv fn guard(hub: request.send.Hub, desk: Desk) { provide { request.send.Exchanges(hub) } { watch(desk) } }
+
+priv fn close(hub: request.send.Hub, desk: Desk) { provide { request.send.Exchanges(hub) } { desk.stop() } }
+
+/// Runs `act` with a real hub, a desk and a server that follows `plan`. Gives the requests the server heard.
+@inline
+priv fn stage(plan: Vec<Vec<Act>>, act: |Stage| -> ()) -> Vec<str> needs {
+    std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.tasks.Tasks
+    model.contract.Secrets, request.cookie.Cookies
+} fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let port = std.sys.Net.local_port(listener)?
+    let log = std.sync.Channel.new<Vec<u8>>(64)
+    defer log.release()
+    let over = std.sync.Atomic.new(false)
+    let turn = std.sync.Atomic.new(0u64)
+    let door = Door { listener, log, turn, over }
+    let hub = request.send.Hub.new(2)
+    defer hub.release()
+    let desk = Desk.new()
+    defer desk.release()
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        tasks.push(fork { request.send.resolve(hub) })
+        for i in 0u64..plan.len() { tasks.push(fork { attend(door, i, plan[i]) }) }
+        for _ in 0u64..2 { tasks.push(fork { staff(hub) }) }
+        tasks.push(fork { guard(hub, desk) })
+        act(Stage { hub, desk, port })
+        over.store(true, .Release)
+        close(hub, desk)
+        hub.stop()
+        tasks.drain_with { move t => t.join_ok() }
+    }
+    let heard: Vec<str> = []
+    while log.try_recv() is .Ok(request) { heard.push(std.text.from_utf8_lossy(request)) }
+    heard
+}
+
+/// A provider on this computer that has the key.
+priv fn local(port: u16, format: Format) -> Provider needs { model.contract.Secrets } fails { Failure } {
+    let p = Provider { id: "test", name: "Test", format, place: place_of("http://127.0.0.1:$port/v1")? }
+    keep_key(p, KEY.clone())?
+    p
+}
+
+priv fn plain(p: Provider, text: str) -> Question {
+    Question { provider: p.clone(), model: "test-model", system: ai.redact.own("Be brief."), turns: [.Person(ai.redact.own(text))] }
+}
+
+priv fn turned_on(silence_ms: u64 = 5000) -> Setup { Setup { on: true, silence_ms } }
+
+/// All events of one question.
+priv fn answer(s: Stage, q: Question, setup: Setup) -> Vec<Event> needs { model.contract.Secrets, std.sys.Clock } {
+    provide { request.send.Exchanges(s.hub), Assistant.Live(s.desk) } {
+        Assistant.set(setup.clone())
+        rest_of(Assistant.ask(q.clone()))
+    }
+}
+
+priv fn rest_of(id: AskId) -> Vec<Event> needs { Assistant } {
+    let out: Vec<Event> = []
+    while Assistant.next(id) is .Some(event) { out.push(event) }
+    out
+}
+
+/// Asks a local provider that answers with `acts`, and gives the events and the requests it heard.
+priv fn talk_with(format: Format, plan: Vec<Vec<Act>>, setup: Setup = Setup { on: true, silence_ms: 5000 }) -> (Vec<Event>, Vec<str>) needs {
+    std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.tasks.Tasks
+    model.contract.Secrets, request.cookie.Cookies
+} fails { std.sys.IoError } {
+    let events: Vec<Event> = []
+    let heard = stage(plan) { s =>
+        if (try local(s.port, format)) is .Ok(p) { events = answer(s, plain(p, "Hello"), setup) }
+    }?
+    (move events, move heard)
+}
+
+priv fn text_of(events: Vec<Event>) -> str {
+    let out = ""
+    for e in events { if e is .Text(t) { out.push(t) } }
+    out
+}
+
+priv fn failure_of(events: Vec<Event>) -> Option<Failure> {
+    for e in events { if e is .Failed(f) { return .Some(f.clone()) } }
+    .None
+}
+
+priv fn kind_of(events: Vec<Event>) -> Option<FailureKind> { if failure_of(events) is .Some(f) { .Some(f.kind) } else { .None } }
+
+priv fn reply_of(events: Vec<Event>) -> Reply {
+    for e in events { if e is .Finished { reply, .. } { return reply.clone() } }
+    Reply { text: "no reply" }
+}
+
+priv fn endings(events: Vec<Event>) -> u64 { events.count { e => e.is_last() } }
+
+priv const STREAM: str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+
+priv fn no(status: str, headers: str, body: str) -> Vec<Act> {
+    [.Say("HTTP/1.1 $status\r\n${headers}Content-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body")]
+}
