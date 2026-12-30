@@ -1,11 +1,34 @@
 // Cookies with a date are there again when the app opens. They lie in one item of the Keychain, because the value of a
-// cookie is often a sign-in. Those without a date end with the app, as in a browser.
+// cookie is often a sign-in, and because a new build of the app has to ask for every item by itself. Those without a date
+// end with the app, as in a browser.
 namespace desktop.cookie
 
 /// Many answers in a row are written once.
 priv const PAUSE_NS: u64 = 3_000_000_000
-/// No server can make the item grow without end.
-priv const MOST: u64 = 1_000_000
+/// Bytes of the item. macOS names no limit, but it writes the whole keychain anew for every change of an item.
+priv const MOST: u64 = 4_000_000
+/// So many are known to fit, for when macOS does not take more.
+priv const SURE: u64 = 1_000_000
+
+/// Why the next start may not find what is on the page.
+@derive(Copy, Eq, Show)
+pub enum Trouble {
+    None
+    /// What an earlier run kept could not be read, so nothing is written over it.
+    Unread
+    /// The Keychain has not taken the last change.
+    Unwritten
+    /// So many cookies are too much, those that were used longest ago.
+    Left(u64)
+}
+
+/// What the Keychain has, as far as it is known.
+struct Drawer {
+    last: str = ""
+    trouble: Trouble = .Unread
+    /// The jar when it was written or tried last. Nobody is asked for a password again before the next change.
+    tried: u64 = 0
+}
 
 @derive(std.Json)
 priv struct Kept {
@@ -23,56 +46,96 @@ priv struct Kept {
 
 priv fn drawer() -> model.contract.SecretKey { model.contract.SecretKey { folder: "", name: "cookies" } }
 
-/// Brings the cookies back, then does the work that comes. What changed is in the Keychain a little later, and at the
-/// latest when `work` closes.
+/// Brings the cookies back, then does the work that comes. What a person changed is in the Keychain before the list is
+/// posted, and what a server changed a little later, at the latest when `work` closes.
 pub fn keep(work: std.sync.Channel<Work>, post: |move Listed| -> ()) needs { request.cookie.Cookies, model.contract.Secrets, std.sys.Clock } {
-    let last = restore()
+    let d = Drawer {}
+    let before = request.cookie.Cookies.revision()
+    d.read()
+    if d.trouble is .Unread { d.tried = before }
     while (try work.recv()) is .Ok(first) {
-        serve(first, post)
+        d.serve(first, post)
         let end = std.perf.now_ns() + PAUSE_NS
         while std.perf.now_ns() < end {
             let .Ok(next) = work.recv_timeout(end.saturating_sub(std.perf.now_ns())) else { break }
-            serve(next, post)
+            d.serve(next, post)
         }
-        last = store(move last)
+        let was = d.trouble
+        d.write()
+        if d.trouble != was { post(Listed { trouble: d.trouble, ..list() }) }
     }
-    let _ = store(move last)
+    d.write()
 }
 
-priv fn serve(work: Work, post: |move Listed| -> ()) needs { request.cookie.Cookies, std.sys.Clock } {
-    if !(work is .Look) { post(perform(work)) }
+fn Drawer.serve(mut d: Drawer, work: Work, post: |move Listed| -> ()) needs { request.cookie.Cookies, model.contract.Secrets, std.sys.Clock } {
+    if work is .Look { return }
+    if !(work is .Read) {
+        change(work)
+        d.write()
+    }
+    post(Listed { trouble: d.trouble, ..list() })
 }
 
-/// A cookie that a server sent in the meantime stays as it is.
-priv fn restore() -> str needs { request.cookie.Cookies, model.contract.Secrets } {
-    let .Ok(.Some(secret)) = try model.contract.Secrets.get(drawer()) else { return "" }
-    let text = secret.open().to_owned()
-    let there = request.cookie.Cookies.all()
-    for k in std.json.decode<Vec<Kept>>(text) ?? [] {
-        let cookie = request.cookie.Cookie {
-            name: k.name.clone(), value: k.value.clone(), domain: k.domain.clone(), path: k.path.clone(), expires: .Some(k.expires)
-            secure: k.secure, http_only: k.http_only, same_site: k.same_site, host_only: k.host_only, created: k.created
+fn Drawer.read(mut d: Drawer) needs { request.cookie.Cookies, model.contract.Secrets } {
+    let .Ok(found) = try model.contract.Secrets.get(drawer()) else { return }
+    let text = if found is .Some(secret) { secret.open().to_owned() } else { "" }
+    let rows: Vec<Kept> = []
+    if !text.is_empty() {
+        let .Ok(all) = try std.json.decode<Vec<Kept>>(text) else { return }
+        rows = move all
+    }
+    request.cookie.Cookies.bring([request.cookie.Cookie {
+        name: k.name.clone(), value: k.value.clone(), domain: k.domain.clone(), path: k.path.clone(), expires: .Some(k.expires)
+        secure: k.secure, http_only: k.http_only, same_site: k.same_site, host_only: k.host_only, created: k.created
+    } for k in rows])
+    d.last = move text
+    d.trouble = .None
+}
+
+/// Writes what changed. What is there already is read first.
+fn Drawer.write(mut d: Drawer) needs { request.cookie.Cookies, model.contract.Secrets } {
+    let now = request.cookie.Cookies.revision()
+    if now == d.tried { return }
+    d.tried = now
+    if d.trouble is .Unread { d.read() }
+    if d.trouble is .Unread { return }
+    for most in [MOST, SURE] {
+        let (text, left) = written_out(most)
+        if d.trouble is .Unwritten || text != d.last {
+            let outcome = if text.is_empty() { try model.contract.Secrets.remove(drawer()) } else { try model.contract.Secrets.put(drawer(), model.Secret.new(text.clone())) }
+            if outcome is .Err(e) {
+                d.trouble = .Unwritten
+                if e.kind is .Other && text.len() > SURE { continue }
+                return
+            }
+            d.last = move text
         }
-        if !there.any({ c => same(c, cookie) }) { request.cookie.Cookies.put(cookie) }
+        d.trouble = if left == 0 { .None } else { .Left(left) }
+        return
     }
-    text
 }
 
-/// Returns what the Keychain has now.
-priv fn store(move last: str) -> str needs { request.cookie.Cookies, model.contract.Secrets } {
-    let kept: Vec<Kept> = []
-    let size = 0u64
-    for c in request.cookie.Cookies.all() {
+/// The cookies with a date in `most` bytes, and how many have no room. The ones that were used last go in first.
+priv fn written_out(most: u64) -> (str, u64) needs { request.cookie.Cookies } {
+    let rows: Vec<(str, i64)> = []
+    for c in request.cookie.Cookies.aged() {
         let .Some(expires) = c.expires else { continue }
-        size += c.name.len() + c.value.len() + c.domain.len() + c.path.len()
-        if size > MOST { break }
-        kept.push(.{
+        rows.push((std.json.encode(Kept {
             name: c.name.clone(), value: c.value.clone(), domain: c.domain.clone(), path: c.path.clone(), expires
             secure: c.secure, http_only: c.http_only, same_site: c.same_site, host_only: c.host_only, created: c.created
-        })
+        }), c.used))
     }
-    let text = if kept.is_empty() { "" } else { std.json.encode(kept) }
-    if text == last { return last }
-    let outcome = if text.is_empty() { try model.contract.Secrets.remove(drawer()) } else { try model.contract.Secrets.put(drawer(), model.Secret.new(text.clone())) }
-    if outcome is .Ok(_) { text } else { last }
+    let order = [i for i in 0u64..rows.len()]
+    order.sort_by { a, b => std.Ord.cmp(rows[b].1, rows[a].1) }
+    let fits = Vec.filled<bool>(rows.len(), false)
+    let (size, left) = (2u64, rows.len())
+    for i in order {
+        size += rows[i].0.len() + 1
+        if size > most { break }
+        fits[i] = true
+        left -= 1
+    }
+    // In the order of the jar, so that a cookie that is only sent changes nothing.
+    let kept = [rows[i].0.clone() for i in 0..rows.len() if fits[i]]
+    (if kept.is_empty() { "" } else { "[${std.text.join(kept, ",")}]" }, left)
 }
