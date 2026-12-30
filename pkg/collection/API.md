@@ -30,6 +30,11 @@ that uses `Disk` needs a chain of `allow_ffi: true` in the manifests from a pack
   with `Changed`. If it cannot be put back, the error says which hidden file beside it has that text.
 - A plan has a name that no other one ever gets, and its file is locked while a window works on it. `claim` answers `false`
   then, so a window that opens the collection leaves such a change alone. The system drops the lock when the app ends.
+- `follow` tells a plan what its first steps made and where the next ones begin, and `done` after each of those adds a line to
+  its file: the inode, size and time of what the step put there. That is the only sign that the app did a step, as the same
+  text or name may be from anybody. So a step loses its line before it is undone.
+- `expect` ties a path to a thing as it was seen. What is taken away from there gets a name first that nobody else knows, is
+  looked at, and goes back if it is not that thing. On a volume that does not keep the inode of a file it never is.
 
 Tests use `model.contract.Files.Fake`.
 
@@ -55,8 +60,8 @@ pub fn secret_names(folder: str, skip: str) -> Vec<str> needs { model.contract.F
 - Opening: `let index = recall(shelf, folder)`, `collection.edit.open(folder, mut index, [], mut ids)`, then `remember` when
   `tree.read > 0`. `scan` is for looking again at a collection that is open.
 - `left` is what `collection.edit.open` could not put right after a change was cut off. With an `error` the disk refused, and
-  the next opening tries again; then the tree has a `problem` too. Without one another program was at that file since, so it
-  stays as it is. Show both.
+  the next opening tries again; then the tree has a `problem` too. Without one the file is not what the app noted, or there
+  is no note that the app made it, so it stays as it is and is told once. Show both.
 - `secret_names` fails when any file cannot be read, because a name in it could be given away. Then store no secret. It also
   looks at what the collection ignores, but not into hidden folders and `node_modules`.
 - `items` are top to bottom as on screen; a folder is followed by what is in it. `item.path` is relative to `folder`.
@@ -128,6 +133,9 @@ pub fn file_name(name: str) -> str
 - Every function does all of its change or nothing. When the app dies in between, `open` undoes it the next time, or finishes
   it when something was replaced or deleted already: the app keeps no old text, as that could be a password. It does so in
   the folder itself, wherever that is reached from, and never in another one that has its path since.
+- `open` touches only what the plan of that change knows again: what a step made, by the note of that, and what was there when
+  the change began. It goes step by step from where the app was, and stops at the first thing that is not so. That is in
+  `left`, and what others made, moved, changed or deleted stays.
 - `create_with` is `create` for a collection with content. `fill` gets the folder under a hidden name.
 - `Changed` means another program made, changed or deleted the file since it was read. Nothing was written; ask the user.
 - A password that belongs to a file is replaced in the `last` of `replace_then`: when the Keychain refuses it, the files go

@@ -1,0 +1,108 @@
+// How far a plan is. Whoever has it adds a line to its file for each step, right after the change to the disk and before that
+// is made to last. So the step and its line last together, and only an app that dies between the two leaves a step without one.
+namespace store.disk
+
+/// Begins a line. No plan has it, as that is text.
+priv const MARK: str = "\u{0}"
+
+/// The plan in what its file holds.
+priv fn plan_in(content: [u8]) -> Vec<u8> { content[..line_at(content, 0)].to_vec() }
+
+/// Where line number `at` begins, counted from 0, or the end if there are not so many.
+priv fn line_at(content: [u8], at: u64) -> u64 {
+    let before = at
+    for i in 0..content.len() {
+        if content[i] != 0 { continue }
+        if before == 0 { return i }
+        before -= 1
+    }
+    content.len()
+}
+
+/// What the lines say. One that is cut off, and what is behind it, does not count.
+priv fn notes_in(content: [u8]) -> Vec<model.contract.Made> {
+    let notes: Vec<model.contract.Made> = []
+    let parts = std.text.split(std.text.from_utf8_lossy(content), MARK)
+    for i in 1..parts.len() {
+        let .Ok(note) = try std.json.decode<model.contract.Made>(parts[i]) else { break }
+        notes.push(note)
+    }
+    notes
+}
+
+priv fn line_of(made: model.contract.Made) -> str { "$MARK${std.json.encode(made)}\n" }
+
+/// Makes `made` all that the file of the plan at `place` notes, if this app has it. What a line that was cut off left there goes
+/// too, as nothing behind it would count.
+priv fn renew(locks: Shared<Mutex<Vec<Lock>>>, place: str, made: Vec<model.contract.Made>) needs { std.sys.Fs, Renames } fails { std.sys.IoError } {
+    let content = read_at(place)?
+    let noted = notes_in(content)
+    let same: u64 = 0
+    while same < made.len() && same < noted.len() && made[same] == noted[same] { same += 1 }
+    let end = line_at(content, same)
+    let more = std.text.join([line_of(one) for one in made[same..]], "")
+    if end == content.len() && more.is_empty() { return }
+    for file in locks.with_mutex({ mut all => [lock.file for lock in all if lock.place == place] }) { append(file, .Some(end), more)? }
+}
+
+/// Puts `text` at the end of `file`, or in the place of all that is behind `end` when that is given.
+priv fn append(file: i32, end: Option<u64>, text: str) needs { std.sys.Fs, Renames } fails { std.sys.IoError } {
+    let fd = std.os.from_raw(file)
+    let written = try {
+        if end is .Some(length) { std.sys.Fs.truncate(fd, length)? }
+        std.sys.Fs.write_all(fd, text)?
+        Renames.send(fd)?
+    }
+    let _ = std.os.into_raw(move fd)
+    if written is .Err(e) { fail e }
+}
+
+/// Whether the next step of the plan with this lock begins at `place`.
+priv fn is_next(lock: Lock, place: str) -> bool { lock.at < lock.due.len() && lock.due[lock.at] == place }
+
+priv fn is_awaited(locks: Shared<Mutex<Vec<Lock>>>, place: str) -> bool { locks.with_mutex { mut all => all.any { lock => is_next(lock, place) } } }
+
+/// Keeps what the thing at `now` is, which was just made for the step at `place` or is about to be moved by it, if a plan
+/// waits for that. A new file still has a name there that only this app knows, so it is its own for sure.
+priv fn made(locks: Shared<Mutex<Vec<Lock>>>, place: str, now: str) needs { Renames } {
+    if !is_awaited(locks, place) { return }
+    let .Ok(stat) = try Renames.look(now) else { return }
+    let thing = described("", stat).made()
+    // The first one: what comes there later cannot be what this step makes.
+    locks.with_mutex { mut all => for lock in mut all { if is_next(lock, place) && lock.made.id == 0 { lock.made = thing } } }
+}
+
+/// Makes the new names in the folder of `place` last. If a plan waits for the step at `begin` that changed them, `note` does.
+priv fn settle(locks: Shared<Mutex<Vec<Lock>>>, begin: str, place: str) needs { std.sys.Fs } {
+    if !is_awaited(locks, begin) { return settle_folder(place) }
+    locks.with_mutex { mut all => for lock in mut all { if is_next(lock, begin) { lock.loose.push(place.clone()) } } }
+}
+
+/// Adds the line for the step at `place`, makes both last, and answers what the step made or moved.
+priv fn note(locks: Shared<Mutex<Vec<Lock>>>, place: str) -> model.contract.Made needs { std.sys.Fs, Renames } {
+    let loose: Vec<str> = []
+    let made = model.contract.Made {}
+    let file: Option<i32> = .None
+    locks.with_mutex { mut all =>
+        // Nobody can tell whose step it was if two plans wait for it.
+        if all.filter({ lock => is_next(lock, place) }).len() != 1 { return }
+        for lock in mut all {
+            if !is_next(lock, place) { continue }
+            made = std.mem.replace(mut lock.made, model.contract.Made {})
+            loose = std.mem.take(mut lock.loose)
+            lock.at += 1
+            if !lock.full { file = .Some(lock.file) }
+        }
+    }
+    if file is .Some(open) && (try append(open, .None, line_of(made))) is .Err(_) {
+        // The place of a line tells which step it is for, so there can be none after one that is missing.
+        locks.with_mutex { mut all => for lock in mut all { if lock.file == open { lock.full = true } } }
+    }
+    for one in loose { settle_folder(one) }
+    made
+}
+
+/// Makes the names in the folder of `place` last. They are changed already, so nothing is wrong when this fails.
+priv fn settle_folder(place: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(place) ?? "/"))
+}
