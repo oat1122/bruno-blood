@@ -15,11 +15,16 @@ pub layer Steps.Checks: Steps {
     }
 
     fn after(job: request.send.Job, reply: Reply, step: Step) -> Review {
-        checks(job, reply, step.stop)
+        let veil: Option<request.send.Veil> = .None
+        checks(job, reply, .{ stop: step.stop, veil })
     }
 }
 
-priv fn checks(job: request.send.Job, reply: Reply, stop: Stop) -> Review {
+@derive(Copy)
+priv struct Checking { stop: view Stop, veil: view Option<request.send.Veil> }
+
+priv fn checks(job: request.send.Job, reply: Reply, checking: Checking) -> Review {
+    let stop = checking.stop
     let Reply { answer, captures } = reply
     if captures.is_empty() && job.request.assertions.is_empty() { return Review {} }
     let head_only = captures.is_empty() && job.request.assertions.all({ a => a.expression == "res.status" && !a.value.contains("{{") && !a.value.contains("res") })
@@ -28,17 +33,22 @@ priv fn checks(job: request.send.Job, reply: Reply, stop: Stop) -> Review {
         answer: script.check.reading(answer, move text, .{ assertions: job.request.assertions, captures, stop: stop.raised })
         layers: request.prepare.visible(job.request, job.context, job.layers)
     }
+    if stop.requested() && answer.body.len() >= 65_536 { return Review {} }
     let taken = script.check.capture(captures, mut known)
     taken.changes.retain { change => !captures.any({ row => row.local && row.name == change.name }) }
     let scope = request.vars.Scope { layers: known.layers.clone() }
-    let assertions = script.check.run(job.request.assertions, known) { move piece =>
+    // Completed small answers still get their checks when another row is cancelled.
+    let finish = std.sync.Atomic.new(false)
+    let signal: view std.sync.Atomic<bool> = if answer.body.len() < 65_536 { finish } else { stop.raised }
+    let input = script.check.Inspection { rows: job.request.assertions, known, stop: signal }
+    let assertions = script.check.review(input, { move piece =>
         scope.uses.clear()
         let filled = scope.render(move piece, .Text)
         let secret = scope.uses.any { used =>
             known.layers.any({ layer => layer.variables.any({ v => v.name == used.name && v.secret.is_some() }) })
         }
         script.check.Filled { text: move filled, secret }
-    }
+    }, { text => preview(checking, text) })
     Review { outcome: .{ changes: move taken.changes }, assertions: move assertions, problems: move taken.problems }
 }
 
@@ -47,12 +57,16 @@ priv const SCRATCH: u64 = 64_000_000
 
 priv fn check_reply(mut a: Attempt, mut result: model.contract.SendResult, stop: Stop) {
     let .Answered(answer) = result.outcome else { return }
+    if a.needs.captures.is_empty() && a.job.request.assertions.is_empty() { return }
     let size = std.num.min(answer.body.len(), SCRATCH)
+    if size >= 8_000_000 && a.job.request.assertions.any({ row => row.expression == "res.body" || row.expression == "res.getBody()" }) {
+        size = SCRATCH
+    }
     let large = size >= 65_536
     if large { stop.space.acquire(size) }
     defer { if large { stop.space.release(size) } }
     if !large || !stop.requested() {
-        a.checked = checks(a.job, Reply { answer, captures: a.needs.captures }, stop)
+        a.checked = checks(a.job, Reply { answer, captures: a.needs.captures }, .{ stop, veil: a.veil })
     }
     if large && stop.requested() {
         result.outcome = .Failed(.{ kind: .Cancelled })
