@@ -22,16 +22,14 @@ priv fn carry_out(steps: Vec<Step>) needs { model.contract.Files } fails { Error
 /// Does the steps and then `last`. When that answers `false` the steps are undone too, and so does this.
 priv fn carry_out_then(steps: Vec<Step>, last: () -> bool) -> bool needs { model.contract.Files } fails { Error } {
     let made: Vec<model.contract.Made> = []
-    if steps.len() < 2 {
-        for step in steps { made.push(do_step(step)?) }
-        if last() { return true }
-        let _ = undo("", steps, made)
-        return false
-    }
-    let plan = begin(steps)?
+    let plan = if steps.len() < 2 { "" } else { begin(steps)? }
     defer model.contract.Files.release(plan)
     for step in steps {
-        try { made.push(do_step(step)?) } catch {
+        try {
+            apply_step(step)?
+            // The note of a step goes by its path, so one without a plan must not pass for that of another window.
+            made.push(if plan.is_empty() { seen_after(step) } else { noted(step) })
+        } catch {
             e => {
                 if !undo(plan, steps, made) { fail left_open(e) }
                 forget(plan)
@@ -44,8 +42,8 @@ priv fn carry_out_then(steps: Vec<Step>, last: () -> bool) -> bool needs { model
     whole
 }
 
-/// Does one step whole and answers what it made or moved, or fails and changes nothing.
-priv fn do_step(step: Step) -> model.contract.Made needs { model.contract.Files } fails { Error } {
+/// Does one step whole, or fails and changes nothing.
+priv fn apply_step(step: Step) needs { model.contract.Files } fails { Error } {
     try {
         match step {
             .Write { path, was: .Some(old), now } => model.contract.Files.replace(path, old, now)?
@@ -69,40 +67,58 @@ priv fn do_step(step: Step) -> model.contract.Made needs { model.contract.Files 
             fail Error.Disk(e)
         }
     }
-    let made = model.contract.Files.done(start_of(step))
-    // Without a plan nobody kept what it was, so a look right after the step must do.
-    if made.id == 0 && is_new(step) { seen_at(start_of(step)) } else { made }
 }
 
-/// Whether the step puts something new at its path.
-priv fn is_new(step: Step) -> bool { step is .Write { .. } | .Draft(_) }
+/// Does a step of a plan, with its note.
+priv fn do_step(step: Step) -> model.contract.Made needs { model.contract.Files } fails { Error } {
+    apply_step(step)?
+    noted(step)
+}
+
+priv fn noted(step: Step) -> model.contract.Made needs { model.contract.Files } {
+    let made = model.contract.Files.done(start_of(step))
+    // Without a journal nobody kept what it was, so a look right after the step must do.
+    if made.id == 0 { seen_after(step) } else { made }
+}
+
+priv fn seen_after(step: Step) -> model.contract.Made needs { model.contract.Files } {
+    if (try model.contract.Files.info(end_of(step))) is .Ok(.Some(info)) { info.made() } else { model.contract.Made {} }
+}
 
 /// Undoes the first steps, which made `made`, the last one first. Answers whether nothing is left to undo. What another
 /// program did since then stays.
 priv fn undo(plan: str, steps: Vec<Step>, made: Vec<model.contract.Made>) -> bool needs { model.contract.Files } {
-    // How many of the steps the next opening may go on from.
-    let sure = made.len()
+    // How many of the steps the next opening may go on from. A note that got lost on a full disk need not be made now.
+    let sure = std.num.min(made.len(), (model.contract.Files.progress(plan) ?? []).len())
     for k in 0..made.len() {
         let i = made.len() - 1 - k
-        // Its note goes first, as in `take_back`.
-        restate(plan, made[..std.num.min(i, sure)].to_vec())
+        if i < sure { let _ = restate(plan, going_back(made[..sure].to_vec(), i)) }
         let .Err(e) = try undo_one(plan, steps[i], made[i]) else { continue }
-        if !is_conflict(e) {
-            restate(plan, made[..std.num.min(i + 1, sure)].to_vec())
-            return false
-        }
+        if !is_conflict(e) { return false }
         // What moved with it stays with it: a script back at the old path would belong to whatever took that.
         if steps[i] is .Move { .. } { break }
         // A step that others undid looks like one that is still to be done.
         sure = 0
+        let _ = restate(plan, [])
     }
     true
 }
 
+/// The notes from before step `i` is undone, for which those after it are already.
+priv fn going_back(made: Vec<model.contract.Made>, i: u64) -> Vec<model.contract.Made> {
+    let notes = made.clone()
+    for k in i..notes.len() { notes[k].undoing = true }
+    notes
+}
+
 /// `made` is what the step put there.
 priv fn undo_one(plan: str, step: Step, made: model.contract.Made) needs { model.contract.Files } fails { model.contract.FileError } {
-    // Another program may have put the same text there since. What it did to a file that moved goes back with that.
-    if is_new(step) { hold(plan, start_of(step), made_at(start_of(step), made)?)? }
+    if !(step is .Trash { .. }) {
+        // Another program may have put the same text there since. What it wrote in a file that moved goes back with that.
+        let known = if step is .Move { to, .. } { thing_at(to, made.id)? } else { stands(step, made)? }
+        let .Some(info) = known else { fail conflict(end_of(step)) }
+        model.contract.Files.expect(plan, end_of(step), info)
+    }
     match step {
         .Write { path, was: .Some(old), now } => model.contract.Files.replace(path, now, old)?
         .Write { path, now, .. } => model.contract.Files.remove(path, now)?
@@ -137,9 +153,15 @@ priv fn left_open(e: Error) -> Error {
     }
 }
 
-/// `e` with the path that a file has again once its move is undone.
-priv fn moved_back(e: Error, steps: Vec<Step>) -> Error {
-    match e { .Changed(path) => .Changed(origin(steps, steps.len(), path)), other => other.clone() }
+/// `e` with the path that a file has again if its move is undone.
+priv fn moved_back(e: Error, steps: Vec<Step>) -> Error needs { model.contract.Files } {
+    match e {
+        .Changed(path) => {
+            let before = origin(steps, steps.len(), path)
+            .Changed(if (try id_of(before)) is .Ok(0) { path.clone() } else { before })
+        }
+        other => other.clone()
+    }
 }
 
 /// Where the thing at `path` is after the steps.
