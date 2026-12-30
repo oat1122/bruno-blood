@@ -41,7 +41,7 @@ Event.is_last(e: Event) -> bool
 - One reader per ID calls `next` until the unique terminal event. A later call returns `None`. Drain even if the window hides the line. `Started` precedes connection attempts, `Connected` and possibly `TlsDone` precede `Opened { status, headers, protocol, timing }`. Empty protocol means none selected. A refusal emits `Refused { status, headers, body }` followed by `Failed`. Body preview is at most 64 KiB.
 - `Batch(Vec<Item>)` groups `Said` after transport acceptance, `Heard`, `Ping` and `Pong`. Timestamps and optional Pong round trips are monotonic nanoseconds. A backlog of 1 MiB or 4,096 items pauses reads at the next read boundary. Output and Close can still be sent. Messages contain their actual bytes and can contain secrets.
 - Zero `keep_alive_ms` leaves the connection idle without a timer. Otherwise one Ping at a time waits up to ten seconds for a matching Pong while reads are enabled.
-- `close` returns false for an invalid code, a reason longer than 123 UTF-8 bytes, or a line already closing or gone. A refusal leaves queued messages alone. Codes 1000–1003, 1007–1014 and 3000–4999 are valid. On success before Opened, the opening is interrupted immediately with `Closed` and the supplied code and reason. After Opened, accepted messages precede Close and the reply has a five-second deadline. `Closed { code, reason, by_us }` uses 1005 for a Close without status and 1006 for transport loss or timeout. The peer’s Close reason passes through the same veil as the upgrade response. Protocol violations end with `Failed`. Cancel discards the unread backlog and wakes both sides with `Cancelled`.
+- `close` returns false for an invalid code, a reason longer than 123 UTF-8 bytes, or a line already closing or gone. A refusal leaves queued messages alone. Codes 1000–1003, 1007–1014 and 3000–4999 are valid. A successful `close` before `Opened` interrupts the opening immediately. Messages already accepted by `say` go unsent even though `Closed` carries the caller’s code and reason. After `Opened`, accepted messages precede Close and the five-second reply timer pauses while the inbox is full. `Closed { code, reason, by_us }` uses 1005 for a Close without status and 1006 for transport loss or timeout. The peer’s Close reason passes through the same veil as the upgrade response. Protocol violations end with `Failed`. Cancel discards the unread backlog and wakes both sides with `Cancelled`.
 
 ## Wire
 
@@ -52,7 +52,7 @@ net.websocket.run(mut client: net.h1.Client, first: [u8], keep_alive_ms: u64) ->
 
 Both can fail with `model.contract.Failure`. Handshake uses an HTTP(S) URL and a tunneled proxy or none. On an accepted 101 pass `answer.body` to `run` as the first frame bytes. Provide [Port](../../net/websocket/port.blood) for commands, activity, capacity and cancellation. Always close the client. The frame machine is adapted from Blood v0.0.26. Its original `http` package is a test dependency for comparison.
 
-The worker checks capacity before each read. It waits on the inbox only while full, with an absolute monotonic deadline in nanoseconds.
+The worker checks capacity before each read. It waits on the inbox while full or when unread data or EOF keeps waking a blocked final write. Deadlines are absolute monotonic nanoseconds.
 
 ```blood
 net.websocket.valid_close(code: u16, reason: str) -> bool
