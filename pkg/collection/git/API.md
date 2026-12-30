@@ -1,15 +1,16 @@
 # collection.git
 
-Run on a worker. Call `discover()` once, then use `provide { Mac(installation) } { … }` with the host services. The `Git` service keeps raw argv and raw output inside this namespace. The test layer is `Scripted`. No package changes are required.
+Run on a worker. Call `surroundings()` on the main thread and `discover(around)` once, then use `provide { Mac(installation) } { … }` with the host services. The `Git` service keeps raw argv and raw output inside this namespace. The test layer is `Scripted`. No package changes are required.
 
 All functions fail with `Problem { reason: Reason, message: str, cut: bool }`. Show the message as plain text. Refresh status after any attempted write, including cancellation. A late failure may occur after Git has written a commit or the remote has accepted a push. Never retry a write automatically.
 
 ## Signatures
 
-`discover` needs `std.sys.Process, std.sys.Env, std.sys.Fs`. All repository functions need `Git`. A star means they also need `std.sys.Fs`. The transport validator is pure.
+`surroundings` needs `std.sys.Env`, and `discover` needs `std.sys.Process, std.sys.Fs`. All repository functions need `Git`. A star means they also need `std.sys.Fs`. The transport validator is pure.
 
 ```text
-discover() -> Installation
+surroundings() -> Surroundings
+discover(around) -> Installation
 address(url: str) -> Privacy
 find(folder: str) -> Option<Repo>
 init(folder: str) -> Repo
