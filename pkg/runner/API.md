@@ -70,6 +70,7 @@ run.result(duration_ns, connections, stopped)        // model.contract.LoadResul
 
 - `job(path: str, env: str, move variables: Vec<model.Variable>) -> request.send.Job` อ่านพาธเต็มในคอลเลกชัน หากใช้ `Job` จากแอป ต้องเติม `context.folders` ให้ครบจากโฟลเดอร์นอกสุดไปถึงโฟลเดอร์ของคำขอ
 - `prepare(job: request.send.Job) -> Prepared` เรียกบน worker เพราะอ่าน Keychain และไฟล์ เติมตัวแปรครั้งเดียว สร้างคำขอใหม่เฉพาะเมื่อค่าต้องเปลี่ยน
+- `Prepared.route(machine: net.proxy.Machine)` เรียกหลัง `prepare` และก่อน `secure` เลือก proxy ของรอบครั้งเดียว: ของคอลเลกชัน, ของแอป (`context.options.proxy`) หรือของเครื่องนี้ (`mac.proxy.now()`) ถ้าไม่เรียกจะต่อตรง คำยืนยันยังผูกกับปลายทาง PAC ได้ `Error.ProxyScript`
 - `fixed(wire: model.contract.WireRequest) -> Prepared` ใช้เมื่อเติมทุกอย่างแล้ว ทั้งสองทางปฏิเสธ Digest และไฟล์รวมเกิน 16 MiB
 - `Prepared.destination() -> view Target` ใช้ปลายทางนี้ขอยืนยันหลังเติมค่าเสมอ ส่วน `target(url: str) -> Target` ตรวจชื่อและพอร์ตจากข้อความดิบเท่านั้น
 - `Prepared.method() -> view str` และ `address() -> view str` สำหรับแสดงผล ตัดข้อมูลลงชื่อเข้าใช้กับ query ออกแล้ว
