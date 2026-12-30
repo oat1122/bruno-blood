@@ -1,10 +1,21 @@
 namespace script.expect
 
+/// What one search may take once its turn has come, and all those of a script together.
+priv const SEARCH: u64 = 250_000_000
+priv const SEARCHES: u64 = 1_000_000_000
+/// A turn that has not come by then never will, because nobody runs `Library.serve`.
+priv const TURN: u64 = 60_000_000_000
+
+priv enum Reply {
+    Begun
+    Found(bool)
+    Broken(str)
+}
+
 priv struct Job {
     input: str
     pattern: str
-    reply: std.sync.Sink<Result<bool, str>>
-    deadline: u64
+    reply: std.sync.Sink<Reply>
 }
 
 priv fn dispose(move job: Job) { job.reply.release() }
@@ -19,13 +30,14 @@ pub fn Library.serve(lib: Library) {
 
 priv fn respond(move job: Job) {
     defer dispose(move job)
-    if std.perf.now_ns() >= job.deadline { return }
+    // The script that asked was stopped while it waited.
+    if job.reply.try_send(.Begun) is .Err(_) { return }
     let head = model.contract.ResponseHead { status: 200 }
     let known = script.check.Known { answer: script.check.answer(head, "", 0, job.input) }
     let rows: Vec<model.Assertion> = [.{ expression: "res.url", operator: .Matches, value: "/${job.pattern}/" }]
     let got = script.check.run(rows, known, { move text => script.check.Filled { text } })
     let r = got[0]
-    let _ = job.reply.try_send(if r.message.is_empty() { .Ok(r.status is .Passed) } else { .Err(r.message.clone()) })
+    let _ = job.reply.try_send(if r.message.is_empty() { .Found(r.status is .Passed) } else { .Broken(r.message.clone()) })
 }
 
 /// Close the queue before joining workers.
@@ -55,27 +67,31 @@ priv fn pattern(raw: str) -> str fails { script.engine.Failure } {
     "$prefix(?$flags:$body)"
 }
 
-priv fn search(lib: Library, run: script.engine.Run, args: [lua.Value]) -> Vec<lua.Value> fails { script.engine.Failure } {
+/// `took` is what the search itself needed, without the wait for its turn.
+priv fn search(lib: Library, run: script.engine.Run, args: [lua.Value], mut took: u64) -> Vec<lua.Value> fails { script.engine.Failure } {
     let input = args[1].to_str() ?? fail script.engine.refusal("match expects UTF-8 text")
     let raw = args[2].to_str() ?? fail script.engine.refusal("match expects a pattern")
     let regex_text = pattern(raw)?
-    let reply = std.sync.Channel.new<Result<bool, str>>(1)
+    let reply = std.sync.Channel.new<Reply>(2)
     defer reply.release()
-    let deadline = std.perf.now_ns() + 250_000_000
-    let job = Job { input, pattern: regex_text, reply: reply.sink(), deadline }
+    let job = Job { input, pattern: regex_text, reply: reply.sink() }
     match lib.inbox.try_send(move job) {
         .Ok(_) => (),
-        .Err(.Full { item }) => { dispose(move item); fail exhausted() },
-        .Err(.Closed { item }) => { dispose(move item); fail exhausted() },
+        .Err(.Full { item }) | .Err(.Closed { item }) => { dispose(move item); fail exhausted() },
     }
-    while !run.stopped() && std.perf.now_ns() < deadline {
+    let from = std.perf.now_ns()
+    let limit = TURN
+    let begun = false
+    while !run.stopped() && std.perf.now_ns() - from < limit {
         match reply.recv_timeout(2_000_000) {
-            .Ok(.Ok(found)) => return [.Bool(found)],
-            .Ok(.Err(message)) => fail script.engine.refusal(message),
+            .Ok(.Begun) => { from = std.perf.now_ns(); limit = SEARCH; begun = true },
+            .Ok(.Found(found)) => { took = std.perf.now_ns() - from; return [.Bool(found)] },
+            .Ok(.Broken(message)) => { took = std.perf.now_ns() - from; fail script.engine.refusal(message) },
             .Err(.Closed) => break,
             .Err(.Timeout) => continue,
         }
     }
+    if begun { took = std.perf.now_ns() - from }
     let failure = exhausted()
     if run.stopped() { failure.kind = .Cancelled }
     fail failure
