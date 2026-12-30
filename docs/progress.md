@@ -94,7 +94,7 @@ C1 กับ C2 ใช้ผู้เขียนคนเดียวแล้�
 | B18 schema และตรวจ query ของ GraphQL | รอตรวจ | ผู้ประสานงาน (C) | X | feat/graphql | 3a6a922 | 0 | อ่าน introspection และ SDL · ตรวจ เติมคำ ติ๊กเลือก และจัดบรรทัดโดยไม่แตะคอมเมนต์ |
 | V10 หน้า GraphQL | รอตรวจ | ผู้ประสานงาน (C) | X | feat/graphql | 3a6a922 | 0 | แผง schema ข้าง query · ภาพ `docs/design/screens/graphql*.png` |
 | V13 ตัวอย่างคำตอบ | รอตรวจ | ผู้ประสานงาน (C) | X | feat/examples | 602c813 | 0 | แท็บ Examples เก็บจากคำตอบ แก้ และลองส่ง · ค่าลับและ cookie เป็น `<hidden>` · ภาพ `docs/design/screens/request-examples-*.png` |
-| X7 หน้า Git | รอตรวจ | ผู้ประสานงาน (C) | X | feat/git-page | 8e905f2 | 0 | เทสต์กับ Git จริงในโฟลเดอร์ชั่วคราว: commit, branch, ส่ง, ดึง, ไฟล์ชนกัน · ยังไม่มี clone |
+| X7 หน้า Git | รอตรวจ | ผู้ประสานงาน (C) | X | feat/git-page | 8e905f2 | 0 | เทสต์กับ Git จริงในโฟลเดอร์ชั่วคราว: commit, branch, ส่ง, ดึง, ไฟล์ชนกัน, clone แล้วเปิด collection ข้างใน |
 
 ## ผลวัดของแอปล่าสุด
 
