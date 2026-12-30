@@ -1,0 +1,91 @@
+namespace cli.run
+
+// Answers with the path, or 500 below /bad. `asked` gets the first line and the X-Key of every request.
+priv fn shop(listener: std.os.Fd, done: std.sync.Atomic<bool>, asked: std.sync.Mutex<Vec<str>>) needs { std.sys.Net, std.sys.Clock } {
+    let guests: Vec<i32> = []
+    let data = std.bytes.Bytes.with_capacity(4096)
+    while !done.load(.Acquire) {
+        if (try std.sys.Net.accept_nonblocking(listener)) is .Ok(fd) { guests.push(std.os.into_raw(move fd)) }
+        for raw in guests {
+            let fd = std.os.from_raw(raw)
+            data.clear()
+            if (try std.sys.Net.recv_upto(fd, mut data, 4096)) is .Ok(n) && n > 0 {
+                let text = data.to_str() ?? ""
+                let path = text.split(" ")[1].clone()
+                let parts = text.split("X-Key: ")
+                let key = if parts.len() > 1 { parts[1].split("\r\n")[0].clone() } else { "" }
+                asked.with { mut list => list.push("$path $key") }
+                let status = if path.starts_with("/bad") { "500 Broken" } else { "200 OK" }
+                let body = "{\"path\":\"$path\",\"key\":\"$key\"}"
+                let _ = try std.sys.Net.send(fd, "HTTP/1.1 $status\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body")
+            }
+            let _ = std.os.into_raw(move fd)
+        }
+        std.sys.Clock.sleep(std.time.nanos(100_000))
+    }
+    for raw in guests { std.sys.Net.close_quiet(move std.os.from_raw(raw)) }
+}
+
+priv struct Said { code: u8, out: str, err: str, asked: Vec<str> }
+
+/// Runs `args` on a collection of made-up requests. `$DIR` in them is its folder.
+priv fn said(dir: str, args: [str]) -> Said needs {
+    std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.Signals, std.tasks.Tasks, std.os.Libc, mac.tls.System, store.disk.LibSystem
+} fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let url = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+    for (path, text) in [
+        ("collection.api", "collection 1\nname: Shop\n\n[presets]\nenvironment: local\n")
+        ("environments/local.api", "environment 1\nname: local\n\n[vars]\nkey: one\nbase: $url\n")
+        ("a.api", "http 1\nurl: {{base}}/a\nseq: 1\n\n[headers]\nX-Key: {{key}}\n\n[assert]\nres.status: eq 200\n")
+        ("group/b.api", "http 1\nurl: {{base}}/b\n\n[headers]\nX-Key: {{process.env.SHOP_KEY}}\n")
+        ("group/bad.api", "http 1\nurl: {{base}}/bad\n\n[assert]\nres.status: eq 200\n")
+        (".env", "SHOP_KEY=made-up\n")
+    ] {
+        let place = "$dir/$path"
+        std.sys.Fs.make_dir_all(std.path.parent(place) ?? dir)?
+        std.sys.Fs.write_atomic(place, text)?
+    }
+    let words = [a.replace("$$DIR", dir) for a in args]
+    let done = std.sync.Atomic.new(false)
+    let asked = std.sync.Mutex.new<Vec<str>>([])
+    let (code, out, err) = scope {
+        let server = fork { shop(listener, done, asked) }
+        let said = provide { std.sys.Stdio.Capture, store.disk.Trash.Missing, store.disk.Disk, store.secret.Missing, request.cookie.Cookies.Memory } {
+            let code = execute(words)
+            (code, std.sys.Stdio.Capture.stdout_text() ?? "", std.sys.Stdio.Capture.stderr_text() ?? "")
+        }
+        done.store(true, .Release)
+        server.join_ok()
+        said
+    }
+    Said { code, out, err, asked: std.sync.Mutex.into_inner(move asked) }
+}
+
+priv const ROOM: str = "run-tests"
+
+@timeout(ms: 20000)
+test "a folder runs, says how it went, and leaves its reports" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, store.disk.LibSystem } { provide { std.Unsafe } { provide { mac.tls.System } {
+        let temp = std.r#test.TempDir.new()?
+        defer { let _ = try temp.close() }
+        let dir = std.sys.Fs.resolve(temp.join("shop")?) ?? temp.join("shop")?
+        std.sys.Fs.make_dir_all(dir)?
+        let all = said(dir, ["$$DIR", "-r", "--env-var", "key=two", "--reporter-junit", "$$DIR/out.xml", "--output", "$$DIR/out.json"])?
+        assert all.code == 1
+        std.test.assert_eq("errors", all.err, "")
+        // What failed beside others is sent once more on its own.
+        all.asked.sort()
+        std.test.assert_eq("requests", all.asked, ["/a two", "/b made-up", "/bad ", "/bad "])
+        assert all.out.contains("✓ a.api  200 OK") && all.out.contains("  ✓ res.status eq 200") && all.out.contains("✗ group/bad.api  500 Broken")
+        assert all.out.contains("ผ่าน 2 จาก 3  ไม่ผ่าน 1")
+        let xml = std.sys.Fs.read_text("$dir/out.xml")?
+        assert xml.contains("<testsuites>") && xml.ends_with("</testsuites>\n")
+        let json = std.json.Value.parse(std.sys.Fs.read_text("$dir/out.json")?)?
+        assert json.get("results")?.len() == 3
+        // What came from the process or `.env` is a password as far as anyone knows.
+        assert !xml.contains("made-up") && !json.encode().contains("made-up")
+    } } }
+}
