@@ -63,6 +63,8 @@ paths:
 - pattern ใน `is .Some(x)` แก้ค่าข้างในไม่ได้ → `x = x.clone().map { move v => … }` แล้วใส่กลับ
 - `try` กับฟังก์ชันที่ล้มได้หลายแบบต้องระบุ `let n: Option<u64> = try f()` · `for (a, b) in move list` ถ้าจะเก็บ `b` ต่อ
 - fork หลายตัวใน scope เดียวพร้อม `needs` เยอะทำให้ build release ล้ม (`UseUninit`) แม้ `check` ผ่าน → แยก scope และ build release ทุกครั้งที่แก้ `main.blood`
+- `fork` ที่ใช้ service ภายใน operation ของ layer ทำให้ layer ที่อยู่เหนือขึ้นไปทั้งหมดต้อง Shareable: `check` ผ่าน แต่เทสต์กับ release ได้ `worker_violation: the worker reaches a layer whose state "param 0"` → ไม่ fork ให้วนถามพร้อมเวลาจำกัด (`request.send.collect_while`)
+- เรียก method ของ `Atomic`/`Mutex` ผ่าน view ซ้อนหลายชั้น (`d.nest.tally.sent.fetch_add`) ได้ `[lower] unsupported ownership` เฉพาะตอน build → ย้ายไปฟังก์ชันเล็กที่รับ struct นั้น
 - worker ที่ `fork` อ่าน `std.sys.Env` ไม่ได้ตอน build release (`check` ผ่าน) → อ่านบน main thread แล้วส่งค่าไป
 - ค่าแทนใน `if … { x } else { .None }` ไม่มีชนิดคาดหวัง → `let a: Option<view T> = …` · ค่าเริ่มต้นของ field เป็น tuple ไม่ได้ ใช้ `[u64; 2]`
 - ต่อเงื่อนไขกับ `if <try …> is .Ok(v) && v.f() is .Some(x)` ไม่ผูก `x` → แยกเป็นสองขั้น

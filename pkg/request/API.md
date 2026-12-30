@@ -12,6 +12,7 @@ pub shareable service request.send.Sends {
     fn take_reply(id: model.contract.SendId, mut result: model.contract.SendResult) -> Option<Veil>
     fn send(move job: Job) -> model.contract.SendId
     fn next(id: model.contract.SendId) -> Option<model.contract.SendEvent>
+    fn ready(id: model.contract.SendId, ns: u64) -> bool
     fn cancel(id: model.contract.SendId)
     fn answer(id: model.contract.SendId, address: str)      // where the browser ended, after `SignIn`
     fn timeline(id: model.contract.SendId) -> model.contract.Timeline
@@ -37,12 +38,16 @@ pub fn request.send.Job.inputs(job: Job) -> Inputs
 pub fn request.send.references(secret: model.Secret) -> Vec<str>
 pub fn request.send.Veil.response(v: Veil, mut result: model.contract.SendResult, stop: std.sync.Atomic<bool>)
 pub fn request.send.Veil.with_base64(v: Veil) -> Veil
+pub fn request.send.Veil.join(mut v: Veil, other: Veil, cookies: bool)  // also hides what `other` does, with its cookies or without
+pub fn request.send.Veil.hide_cookie(mut v: Veil, value: str)          // unless the value can be an ordinary word or number
+pub const request.send.SHOWN: u64                                      // how much of a body the timeline keeps
 pub fn request.send.Veil.finds(v: Veil, text: str) -> bool             // a secret is in there; a cookie does not count
 pub fn request.send.Veil.screened(v: Veil, a: model.contract.Response, stop: std.sync.Atomic<bool>) -> Option<model.contract.Response>
 pub fn request.send.levels(job: Job) -> Vec<model.contract.VarLayer>   // every level, the weakest first
 pub const request.send.UNSAVED: str                                    // see "OAuth 2.0"
 pub fn request.vars.is_long(text: str) -> bool                         // 8 characters or more: what nobody marked as secret is hidden from here on
 pub fn request.send.collect(request: model.Id, id: model.contract.SendId) -> model.contract.SendResult needs { Sends }
+pub fn request.send.collect_while(request: model.Id, id: model.contract.SendId, going: || -> bool) -> model.contract.SendResult needs { Sends }  // cancels when `going` says no
 ```
 
 - `inputs` prepares without I/O. `Inputs` gives the destination host, variable uses, missing keys (`lacking`) and an `invalid` flag. Keep the host private. `references` returns just the variable names inside a secret template.
@@ -50,6 +55,7 @@ pub fn request.send.collect(request: model.Id, id: model.contract.SendId) -> mod
 - With enabled certificates, pass the opaque `RunKeys` handle from `begin_keys` to `lookup` and every job. A redirect can select a certificate for the first time. The workers share those reads with the runner until `end_keys`.
 - `send` and `cancel` never wait, so the UI thread calls them.
 - `next` waits on a worker until there is an event. It gives `None` after the last one. One reader per send. Read to the last event also after `cancel`, because that is when the send is forgotten.
+- `ready(id, ns)` waits for the next event for at most that long and says whether `next` would give one now. A layer that has no such thing says true.
 - Every send has exactly one last event (`is_last()`): `Finished`, `Failed` or `Cancelled`. After `cancel` everything not read yet is dropped and the last event is `Cancelled`, within 50 ms, unless the send had ended before: then its own last event stays.
 - Order: `Started`; then per hop `Connected`, `TlsDone` for https, `RequestSent`; then `Headers` and `Body` pieces of the answer that is shown; then the last event. Answers that only lead on (a followed redirect, an answered Digest challenge) appear in the timeline alone.
 - `Started.at` is a reading of `std.perf.now_ns()`. `Finished.timing` adds up the phases of all hops; `total` is measured from the start of the send to its end.
@@ -186,6 +192,7 @@ pub shareable service request.cookie.Cookies {
     fn put(cookie: Cookie)                   // also replaces the one with the same name, domain and path
     fn remove(cookie: Cookie)
     fn clear(domain: str)                    // all of them when empty
+    fn seen(key: Option<Snapshot>, url: str) -> Vec<Cookie>  // those that go to url, all for an empty one; it does not count as a use
     fn snapshot() -> Snapshot
     fn offer(key: Snapshot, url: str) -> str
     fn record(key: Snapshot, url: str, lines: Vec<str>)

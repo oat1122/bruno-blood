@@ -92,6 +92,26 @@ let review = runner.pipeline.after(kit, move p, mut result, v)    // ตัว�
 - **ยังไม่ครอบคลุม**: การส่งทีละตัวไม่รู้ว่าตัวแปรที่ค้างอยู่ใน `job` ใครเป็นคนตั้ง ถ้าสคริปต์ที่ยังไม่เชื่อถือตั้งโฮสต์ไว้ในตัวแปร request ถัดไปที่ผู้ใช้กดส่งเองจะไปที่โฮสต์นั้นพร้อมค่าลับของมัน
 - `bru.interpolate` ปฏิเสธค่าลับของ collection ที่ยังไม่เชื่อถือก่อนเติมข้อความ คำปฏิเสธจึงไม่บอกความยาว
 
+### สิ่งที่สคริปต์ส่ง เรียก และคุกกี้
+
+```blood
+pub shareable service runner.pipeline.Outside default Outside.Nothing { deliver, unseal, find, cookies, keep, zone }
+pub layer runner.pipeline.Outside.Live: Outside
+    needs { request.send.Sends, request.cookie.Cookies, model.contract.Files, std.sys.Clock, std.tasks.Tasks }
+pub fn runner.pipeline.Passage.exchanges(p: Passage) -> Vec<model.contract.Exchange>
+pub fn runner.plan.find(root: str, path: str) -> Option<Found> needs { model.contract.Files }
+```
+
+- `before`, `after`, `conclude` และ `runner.batch.run` ต้องมี `Outside` ใช้ `Outside.Live` ในแอปและ CLI ส่วน `Outside.Nothing` คือที่ที่สคริปต์ส่งอะไรไม่ได้และเวลาเป็น UTC
+- ใช้ได้เมื่อ `trusted: true` เท่านั้น ถ้าไม่เชื่อถือ ทุกคำสั่งเป็น error ที่มีคำว่า `script.api.net.UNTRUSTED` และบอกวิธีอนุญาต ไม่มีอะไรถูกส่ง
+- ทุกครั้งที่ส่งอยู่ใน `result.timeline` ด้วย `Cause.Script` ปิดค่าลับแบบเดียวกับการส่งอื่น ของ `pre_request` อยู่ก่อนของ request เอง ถ้า `before` ห้ามส่ง ใช้ `Passage.exchanges` กับ timeline ของตัวเอง หรือเรียก `after` ซึ่งใส่ให้ครบ
+- request หนึ่งรวมตัวที่มันเรียก ส่งได้ 100 ครั้ง รอเซิร์ฟเวอร์รวมได้ 10 นาที (`MOST` และ `PATIENCE` ใน `desk.blood`) อ่าน body ได้ครั้งละ 16 MB และซ้อนกันได้ `script.engine.MAX_INSIDE` ชั้น เวลาที่รอไม่นับเป็นขั้นตอนของสคริปต์
+- `stop` หยุดได้ทั้งตอนรอชื่อ รอ handshake และรอ body
+- `runRequest` อ่านไฟล์ที่บันทึกแล้วใหม่ทุกครั้ง รันสคริปต์ของตัวนั้นทุกระดับด้วยกติกาเดียวกัน ตัวแปรระดับ Runtime, Environment, Global และ Collection ที่มันตั้งส่งต่อให้ตัวที่เรียก ส่วนของโฟลเดอร์และของ request ไม่ส่งต่อ
+- ชื่อเหล่านี้ทำให้ `access` ตอบ `opaque` ตัวรันจึงส่งตัวนั้นเดี่ยวและไม่ส่งซ้ำ
+- คุกกี้มาจาก `job.snapshot` ถ้ามี ไม่อย่างนั้นมาจาก jar ของแอป และตรวจแบบเดียวกับ `Set-Cookie` ของคำตอบ
+- `Outside.zone(ms)` บอกว่านาฬิกาของเครื่องเร็วกว่า UTC กี่วินาทีในเวลานั้น รวมเวลาออมแสง ถูกถามเมื่อสคริปต์ใช้เวลาท้องถิ่นเท่านั้น
+
 ### ตอนรันทั้งชุด
 
 ```blood
@@ -112,27 +132,27 @@ provide { request.send.Sends.Live(hub), runner.batch.Steps.Scripts(kit, .{ time:
 
 ### ราคา
 
-Apple M4, release, 2026-12-30 · `QUEUE_WAIT=600 tools/queue.sh alone tools/blood.sh test --release --show-output --tag slow pkg/runner/pipeline/cost_tests.blood` · เวลาของ `before` รวม `after` ไม่รวมการส่ง ค่ากลางของ 21 รอบ รอบละ 200 ครั้ง
+Apple M4, release, 2026-12-31 · `QUEUE_WAIT=600 tools/queue.sh alone tools/blood.sh test --release --show-output --tag slow pkg/runner/pipeline/cost_tests.blood` · เวลาของ `before` รวม `after` ไม่รวมการส่ง ค่ากลางของ 21 รอบ รอบละ 200 ครั้ง
 
 | งาน | เวลา |
 |---|---:|
 | ไม่มีสคริปต์ | 0.2 µs |
-| ฟังก์ชันว่างหนึ่งช่วง | 13.7 µs |
-| ฟังก์ชันว่างหนึ่งช่วง ในไฟล์ที่มี `require("js")` | 19.5 µs |
-| `test` เดียว ตรวจห้าข้อ | 41.2 µs |
-| เหมือนข้อบน ใน request ที่มีค่าลับและยังไม่เชื่อถือ collection | 43.4 µs |
-| `test` เดียว ตรวจห้าข้อ และอีก `test` ที่ใช้ `Nil()` | 84.9 µs |
-| `pre_request` สามระดับ ระดับละ `setHeader`, `getEnvVar`, `setVar` | 91.4 µs |
-| เหมือนข้อบน ใน request ที่มีค่าลับและยังไม่เชื่อถือ collection | 95.6 µs |
+| ฟังก์ชันว่างหนึ่งช่วง | 14.5 µs |
+| ฟังก์ชันว่างหนึ่งช่วง ในไฟล์ที่มี `require("js")` | 21.1 µs |
+| `test` เดียว ตรวจห้าข้อ | 42.6 µs |
+| เหมือนข้อบน ใน request ที่มีค่าลับและยังไม่เชื่อถือ collection | 44.5 µs |
+| `test` เดียว ตรวจห้าข้อ และอีก `test` ที่ใช้ `Nil()` | 95.3 µs |
+| `pre_request` สามระดับ ระดับละ `setHeader`, `getEnvVar`, `setVar` | 94.8 µs |
+| เหมือนข้อบน ใน request ที่มีค่าลับและยังไม่เชื่อถือ collection | 100 µs |
 
 - รันทั้งชุด GET 1,000 ตัว เซิร์ฟเวอร์ตอบใน 20 ms ตัวละหนึ่ง `test` ห้าข้อ ใช้ 1424 ms ไม่มีสคริปต์ใช้ 1398 ms ถ้าเซิร์ฟเวอร์ตอบทันทีใช้ 26.6 กับ 24.3 ms สคริปต์ที่ประกอบ URL เองใช้ 1397 ms เพราะยังส่งพร้อมกันได้ ดู [V7](batch/v7.md#scripts-2026-12-30)
-- `Kit.new` ใช้ 2.4 ms ครั้งเดียว
+- `Kit.new` ใช้ 3.0 ms ครั้งเดียว
 - แม่แบบของ VM มีสองตัว ไฟล์ที่เรียก `require("js")` จริงใช้ตัวใหญ่ คำนี้ในคอมเมนต์หรือในข้อความไม่นับ
 
 | แม่แบบ | เวลาสร้าง | หน่วยความจำ | เวลาเพิ่มต่อหนึ่งช่วง |
 |---|---:|---:|---:|
-| ปกติ | 0.34 ms | 66 KiB | – |
-| มี `js` | 0.49 ms | 72–77 KiB | 5.8 µs |
+| ปกติ | 0.34 ms | 73 KiB | – |
+| มี `js` | 0.57 ms | 72–87 KiB | 6.6 µs |
 
 - `Nil()`, `a("table")` และการเทียบที่ซับซ้อนโหลดส่วนที่สองของ `script.expect` เพิ่มราว 45 µs ต่อหนึ่งช่วง
 
