@@ -1,0 +1,138 @@
+// What the schema of a body says about each place in it. Everything that says something about one place is a shape:
+// the schema, what its `$ref` leads to and the parts of its `allOf`, `oneOf` and `anyOf`.
+namespace convert.openapi.sync
+
+/// Shape 0 says nothing.
+priv struct Schema {
+    tree: Tree
+    shapes: Vec<Vec<u32>> = [[]]
+    children: std.BTreeMap<(u32, str), u32> = std.BTreeMap.new()
+    items: Map<u32, u32> = Map.new()
+    branches: Map<u32, Vec<Branch>> = Map.new()
+    targets: std.BTreeMap<str, u32> = std.BTreeMap.new()
+    open: Map<u32, bool> = Map.new()
+    /// How much may still be looked at, so that a schema made to be slow is refused.
+    work: u64 = 40_000_000
+    depth: u64 = 0
+    full: bool = false
+}
+
+priv const DEEPEST_SCHEMA: u64 = 400
+
+/// Counts work. False when there was too much.
+priv fn allow(mut s: Schema, amount: u64) -> bool {
+    if s.full || amount > s.work { s.full = true; return false }
+    s.work -= amount
+    true
+}
+
+/// The value that the `$ref` of `id` leads to inside the text; 0 when there is none.
+priv fn target(mut s: Schema, id: u32) -> u32 {
+    let link = get(s.tree, id, "$$ref")
+    if !(kind(s.tree, link) is .String) || !text(s.tree, link).starts_with("#/") { return 0 }
+    let path = text(s.tree, link).to_owned()
+    if s.targets.get_cloned(path) is .Some(found) { return found }
+    let decoded = ""
+    let at = if (try std.enc.push_percent_decode(mut decoded, path[2..])) is .Ok(_) { s.tree.root } else { 0 }
+    for part in decoded.split("/") {
+        let name = part.replace("~1", "/").replace("~0", "~")
+        at = if kind(s.tree, at) is .Array { member_at(s.tree, at, name) } else { get(s.tree, at, name) }
+        if at == 0 || !allow(mut s, 1) { break }
+    }
+    s.targets.insert(path, at)
+    at
+}
+
+priv fn member_at(t: Tree, id: u32, name: str) -> u32 {
+    let i = std.num.parse_u64(name) ?? { return 0 }
+    if i < count(t, id) && "$i" == name { child(t, id, i) } else { 0 }
+}
+
+/// Follows `$ref` until something else is there.
+priv fn resolved(mut s: Schema, start: u32) -> u32 {
+    let at = start
+    let seen: Set<u32> = Set.new()
+    while kind(s.tree, get(s.tree, at, "$$ref")) is .String && !seen.contains(at) && allow(mut s, 1) {
+        seen.insert(at)
+        at = target(mut s, at)
+    }
+    at
+}
+
+/// The shape that these schemas make together.
+priv fn shape_of(mut s: Schema, roots: Vec<u32>) -> u32 {
+    let flat: Vec<u32> = []
+    let seen: Set<u32> = Set.new()
+    let left: Vec<(u32, bool)> = [(id, false) for id in roots]
+    left.reverse()
+    while (try left.pop()) is .Ok(next) {
+        let (id, entered) = next
+        if !allow(mut s, 1) { return 0 }
+        if entered {
+            flat.push(id)
+            for name in ["anyOf", "oneOf", "allOf"] {
+                let list = get(s.tree, id, name)
+                if !(kind(s.tree, list) is .Array) { continue }
+                let i = count(s.tree, list)
+                while i > 0 { i -= 1; left.push((child(s.tree, list, i), false)) }
+            }
+        } else if kind(s.tree, id) is .Object && !seen.contains(id) {
+            seen.insert(id)
+            left.push((id, true))
+            let to = target(mut s, id)
+            if to != 0 { left.push((to, false)) }
+        }
+    }
+    if flat.is_empty() { return 0 }
+    s.shapes.push(flat)
+    (s.shapes.len() - 1).to_u32()
+}
+
+priv fn parts(s: Schema, shape: u32) -> [u32] from { s } { s.shapes[shape.to_u64()].view_of() }
+
+/// What a schema says about the property `name`; 0 when it does not have it.
+priv fn property(t: Tree, schema: u32, name: str) -> u32 {
+    let found = get(t, get(t, schema, "properties"), name)
+    if kind(t, found) is .Bool && text(t, found) == "false" { 0 } else { found }
+}
+
+priv fn declares(mut s: Schema, shape: u32, name: str) -> bool {
+    if !allow(mut s, parts(s, shape).len) { return false }
+    for id in parts(s, shape) { if property(s.tree, id, name) != 0 { return true } }
+    false
+}
+
+priv fn declares_any(mut s: Schema, shape: u32) -> bool {
+    for id in parts(s, shape).to_vec() {
+        let all = get(s.tree, id, "properties")
+        if !(kind(s.tree, all) is .Object) { continue }
+        for i in 0..count(s.tree, all) { if property(s.tree, id, key(s.tree, all, i)) != 0 { return true } }
+    }
+    false
+}
+
+/// The shape of the property `name`.
+priv fn within(mut s: Schema, shape: u32, name: str) -> u32 {
+    if shape == 0 { return 0 }
+    if s.children.get_cloned((shape, name.clone())) is .Some(found) { return found }
+    let _ = allow(mut s, parts(s, shape).len)
+    let list = [property(s.tree, id, name) for id in parts(s, shape)]
+    let out = shape_of(mut s, list)
+    s.children.insert((shape, name.clone()), out)
+    out
+}
+
+/// The shape of the items of an array.
+priv fn item_shape(mut s: Schema, shape: u32) -> u32 {
+    if shape == 0 { return 0 }
+    if s.items.get_cloned(shape) is .Some(found) { return found }
+    let list: Vec<u32> = []
+    for id in parts(s, shape) {
+        list.push(get(s.tree, id, "items"))
+        let first = get(s.tree, id, "prefixItems")
+        if kind(s.tree, first) is .Array { for i in 0..count(s.tree, first) { list.push(child(s.tree, first, i)) } }
+    }
+    let out = shape_of(mut s, list)
+    s.items.insert(shape, out)
+    out
+}
