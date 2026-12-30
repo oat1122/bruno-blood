@@ -47,7 +47,7 @@ pub struct Written { text: str, warnings: Vec<Warning> }
 pub fn write(whole: Whole) -> Written
 
 namespace collection.exchange.postman
-pub fn write(folder: str, to: str) -> Vec<collection.exchange.bruno.Issue>
+pub fn write(folder: str, to: str, replace: bool = false) -> Vec<collection.exchange.bruno.Issue>
     needs { model.contract.Files } fails { model.Problem }
 ```
 
@@ -63,7 +63,8 @@ unsupported requests and settings by place. Check free text such as scripts and 
 
 The file API reads the saved collection at an absolute folder path, including adjacent Lua files.
 It creates a new file at the absolute destination only after reading the collection successfully.
-An existing destination, an unreadable document or a disk error fails the call. Show the returned
+An unreadable document or a disk error fails the call, and so does an existing destination unless `replace` is set, for a
+person who agreed to lose that file. Show the returned
 issues even when the file was created. Environments are separate from a collection export.
 
 Run `sh compat/postman-write.sh` for the recorded writer and round trips. W3 in
