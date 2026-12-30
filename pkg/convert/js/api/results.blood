@@ -1,0 +1,165 @@
+/// `tests["name"] = condition`, as older scripts of Postman say it. Only the last value of a name counts there.
+namespace convert.js.api
+
+/// `name = value`, where nobody declared the name.
+priv fn naming(q: convert.js.lua.Query, origin: Origin) -> Option<convert.js.lua.Decision> {
+    if q.form != .Set || q.path.len() != 1 { return .None }
+    let name = q.path[0]
+    if origin == .Postman && name == "tests" {
+        return .Some(refused("api", "tests: write `tests[\"name\"] = condition` for each result. Another value for all of them has no counterpart here."))
+    }
+    let asked = convert.js.lua.Query { program: q.program, source: q.source, id: .None, path: q.path, calls: [], form: .Name, base: q.base, receiver: ""
+        unused: false, guarded: false, getters: false }
+    let is_own = match if origin == .Postman { postman(asked) } else { bruno(asked) } {
+        .Pass => q.base == name || q.base.starts_with("_js_")
+        .Issue { kind, .. } => kind == "global"
+        _ => false
+    }
+    if is_own || starts_own(q, name) { return .Some(.Pass) }
+    .Some(refused("api", "$name: the host gives this name a value, and the script another one. Give yours a name of its own."))
+}
+
+/// Whether a script starts with a value of its own for the name, so that nothing reads the one of the host.
+priv fn starts_own(q: convert.js.lua.Query, name: str) -> bool {
+    let at = mention(q, name, 0)
+    for id in q.program.body {
+        let s = q.program.stmt(id)
+        if s.place.at != at { continue }
+        return s.kind is .Expr { value } && q.program.expr(value).kind is .Assign { .. } && mention(q, name, at + 1) >= s.place.end
+    }
+    false
+}
+
+/// Where the script says the name next, from `at` on.
+priv fn mention(q: convert.js.lua.Query, name: str, at: u64) -> u64 {
+    let text = q.source
+    let next = std.bytes.find(text, at, text.len, name)
+    while next < text.len {
+        let before = if next == 0 { ' ' } else { text.byte(next - 1) }
+        let end = next + name.len()
+        let after = if end >= text.len { ' ' } else { text.byte(end) }
+        let is_text = before is '"' | '\'' && after == before
+        if !in_name(before) && !(before is '.' | '$') && !in_name(after) && !is_text && !is_said(q.program, next) { return next }
+        next = std.bytes.find(text, next + 1, text.len, name)
+    }
+    text.len
+}
+
+/// Whether this stands in a comment.
+priv fn is_said(p: script.js.Program, at: u64) -> bool { p.comments.any({ c => c.place.at <= at && at < c.place.end }) }
+
+/// `tests["name"] = condition` and `tests.name = condition`.
+priv fn noted(q: convert.js.lua.Query, ask: Ask) -> Option<convert.js.lua.Decision> {
+    if ask.form != .Set || ask.key != "tests[]=" && ask.key.split(".").len() != 2 { return .None }
+    let by_key = ask.key == "tests[]="
+    let name = if by_key { literal(q.program, ask.args[0].id) ?? "" } else { ask.key[6..ask.key.len() - 1].clone() }
+    let value = ask.args[ask.args.len() - 1]
+    let own = q.program.expr(q.id?).place.at
+    if writes_of(q, name).any({ at => at != own && !are_arms(q.program, std.num.min(at, own), std.num.max(at, own)) }) {
+        return .Some(refused("api", "tests: `$name` gets another value too, and only the last one counts in Postman. Keep it in a variable and write it down once."))
+    }
+    let title = if by_key { ask.args[0].lua.clone() } else { convert.js.lua.quote(name) }
+    let says = if value.kind == .Bool { "True" } else { "ok" }
+    if q.guarded && !never_fails(q.program, value.id) {
+        // The error belongs to the script, which looks for it.
+        let text = "do\n  local __ok = ${value.lua.replace("\n", "\n  ")}\n  test($title, function() expect(__ok).to.be.$says() end)\nend"
+        return .Some(.Checked { text, sure: [], like_js: false })
+    }
+    let text = "test($title, function()\n  expect(${value.lua.replace("\n", "\n  ")}).to.be.$says()\nend)"
+    .Some(.Checked { text, sure: needed(q.program, value.id), like_js: false })
+}
+
+/// Whether evaluating it cannot end in an error.
+priv fn never_fails(p: script.js.Program, id: script.js.ExprId) -> bool {
+    match p.expr(id).kind {
+        .Name { .. } => true
+        .Member { object, .. } => p.expr(object).kind is .Name { name } && name is "responseCode" | "res"
+        .Binary { op, left, right } => !(op is .In | .Instanceof) && never_fails(p, left) && never_fails(p, right)
+        .Logical { left, right, .. } => never_fails(p, left) && never_fails(p, right)
+        .Unary { value, .. } => never_fails(p, value)
+        _ => is_idle(p, id)
+    }
+}
+
+/// Where the script gives `tests` a value under this name.
+priv fn writes_of(q: convert.js.lua.Query, name: str) -> Vec<u64> {
+    let text = q.source
+    let out: Vec<u64> = []
+    if name.is_empty() { return out }
+    let at = std.bytes.find(text, 0, text.len(), "tests")
+    while at < text.len() {
+        if is_write(text, at, name) && !is_said(q.program, at) { out.push(at) }
+        at = std.bytes.find(text, at + 5, text.len(), "tests")
+    }
+    out
+}
+
+/// Whether `tests`, the name and `=` stand there, with any spaces between them.
+priv fn is_write(text: str, at: u64, name: str) -> bool {
+    if at > 0 && (in_name(text.byte(at - 1)) || text.byte(at - 1) is '.' | '$') { return false }
+    let rest = text[at + 5..].trim_start()
+    if rest.starts_with(".") { return is_set(rest[1..].trim_start().clone(), name) }
+    if !rest.starts_with("[") { return false }
+    let key = rest[1..].trim_start()
+    if key.is_empty() || !(key.byte(0) is '\'' | '"' | '`') { return false }
+    let end = 1u64
+    while end < key.len() && key.byte(end) != key.byte(0) { end += if key.byte(end) == '\\' { 2 } else { 1 } }
+    if end >= key.len() || key[1..end].clone().replace("\\", "") != name.replace("\\", "") { return false }
+    is_set(key[end + 1..].trim_start().clone(), "]")
+}
+
+/// Whether the text is `name =`.
+priv fn is_set(text: str, name: str) -> bool {
+    if !text.starts_with(name) { return false }
+    let rest = text[name.len()..].trim_start()
+    rest.starts_with("=") && !rest.starts_with("==")
+}
+
+/// Whether only one of the two places can run: in the arms of an `if`, or at the end of a `try` and behind its `catch`.
+priv fn are_arms(p: script.js.Program, a: u64, b: u64) -> bool {
+    let level = [id for id in p.body]
+    while level.find_index({ id => stands_in(p, id, a) }) is .Some(i) {
+        let id = level[i]
+        if !stands_in(p, id, b) { return false }
+        match p.stmt(id).kind {
+            .If { then, otherwise: .Some(no), .. } => { if stands_in(p, then, a) && stands_in(p, no, b) { return true } }
+            .Try { attempt } => {
+                let t = attempt.view()
+                if t.caught is .Some(c) && !t.body.is_empty() && is_whole(p, t.body[t.body.len() - 1], a) && c.body.any({ x => stands_in(p, x, b) }) { return true }
+            }
+            _ => {}
+        }
+        level = parts_of(p, id)
+    }
+    false
+}
+
+/// The statements right inside of this one.
+priv fn parts_of(p: script.js.Program, id: script.js.StmtId) -> Vec<script.js.StmtId> {
+    let out: Vec<script.js.StmtId> = []
+    match p.stmt(id).kind {
+        .If { then, otherwise, .. } => { out.push(then); if otherwise is .Some(no) { out.push(no) } }
+        .Try { attempt } => {
+            let t = attempt.view()
+            out.append_copy(t.body)
+            if t.caught is .Some(c) { out.append_copy(c.body) }
+            if t.finally is .Some(ids) { out.append_copy(ids) }
+        }
+        .Function { function } => { if function.view().body is .Block { body } { out.append_copy(body) } }
+        .Block { body } => out.append_copy(body)
+        .Switch { cases, .. } => { for c in cases { out.append_copy(c.body) } }
+        .While { body, .. } => out.push(body)
+        .DoWhile { body, .. } => out.push(body)
+        .For { body, .. } => out.push(body)
+        .ForIn { body, .. } => out.push(body)
+        .ForOf { body, .. } => out.push(body)
+        .Label { body, .. } => out.push(body)
+        _ => {}
+    }
+    out
+}
+
+priv fn stands_in(p: script.js.Program, id: script.js.StmtId, at: u64) -> bool { p.stmt(id).place.at <= at && at < p.stmt(id).place.end }
+
+/// Whether the statement is the write at this place and nothing else.
+priv fn is_whole(p: script.js.Program, id: script.js.StmtId, at: u64) -> bool { p.stmt(id).kind is .Expr { .. } && p.stmt(id).place.at == at }

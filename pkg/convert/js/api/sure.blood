@@ -1,0 +1,121 @@
+/// What an assertion needs besides its text.
+///
+/// Where a field is missing JavaScript goes on with undefined, and Lua may stop. That is all the same where the check fails for
+/// undefined too. Some checks have another answer once `js` is loaded, and a script that came from JavaScript needs that one.
+namespace convert.js.api
+
+/// One word of `script.expect`. `args` is nothing for a word without parentheses.
+priv struct Claim { word: str, args: Option<Vec<convert.js.lua.Argument>> = .None }
+
+/// The words of chai as claims.
+priv fn claims_of(said: [Word]) -> Vec<Claim> {
+    [Claim { word: if w.name is "instanceof" | "instanceOf" { "instanceOf" } else if meaning(w.name) is .Some((lua, _)) { lua } else { "" }, args: w.args.clone() } for w in said]
+}
+
+/// `to.have.property(@2, @3)` as claims.
+priv fn claims_in(says: str, negated: bool, given: Vec<convert.js.lua.Argument>) -> Vec<Claim> {
+    let out: Vec<Claim> = if negated { [Claim { word: "Not" }] } else { [] }
+    for part in says.split(".") {
+        let open = std.bytes.find_byte(part, 0, part.len(), '(')
+        if open == part.len() { out.push(Claim { word: part.clone() }); continue }
+        let args: Vec<convert.js.lua.Argument> = []
+        for i in 0..given.len() { if part.contains("@${i + 1}") { args.push(given[i].clone()) } }
+        if part.contains("\"") { args.push(convert.js.lua.Argument { kind: .Text, ..text_of(given[0].id, part[open + 1..part.len() - 1].clone()) }) }
+        out.push(Claim { word: part[..open].clone(), args: .Some(args) })
+    }
+    out
+}
+
+/// The reads that cannot be missing where `x` meets the claims, and whether these need what loading `js` changes.
+priv fn judged(p: script.js.Program, x: convert.js.lua.Argument, claims: [Claim]) -> (Vec<script.js.ExprId>, bool) {
+    let sure: Vec<script.js.ExprId> = []
+    let like_js = false
+    let flags: Vec<str> = []
+    let moved = false
+    for c in claims {
+        if c.args.is_none() { flags.push(c.word.clone()) }
+        let negated = flags.any({ f => f == "Not" })
+        if !moved && sure.is_empty() && fails_without(p, c, negated) { sure = if c.word is "True" | "ok" { needed(p, x.id) } else { [x.id] } }
+        if c.args is .Some(args) && differs(p, x, c.word, args, flags) { like_js = true }
+        if c.word is "property" | "ownProperty" | "throw" && c.args.is_some() { moved = true }
+    }
+    (sure, like_js)
+}
+
+/// Whether the claim cannot hold for undefined. Some words fail for it whatever they claim.
+priv fn fails_without(p: script.js.Program, c: Claim, negated: bool) -> bool {
+    if c.word == "Nil" { return negated }
+    if c.word is "ok" | "True" | "False" | "Null" | "exist" | "NaN" | "finite" | "json" { return !negated }
+    if c.word == "empty" { return true }
+    let .Some(args) = c.args else { return false }
+    match c.word {
+        "above" | "below" | "least" | "most" | "within" | "closeTo" | "property" | "ownProperty" | "keys" | "members" | "length" | "lengthOf" => true
+        "string" | "respondTo" | "throw" => true
+        "jsonBody" | "startWith" | "endWith" | "instanceOf" => !negated
+        "include" | "includes" | "contain" | "contains" => !args.is_empty() && is_something(p, args[0])
+        "equal" | "eql" => !negated && !args.is_empty() && args[0].kind is .Text | .Number | .Bool | .BigInt | .Null | .List | .Sparse | .Object | .Function
+        "a" | "an" => !negated && !args.is_empty() && is_quoted(args[0].lua) && std.text.lower(args[0].lua) != "\"undefined\""
+        "oneOf" => !negated && !args.is_empty() && p.expr(args[0].id).kind is .Array { items } && items.all({ i => i is .Value { value } && is_literal_value(p, value) })
+        _ => false
+    }
+}
+
+/// Whether an `include` asks for anything. Without that it passes for undefined.
+priv fn is_something(p: script.js.Program, a: convert.js.lua.Argument) -> bool {
+    match p.expr(a.id).kind {
+        .Array { items } => items.any({ i => i is .Value { .. } })
+        .Object { members } => members.any({ m => m.kind is .Value { .. } })
+        _ => a.kind is .Text | .Number | .Bool | .BigInt | .Null
+    }
+}
+
+priv fn is_literal_value(p: script.js.Program, id: script.js.ExprId) -> bool {
+    match p.expr(id).kind {
+        .Text { .. } | .Template { .. } | .Number { .. } | .Bool { .. } | .Null => true
+        .Unary { op: .Minus, value } => p.expr(value).kind is .Number { .. }
+        _ => false
+    }
+}
+
+/// The reads without which a condition cannot hold.
+priv fn needed(p: script.js.Program, id: script.js.ExprId) -> Vec<script.js.ExprId> {
+    let out: Vec<script.js.ExprId> = [id]
+    let i = 0u64
+    while i < out.len() {
+        match p.expr(out[i]).kind {
+            .Logical { op: .And, left, right } => { out.push(left); out.push(right) }
+            .Binary { op, left, right } if op is .Equal | .StrictEqual => {
+                for (x, other) in [(left, right), (right, left)] {
+                    if is_literal_value(p, other) && (op == .StrictEqual || !(p.expr(other).kind is .Null)) { out.push(x) }
+                }
+            }
+            _ => {}
+        }
+        i += 1
+    }
+    out
+}
+
+/// Whether `script.expect` answers in another way without `js`: it knows no functions that every value has, no paths of
+/// chai and no errors of JavaScript then.
+priv fn differs(p: script.js.Program, x: convert.js.lua.Argument, word: str, args: [convert.js.lua.Argument], flags: [str]) -> bool {
+    let nested = flags.any({ f => f == "nested" })
+    match word {
+        "throw" | "respondTo" => true
+        "match" => x.kind != .Text && flags.any({ f => f == "Not" })
+        "length" | "lengthOf" => args.is_empty() || args[0].kind != .Number
+        "include" | "includes" | "contain" | "contains" => nested
+        "property" => x.kind == .Function || !flags.any({ f => f == "own" }) && !(args.len > 0 && is_plain_name(p, args[0].id, nested))
+        _ => false
+    }
+}
+
+/// Whether the name of a field, or a path of them, means the same without `js`.
+priv fn is_plain_name(p: script.js.Program, id: script.js.ExprId, nested: bool) -> bool {
+    if p.expr(id).kind is .Number { .. } { return !nested }
+    let name = literal(p, id) ?? { return false }
+    if !nested { return !script.ported.is_inherited(name) }
+    for i in 0..name.len() { if !(in_name(name.byte(i)) || name.byte(i) is '.' | '[' | ']' | '-') { return false } }
+    let parts = name.replace("[", ".").replace("]", "").split(".")
+    parts[parts.len() - 1] != "length" && parts.all({ part => !part.is_empty() && !script.ported.is_inherited(part) })
+}

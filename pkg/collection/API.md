@@ -42,6 +42,8 @@ that uses `Disk` needs a chain of `allow_ffi: true` in the manifests from a pack
   makes this fail. `trash` and `supersede` change nothing when there is no Trash, nor does `supersede` on a volume without
   exclusive renames.
 - `forget` deletes the plan file that is locked, never one that another program put at its path.
+- After `gather(plan, folder)`, what is made in `folder` or moved out of it only lasts from the next `secure(plan)` on, so
+  many new files wait for the disk once and not each.
 
 Tests use `model.contract.Files.Fake`.
 
@@ -146,6 +148,8 @@ pub fn file_name(name: str) -> str
 - Every function does all of its change or nothing. When the app dies in between, `open` undoes it the next time, or finishes
   it when something was replaced or deleted already: the app keeps no old text, as that could be a password. It does so in
   the folder itself, wherever that is reached from, and never in another one that has its path since.
+- A change with 16 or more new files, and nothing moved or deleted, makes those first, whatever their place in the list.
+  They wait in a hidden `.draft-` folder until then.
 - `create_at` is `create` for a collection with content, at the path that `place_for` answered. `fill` gets the folder under a
   hidden name. In between, ask the Keychain what it has for that path: an older collection there may have left something.
   When another program takes the path meanwhile, `create_at` fails and nothing stays behind.

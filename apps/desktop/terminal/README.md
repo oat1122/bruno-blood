@@ -11,9 +11,9 @@ pub fn initial() -> State
 pub fn visible(s: State) -> bool
 pub fn is_open(s: State) -> bool
 pub fn asking(s: State) -> bool
-pub fn height(s: State, window: f32) -> f32
+pub fn height(s: State, room: f32) -> f32
 pub fn focus() -> ui.Id
-pub fn draw(s: State, mut v: ui.View<Msg>, t: widget.theme.Theme)
+pub fn draw(s: State, mut v: ui.View<Msg>, t: widget.theme.Theme, room: f32)
 pub fn dialog(s: State, mut v: ui.View<Msg>, t: widget.theme.Theme)
 pub fn on(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) -> Action
 pub fn settle<M>(mut s: State, mut sh: ui.Window, mut scene: ui.Scene<M>) -> bool needs { ui.WindowHost }
