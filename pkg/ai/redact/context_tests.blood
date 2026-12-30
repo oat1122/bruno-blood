@@ -1,0 +1,100 @@
+namespace ai.redact
+
+priv fn sample(move r: model.Request) -> Snapshot {
+    assemble(.{ request: move r, learned: [], heard: .None }, [])
+}
+
+priv fn part(c: Cleared, key: str) -> str fails { std.json.Bad } {
+    std.json.Cursor.new(c.text()).field("data")?.field(key)?.as_str()?
+}
+
+test "original sensitive names and useful nonmatches" {
+    for name in ["Authorization", "Cookie", "X-API-Key", "api_key", "accessToken", "refresh_token", "id_token", "csrfToken",
+        "TOKEN", "client_secret", "password", "Set-Cookie", "Proxy-Authorization", "X-Auth-Token"] {
+        assert sensitive(name, [])
+    }
+    for name in ["X-Trace-Id", "Content-Type", "User-Agent", "email", ""] { assert !sensitive(name, []) }
+}
+
+test "only enabled headers and parameters, including custom names and URL credentials" {
+    let s = assemble(.{
+        request: .{
+            url: "http://user:gone@localhost/x?%74oken=gone&ok=yes"
+            headers: [.{ name: "Authorization", value: "Bearer gone" }, .{ name: "X-Trace-Id", value: "123" },
+                .{ name: "custom", value: "gone" }, .{ name: "skip", value: "gone", enabled: false }]
+            query_params: [.{ name: "api_key", value: "gone" }]
+            path_params: [.{ name: "password", value: "gone" }]
+        }
+        custom_headers: [" CuStOm "], learned: [], heard: .None
+    }, [])
+    let c = s.context()
+    assert c.text().contains("Authorization: <redacted>") && c.text().contains("X-Trace-Id: 123")
+    assert c.text().contains("api_key: <redacted>") && c.text().contains("custom: <redacted>")
+    assert !c.text().contains("gone") && !c.text().contains("skip") && c.text().contains("ok=yes")
+    assert c.taken().any({ t => t.why is .Credentials && t.count == 1 })
+    assert c.taken().any({ t => t.why is .Name && t.count == 5 })
+}
+
+test "JSON sensitive subtrees, arrays, escaped keys and GraphQL variables" {
+    let json = r#"{"password":{"value":"gone","hint":"gone"},"nested":[{"refresh_\u0074oken":"gone","safe":"ok"}],"id":1}"#
+    for mode in [model.BodyMode.Json, .Graphql] {
+        let s = sample(.{ body: .{ mode, json: json.clone(), graphql: .{ query: "query X", variables: json.clone() } } })
+        let b = part(s.context(), "body")?
+        assert b.contains("\"password\": \"<redacted>\"") && b.contains("\"refresh_token\": \"<redacted>\"")
+        assert !b.contains("gone") && b.contains("\"safe\": \"ok\"") && b.contains("\"id\": 1")
+    }
+    assert !sample(.{ body: .{ mode: .Json, json: "{\"password\":\"gone\"" } }).context().text().contains("gone")
+}
+
+test "form and multipart keep ordinary fields, hide secrets and file paths" {
+    for mode in [model.BodyMode.Form, .Multipart] {
+        let s = sample(.{ body: .{
+            mode, form: [.{ name: "username", value: "alice" }, .{ name: "password", value: "gone" }]
+            parts: [.{ name: "username", value: .Text("alice") }, .{ name: "password", value: .Text("gone") },
+                .{ name: "attachment", value: .Files(["gone"]) }]
+        } })
+        let b = part(s.context(), "body")?
+        assert b.contains("username: alice") && b.contains("password: <redacted>") && !b.contains("gone")
+    }
+}
+
+test "8000 Unicode scalars after masking, no response by default" {
+    let s = sample(.{ body: .{ mode: .Text, text: std.text.repeat("ก", 8010) } })
+    let c = s.context()
+    let b = part(c, "body")?
+    assert b.ends_with("…") && std.text.char_count(b) == 8001
+    assert !c.text().contains("shape") && s.response().text().contains("No response")
+    assert c.taken().any({ t => t.why is .Length })
+}
+
+priv fn answered(body: str) -> Snapshot {
+    assemble(.{ request: .{}, learned: [], heard: .None, last: .Some(.{ head: .{ status: 200 }, body: std.bytes.of_str(body) }) }, [])
+}
+
+test "only status and JSON types, first three elements, depth six, never non-JSON bytes" {
+    let s = answered(r#"{"user":{"id":17,"email":"a@b","active":true},"list":[1,null,false,4,5],"a":{"b":{"c":{"d":{"e":{"f":"gone"}}}}}}"#)
+    for c in [s.context(), s.response()] {
+        assert part(c, "status")? == "200"
+        let shape = part(c, "shape")?
+        assert shape.contains("\"id\": \"<number>\"") && shape.contains("\"email\": \"<string>\"")
+        assert shape.contains("<boolean>") && shape.contains("<null>") && shape.contains("<2 more items>")
+        assert shape.contains("<truncated>") && !shape.contains("gone") && !shape.contains("a@b") && !shape.contains("17")
+    }
+    for bad in ["plain text body", "{\"id\":\"private\"} extra", "{\"bad\":"] {
+        assert part(answered(bad).response(), "shape")? == "non-JSON"
+    }
+}
+
+test "thirty keys per response object and accurate surplus" {
+    let pairs = ["\"k$i\":true" for i in 0u64..34]
+    let s = answered("{${std.text.join(pairs, ",")}}")
+    let c = s.response()
+    let shape = part(c, "shape")?
+    assert shape.contains("k29") && !shape.contains("k30") && shape.contains("4 more keys")
+    assert c.taken().any({ t => t.why is .Value && t.count == 30 })
+}
+
+test "malformed JSON falls back to omission and JSON in a text body is masked as well" {
+    let s = sample(.{ body: .{ mode: .Text, text: r#"{"password":"gone","public":"safe"}"# } })
+    assert !s.context().text().contains("gone") && s.context().text().contains("safe")
+}
