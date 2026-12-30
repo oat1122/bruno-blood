@@ -76,6 +76,7 @@ pub fn secret_names(folder: str, skip: str) -> Vec<str> needs { model.contract.F
 - `items` are top to bottom as on screen; a folder is followed by what is in it. `item.path` is relative to `folder`.
 - To look again, pass the old `tree.items` as `before`: what is still there keeps its id.
 - A broken file is an item with a `problem`. `scan` fails only when the collection folder itself cannot be read.
+- `dotenv(text)` gives the values of a `.env` file as secrets. Of a name that is there twice the last one counts.
 - `load` takes an absolute path and fills in the script from the `.lua` beside it. `folder.api` and `collection.api` need
   not exist. The document gets a new id; put the item's id over it when the screen needs them equal.
 
@@ -111,6 +112,7 @@ pub fn may_hold_secret(text: str) -> bool
   to type it again. It gets a new name when another secret of the document has that one, or when it is in `taken`. A new
   name is one that is nowhere in the document or its file. The same document and `taken` always give the same names.
 - A name missing in the file is empty in the document; show the file name then, as `Tree` does.
+- `take_more_secrets` is `take_secrets` for many documents in a row: one set of names goes from call to call.
 
 ## `collection.edit`
 
@@ -168,6 +170,7 @@ pub fn file_name(name: str) -> str
 - `Changed` means another program made, changed or deleted the file since it was read. Nothing was written; ask the user.
 - A password that belongs to a file is replaced in the `last` of `replace_then`: when the Keychain refuses it, the files go
   back and the answer is `(0, .None)`. `obstacle` says beforehand what would stop them.
+- `composed(names)` spells names in one way (NFC), to compare what macOS gives with what a file says.
 - `create` picks a free file name from the name in the document and answers the new path.
 - Before `rename` or `reorder`, save an open document; after it, load the document again.
 - `duplicate` refuses to copy a password in clear, and a file that cannot be read as a whole and has any word in it that goes
