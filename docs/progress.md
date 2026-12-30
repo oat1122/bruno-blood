@@ -89,6 +89,8 @@ C1 กับ C2 ใช้ผู้เขียนคนเดียวแล้�
 | B21 WebSocket | แก้สองรอบแล้ว รอตรวจซ้ำครั้งสุดท้ายเฉพาะตอนปิดสาย | X astra high | C opus high | feat/websocket | d1750fd | 2 | เทสต์ 87/87 |
 | V11 หน้า WebSocket | รอตรวจ | ผู้ประสานงาน (C) | X | feat/socket-page | f098cf4 | 0 | เทสต์กับ server จริงบนเครื่อง: ต่อ ส่ง รับ ตัด และปิดแอป · ยังไม่มีหน้า gRPC · ภาพ `docs/design/screens/websocket.png` และ `response-socket*.png` |
 | B17 HTTP/2 | กำลังเขียน | C opus max | X | feat/h2 | – | 0 | – |
+| B18 schema และตรวจ query ของ GraphQL | รอตรวจ | ผู้ประสานงาน (C) | X | feat/graphql | – | 0 | อ่าน introspection และ SDL · ตรวจ เติมคำ ติ๊กเลือก และจัดบรรทัดโดยไม่แตะคอมเมนต์ |
+| V10 หน้า GraphQL | รอตรวจ | ผู้ประสานงาน (C) | X | feat/graphql | – | 0 | แผง schema ข้าง query · ภาพ `docs/design/screens/graphql*.png` |
 | X7 หน้า Git | รอตรวจ | ผู้ประสานงาน (C) | X | feat/git-page | – | 0 | เทสต์กับ Git จริงในโฟลเดอร์ชั่วคราว: commit, branch, ส่ง, ดึง, ไฟล์ชนกัน · ยังไม่มี clone |
 
 ## ผลวัดของแอปล่าสุด
