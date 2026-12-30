@@ -1,4 +1,141 @@
+// The scripts of a run. They run on the threads that wait for the answers, side by side as the sends do.
 namespace runner.batch
+
+/// What the scripts of a run may do.
+@derive(Copy)
+pub struct Rights {
+    /// From `runner.pipeline.now`, when the run begins.
+    time: runner.pipeline.Time
+    mode: model.contract.RunMode = .Runner
+    /// Whether the person lets the scripts of this collection read secrets.
+    trusted: bool = false
+}
+
+/// What it takes to run the scripts of a request.
+@derive(Copy)
+pub struct Tools { priv kit: view runner.pipeline.Kit, priv rights: view Rights }
+
+/// As `Steps.Checks`, and it runs the scripts. `kit` is being served.
+pub layer Steps.Scripts(kit: view runner.pipeline.Kit, rights: Rights): Steps {
+    fn access(job: request.send.Job) -> runner.plan.Access { runner.pipeline.access(kit, job) }
+    fn before(mut _job: request.send.Job, _step: Step) -> model.contract.ScriptOutcome { model.contract.ScriptOutcome {} }
+    fn after(_job: request.send.Job, _reply: Reply, _step: Step) -> Review { Review {} }
+    fn lend(act: |Option<Tools>| -> ()) { act(.Some(Tools { kit, rights })) }
+}
+
+priv fn visit(run: Run, at: Place, rights: Rights) -> runner.pipeline.Visit from { run } {
+    .{
+        path: run.suite.entries[at.index].path, stop: run.stop.raised, time: rights.time, mode: rights.mode, trusted: rights.trusted
+        iteration: at.round, iterations: run.rounds
+    }
+}
+
+/// Sends a job, or leaves it with `a` for the thread that runs its scripts first.
+priv fn hand_over(mut a: Attempt, move job: request.send.Job) -> Option<model.contract.SendId> needs { request.send.Sends } {
+    if a.scripted { a.job = move job; return .None }
+    .Some(request.send.Sends.send(move job))
+}
+
+/// Runs the scripts of a request and sends it, if they let it go.
+priv fn play(mut a: Attempt, run: Run) -> Option<model.contract.SendId> needs { request.send.Sends, std.tasks.Tasks } {
+    let .Some(tools) = run.tools else { return .None }
+    let v = visit(run, a.at, tools.rights)
+    unseal(mut a.job, runner.pipeline.wanted(tools.kit, a.job, v), run.stop)
+    let p = runner.pipeline.before(tools.kit, mut a.job, v)
+    a.before = std.mem.replace(mut p.outcome, model.contract.ScriptOutcome {})
+    script_tests(mut a.before, .PreRequest)
+    if a.before.skip { a.reason = "skipRequest" }
+    if a.before.stop { a.reason = "stopExecution" }
+    if p.refused is .Some(.Failed(why)) { a.result = .Some(.{ request: a.at.request, outcome: .Failed(why.clone()) }) }
+    else if a.reason.is_empty() { a.reason = lacks_prompt(a) }
+    if run.stop.requested() { a.result = .Some(.{ request: a.at.request, outcome: .Failed(.{ kind: .Cancelled }) }) }
+    if !a.reason.is_empty() || a.result.is_some() {
+        a.kept = true
+        a.checked.problems = p.problems()
+        return .None
+    }
+    a.passage = .Some(Box.new(move p))
+    // Whether it may be sent again goes by the method that it went out with.
+    let rest = request.send.Job { request: .{ method: a.job.request.method.clone() } }
+    let id = request.send.Sends.send(std.mem.replace(mut a.job, move rest))
+    let _ = run.stop.inbox.send(.Sent { index: a.at.index, id })
+    .Some(id)
+}
+
+/// A script can bring in a prompt that the request did not have.
+priv fn lacks_prompt(a: Attempt) -> str {
+    let access = a.needs.access
+    if !access.opaque && !access.reads.any({ name => name.starts_with("?") }) { return "" }
+    let prompt = runner.plan.inspect(a.job, access.clone()).prompt
+    if prompt.is_empty() { "" } else { "Missing prompt $prompt" }
+}
+
+/// Asks the store for secrets that scripts may read. One that it does not have stays closed.
+priv fn unseal(mut job: request.send.Job, keys: Vec<model.contract.SecretKey>, stop: Stop) needs { request.send.Sends } {
+    for key in keys {
+        let reply = std.sync.Channel.new<Result<model.Secret, model.contract.Failure>>(1)
+        defer reply.release()
+        request.send.Sends.lookup(key, job.run_keys, reply)
+        while !stop.requested() {
+            match reply.recv_timeout(5_000_000) {
+                .Err(.Timeout) => continue
+                .Ok(.Ok(secret)) => job.secrets.push((key.clone(), move secret))
+                _ => {}
+            }
+            break
+        }
+    }
+}
+
+/// What comes after the send.
+priv fn complete(mut a: Attempt, mut result: model.contract.SendResult, run: Run) needs { std.tasks.Tasks } {
+    let .Some(tools) = run.tools else { return }
+    let .Some(kept) = a.passage.take() else { return }
+    let v = visit(run, a.at, tools.rights)
+    if a.veil is .Some(veil) { v.veil = .Some(veil) }
+    let review = runner.pipeline.after(tools.kit, kept.take(), mut result, v)
+    // Its row is among the tests.
+    review.outcome.error = .None
+    a.checked = move review
+}
+
+/// A reader sent its request. From now on it can be cancelled.
+priv fn started(mut s: State, index: u64, id: model.contract.SendId) needs { request.send.Sends } {
+    for flight in mut s.live { if flight.index == index { flight.id = .Some(id) } }
+    if s.cancelling { request.send.Sends.cancel(id) }
+}
+
+/// Asks for the secrets that only scripts name, because what is inside of them may name more variables. The request can do
+/// without one. False when an answer is still to come.
+priv fn ask_ahead(mut a: Attempt, run: Run, mut s: State) -> bool needs { request.send.Sends } {
+    if !a.scripted || a.needs.access.opaque { return true }
+    for key in std.mem.take(mut a.needs.optional) {
+        if s.cache.any({ item => item.key == key }) { continue }
+        a.needs.lacking = [key.clone()]
+        return open_key(mut s, run.stop, a)
+    }
+    true
+}
+
+/// A script that writes a secret has to know that it is one, also when it does not read it.
+priv fn read_sealed(mut access: runner.plan.Access, input: Input) {
+    for name in access.writes {
+        if access.reads.contains(name) { continue }
+        let .Some(rows) = input.state.vars.names.get_view(name) else { continue }
+        if rows.any({ b => sealed_at(input, b) }) { access.reads.push(name.clone()) }
+    }
+}
+
+priv fn sealed_at(input: Input, b: Binding) -> bool {
+    let ctx = input.suite.context
+    match b.source {
+        .Collection => ctx.collection.defaults.pre_vars[b.index].secret.is_some()
+        .Environment => ctx.environment.variables[b.index].secret.is_some()
+        .Inherited(k) => ctx.folders[k].defaults.pre_vars[b.index].secret.is_some()
+        .Folder(p) => input.suite.folders[p].defaults.pre_vars[b.index].secret.is_some()
+        .Outside(k) => input.state.summary.layers[k].variables[b.index].secret.is_some()
+    }
+}
 
 /// Brings variables to what a script or an answer changed.
 pub fn set(mut layers: Vec<model.contract.VarLayer>, changes: Vec<model.contract.VarChange>) { apply(mut layers, changes) }

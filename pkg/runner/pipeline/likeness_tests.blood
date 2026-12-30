@@ -1,0 +1,178 @@
+// Random collections of scripts, run side by side, one at a time, and each request alone.
+namespace runner.pipeline
+
+priv fn some_name(mut d: Dice) -> str { any_of(mut d, ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l"]) }
+
+/// Something that a script of any phase can do. `mark` is written nowhere else.
+priv fn some_step(mut d: Dice, mark: str) -> str {
+    let x = some_name(mut d)
+    let y = some_name(mut d)
+    match d.rng.below(14) {
+        0 | 1 => "bru.setVar('$x', '$mark')"
+        2 | 3 => "bru.setVar('$x', s(bru.getVar('$y')) .. '!')"
+        4 => "bru.setEnvVar('$x', '$mark')"
+        5 => "bru.deleteVar('$x')"
+        6 => "if bru.hasVar('$x') then bru.setVar('$y', 'seen') end"
+        7 => "print('$x is', s(bru.getVar('$x')))"
+        8 => "test('$x', function() expect(s(bru.getVar('$x'))).to.equal('$mark') end)"
+        9 => "test('fine $mark', function() expect(bru.getVar('$x')).to.equal(bru.getVar('$x')) end)"
+        10 => "print(bru.interpolate('{{$x}} and {{$y}}'))"
+        11 => "bru.setVar('$x', { list = { 1, '{{$y}}' } })"
+        12 => "bru.sleep(1)"
+        _ => match d.rng.below(8) {
+            0 => "local n = '$x' bru.setVar(n, '$mark')"
+            1 => "if s(bru.getEnvVar('$x')) == 'env' then error('broken $mark') end"
+            2 => "print(s(bru.getAllEnvVars().$x))"
+            3 => "bru.deleteEnvVar('$x')"
+            _ => "print('$mark')"
+        }
+    }
+}
+
+priv fn some_first(mut d: Dice, mark: str) -> str {
+    let x = some_name(mut d)
+    let rare = chance(mut d, 5)
+    match d.rng.below(6) {
+        0 => "req.setHeader('X-$mark', '{{$x}}')"
+        1 => "req.setUrl(req.getUrl() .. '&$mark={{$x}}')"
+        2 => "req.setBody('{{$x}} $mark')"
+        3 => "req.setHeader('X-$mark', s(bru.getVar('$x')))"
+        4 if rare => "req.setMethod('POST')"
+        _ => some_step(mut d, mark)
+    }
+}
+
+priv fn some_last(mut d: Dice, mark: str) -> str {
+    let x = some_name(mut d)
+    let rare = chance(mut d, 3)
+    match d.rng.below(6) {
+        0 => "bru.setVar('$x', res.getStatus())"
+        1 => "bru.setVar('$x', res.body.path)"
+        2 => "test('$mark', function() expect(res.status).to.equal(200) expect(res('items[0].id')).to.equal(7) end)"
+        3 if rare => "bru.setVar('$x', s(res.body.head:match('Cookie: ([^\r]*)')))"
+        4 if rare => "res.setBody({ path = '$mark', items = {} })"
+        _ => some_step(mut d, mark)
+    }
+}
+
+priv fn some_script(mut d: Dice, mark: str) -> str {
+    let out = "local function s(v) if type(v) == 'table' then return 'table' end return tostring(v) end\n"
+    for phase in 0u64..3 {
+        if chance(mut d, 2) { continue }
+        out.push("function ${PHASES[phase].function()}()\n")
+        for i in 0..1 + d.rng.below(3) {
+            let code = if phase == 0 { some_first(mut d, "$mark$phase$i") } else { some_last(mut d, "$mark$phase$i") }
+            out.push("  $code\n")
+        }
+        out.push("end\n")
+    }
+    out
+}
+
+priv fn some_suite(t: Town, mut d: Dice) -> runner.plan.Suite {
+    let rows: Vec<(str, str)> = []
+    let session = chance(mut d, 3)
+    for i in 0..4 + d.rng.below(9) {
+        // Some answers are overtaken by those of later requests.
+        let place = if chance(mut d, 4) { "slow/1" } else if session && chance(mut d, 4) { "session/r$i" } else { "r$i" }
+        rows.push(("/$place?q=${if chance(mut d, 3) { "{{${some_name(mut d)}}}" } else { "$i" }}", if chance(mut d, 3) { "" } else { some_script(mut d, "R$i") }))
+    }
+    let suite = suite_of(t, rows)
+    let ctx = suite.context.clone()
+    if chance(mut d, 3) { ctx.collection.config.flow = .Sequential }
+    if chance(mut d, 5) { ctx.collection.defaults.script.lua = some_script(mut d, "C") }
+    for x in ["a", "c"] { if chance(mut d, 2) { ctx.environment.variables.push(.{ name: x.clone(), value: "env" }) } }
+    suite.context = move ctx
+    let ids = model.Ids.new()
+    for name in ["outer", "inner"] {
+        let f = model.Folder { id: ids.next(), name: name.clone() }
+        if chance(mut d, 4) { f.defaults.script.lua = some_script(mut d, "F") }
+        if chance(mut d, 3) { f.defaults.pre_vars = [.{ name: some_name(mut d), value: "folder" }] }
+        suite.folders.push(move f)
+    }
+    for e in mut suite.entries {
+        if chance(mut d, 2) { e.parents = if chance(mut d, 2) { [0] } else { [0, 1] } }
+        if chance(mut d, 4) { e.request.post_vars = [.{ name: some_name(mut d), value: "res.body.path" }] }
+        if chance(mut d, 4) { e.request.assertions = [.{ expression: "res.body.path", value: "/{{${some_name(mut d)}}}" }] }
+    }
+    suite
+}
+
+/// The requests of a suite as the window sends them, one after the other.
+priv fn one_by_one(t: Town, suite: runner.plan.Suite) -> (Vec<str>, str) needs { std.tasks.Tasks, std.sys.Clock } {
+    let out: Vec<str> = []
+    let changes: Vec<model.contract.VarChange> = []
+    let stop = std.sync.Atomic.new(false)
+    for i in 0..suite.entries.len() {
+        let j = suite.job(i, [])
+        runner.batch.take_in(mut j, changes)
+        let s = send_with(t, move j, .{ path: suite.entries[i].path, stop, time: now() })
+        changes.append_move(s.review.outcome.changes.clone())
+        s.result.tests = s.review.outcome.tests.clone()
+        s.result.assertions = s.review.assertions.clone()
+        out.push(told_of(s.result, s.review.outcome.printed))
+    }
+    let layers: Vec<model.contract.VarLayer> = []
+    runner.batch.set(mut layers, changes)
+    (move out, left_of(layers))
+}
+
+/// A run hides the cookies that it was given, because its report may go anywhere.
+priv fn without_cookies(text: str) -> str {
+    let out = text.clone()
+    for i in 0u64..13 { out = out.replace("cookie-of-r${12 - i}", "<hidden>") }
+    out
+}
+
+/// How many requests there were, how many ran beside others, and how many were sent again.
+priv fn alike(t: Town, seed: u64) -> (u64, u64, u64) needs {
+    request.cookie.Cookies, std.tasks.Tasks, std.sys.Clock, std.r#test.Asserts
+} {
+    let d = Dice { rng: std.rand.seeded(seed) }
+    let suite = some_suite(t, mut d)
+    let count = suite.entries.len()
+    request.cookie.Cookies.clear("127.0.0.1")
+    let many = walk(t, suite, .{ per_host: 1 + d.rng.below(8).to_u32() })
+    request.cookie.Cookies.clear("127.0.0.1")
+    let one = walk(t, suite, .{ serial: true })
+    request.cookie.Cookies.clear("127.0.0.1")
+    let (alone, left) = one_by_one(t, suite)
+    let _ = heard(t)
+    assert many.lines.len() == count && one.lines.len() == count && one.summary.resent + one.summary.retried == 0
+    for i in 0..count {
+        let want = told_of(one.lines[i].result, one.lines[i].printed)
+        std.test.assert_eq_str("seed $seed, request $i, side by side", told_of(many.lines[i].result, many.lines[i].printed), want)
+        std.test.assert_eq_str("seed $seed, request $i, alone", without_cookies(alone[i]), want)
+    }
+    std.test.assert_eq_str("seed $seed, variables", left_of(many.summary.layers), left_of(one.summary.layers))
+    std.test.assert_eq_str("seed $seed, variables, alone", left, left_of(one.summary.layers))
+    std.test.assert_eq_str("seed $seed, problems", std.text.join(many.summary.problems, "\n"), std.text.join(one.summary.problems, "\n"))
+    (count, many.summary.overlapped, many.summary.resent + many.summary.retried)
+}
+
+@inline
+priv fn many_alike(from: u64, to: u64) needs {
+    std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.tasks.Tasks, std.r#test.Asserts
+    model.contract.Secrets, request.cookie.Cookies
+} fails { std.sys.IoError, script.engine.Failure } {
+    town(8) { t =>
+        let total = (0u64, 0u64, 0u64)
+        for seed in from..to {
+            let (rows, beside, again) = alike(t, seed)
+            total = (total.0 + rows, total.1 + beside, total.2 + again)
+        }
+        // Enough of them did run beside each other. The random ones wait for each other a lot.
+        assert total.1 * 8 > total.0
+    }?
+}
+
+@timeout(ms: 60000)
+test "200 random collections of scripts do the same side by side, one at a time and in single sends" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } { many_alike(1, 201)? }
+}
+
+@tag("slow")
+@timeout(ms: 280000)
+test "1,000 more random collections of scripts do the same" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } { many_alike(201, 1201)? }
+}
