@@ -157,6 +157,41 @@ priv fn courier(hub: request.send.Hub) needs {
     provide { net.r#loop.Tcp, mac.tls.Tls(link.options, link.report), mac.tls.Keys } { request.send.work(hub, link)? }
 }
 
+/// Makes one WebSocket at a time and keeps it.
+priv fn operator(hub: request.websocket.Hub) needs {
+    mac.tls.System, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, model.contract.Secrets, request.cookie.Cookies
+} fails { std.sys.IoError } {
+    let link = request.send.Link.new()
+    defer link.release()
+    provide { net.r#loop.Tcp, mac.tls.Tls(link.options, link.report), mac.tls.Keys } { request.websocket.work(hub, link)? }
+}
+
+/// Tells the window what comes over the WebSockets, one at a time.
+priv fn listener(lines: std.sync.Channel<desktop.shell.Line>, replies: std.sync.Channel<desktop.shell.Completion>, writer: std.os.Fd)
+    needs { request.websocket.Sockets, std.sys.Net, std.sys.Clock } {
+    while (try lines.recv()) is .Ok(line) {
+        desktop.shell.listen(line, { => replies.len() }) { move heard =>
+            if replies.send(move heard) is .Ok(_) { let _ = try std.sys.Net.send(writer, [1u8]) }
+        }
+    }
+}
+
+/// Everyone for the WebSockets. Most people open none, so the threads start with the first one.
+priv fn switchboard(hub: request.websocket.Hub, lines: std.sync.Channel<desktop.shell.Line>, replies: std.sync.Channel<desktop.shell.Completion>, writer: std.os.Fd)
+    needs { mac.tls.System, request.websocket.Sockets, model.contract.Secrets, request.cookie.Cookies, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Dns, std.tasks.Tasks, std.sys.Random, std.sys.Clock } {
+    let .Ok(first) = try lines.recv() else { return }
+    if lines.send(first) is .Err(_) { return }
+    scope {
+        let operators = [fork { operator(hub)? } for _ in 0..desktop.shell.SOCKETS]
+        let names = fork { request.websocket.resolve(hub) }
+        let listeners = [fork { listener(lines, replies, writer) } for _ in 0..desktop.shell.SOCKETS]
+        for task in move listeners { task.join_ok() }
+        // The hub is stopped by now, or it broke, which ends the connections as well.
+        for task in move operators { let _ = task.join() }
+        names.join_ok()
+    }
+}
+
 @derive(Copy)
 priv struct Queue {
     files: view std.sync.Channel<desktop.shell.Job>
@@ -170,13 +205,14 @@ priv struct Queue {
     replies: view std.sync.Channel<desktop.shell.Completion>
     cookies: view std.sync.Channel<desktop.cookie.Work>
     gits: view std.sync.Channel<desktop.git.Order>
+    lines: view std.sync.Channel<desktop.shell.Line>
     transfer: view collection.git.Transfer
     reader: view std.os.Fd
     writer: view std.os.Fd
 }
 
 priv fn window(mut s: desktop.shell.State, queue: Queue, mut measure: desktop.shell.Measurement)
-    needs { desktop.shell.Darwin, desktop.shell.AppKit, std.sys.Stdio, ui.WindowHost, widget.editor.core.rows.Shape, desktop.shell.Folders, desktop.response.SavePanel, request.send.Sends, std.sys.Net, mac.menu.Bar, mac.keyboard.Layout, mac.frames.Layers, mac.zone.Zones } fails { std.sys.IoError } {
+    needs { desktop.shell.Darwin, desktop.shell.AppKit, std.sys.Stdio, ui.WindowHost, widget.editor.core.rows.Shape, desktop.shell.Folders, desktop.response.SavePanel, request.send.Sends, request.websocket.Sockets, std.sys.Net, mac.menu.Bar, mac.keyboard.Layout, mac.frames.Layers, mac.zone.Zones } fails { std.sys.IoError } {
     let r = ui.app.Runner.open<ui.app.Main, desktop.shell.Msg>()
     defer r.close()
     r.set_idle_wait_ms(60000)
@@ -211,7 +247,7 @@ priv fn window(mut s: desktop.shell.State, queue: Queue, mut measure: desktop.sh
             s.replies.earlier.zone = mac.zone.ahead()
             while queue.replies.try_recv() is .Ok(result) {
                 // With work on its way the cookies are looked at anyway.
-                if result is .Event { .. } | .Ran(_) && queue.cookies.len() == 0 { let _ = queue.cookies.send(.Look) }
+                if result.brings_cookies() && queue.cookies.len() == 0 { let _ = queue.cookies.send(.Look) }
                 let _ = r.send(mut s, ui.app.MAIN, .Complete(Box.new(move result)), desktop.shell.on)
             }
             for byte in signal.view_of() {
@@ -235,6 +271,9 @@ priv fn window(mut s: desktop.shell.State, queue: Queue, mut measure: desktop.sh
             let to = if job is .Follow { .. } | .Play { .. } { queue.sends } else { queue.files }
             if to.send(move job) is .Err(_) { return }
         }
+        let (lines, tells) = desktop.shell.lines(mut s)
+        if tells { r.invalidate_all(); r.wake_now() }
+        for line in lines { if queue.lines.send(line) is .Err(_) { return } }
         for order in move desktop.shell.git_orders(mut s) {
             if order.task.travels() { let _ = begin(queue.transfer) }
             if queue.gits.send(move order) is .Err(_) { return }
@@ -252,8 +291,8 @@ priv fn window(mut s: desktop.shell.State, queue: Queue, mut measure: desktop.sh
     }
 }
 
-priv fn run(mut measure: desktop.shell.Measurement, move given: Vec<(str, str)>, hub: request.send.Hub, cookies: std.sync.Channel<desktop.cookie.Work>, gits: std.sync.Channel<desktop.git.Order>, transfer: collection.git.Transfer, replies: std.sync.Channel<desktop.shell.Completion>, reader: std.os.Fd, writer: std.os.Fd) needs { mac.tls.System, desktop.shell.Darwin, std.sys.Stdio, ui.WindowHost, widget.editor.core.rows.Shape, desktop.shell.AppKit, mac.menu.Bar, mac.keyboard.Layout, mac.frames.Layers, mac.zone.Zones, store.history.History, desktop.session.Store, desktop.settings.Store, desktop.shell.Folders,
-    desktop.response.SavePanel, desktop.response.body.Pictures, model.contract.Files, desktop.catalog.Catalog, request.send.Sends, std.tasks.Tasks, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Random, std.os.Libc
+priv fn run(mut measure: desktop.shell.Measurement, move given: Vec<(str, str)>, hub: request.send.Hub, cookies: std.sync.Channel<desktop.cookie.Work>, gits: std.sync.Channel<desktop.git.Order>, lines: std.sync.Channel<desktop.shell.Line>, transfer: collection.git.Transfer, replies: std.sync.Channel<desktop.shell.Completion>, reader: std.os.Fd, writer: std.os.Fd) needs { mac.tls.System, desktop.shell.Darwin, std.sys.Stdio, ui.WindowHost, widget.editor.core.rows.Shape, desktop.shell.AppKit, mac.menu.Bar, mac.keyboard.Layout, mac.frames.Layers, mac.zone.Zones, store.history.History, desktop.session.Store, desktop.settings.Store, desktop.shell.Folders,
+    desktop.response.SavePanel, desktop.response.body.Pictures, model.contract.Files, desktop.catalog.Catalog, request.send.Sends, request.websocket.Sockets, std.tasks.Tasks, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Random, std.os.Libc
     std.sys.Clock, std.sys.Dns, model.contract.Secrets, request.cookie.Cookies } fails { std.sys.IoError } {
     let s = desktop.shell.initial(desktop.session.Store.read())
     s.settings = desktop.settings.initial(desktop.settings.Store.read())
@@ -275,7 +314,7 @@ priv fn run(mut measure: desktop.shell.Measurement, move given: Vec<(str, str)>,
     defer halts.release()
     let scripts = desktop.shell.Halts.new(READERS)
     defer scripts.release()
-    let queue = Queue { files, sends, folders, loads, stop, runs, halts, scripts, replies, cookies, gits, transfer, reader, writer }
+    let queue = Queue { files, sends, folders, loads, stop, runs, halts, scripts, replies, cookies, gits, lines, transfer, reader, writer }
     scope {
         let desk = fork { worker(files, replies, writer) }
         let couriers = [fork { courier(hub)? } for _ in 0..SENDS]
@@ -325,8 +364,8 @@ priv fn versions(around: collection.git.Surroundings, orders: std.sync.Channel<d
 }
 
 /// The window with its cookies and Git, whose keepers have a scope of their own for the same reason as that of `senders`.
-priv fn lasting(mut measure: desktop.shell.Measurement, move given: Vec<(str, str)>, hub: request.send.Hub) needs { mac.tls.System, desktop.shell.Darwin, std.sys.Stdio, ui.WindowHost, widget.editor.core.rows.Shape, desktop.shell.AppKit, mac.menu.Bar, mac.keyboard.Layout, mac.frames.Layers, mac.zone.Zones, store.history.History, desktop.session.Store, desktop.settings.Store, desktop.shell.Folders,
-    desktop.response.SavePanel, desktop.response.body.Pictures, model.contract.Files, desktop.catalog.Catalog, request.send.Sends, std.tasks.Tasks, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Random, std.os.Libc
+priv fn lasting(mut measure: desktop.shell.Measurement, move given: Vec<(str, str)>, hub: request.send.Hub, sockets: request.websocket.Hub) needs { mac.tls.System, desktop.shell.Darwin, std.sys.Stdio, ui.WindowHost, widget.editor.core.rows.Shape, desktop.shell.AppKit, mac.menu.Bar, mac.keyboard.Layout, mac.frames.Layers, mac.zone.Zones, store.history.History, desktop.session.Store, desktop.settings.Store, desktop.shell.Folders,
+    desktop.response.SavePanel, desktop.response.body.Pictures, model.contract.Files, desktop.catalog.Catalog, request.send.Sends, request.websocket.Sockets, std.tasks.Tasks, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Random, std.os.Libc
     std.sys.Clock, std.sys.Dns, std.sys.Process, std.sys.Env, model.contract.Secrets, request.cookie.Cookies } fails { std.sys.IoError } {
     let (reader, writer) = std.sys.Unix.pair_nonblocking()?
     defer std.sys.Net.close_quiet(move reader)
@@ -337,15 +376,21 @@ priv fn lasting(mut measure: desktop.shell.Measurement, move given: Vec<(str, st
     defer cookies.release()
     let gits = std.sync.Channel.new<desktop.git.Order>(0)
     defer gits.release()
+    let lines = std.sync.Channel.new<desktop.shell.Line>(0)
+    defer lines.release()
     let transfer = collection.git.Transfer {}
     let around = collection.git.surroundings()
     scope {
         let keeper = fork { cellar(cookies, replies, writer) }
         let git = fork { versions(around, gits, transfer, replies, writer) }
-        let outcome = try run(mut measure, move given, hub, cookies, gits, transfer, replies, reader, writer)
+        let board = fork { switchboard(sockets, lines, replies, writer) }
+        let outcome = try run(mut measure, move given, hub, cookies, gits, lines, transfer, replies, reader, writer)
         cookies.close()
         brake(transfer.stop, true)
         gits.close()
+        lines.close()
+        sockets.stop()
+        board.join_ok()
         keeper.join_ok()
         git.join_ok()
         outcome?
@@ -371,27 +416,27 @@ priv fn given() -> Vec<(str, str)> needs { std.sys.Env } {
     out
 }
 
-priv fn live(mut measure: desktop.shell.Measurement, hub: request.send.Hub) -> u8 needs {
+priv fn live(mut measure: desktop.shell.Measurement, hub: request.send.Hub, sockets: request.websocket.Hub) -> u8 needs {
     mac.tls.System, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Stdio, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Dns, std.os.Libc, std.tasks.Tasks
     ui.WindowHost, widget.editor.core.rows.Shape, desktop.shell.AppKit, desktop.shell.Darwin, mac.trash.Files, mac.keychain.Security, mac.menu.Bar, mac.keyboard.Layout, mac.frames.Layers, mac.zone.Zones, request.cookie.Cookies
     desktop.response.SavePanel, desktop.response.body.Pictures, store.disk.LibSystem
 } {
     provide { mac.keychain.Login(mac.keychain.SERVICE.clone()), mac.trash.Finder, store.disk.Renames.Mac, store.disk.Volume
         store.disk.Journal("${directory()}/journal"), desktop.catalog.Catalog.Disk("${directory()}/index"), Disk, SettingsFile(directory())
-        desktop.shell.Folders.Mac, request.send.Sends.Live(hub), store.history.Scratch(scratch()) } {
-        report(try lasting(mut measure, given(), hub))
+        desktop.shell.Folders.Mac, request.send.Sends.Live(hub), request.websocket.Sockets.Live(sockets), store.history.Scratch(scratch()) } {
+        report(try lasting(mut measure, given(), hub, sockets))
     }
 }
 
 /// The made-up shop with the real sender. `--measure URL CONNECTIONS` also times sends and load runs to that address.
-priv fn measured(mut measure: desktop.shell.Measurement, hub: request.send.Hub) -> u8 needs {
+priv fn measured(mut measure: desktop.shell.Measurement, hub: request.send.Hub, sockets: request.websocket.Hub) -> u8 needs {
     mac.tls.System, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Stdio, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Dns, std.os.Libc, std.tasks.Tasks
     ui.WindowHost, widget.editor.core.rows.Shape, desktop.shell.AppKit, desktop.shell.Darwin, mac.menu.Bar, mac.keyboard.Layout, mac.frames.Layers, mac.zone.Zones, request.cookie.Cookies
     desktop.response.SavePanel, desktop.response.body.Pictures
 } {
     provide { store.secret.Missing, model.contract.Files.Fake, desktop.catalog.Catalog.Fake, desktop.session.Store.Fake, desktop.settings.Store.Fake, desktop.shell.Folders.Fake(.Some("/demo/orders-api"))
-        request.send.Sends.Live(hub), store.history.Scratch(scratch()) } {
-        report(try lasting(mut measure, [], hub))
+        request.send.Sends.Live(hub), request.websocket.Sockets.Live(sockets), store.history.Scratch(scratch()) } {
+        report(try lasting(mut measure, [], hub, sockets))
     }
 }
 
@@ -403,12 +448,14 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Ne
     let hub = request.send.Hub.new(SENDS)
     defer hub.release()
     hub.home = std.sys.Env.var("HOME") ?? ""
+    let sockets = request.websocket.Hub.new(desktop.shell.SOCKETS)
+    defer sockets.release()
     provide { ui.WindowHost, widget.editor.core.rows.Shape.Host, desktop.shell.AppKit, desktop.shell.Darwin, mac.trash.Files, mac.keychain.Security, mac.menu.Bar, mac.keyboard.Layout, mac.frames.Layers, mac.zone.Zones, store.disk.LibSystem, std.tasks.PoolTasks, std.os.Libc
         request.cookie.Cookies.Memory
         desktop.response.Panel, desktop.response.SavePanel.Mac, desktop.response.body.Quartz, desktop.response.body.Pictures.Mac } {
         provide { std.Unsafe } { provide { mac.tls.System } {
-            if benchmark { return measured(mut measure, hub) }
-            live(mut measure, hub)
+            if benchmark { return measured(mut measure, hub, sockets) }
+            live(mut measure, hub, sockets)
         } }
     }
 }

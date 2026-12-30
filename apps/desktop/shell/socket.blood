@@ -1,0 +1,123 @@
+// The WebSockets of the window. A connection stays open in its tab while one message after another goes out over it.
+namespace desktop.shell
+
+/// Connections at the same moment. Each has a thread that makes it and one that listens.
+pub const SOCKETS: u64 = 16
+
+/// An open connection, for the thread that listens to it.
+@derive(Copy)
+pub struct Line { from: Run, id: model.contract.SendId }
+
+priv fn is_socket(s: State, id: model.Id) -> bool { s.request(id) is .Some(r) && r.kind is .WebSocket }
+
+/// Whether another connection has to wait until the person closes one.
+priv fn is_crowded(s: State, id: model.Id) -> bool {
+    is_socket(s, id) && s.tabs.opened.count({ tab => tab.run != 0 && is_socket(s, tab.id) }) >= SOCKETS
+}
+
+/// Opens or closes the connection of a tab. A second press does not wait for the other side to say goodbye.
+priv fn hang_up(mut s: State, id: model.Id) {
+    let .Some(i) = s.tabs.find(id) else { return }
+    if s.tabs.opened[i].socket is .Some(socket) && desktop.response.hang_up(mut s.replies, id) { s.hanging.push(socket) }
+    else { stop(mut s, id) }
+}
+
+/// Sends the message on screen, over a new connection when there is none.
+priv fn say_message(mut s: State, id: model.Id, mut c: ui.Cmds<Msg>) {
+    let .Some(at) = s.tabs.find(id) else { return }
+    if s.tabs.opened[at].run == 0 { set_off(mut s, id, .Send, mut c) }
+    else if unapplied(s, id) { c.send(.Notice(.Show(.Error("ยังไม่ได้ส่งข้อความ · $UNREAD")))); return }
+    let run = s.tabs.opened[at].run
+    let .Some(i) = document(s, id) else { return }
+    if run == 0 { return }
+    let job = outgoing(s, i)
+    let .Some(message) = s.documents[i].editor.message() else { return }
+    s.unsaid.push(Outgoing { from: Run { tab: id, run }, job: request.websocket.alone(move job, message) })
+}
+
+/// Lets the messages go whose connection has been asked for.
+priv fn speak(mut s: State) {
+    for next in move std.mem.take(mut s.unsaid) {
+        let .Some(i) = running(s, next.from) else { continue }
+        if s.tabs.opened[i].socket.is_none() { s.unsaid.push(move next); continue }
+        set_out(mut s, next.from, move next.job)
+    }
+}
+
+/// Hands the sockets what the window has for them. Returns the new connections, and whether there is something to tell.
+/// Call it after `jobs`.
+pub fn lines(mut s: State) -> (Vec<Line>, bool) needs { request.websocket.Sockets } {
+    let out: Vec<Line> = []
+    let tells = false
+    for next in move std.mem.take(mut s.dialing) {
+        let .Some(i) = running(s, next.from) else { continue }
+        let id = request.websocket.Sockets.open(move next.job)
+        s.tabs.opened[i].socket = .Some(id)
+        out.push(Line { from: next.from, id })
+    }
+    for (from, text) in move std.mem.take(mut s.words) {
+        let .Some(i) = running(s, from) else { continue }
+        let .Some(id) = s.tabs.opened[i].socket else { continue }
+        if request.websocket.Sockets.enqueue(id, .Text(move text)) is .Err(why) {
+            desktop.response.refused(mut s.replies, from.tab, why, s.now)
+            tells = true
+        }
+    }
+    // Only an open connection says goodbye.
+    for id in std.mem.take(mut s.hanging) { if !request.websocket.Sockets.close(id, 1000, "") { request.websocket.Sockets.cancel(id) } }
+    (out, tells)
+}
+
+/// Fills a message in, on a worker.
+priv fn word(from: Run, job: request.send.Job) -> Completion {
+    let (text, lacking) = request.websocket.worded(job)
+    .Worded { from, result: if lacking.is_empty() { .Ok(move text) } else { .Err("ยังไม่ได้ส่งข้อความ · ไม่มีค่าลับ ${std.text.join(lacking, ", ")}") } }
+}
+
+/// What came over a connection.
+priv fn line_heard(mut s: State, from: Run, move events: Vec<request.websocket.Event>, when: desktop.response.stream.Moment) {
+    let .Some(i) = running(s, from) else { return }
+    for event in move events {
+        match event {
+            .Opened { .. } => s.tabs.opened[i].pulse.on(.Arrived, s.now)
+            .Refused { .. } | .Failed(_) => s.tabs.opened[i].pulse.on(.Failed, s.now)
+            _ => {}
+        }
+        if event is .Opened { .. } | .Refused { .. } && s.cookies.open { s.pending.push(.Cookies(.Read)) }
+        if event.is_last() {
+            s.tabs.opened[i].run = 0
+            s.tabs.opened[i].socket = .None
+        }
+        desktop.response.hear_line(mut s.replies, from.tab, move event, when, s.now)
+    }
+}
+
+/// Whether the answer may have brought cookies.
+pub fn Completion.brings_cookies(c: Completion) -> bool {
+    match c {
+        .Event { .. } | .Ran(_) => true
+        .Spoken { events, .. } => events.any({ e => e is .Opened { .. } | .Refused { .. } })
+        _ => false
+    }
+}
+
+/// The window is told no more often than it can draw, in nanoseconds.
+priv const FRAME: u64 = 16_000_000
+
+/// Listens to a connection until its end. `backlog` is how much the window has not taken yet; while that is a lot, the
+/// other side has to wait.
+pub fn listen(line: Line, backlog: || -> u64, post: |move Completion| -> ()) needs { request.websocket.Sockets, std.sys.Clock } {
+    let last = 0u64
+    while request.websocket.Sockets.next(line.id) is .Some(event) {
+        if event is .Batch(_) {
+            while backlog() > 64 { std.sys.Clock.sleep(std.time.nanos(FRAME)) }
+        }
+        let started = std.perf.now_ns()
+        let wall = std.time.wall_ns()
+        let quick = event is .Batch(_)
+        post(.Spoken { from: line.from, events: [move event], when: .{ wall, ahead: wall - started.to_i64() } })
+        let since = started.saturating_sub(last)
+        last = started
+        if quick && since < FRAME { std.sys.Clock.sleep(std.time.nanos(FRAME - since)) }
+    }
+}
