@@ -1,0 +1,194 @@
+namespace desktop.cookie
+
+priv fn saved_logins() needs { std.sys.Clock, model.contract.Secrets, std.r#test.Asserts } {
+    provide { request.cookie.Cookies.Memory } {
+        request.cookie.Cookies.put(local_login("login"))
+        request.cookie.Cookies.put(local_login("other"))
+        request.cookie.Cookies.put(.{ domain: "127.0.0.1", ..local_login("apart") })
+        assert !store("").is_empty()
+    }
+}
+
+priv fn names_after_start() -> str needs { std.sys.Clock, model.contract.Secrets } {
+    provide { request.cookie.Cookies.Memory } {
+        let _ = restore()
+        std.text.join([r.cookie.name.clone() for r in perform(.Read).rows], ",")
+    }
+}
+
+priv fn logout() needs { request.cookie.Cookies } {
+    let key = request.cookie.Cookies.snapshot()
+    request.cookie.Cookies.record(key, "http://localhost/", ["login=; Path=/; Max-Age=0"])
+    request.cookie.Cookies.finish(key, .Ordered)
+}
+
+priv layer LogoutDuringRead: model.contract.Secrets needs { model.contract.Secrets, request.cookie.Cookies } {
+    fn get(key: model.contract.SecretKey) -> Option<model.Secret> fails { model.contract.SecretError } {
+        let found = model.contract.Secrets.get(key)?
+        logout()
+        move found
+    }
+    ..
+}
+
+test "a logout committed during the read stays deleted on the next start" {
+    provide { std.sys.Clock.Live, model.contract.Secrets.Fake } {
+        saved_logins()
+        provide { request.cookie.Cookies.Memory, LogoutDuringRead } {
+            let d = Drawer {}
+            d.read()
+            assert request.cookie.Cookies.header("http://localhost/") == "other=made-up"
+            d.write()
+        }
+        assert names_after_start() == "apart,other"
+    }
+}
+
+test "a denied first read and a logout before startup cannot silently restore the login" {
+    provide { std.sys.Clock.Live, model.contract.Secrets.Fake } {
+        saved_logins()
+        let warnings: Vec<Trouble> = []
+        provide { request.cookie.Cookies.Memory } {
+            logout()
+            model.contract.SecretsControl.fail_next(.Locked)
+            let work = std.sync.Channel.new<Work>(0)
+            defer work.release()
+            assert work.send(.Look) is .Ok(_)
+            work.close()
+            keep(work) { move l => warnings.push(l.trouble) }
+            assert request.cookie.Cookies.header("http://localhost/").contains("login=") == false
+        }
+        if !warnings.contains(.Unread) && !warnings.contains(.Unwritten) {
+            assert names_after_start() == "apart,other"
+        }
+    }
+}
+
+test "remove clear domain and clear all survive intermittent refusals before and after restore" {
+    for early in [true, false] {
+        for (action, wanted) in [(Work.Remove(local_login("login")), "apart,other"), (.Clear("localhost"), "apart"), (.Clear(""), "")] {
+            provide { std.sys.Clock.Live, model.contract.Secrets.Fake } {
+                saved_logins()
+                provide { request.cookie.Cookies.Memory } {
+                    let d = Drawer {}
+                    if early { model.contract.SecretsControl.fail_next(.Denied) }
+                    d.read()
+                    model.contract.SecretsControl.fail_next(.Locked)
+                    let seen: Vec<Trouble> = []
+                    d.serve(action) { move l => seen.push(l.trouble) }
+                    assert seen == [if early { Trouble.Unread } else { Trouble.Unwritten }]
+                    if early { d.read() }
+                    model.contract.SecretsControl.fail_next(.Denied)
+                    d.serve(.Put { cookie: sample("temporary", "localhost"), instead: .None }) { move l => seen.push(l.trouble) }
+                    assert seen[1] == .Unwritten
+                    d.serve(.Remove(sample("temporary", "localhost"))) { move l => seen.push(l.trouble) }
+                    assert seen[2] == .None
+                }
+                assert names_after_start() == wanted
+            }
+        }
+    }
+}
+
+test "over four MB the last used domains survive and every omission is counted" {
+    provide { std.sys.Clock.Test, model.contract.Secrets.Fake } {
+        let left = 0u64
+        provide { request.cookie.Cookies.Memory } {
+            let d = Drawer {}
+            d.read()
+            for i in 0..1500 {
+                let c = local_login("item$i")
+                c.domain = "127.0.0.${1 + i % 15}"
+                c.value = "x".repeat(3000)
+                request.cookie.Cookies.put(c)
+            }
+            std.sys.Clock.Test.advance(std.time.millis(4))
+            assert request.cookie.Cookies.header("http://127.0.0.1/").contains("item0=")
+            d.write()
+            let .Left(n) = d.trouble else { assert false; return }
+            left = n
+            assert n > 0 && d.last.len() <= MOST
+        }
+        provide { request.cookie.Cookies.Memory } {
+            let _ = restore()
+            let all = request.cookie.Cookies.all()
+            assert all.len() + left == 1500
+            assert all.filter({ c => c.domain == "127.0.0.1" }).len() == 100
+        }
+    }
+}
+
+test "renaming twice in a full domain preserves every unrelated login" {
+    provide { std.sys.Clock.Test, request.cookie.Cookies.Memory } {
+        request.cookie.Cookies.put(local_login("a"))
+        std.sys.Clock.Test.advance(std.time.millis(3))
+        for i in 1..180 { request.cookie.Cookies.put(local_login("z$i")) }
+        let s = initial()
+        begin(mut s)
+        receive(mut s, perform(.Read))
+        assert s.seen.len() == 180
+        let c = ui.Cmds.new<Msg>()
+        let _ = on(mut s, .Pick { row: 1, height: 300.0 }, mut c)
+        write_part(mut s, .Name, "second")
+        let first = asked_for(mut s, .Save)
+        write_part(mut s, .Name, "third")
+        let next = asked_for(mut s, .Save)
+        receive(mut s, perform(first))
+        receive(mut s, perform(next))
+        assert s.listed.rows.any({ r => r.cookie.name == "third" })
+        let retained = s.listed.rows.any({ r => r.cookie.name == "a" })
+        assert "rows ${s.listed.rows.len()}, retained a: $retained" == "rows 180, retained a: true"
+        assert s.listed.rows.any({ r => r.cookie.name == "a" })
+    }
+}
+
+priv layer LockedDuringRead: model.contract.Secrets needs { model.contract.Secrets, request.cookie.Cookies } {
+    fn get(_key: model.contract.SecretKey) -> Option<model.Secret> fails { model.contract.SecretError } {
+        if request.cookie.Cookies.revision() == 0 { logout() }
+        fail model.contract.SecretError { kind: .Locked }
+    }
+    ..
+}
+
+test "a server logout while the Keychain stays locked must warn if the login will come back" {
+    provide { std.sys.Clock.Live, model.contract.Secrets.Fake } {
+        saved_logins()
+        let alerts: Vec<Trouble> = []
+        provide { request.cookie.Cookies.Memory, LockedDuringRead } {
+            let work = std.sync.Channel.new<Work>(0)
+            defer work.release()
+            assert work.send(.Look) is .Ok(_)
+            work.close()
+            keep(work) { move l => alerts.push(l.trouble) }
+            assert request.cookie.Cookies.revision() != 0
+        }
+        if names_after_start().contains("login") {
+            assert alerts.contains(.Unread) || alerts.contains(.Unwritten)
+        }
+    }
+}
+
+priv layer WhileReading(work: std.sync.Channel<Work>, move action: Work): model.contract.Secrets needs { model.contract.Secrets } {
+    fn get(key: model.contract.SecretKey) -> Option<model.Secret> fails { model.contract.SecretError } {
+        let _ = work.send(action.clone())
+        work.close()
+        model.contract.Secrets.get(key)?
+    }
+    ..
+}
+
+test "manual deletions queued during the first read apply to the restored list" {
+    for (action, wanted) in [(Work.Remove(local_login("login")), "apart,other"), (.Clear("localhost"), "apart"), (.Clear(""), "")] {
+        provide { std.sys.Clock.Live, model.contract.Secrets.Fake } {
+            saved_logins()
+            let work = std.sync.Channel.new<Work>(0)
+            defer work.release()
+            let replies: Vec<Trouble> = []
+            provide { request.cookie.Cookies.Memory, WhileReading(work, action.clone()) } {
+                keep(work) { move l => replies.push(l.trouble) }
+            }
+            assert replies == [Trouble.None]
+            assert names_after_start() == wanted
+        }
+    }
+}
