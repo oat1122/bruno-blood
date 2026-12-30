@@ -1,0 +1,95 @@
+namespace ai.provider
+
+test "comments CR CRLF and late data do not change the result at any byte boundary" {
+    for format in FORMATS {
+        for sep in ["\r", "\r\n"] {
+            let stream = ": first\n\n${sample(format)}data: broken\n\n"
+            let bytes = std.bytes.of_str(stream.replace("\n", sep))
+            let t = silent_talk(format)?
+            for b in bytes { take_in(mut t, [b]) }
+            assert is_the_sample(drained(mut t))
+        }
+    }
+}
+
+test "one MB of text including a split UTF8 scalar survives several events in a read" {
+    let t = silent_talk(.Responses)?
+    let words = "${std.text.repeat("x", 999_996)}🦊"
+    let data = std.bytes.of_str(named([
+        r#"{"type":"response.future","new":true}"#
+        "{\"type\":\"response.output_text.delta\",\"delta\":\"$words\"}"
+        r#"{"type":"response.completed","response":{"status":"completed","error":null,"usage":{"input_tokens":2,"output_tokens":1}},"sequence_number":3}"#
+        r#"{"type":"response.output_text.delta","delta":"late"}"#
+    ]))
+    let half = std.bytes.find(data, 0, data.len(), "🦊") + 2
+    take_in(mut t, data.view_of()[..half])
+    assert drained(mut t).is_empty()
+    take_in(mut t, data.view_of()[half..])
+    let events = drained(mut t)
+    assert text_of(events) == words && reply_of(events).text() == words
+    assert events[1] == .Usage(.{ input: 2, output: 1 }) && endings(events) == 1
+}
+
+test "Responses terminal events carry nested output usage and errors" {
+    let t = silent_talk(.Responses)?
+    let item = r#"{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"output_text","text":"done","annotations":[]}],"status":"completed"}"#
+    take_in(mut t, named([
+        r#"{"type":"response.output_text.delta","delta":"done","output_index":0,"content_index":0,"item_id":"msg_1","sequence_number":3}"#
+        "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":$item,\"sequence_number\":6}"
+        "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"status\":\"completed\",\"error\":null,\"output\":[$item],\"usage\":{\"input_tokens\":4,\"output_tokens\":1}},\"sequence_number\":7}"
+    ]))
+    let events = drained(mut t)
+    assert reply_of(events).text() == "done" && reply_of(events).raw == "[$item]"
+    assert events[1] == .Usage(.{ input: 4, output: 1 }) && endings(events) == 1
+    let failed = silent_talk(.Responses)?
+    take_in(mut failed, named([
+        r#"{"type":"response.output_text.delta","delta":"part","sequence_number":3}"#
+        r#"{"type":"response.failed","response":{"id":"resp_2","object":"response","status":"failed","error":{"code":"server_error","message":"Failed here"},"output":[],"usage":null},"sequence_number":4}"#
+        r#"{"type":"response.completed","response":{"status":"completed"}}"#
+    ]))
+    assert drained(mut failed) == [.Text("part"), .Failed(.{ kind: .Server, detail: "Failed here" })]
+}
+
+test "interleaved chat arguments stay with their indexed calls" {
+    let t = silent_talk(.ChatCompletions)?
+    take_in(mut t, chunks([
+        r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"first","arguments":"{\"x\":"}},{"index":1,"id":"b","function":{"name":"second","arguments":"{\"y\":"}}]}}]}"#
+        r#"{"choices":[{"delta":{"tool_calls":[{"index":1,"function":{"arguments":"9}"}},{"index":0,"function":{"arguments":"8}"}}]}}]}"#
+        r#"{"choices":[{"finish_reason":"tool_calls","delta":{}}]}"#, "[DONE]"
+    ]))
+    let calls = reply_of(drained(mut t)).calls()
+    assert calls == [.{ id: "a", name: "first", arguments: "{\"x\":8}" }, .{ id: "b", name: "second", arguments: "{\"y\":9}" }]
+}
+
+test "a non string argument array cannot become a valid call with empty arguments" {
+    let t = silent_talk(.Responses)?
+    take_in(mut t, named([
+        r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","name":"edit","call_id":"a","arguments":[1,2]}}"#
+        r#"{"type":"response.completed","response":{"status":"completed"}}"#
+    ]))
+    let events = drained(mut t)
+    assert endings(events) == 1
+    for event in events { if event is .Call(call) { assert call.damaged } }
+    for call in reply_of(events).calls() { assert call.damaged }
+}
+
+test "a completed event missing the required response cannot authorize tool execution" {
+    let t = silent_talk(.Responses)?
+    take_in(mut t, named([
+        r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","name":"edit","call_id":"a","arguments":"{}"}}"#
+        r#"{"type":"response.completed"}"#
+    ]))
+    let events = drained(mut t)
+    assert !events.any({ e => e is .Call(_) })
+    assert kind_of(events) == .Some(.Broken)
+}
+
+test "an event crossing sixteen MB in the read with its separator is still too large" {
+    let t = silent_talk(.Responses)?
+    take_in(mut t, "data: {\"type\":\"response.future\",\"body\":\"")
+    let block = Vec.filled<u8>(999_999, 97)
+    for _ in 0..15 { take_in(mut t, block) }
+    take_in(mut t, block.view_of()[..999_900])
+    take_in(mut t, "${std.text.repeat("z", 256)}\"}\n\n${named([r#"{"type":"response.completed","response":{"status":"completed"}}"#])}")
+    assert kind_of(drained(mut t)) == .Some(.Broken)
+}
