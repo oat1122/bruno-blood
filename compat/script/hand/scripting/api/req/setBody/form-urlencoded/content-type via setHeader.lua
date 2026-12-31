@@ -1,8 +1,7 @@
 -- Choose form encoding with a header before setting pairs.
 function pre_request()
   req.setHeader("content-type","application/x-www-form-urlencoded")
-  local fields = {"key=value","name=bruno"}
-  req.setBody(table.concat(fields,"&"))
+  req.setBody({{name="key",value="value"},{name="name",value="bruno"}})
 end
 function tests()
   test("req.setBody() - request body",function() expect(req.getBody()).to.eql("key=value&name=bruno") end)
