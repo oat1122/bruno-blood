@@ -48,9 +48,9 @@ The comparison includes ordered phase, test name, status, message, expected and 
 | With their own script, including 13 matching skips | 132 | 132 |
 | Without their own script | 27 | 27 |
 | Matched, including shared failures and matching skips | 159 | 155 |
-| Matched without a skip or reported failure | 138 | 126 |
+| Matched without a skip or reported failure | 139 | 126 |
 | Matched skips (12 safe-mode guards and `scripting/api/bru/runner/2`) | 13 | 13 |
-| Matched with a failure | 8 | 16 |
+| Matched with a failure | 7 | 16 |
 | Different | 0 | 4 |
 | Tests, by hand / turned | 269 / 269 | 269 / 265 |
 | Declarative checks, by hand / turned | 164 / 164 | 164 / 164 |
@@ -58,7 +58,7 @@ The comparison includes ordered phase, test name, status, message, expected and 
 
 There are 135 handwritten Lua files including the collection, the JS folder and nested ping. No declarative check is unavailable any more, before there were 15.
 
-### Eight shared failures
+### Seven shared failures
 
 These files compare equal to each other. The expectations below come from the original tests. Each abbreviated path under `api/` starts with `scripting/` and ends in `.bru`.
 
@@ -68,7 +68,6 @@ These files compare equal to each other. The expectations below come from the or
 | `api/bru/cookies/setCookieHeader` | Echoed cookie contains `auth=token123` | nil | Loopback server. The cookie belongs to the public echo domain |
 | `api/bru/isSafeMode` | false despite the title saying true | true | Safe mode, by design even with trust |
 | `echo/echo xml parsed.bru` | `world` is a one-element list | `world` is the string `bruno` | XML fixture, also seen in [the original reference](../README.md) |
-| `api/req/headerList/case-insensitive-write` | After `headerList.upsert` of `x-custom`, `req.getHeader("X-Custom")` is undefined | `updated` | `getHeader` looks for the exact name first and then without case. [differences.md](../../docs/differences.md) names it. This file passed on `aabb2b6d` |
 
 The guarded Node bodies produced 61 conversion diagnostics in ten files, independent of the runtime counts. The comparison did not exercise a developer sandbox, external servers or real credentials.
 
