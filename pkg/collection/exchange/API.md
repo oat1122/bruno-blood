@@ -50,7 +50,8 @@ Run `sh compat/formats.sh` to compare both readers and exercise the folder impor
 namespace collection.exchange
 pub fn save(move from: collection.exchange.bruno.Import, parent: str) -> Saved
     needs { model.contract.Files, model.contract.Secrets } fails { collection.edit.Error }
-pub struct Saved { folder: str, requests: u64, report: Vec<collection.exchange.bruno.Issue> }
+pub struct Saved { folder: str, requests: u64, report: Vec<collection.exchange.bruno.Issue>, bare: Vec<Bare> }
+pub struct Bare { source: str, secrets: Vec<str> }
 ```
 
 It takes what the `read` of `bruno`, `bundle`, `postman`, `insomnia` and `openapi` answers. The folder appears in `parent` when it is whole, and not at all when the
@@ -78,3 +79,24 @@ folder for each collection of the list, wherever that was. It fails only when th
 collection that cannot be brought is in the report and the others are there. One that is not on this Mac stays in the list when it has
 a Git address, so it can be cloned, and is left out when it has none. Bruno keeps secrets outside of these files, so their names come
 without values. `Saved.folder` is the workspace, not a collection.
+
+# Read any kind, and say what happened
+
+```blood
+namespace collection.exchange.any
+pub fn label(kind: collection.exchange.source.Kind) -> str
+pub fn read(path: str, within: str, kind: collection.exchange.source.Kind, options: convert.openapi.Options, mut ids: model.Ids) -> collection.exchange.bruno.Import
+    needs { model.contract.Files } fails { model.Problem }
+pub fn document(path: str, within: str, kind: collection.exchange.source.Kind, options: convert.openapi.Options) -> Result<collection.exchange.bruno.Import, str>
+pub fn in_memory(bytes: [u8], kind: collection.exchange.source.Kind, options: convert.openapi.Options) -> Result<collection.exchange.bruno.Import, str>
+pub fn environments(path: str, mut ids: model.Ids) -> Result<Environments, str> needs { model.contract.Files }
+pub struct Environments { environments: Vec<model.Environment>, notes: Vec<collection.exchange.words.Note> }
+pub layer NoKeys: model.contract.Secrets
+
+namespace collection.exchange.words
+pub struct Note { place: str, text: str }
+pub fn told(path: str, report: Vec<collection.exchange.bruno.Issue>) -> Vec<Note>
+```
+
+The window and the command line read through `any` and speak through `words`, in Thai. A text in a `Result` is for the person.
+`NoKeys` refuses every secret: `save` with it writes the collection without them, and `Saved.bare` says which they were.

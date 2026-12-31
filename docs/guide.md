@@ -129,6 +129,31 @@ build/bruno-blood load "shop/Log in.api" -d 10s -c 50 --p99 200ms
 
 `run --help` แสดงทุก option ชื่อ option ตรงกับ `bru run` เกือบทั้งหมด
 
+นำเข้า collection จากโปรแกรมอื่น
+
+```bash
+build/bruno-blood import auto --source shop.json --output collections
+```
+
+- รับ OpenAPI, WSDL, Postman, Insomnia, OpenCollection และโฟลเดอร์ ZIP หรือ workspace ของ Bruno `auto` ดูชนิดให้เอง
+- `--source` เป็นที่อยู่ `http` หรือ `https` ที่ไม่ต้องเข้าสู่ระบบก็ได้ ไฟล์ไม่เกิน 32 MB
+- รหัสและตัวแปรลับเก็บใน Keychain ใส่ `--no-secrets` ถ้าไม่ต้องการนำมา แล้วคำสั่งจะบอกชื่อที่ต้องใส่เอง ไฟล์จาก ZIP และจากเว็บไม่นำค่าลับมาเสมอ
+- ถ้ามีชื่อนี้อยู่แล้วคำสั่งจะไม่เขียน `--force` ย้ายของเดิมไปเป็น `ชื่อ.old` แล้วสร้างใหม่ ค่าลับของเดิมต้องใส่ใหม่
+- สิ่งที่ต้องดูต่อและสิ่งที่ไม่ได้นำเข้าอยู่ใน stderr ถ้ามี request ที่ไม่ได้นำเข้า คำสั่งจบด้วยเลข 1
+
+สร้างเอกสารของ collection เป็นไฟล์ HTML ไฟล์เดียว
+
+```bash
+build/bruno-blood docs shop --output shop.html
+```
+
+- เปิดได้โดยไม่ต้องต่อเน็ต ไม่มี JavaScript พิมพ์ได้ และสว่างหรือมืดตามเครื่อง
+- ไม่ใส่ environment จนกว่าจะเลือกด้วย `--envs local` หรือ `--all-envs` ตัวแปรลับแสดงแต่ชื่อ
+- เลือกเฉพาะบาง request ด้วย `--tags` และ `--exclude-tags`
+- ค่าที่ชื่อเหมือนรหัสถูกซ่อน แต่ข้อความที่เขียนเองในเอกสารแสดงตามที่เขียน ตรวจก่อนส่งให้คนอื่น
+
+`import --help` และ `docs --help` แสดงทุก option
+
 ## 9. ไฟล์อยู่ที่ไหน
 
 | อะไร | ที่ไหน |
