@@ -3,7 +3,7 @@ namespace script.api.http
 priv const REQUEST: str = r#"
 return function(h,safe,load,wrap)
   local kind,get,next,put=safe[1],safe[2],safe[3],safe[11]
-  local api,body,headers,items,jsonMode={}
+  local api,body,headers,items,mode,given={}
   local parsed=wrap(h.getBody)
   local function sync()
     if headers then h.setHeaders(headers,true) end
@@ -14,7 +14,12 @@ return function(h,safe,load,wrap)
     for k,v in next,h.getHeaders() do put(headers,k,v) end
   end
   local function flush()
-    if kind(body)=='table' then h.flush(body) end
+    if kind(body)=='table' then h.flush(body,given) end
+  end
+  -- What a table becomes: JSON, the fields of a form, or neither.
+  local function format()
+    local json,form=h.isJson()
+    return json and 1 or form and 2 or 0
   end
   local function update(fn,...)
     sync()
@@ -43,30 +48,35 @@ return function(h,safe,load,wrap)
   function api.getBody(opts)
     sync()
     if raw(opts) then flush() return h.getBody(true) end
-    local mode=h.isJson()
-    if mode~=jsonMode then flush() body=nil end
-    if body==nil then body=parsed(false) jsonMode=mode end
+    local now=format()
+    if now~=mode then flush() body=nil end
+    if body==nil then body=parsed(false) mode=now given=false end
     return body
   end
   function api.setBody(v,opts)
     sync()
     h.setBody(v,raw(opts))
     body=nil
-    if kind(v)=='table' then body=v jsonMode=true end
+    if kind(v)=='table' then body=v mode=format() given=true end
   end
-  return api,function() flush() sync() end
+  return api,function() sync() flush() end
 end
 "#
 
-priv fn is_json(r: Request) -> bool {
+/// The media type in small letters, without its parameters.
+priv fn media(r: Request) -> str {
     for h in r.headers {
         if h.enabled && std.text.eq_fold(h.name, "content-type") {
             let end = std.bytes.find_byte(h.value, 0, h.value.len(), ';')
-            return std.text.lower(h.value[..end]).contains("json")
+            return std.text.lower(std.text.trim_view(h.value[..end]))
         }
     }
-    false
+    ""
 }
+
+priv fn is_json(r: Request) -> bool { media(r).contains("json") }
+
+priv fn is_form(r: Request) -> bool { media(r) == "application/x-www-form-urlencoded" }
 
 priv fn bytes_of(value: lua.Value) -> Vec<u8> fails { script.engine.Failure } {
     if value is .Str(bytes) {
@@ -82,10 +92,10 @@ priv fn without_bom(bytes: [u8]) -> [u8] from { bytes } {
     if bytes.len >= 3 && std.bytes.eq(bytes[..3], b"\xef\xbb\xbf") { bytes[3..] } else { bytes }
 }
 
-priv fn decoded(bytes: [u8], run: script.engine.Run) -> Vec<lua.Value> fails { script.engine.Failure } {
+priv fn decoded(bytes: [u8], run: script.engine.Run, undefined: [u64] = []) -> Vec<lua.Value> fails { script.engine.Failure } {
     size_guard(bytes.len, MAX_BODY)?
     if std.bytes.is_valid_utf8(bytes) {
-        if (try script.value.results(without_bom(bytes), .Some(run))) is .Ok(v) { return v }
+        if (try script.value.results(without_bom(bytes), .Some(run), undefined)) is .Ok(v) { return v }
     }
     [.Str(bytes.to_vec())]
 }
@@ -98,8 +108,21 @@ priv fn body(mut r: Request, c: script.engine.Call, args: [lua.Value]) -> Vec<lu
     }
     if args.is_empty() { fail script.engine.refusal("expected a request body") }
     let raw = args.len > 1 && args[1] is .Bool(true)
-    if c.function == "setBody" && !(args[0] is .Str(_)) && (raw || !is_json(r)) {
-        fail script.engine.refusal("a raw or non-JSON request body must be a string")
+    let fields = args[0] is .Table(_) && is_form(r)
+    if c.function == "setBody" && !(args[0] is .Str(_)) {
+        if raw { fail script.engine.refusal("a raw request body must be a string") }
+        if !fields && !is_json(r) {
+            fail script.engine.refusal("a request body of this type must be a string. For a table set the header Content-Type to JSON or application/x-www-form-urlencoded first")
+        }
+    }
+    // A JSON body that was only read stays JSON, whatever type the script gave it since.
+    let written = c.function == "setBody" || args.len > 1 && args[1] is .Bool(true)
+    if fields && written {
+        let text = form(args[0])?
+        size_guard(text.len(), MAX_BODY)?
+        r.body = std.bytes.of_str(text)
+        r.fields = true
+        return []
     }
     let bytes = bytes_of(args[0])?
     // Merely reading a formatted body must not change the bytes that will be signed.
@@ -108,5 +131,6 @@ priv fn body(mut r: Request, c: script.engine.Call, args: [lua.Value]) -> Vec<lu
         if (try script.value.decode(without_bom(r.body))) is .Ok(original) && original == args[0] { return [] }
     }
     r.body = move bytes
+    r.fields = false
     []
 }
