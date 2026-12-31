@@ -1,6 +1,6 @@
 # `desktop.response`
 
-One answer per open tab. The frame keeps a `State`, feeds it the events of a send, draws it, passes its messages on and calls `settle` once every turn. Everything runs on the UI thread except `perform`.
+One answer per open tab. The frame keeps a `State`, feeds it the events of a send, draws it, passes its messages on and calls `settle` once every turn. The file worker runs `perform`, `inspect` and `temporary`.
 
 ## Signatures
 
@@ -26,6 +26,10 @@ pub fn wakeup(s: State, tab: model.Id) -> Option<u64>                           
 pub fn cursor<M>(s: State, tab: model.Id, scene: ui.Scene<M>, scope: ui.Id) -> Option<ui.PointerCursor>
 
 pub fn jobs(mut s: State) -> Vec<Job> needs { SavePanel }
+pub fn interrupt(mut s: State) -> bool
+pub fn inspect(move input: Inspection, stop: std.sync.Atomic<bool>) -> Done needs { desktop.response.body.Pictures }
+pub fn temporary(dir: str, p: Preview, mut files: Vec<str>) -> str needs { std.sys.Fs }
+pub fn remove_previews(files: Vec<str>) needs { std.sys.Fs }
 pub fn perform(move job: Job) -> Done needs { model.contract.Files, desktop.response.body.Pictures }   // on a worker
 pub fn finish(mut s: State, move done: Done) -> Option<widget.control.Notice>
 
@@ -54,7 +58,7 @@ if desktop.response.wakeup(s.replies, s.tabs.active) is .Some(due) { sh.at("resp
 if desktop.response.settle(mut s.replies, s.tabs.active, mut slot.sh, mut slot.session.scene, theme, response_scope()) { r.wake_now() }
 
 // the send: `begin` on the press, `feed` for each event, `record` just before the last one
-// jobs: push every Job of `jobs(mut s.replies)` to the `files` queue, `perform` it there, hand the Done to `finish`
+// jobs: send work to the files queue and hand each Done back to finish
 ```
 
 - `settle` must run every turn, also for a tab without an answer: it moves the clock and frees pictures.
@@ -66,6 +70,23 @@ if desktop.response.settle(mut s.replies, s.tabs.active, mut slot.sh, mut slot.s
 - Copy hands over what was on screen when it was pressed, at the next `settle`, even if the values were revealed, the mode changed, a new send began or the tab was closed in between.
 - `feed(.Finished)` lays out JSON at once only while the body and its layout stay under `body.SMALL`; else the reply is `.Preparing` until its job is done.
 - Events may come in any number per turn. Take all that wait before drawing: one event per turn makes a 50 MB body slow.
+
+## Reading an answer
+
+`Job.Inspect` owns the original bytes until `Done.Read`. Forward `interrupt` to the worker atomic and reset it when submitting the next inspection. Pass `Job.External` to `temporary` after confirmation and return `Done.Written(path)`. Remove the registered files when closing the worker. `SavePanel.open_file(path: str)` runs on the window thread.
+
+`Action.Script { phase, line }` selects a reported line, or the phase declaration for line zero. `Action.Locate(item)` takes a name and field group from `model.contract.Timeline.unresolved`.
+
+```blood
+desktop.response.jsonpath.filter(src: str, path: str, stop: std.sync.Atomic<bool>) -> Matches from {}
+desktop.response.jsonpath.node(text: str, caret: u64, path: bool) -> str from {} fails { std.json.Bad }
+desktop.response.body.element(text: str, at: u64, path: bool) -> Option<str> from {}
+desktop.response.body.image_type(bytes: [u8]) -> Option<str>
+desktop.response.body.read_as(move bytes: Vec<u8>, content_type: str, reading: Reading) -> Ready
+desktop.response.body.lay_out_until(src: [u8], limit: u64, stop: std.sync.Atomic<bool>) -> Layout
+desktop.request.http.jump(mut s: State, phase: model.ScriptPhase, line: u32) -> bool
+desktop.request.http.locate(mut s: State, item: model.contract.Unresolved)
+```
 
 ## Keeping an answer
 
