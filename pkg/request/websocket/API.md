@@ -37,7 +37,7 @@ Event.is_last(e: Event) -> bool
 
 ## One line
 
-- Pass the request and its normal HTTP context, layers and supplied secrets to `open`. A missing scheme uses ws for localhost, its subdomains, 127.0.0.1 and [::1], wss elsewhere. HTTP(S) maps to WS(S). Offer comma-separated protocols in `Sec-WebSocket-Protocol`. The handshake supplies its own upgrade headers and ignores empty protocol fields. No extensions are offered. A login in the address supplies Basic authentication when no Authorization header was set. An inherited timeout of zero defaults to 30 seconds. Explicit zero disables the deadline.
+- Pass the request and its normal HTTP context, layers and supplied secrets to `open`. A missing scheme uses ws for localhost, its subdomains, 127.0.0.1 and [::1], wss elsewhere. HTTP(S) maps to WS(S). Offer comma-separated protocols in `Sec-WebSocket-Protocol`. The handshake supplies its own upgrade headers and ignores empty protocol fields. The client offers `permessage-deflate; client_max_window_bits`. The 64 MiB cap applies before and after inflation. A login in the address supplies Basic authentication when no Authorization header was set. An inherited timeout of zero defaults to 30 seconds. Explicit zero disables the deadline.
 - Send `Said.Text(str)` or `Said.Binary(Vec<u8>)`. For a saved message call `fill` just before `say` using the current scope. Only JSON uses JSON escaping. The queue accepts messages before the handshake. A false return means refusal. Use `enqueue` to distinguish `TooLarge`, `Full` and `Closed`. The limits are 64 MiB per message, 64 MiB of outstanding payload and 65,536 queued commands. Unread Said items count against the output limits until the reader takes their batch.
 - One reader per ID calls `next` until the unique terminal event. A later call returns `None`. Drain even if the window hides the line. `Started` precedes connection attempts. `Aimed { address }` follows once the handshake is prepared: the address of the opening request for people, filled in with the values that go out, not encoded, the secrets of variables hidden. A login or key typed in the address itself is still in it, so mask it by name before you show it. `Connected` and possibly `TlsDone` precede `Opened { status, headers, protocol, timing }`. Empty protocol means none selected. A refusal emits `Refused { status, headers, body }` followed by `Failed`. Body preview is at most 64 KiB.
 - `Batch(Vec<Item>)` groups `Said` after transport acceptance, `Heard`, `Ping` and `Pong`. Timestamps and optional Pong round trips are monotonic nanoseconds. A backlog of 1 MiB or 4,096 items pauses reads at the next read boundary. Output and Close can still be sent. Messages contain their actual bytes and can contain secrets.
@@ -64,10 +64,10 @@ request.websocket.token_key(job: request.send.Job) -> Option<model.contract.Secr
 
 ```blood
 net.websocket.handshake(mut client: net.h1.Client, w: model.contract.WireRequest, via: Option<net.proxy.Via>) -> net.websocket.Answer
-net.websocket.run(mut client: net.h1.Client, first: [u8], keep_alive_ms: u64) -> net.websocket.End
+net.websocket.run(mut client: net.h1.Client, answer: net.websocket.Answer, keep_alive_ms: u64) -> net.websocket.End
 ```
 
-Both can fail with `model.contract.Failure`. Handshake uses an HTTP(S) URL and a tunneled proxy or none. On an accepted 101 pass `answer.body` to `run` as the first frame bytes. Provide [Port](../../net/websocket/port.blood) for commands, activity, capacity and cancellation. Always close the client. The frame machine is adapted from Blood v0.0.26. Its original `http` package is a test dependency for comparison.
+Both can fail with `model.contract.Failure`. Handshake uses an HTTP(S) URL and a tunneled proxy or none. On an accepted 101 pass `answer` to `run` with its negotiated extensions and first frame bytes. Provide [Port](../../net/websocket/port.blood) for commands, activity, capacity and cancellation. Always close the client. The frame machine is adapted from Blood v0.0.26. Its original `http` package is a test dependency for comparison.
 
 The worker checks capacity before each read. It waits on the inbox while full or when unread data or EOF keeps waking a blocked final write. Deadlines are absolute monotonic nanoseconds.
 
