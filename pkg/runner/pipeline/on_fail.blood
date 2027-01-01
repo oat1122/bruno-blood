@@ -1,0 +1,97 @@
+// Deferred `req.onFail` handler execution and OAuth 2.0 credential variable lifecycle in the script pipeline.
+namespace runner.pipeline
+
+/// A parked pre-request VM holding a `req.onFail` callback, paired with the script level that registered it.
+priv struct OnFail {
+    parked: script.engine.Parked
+    level: Level
+}
+
+priv fn needs_oauth2_scripts(levels: Levels, captures: Vec<model.Variable>, assertions: Vec<model.Assertion>) -> bool {
+    levels.all.any({ l => l.text.contains("$$oauth2.") || l.text.contains("Oauth2Credential") || l.text.contains("oauth2") || l.text.contains("_G") })
+        || captures.any({ c => c.value.contains("$$oauth2.") })
+        || assertions.any({ a => a.expression.contains("$$oauth2.") || a.value.contains("$$oauth2.") })
+}
+
+priv fn needs_oauth2(job: request.send.Job, levels: Levels, captures: Vec<model.Variable>, assertions: Vec<model.Assertion>) -> bool {
+    needs_oauth2_scripts(levels, captures, assertions) || request.send.has_oauth_ref(job)
+}
+
+priv fn load_oauth2_layer(folder: str, stop: std.sync.Atomic<bool>) -> Option<model.contract.VarLayer> needs { Outside } {
+    let vars: Vec<model.Variable> = []
+    for token in Outside.oauth2_tokens(folder, stop) {
+        vars.append_move(token.credential_vars())
+    }
+    if vars.is_empty() { .None } else { .Some(.{ level: .Oauth2, variables: move vars }) }
+}
+
+priv fn set_oauth2_layer(mut layers: Vec<model.contract.VarLayer>, move fresh: Option<model.contract.VarLayer>) {
+    layers.retain { l => !(l.level is .Oauth2) }
+    if move fresh is .Some(layer) { layers.push(move layer) }
+}
+
+priv fn apply_oauth2_resets(mut s: script.api.http.State, folder: str, stop: std.sync.Atomic<bool>) -> Vec<str> needs { Outside } {
+    let resets = std.mem.take(mut s.oauth2_resets)
+    for id in resets { Outside.reset_oauth2(folder, id, stop) }
+    resets
+}
+
+priv fn strip_oauth2_from(mut layers: Vec<model.contract.VarLayer>, resets: Vec<str>) {
+    if resets.is_empty() { return }
+    for layer in mut layers {
+        if !(layer.level is .Oauth2) { continue }
+        layer.variables.retain { row => !resets.any({ id => row.name.starts_with("$$oauth2.$id.") }) }
+    }
+}
+
+/// Runs a parked `req.onFail` handler after a non-cancelled send failure.
+priv fn run_on_fail(mut s: script.api.http.State, act: Act, move hook: OnFail, mut failure: model.contract.Failure)
+    needs { Outside, std.tasks.Tasks } {
+    s.outcome = model.contract.ScriptOutcome {}
+    s.clears = []
+    act.shade.cover.with { mut c => c.written = 0 }
+    s.context.phase = .PreRequest
+    let raw_detail = if failure.detail.is_empty() { "Request failed" } else { failure.detail.clone() }
+    s.fail_message = shaded(act.shade, raw_detail, false)
+    let clock = clock_of(act.kit, act.time)
+    set_clock(mut s.context, clock)
+    let state = std.sync.Mutex.new(std.mem.replace(mut s, script.api.http.State.new(.{ phase: .PreRequest })))
+    let rows = std.sync.Mutex.new(Vec.new<model.contract.TestResult>())
+    let deeds = Deeds { begun: std.sync.Atomic.new(false), done: std.sync.Atomic.new(false), wrote: std.sync.Atomic.new(false) }
+    let scene = Scene { kit: act.kit, phase: 0, state, rows, deeds, shade: act.shade, clock, desk: act.desk }
+    let OnFail { parked, level } = move hook
+    let ended = try resume_on_fail(move parked, level, scene)
+    s = std.sync.Mutex.into_inner(move state)
+    s.outcome.tests.append_move(std.sync.Mutex.into_inner(move rows))
+    learn(act.shade, s)
+    if s.context.trusted { close(mut s.outcome.changes, act.shade) }
+    else { for change in mut s.outcome.changes { change.suspect = true } }
+    let _ = apply_oauth2_resets(mut s, s.context.folder, act.shade.stop)
+    if move ended is .Err(err) {
+        let shown = explained(move err, level, false, act.shade)
+        s.outcome.error = .Some(shown.clone())
+        let combined = "1. Request failed: ${failure.detail}\n2. Error executing onFail handler: ${shown.message}"
+        failure.detail = shaded(act.shade, combined, false)
+    }
+}
+
+priv fn resume_on_fail(move parked: script.engine.Parked, level: Level, scene: Scene)
+    needs { Outside, std.tasks.Tasks } fails { script.engine.Failure } {
+    let kit = scene.kit
+    let limits: script.engine.Limits = if scene.desk.is_some() { .{ native: NESTED } } else { .{} }
+    let own = script.engine.Run.new(scene.shade.stop, kit.memory, limits)
+    let how = if scene.desk is .Some(d) { d.nest.how ?? own } else { own }
+    let invocation = script.api.http.Invocation { how, state: scene.state }
+    let filler = script.api.bru.Interpolation { fill: fill }
+    let inputs = script.ported.Inputs { now: never, random: never }
+    let large = level.facts.touched.ported || level.facts.touched.libraries
+    let file = if large { level.file.clone() } else { "" }
+    provide {
+        script.engine.Host.Nothing, script.value.Json(kit.json), script.api.http.Http(scene.state, kit.http)
+        script.api.bru.Bru(scene.state, filler), script.expect.Tests(kit.expect, scene.rows, .PreRequest)
+        CollectionFiles(scene), script.api.libs.Runtime(kit.libs, move file, how)
+        script.ported.Runtime(kit.js, inputs), Errand(scene), script.api.net.Net(scene.state, kit.net), Stage(scene)
+    } {
+        script.api.http.resume(move parked, kit.on_fail, invocation)?
+    }
+}

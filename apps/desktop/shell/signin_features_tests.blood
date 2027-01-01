@@ -1,0 +1,158 @@
+// End-to-end shell tests for signin task features (Colab-runnable, zero OS window dependencies).
+namespace desktop.shell
+
+priv fn step_screen(mut s: State, look: desktop.settings.Look, width: f32 = 1280.0, height: f32 = 800.0) -> (str, str)
+    needs { ui.WindowHost, widget.editor.core.rows.Shape, std.r#test.Asserts } {
+    s.settings.values.look = look
+    s.motion = .Instant
+    let sh = ui.Window.open(width, height, "bruno-blood", .Dark, .Headless { scale: .Scale1x })
+    defer sh.close()
+    let scene = ui.Scene.open<Msg>(512, width, height)
+    defer scene.close()
+    scene.prefer(.Instant)
+    for _ in 0..4 {
+        scene.invalidate()
+        let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw)
+    }
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert !scene.wants_frame()
+    for canvas in scene.slab.v.decl.canvases { assert canvas.dropped == 0 }
+    let findings = ui.lint_layout(scene, ui.LayoutLintConfig { viewport: ui.Rect.new(0.0, 0.0, width, height), check_text_below_6pt: true })
+    for f in findings {
+        assert !(f.rule is ui.LayoutRule.DuplicateSiblingKey | ui.LayoutRule.CanvasOverflow | ui.LayoutRule.TextBelow6pt)
+    }
+    let rendered = std.text.from_utf8_lossy(scene.slab.v.decl.bytes)
+    let a11y = std.text.from_utf8_slice(scene.a11y.curr.name_bytes()) ?? ""
+    (rendered, a11y)
+}
+
+test "completion offers OS environment variables and OAuth2 token names without exposing any values" {
+    provide { ui.WindowHost, widget.editor.core.rows.Shape.Grid(8.0) } {
+        let d = desk()
+        defer d.scene.close()
+        meet_computer(mut d.state, [("MY_MAC_SECRET", "made-up-mac-secret-999"), ("API_REGION", "made-up-region-val")])
+        d.state.oauth2_names = ["$$oauth2.shop.access_token", "$$oauth2.shop.scope"]
+        tap(mut d, .Focus { id: address_field() })
+        tap(mut d, .Key { key: .Char('a'), mods: ui.Mods { cmd: true } })
+        type_out(mut d, "{{process.env.MY_MAC")
+        assert offers(d)
+        let bytes = std.text.from_utf8_lossy(d.scene.slab.v.decl.bytes)
+        let a11y = std.text.from_utf8_slice(d.scene.a11y.curr.name_bytes()) ?? ""
+        assert bytes.contains("MY_MAC_SECRET") && !bytes.contains("made-up-mac-secret-999") && !a11y.contains("made-up-mac-secret-999")
+        tap_key(mut d, .Enter)
+        assert url_now(d) == "{{process.env.MY_MAC_SECRET}}"
+        tap(mut d, .Key { key: .Char('a'), mods: ui.Mods { cmd: true } })
+        type_out(mut d, "{{$$oauth2.shop.acc")
+        assert offers(d)
+        let bytes2 = std.text.from_utf8_lossy(d.scene.slab.v.decl.bytes)
+        assert bytes2.contains("$$oauth2.shop.access_token") && bytes2.contains("OAuth 2.0")
+        tap_key(mut d, .Enter)
+        assert url_now(d) == "{{$$oauth2.shop.access_token}}"
+    }
+}
+
+test "inherited auth resolves concrete parent rule and GoToAuth jumps directly to parent Auth tab" {
+    provide { Folders.Fake(.None), desktop.catalog.Catalog.Fake, Scripted, model.contract.Transport.Fake, desktop.session.Store.Fake, model.contract.Files.Fake, desktop.response.SavePanel.Fake(.None), desktop.response.body.Pictures.Fake, ui.WindowHost, widget.editor.core.rows.Shape.Grid(8.0) } {
+        let s = example()
+        let c = ui.Cmds.new<Msg>()
+        let active = s.tabs.active
+        let i = document(s, active) ?? 0
+        let root_id = s.tree.items.find({ it => it.path.is_empty() }).map({ move it => it.id }) ?? model.Id.none()
+        assert root_id.exists()
+        s.workspace.collection.defaults.auth = model.Auth { mode: .Bearer, bearer: .Plain("made-up-parent-bearer") }
+        s.documents[i].editor.document.auth.mode = .Inherit
+        let path = place(s.tabs.opened[s.tabs.find(active) ?? 0])
+        parents(mut s, active, path, [])
+        assert s.documents[i].editor.inherited_auth == .Bearer
+        assert s.documents[i].editor.inherited_rule is .Some(rule) && rule.target == root_id && !rule.is_folder
+        on(mut s, .Http { id: active, msg: .GoToAuth(root_id) }, mut c)
+        assert s.tabs.active == root_id && s.auth_of == root_id
+        on(mut s, .Complete(Box.new(.Opened {
+            id: root_id, folder: s.workspace.folder.clone()
+            result: .Ok(.{ request: model.Request { id: root_id, name: "Orders" }, extra: .Some(.{}), api: "", lua: "" })
+        })), mut c)
+        let ci = document(s, root_id) ?? 0
+        assert s.documents[ci].editor.tab == .Auth && !s.auth_of.exists()
+    }
+}
+
+test "refresh_pac clears cache, accepts safe local PAC, and rejects unsupported macOS directives" {
+    provide { Scripted, model.contract.Transport.Fake, model.contract.Files.Fake, std.sys.Clock.Fixed } {
+        model.contract.FilesControl.put("/tmp/good.pac", "function FindProxyForURL(u, h) { return 'PROXY proxy.local:8080; DIRECT'; }")
+        model.contract.FilesControl.put("/tmp/bad.pac", "function FindProxyForURL(u, h) { return 'HTTPS proxy.local:443'; }")
+        let ok = refresh_pac("file:///tmp/good.pac")
+        assert ok is .PacRefreshed { status, error } && !error && status.contains("อ่านไฟล์ PAC ใหม่แล้ว")
+        let bad = refresh_pac("file:///tmp/bad.pac")
+        assert bad is .PacRefreshed { status, error } && error && status.contains("HTTPS")
+        let miss = refresh_pac("file:///tmp/nope.pac")
+        assert miss is .PacRefreshed { error, .. } && error
+        let scheme = refresh_pac("ftp://example.com/proxy.pac")
+        assert scheme is .PacRefreshed { error, .. } && error
+    }
+}
+
+test "signin views lay out cleanly in dark and light themes, settle idle, and keep secrets masked" {
+    provide { ui.WindowHost, widget.editor.core.rows.Shape.Grid(8.0) } {
+        let c = ui.Cmds.new<Msg>()
+        // 1. Settings -> Certificates
+        let s1 = example()
+        on(mut s1, .Settings, mut c)
+        on(mut s1, .Setting(.Section(.Certificates)), mut c)
+        on(mut s1, .Setting(.Cert(.Add)), mut c)
+        on(mut s1, .Setting(.Cert(.Edit { index: 0, field: .Domain, change: .{ operation: .Commit, text: "api.orders.example", selection: .{ anchor: 0, caret: 0 } } })), mut c)
+        desktop.settings.picked_file(mut s1.settings, .CertFile { index: 0, field: .Cert }, "/Users/dev/certs/client.pem")
+        s1.settings.values.certificates[0].passphrase_kept = true
+        for look in [desktop.settings.Look.Dark, .Light] {
+            let (out, _) = step_screen(mut s1, look)
+            assert out.contains("ใบรับรอง") && out.contains("api.orders.example") && out.contains("เก็บไว้ใน Keychain แล้ว")
+        }
+        // 2. Settings -> Sending / System Proxy inspection & URL probe
+        let s2 = example()
+        on(mut s2, .Settings, mut c)
+        on(mut s2, .Setting(.Section(.Sending)), mut c)
+        on(mut s2, .Setting(.Way(.Mac)), mut c)
+        desktop.settings.receive_system_proxy(mut s2.settings, net.proxy.Machine {
+            environment: .{ https: "http://ann:made-up-proxy-pw@proxy.corp.local:8080", bypass: "localhost, *.internal" }
+            system: .{ http: "http://mac-proxy.local:3128", script: "http://pac.corp.local/proxy.pac" }
+        })
+        on(mut s2, .Setting(.Proxy(.Probe(.{ operation: .Commit, text: "https://api.example.com/v1", selection: .{ anchor: 0, caret: 0 } }))), mut c)
+        for look in [desktop.settings.Look.Dark, .Light] {
+            let (out, a11y) = step_screen(mut s2, look)
+            assert out.contains("proxy.corp.local:8080") && !out.contains("made-up-proxy-pw") && !a11y.contains("made-up-proxy-pw")
+        }
+        // 3. OAuth 2.0 Token Viewer (masked first, then revealed with unverified JWT)
+        let s3 = example()
+        let i3 = document(s3, s3.tabs.active) ?? 0
+        s3.documents[i3].editor.document.auth = model.Auth { mode: .Oauth2, oauth2: .{ grant: .AuthorizationCode, token_id: "shop" } }
+        let hdr = std.enc.base64_str("{\"alg\":\"RS256\",\"typ\":\"JWT\"}", .UrlNoPad)
+        let pay = std.enc.base64_str("{\"sub\":\"made-up-user-104\",\"scope\":\"orders:read\",\"exp\":1700003600}", .UrlNoPad)
+        let tok = request.auth.oauth2.Token {
+            token_id: "shop", asked_at: 1_700_000_000_000
+            fields: [.{ name: "access_token", value: "$hdr.$pay.made-up-sig" }, .{ name: "refresh_token", value: "made-up-refresh-99" }, .{ name: "expires_in", value: "3600" }]
+        }
+        s3.documents[i3].editor.oauth_token.set_summary(tok.summary(), 1_700_000_600_000)
+        desktop.request.http.show(mut s3.documents[i3].editor, .Auth)
+        let (masked, masked_a11y) = step_screen(mut s3, .Dark)
+        assert masked.contains("ต่ออายุตอนนี้") && !masked.contains("made-up-sig") && !masked.contains("made-up-user-104") && !masked_a11y.contains("made-up-sig")
+        s3.documents[i3].editor.oauth_token.set_revealed(tok.reveal(.Access))
+        for look in [desktop.settings.Look.Dark, .Light] {
+            let (out, _) = step_screen(mut s3, look)
+            assert out.contains("ยังไม่ได้ตรวจลายเซ็น") && out.contains("made-up-user-104") && !out.contains("made-up-refresh-99")
+        }
+        // 4. Inherited Auth read-only form naming exact parent with jump button
+        let s4 = example()
+        let i4 = document(s4, s4.tabs.active) ?? 0
+        s4.documents[i4].editor.document.auth.mode = .Inherit
+        s4.documents[i4].editor.inherited_auth = .Basic
+        s4.documents[i4].editor.inherited_rule = .Some(desktop.request.auth.Inherited {
+            source: "Orders API", target: s4.workspace.collection.id, is_folder: false
+            auth: model.Auth { mode: .Basic, basic: .{ username: "svc-orders", password: .Plain("made-up-secret-pw") } }
+        })
+        desktop.request.http.show(mut s4.documents[i4].editor, .Auth)
+        for look in [desktop.settings.Look.Dark, .Light] {
+            let (out, a11y) = step_screen(mut s4, look)
+            assert out.contains("Orders API") && out.contains("ไปที่การตั้งค่านี้") && out.contains("svc-orders")
+            assert !out.contains("made-up-secret-pw") && !a11y.contains("made-up-secret-pw")
+        }
+    }
+}

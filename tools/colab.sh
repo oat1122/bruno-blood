@@ -32,7 +32,11 @@ send() {
     mkdir -p "$out"
     index=$(mktemp -u); pack=$(mktemp)
     (export GIT_INDEX_FILE="$index"; git read-tree HEAD && git add -A && git archive --format=tar.gz -o "$pack" "$(git write-tree)") || exit 1
-    lockf -s -k "$line" colab upload -s "$vm" "$pack" "/content/in/$name.tgz" >/dev/null || exit 75
+    for try in 1 2 3 4; do
+        lockf -s -k "$line" colab upload -s "$vm" "$pack" "/content/in/$name.tgz" >/dev/null && break
+        [ "$try" = 4 ] && exit 75
+        sleep 5
+    done
     rm -f "$index" "$pack"
 }
 
@@ -47,9 +51,13 @@ run() {
     while :; do
         sleep "${COLAB_POLL:-6}"
         code=$(on "cat /content/log/$id.rc 2>/dev/null") || continue
-        [ -n "$code" ] && break
+        case $code in [0-9] | [0-9][0-9] | [0-9][0-9][0-9]) break ;; esac
     done
-    on "cat /content/log/$id.txt" >"$out/$id.txt"
+    for _ in 1 2 3 4 5 6; do
+        on "cat /content/log/$id.txt; echo 'end of $id'" >"$out/$id.txt"
+        /usr/bin/grep -q "^end of $id" "$out/$id.txt" && break
+        sleep 5
+    done
     /usr/bin/grep -nE '^error|^refused |fail cases|timeout cases|listed=|^ok: |panicked' "$out/$id.txt" | cut -c1-600 | tail -60
     mac=$(/usr/bin/grep -cE '^refused .*os = "macos"' "$out/$id.txt")
     [ "$mac" = 0 ] || say "$mac เทสต์ต้องรันบน Mac ด้วย tools/blood.sh test"
