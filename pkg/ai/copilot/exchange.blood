@@ -1,0 +1,157 @@
+namespace ai.copilot
+
+/// Timeout for GitHub and Copilot metadata / token HTTP calls (matches Bruno).
+priv const REQUEST_TIMEOUT_MS: u64 = 15_000
+
+/// Cap on non-streaming JSON responses from GitHub and Copilot.
+priv const RESPONSE_LIMIT: u64 = 8_000_000
+
+/// One completed HTTP response from GitHub or Copilot.
+priv struct WireReply {
+    status: u16
+    head: model.contract.ResponseHead
+    body: Vec<u8>
+}
+
+/// Honest editor identity headers for bruno-blood (never imitates another product).
+pub fn editor_headers() -> Vec<model.contract.Header> {
+    [
+        .{ name: "User-Agent", value: USER_AGENT.clone() }
+        .{ name: "Editor-Version", value: EDITOR_VERSION.clone() }
+        .{ name: "X-GitHub-Api-Version", value: API_VERSION.clone() }
+    ]
+}
+
+/// Full Copilot inference headers sent on Chat Completions and Responses calls through `ai.provider`.
+pub fn inference_headers() -> Vec<model.contract.Header> {
+    let out = editor_headers()
+    out.push(.{ name: "OpenAI-Intent", value: OPENAI_INTENT.clone() })
+    out.push(.{ name: "X-Interaction-Type", value: INTERACTION_TYPE.clone() })
+    out
+}
+
+/// Encodes form parameters as `application/x-www-form-urlencoded`.
+priv fn form_encode(pairs: Vec<(str, str)>) -> str {
+    let out = ""
+    for i in 0..pairs.len() {
+        if i > 0 { out.push("&") }
+        let (k, v) = pairs[i]
+        let ek = ""
+        std.url.encode_component(mut ek, k)
+        let ev = ""
+        std.url.encode_component(mut ev, v)
+        out.push(ek.replace("%20", "+"))
+        out.push("=")
+        out.push(ev.replace("%20", "+"))
+    }
+    out
+}
+
+/// Builds safe `WireOptions`: always checks TLS certificates and skips proxies for loopback test hosts.
+priv fn safe_options(route: model.contract.WireOptions, local: bool, timeout_ms: u64) -> model.contract.WireOptions {
+    model.contract.WireOptions {
+        timeout_ms
+        proxy: if local { .Direct } else { route.proxy.clone() }
+        proxy_auth: route.proxy_auth.clone()
+        proxy_bypass: route.proxy_bypass.clone()
+        verify_tls: true
+        ca_path: route.ca_path.clone()
+        system_cas: route.system_cas
+    }
+}
+
+/// Sends one HTTP request over `Transport`, tracking its `SendId` so `cancel` and `sign_out` can stop it.
+priv fn send_wire(
+    s: Session, attempt: Option<u64>, move req: model.contract.WireRequest, veil: Option<request.send.Veil>
+) -> WireReply needs { model.contract.Transport } fails { Error } {
+    if is_stopped(s, attempt) { fail Error { kind: .Cancelled } }
+    let wire = model.contract.Transport.start(move req)
+    let cancelled_early = track_wire(s, attempt, wire)
+    if cancelled_early {
+        drain_wire(s, wire)
+        fail Error { kind: .Cancelled }
+    }
+    let head: Option<model.contract.ResponseHead> = .None
+    let body: Vec<u8> = []
+    let failed: Option<Error> = .None
+    while model.contract.Transport.next(wire) is .Some(event) {
+        match move event {
+            .Headers(h) => { head = .Some(move h) }
+            .Body(chunk) => {
+                if body.len() + chunk.len() > RESPONSE_LIMIT {
+                    failed = .Some(Error { kind: .Broken, detail: "Response exceeded size limit." })
+                    break
+                }
+                body.append_move(move chunk)
+            }
+            .Finished { .. } => break
+            .Failed { failure, .. } => {
+                failed = .Some(wire_failure(s, attempt, failure, veil.clone()))
+                break
+            }
+            .Cancelled { .. } => {
+                failed = .Some(Error { kind: .Cancelled })
+                break
+            }
+            _ => {}
+        }
+    }
+    drain_wire(s, wire)
+    if move failed is .Some(err) { fail err }
+    if is_stopped(s, attempt) { fail Error { kind: .Cancelled } }
+    let .Some(h) = move head else { fail Error { kind: .Broken, detail: "No HTTP headers received." } }
+    let status = h.status
+    WireReply { status, head: move h, body: move body }
+}
+
+priv fn wire_failure(s: Session, attempt: Option<u64>, f: model.contract.Failure, veil: Option<request.send.Veil>) -> Error {
+    if is_stopped(s, attempt) || f.kind is .Cancelled { return Error { kind: .Cancelled } }
+    Error { kind: .Network(f.kind), detail: mask_text(veil, f.detail) }
+}
+
+priv fn drain_wire(s: Session, wire: model.contract.SendId) needs { model.contract.Transport } {
+    model.contract.Transport.cancel(wire)
+    while model.contract.Transport.next(wire).is_some() {}
+    untrack_wire(s, wire)
+}
+
+/// Checks whether a token string is acceptable for storage or transmission (ASCII printable, no spaces, >= 8 bytes).
+priv fn valid_token(text: str) -> bool {
+    text.len() >= 8 && !std.bytes.of_str(text).any({ b => b <= 32 || b >= 127 })
+}
+
+/// Reads an optional string from JSON, falling back to `""` when absent or of another type.
+priv fn json_str(c: std.json.Cursor, key: str) -> str {
+    let found: Option<str> = try { c.opt_str(key)? } catch { std.json.Bad { .. } => .None }
+    found ?? ""
+}
+
+/// Reads an optional JSON object field.
+priv fn json_object(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    let found: Option<std.json.Cursor> = try { c.opt_field(key)? } catch { std.json.Bad { .. } => .None }
+    let .Some(o) = found else { return .None }
+    let ok = try { o.kind()? is .Object } catch { std.json.Bad { .. } => false }
+    if ok { .Some(o) } else { .None }
+}
+
+/// Reads an optional boolean from JSON, falling back to `fallback` when absent or of another type.
+priv fn json_bool(c: std.json.Cursor, key: str, fallback: bool) -> bool {
+    try { c.bool_or(key, fallback)? } catch { std.json.Bad { .. } => fallback }
+}
+
+/// Reads an optional u64 from JSON, falling back to 0 when absent, negative, or non-numeric.
+priv fn json_u64(c: std.json.Cursor, key: str) -> u64 {
+    try { c.opt_u64(key)? ?? 0u64 } catch { std.json.Bad { .. } => 0u64 }
+}
+
+/// Reads an optional i64 from JSON, falling back to 0 when absent or non-numeric.
+priv fn json_i64(c: std.json.Cursor, key: str) -> i64 {
+    try { c.opt_i64(key)? ?? 0i64 } catch { std.json.Bad { .. } => 0i64 }
+}
+
+/// Reads an optional finite non-negative f64 from JSON.
+priv fn json_f64(c: std.json.Cursor, key: str, fallback: f64) -> f64 {
+    let val = try { c.opt_f64(key)? } catch { std.json.Bad { .. } => .None }
+    let .Some(n) = val else { return fallback }
+    if n >= 0.0 && n < 1.0e12 { n } else { fallback }
+}

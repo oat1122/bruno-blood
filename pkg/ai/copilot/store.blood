@@ -1,0 +1,89 @@
+namespace ai.copilot
+
+/// Packed short-lived Copilot session token kept strictly in the Keychain. Has no `Show`.
+priv struct ShortToken {
+    token: model.Secret
+    expires_at: i64
+    refresh_at: i64
+    endpoint: str
+}
+
+/// Keychain slot for the long-lived GitHub OAuth / CLI token.
+pub fn github_slot(e: Endpoints) -> model.contract.SecretKey {
+    model.contract.SecretKey { folder: "", environment: e.github_api_origin.clone(), name: "ai copilot github" }
+}
+
+/// Keychain slot for the short-lived Copilot token envelope.
+pub fn session_slot(e: Endpoints) -> model.contract.SecretKey {
+    model.contract.SecretKey { folder: "", environment: e.github_api_origin.clone(), name: "ai copilot session" }
+}
+
+priv fn keychain_err(e: model.contract.SecretError) -> Error {
+    Error { kind: .Keychain, detail: e.detail.clone() }
+}
+
+/// Stores a newly acquired GitHub token in the Keychain and clears any older short Copilot token.
+priv fn store_github_token(s: Session, move raw: str, source: AuthSource)
+    needs { model.contract.Secrets } fails { Error } {
+    let trimmed = raw.trim().clone()
+    if !valid_token(trimmed) { fail Error { kind: .Rejected, detail: "Invalid GitHub token format." } }
+    try { model.contract.Secrets.put(github_slot(s.endpoints), model.Secret.new(move trimmed))? } catch { e => fail keychain_err(e) }
+    let _ = try model.contract.Secrets.remove(session_slot(s.endpoints))
+    s.board.with { mut b =>
+        b.auth_epoch += 1
+        b.signed_in = true
+        b.source = source
+        b.account = .None
+        b.models = .None
+        b.last_error = .None
+    }
+}
+
+/// Removes BOTH the GitHub token and the short Copilot token from the Keychain.
+priv fn forget_tokens(s: Session) needs { model.contract.Secrets } fails { Error } {
+    let first = try model.contract.Secrets.remove(github_slot(s.endpoints))
+    let second = try model.contract.Secrets.remove(session_slot(s.endpoints))
+    if first is .Err(e) { fail keychain_err(e) }
+    if second is .Err(e) { fail keychain_err(e) }
+}
+
+priv fn read_github_token(e: Endpoints) -> Option<model.Secret> needs { model.contract.Secrets } fails { Error } {
+    let found = try { model.contract.Secrets.get(github_slot(e))? } catch { err => fail keychain_err(err) }
+    if found is .Some(tok) && valid_token(tok.open()) { .Some(tok.clone()) } else { .None }
+}
+
+priv fn pack_short_token(st: ShortToken) -> model.Secret {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("token", st.token.open())
+    w.field_i64("expires_at", st.expires_at)
+    w.field_i64("refresh_at", st.refresh_at)
+    w.field_str("endpoint", st.endpoint)
+    w.end_object()
+    model.Secret.new(w.finish())
+}
+
+priv fn unpack_short_token(e: Endpoints, raw: model.Secret) -> Option<ShortToken> {
+    let c = std.json.Cursor.new(raw.open())
+    let token = json_str(c, "token")
+    let expires_at = json_i64(c, "expires_at")
+    let refresh_at = json_i64(c, "refresh_at")
+    let endpoint_raw = json_str(c, "endpoint")
+    if !valid_token(token) || expires_at <= 0 || endpoint_raw.is_empty() { return .None }
+    let .Ok(endpoint) = (try allowed_copilot_api(e, endpoint_raw)) else { return .None }
+    let effective_refresh = if refresh_at > 0 && refresh_at <= expires_at { refresh_at } else { expires_at }
+    .Some(ShortToken { token: model.Secret.new(move token), expires_at, refresh_at: effective_refresh, endpoint })
+}
+
+priv fn read_short_token(e: Endpoints) -> Option<ShortToken> needs { model.contract.Secrets } fails { Error } {
+    let found = try { model.contract.Secrets.get(session_slot(e))? } catch { err => fail keychain_err(err) }
+    let .Some(raw) = move found else { return .None }
+    unpack_short_token(e, raw)
+}
+
+priv fn veil_for(gh: Option<model.Secret>, short: Option<model.Secret>) -> Option<request.send.Veil> {
+    let list: Vec<model.Secret> = []
+    if gh is .Some(a) && !a.is_empty() { list.push(a.clone()) }
+    if short is .Some(b) && !b.is_empty() { list.push(b.clone()) }
+    if list.is_empty() { .None } else { .Some(request.send.Veil.new(list)) }
+}
