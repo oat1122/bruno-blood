@@ -1,0 +1,138 @@
+/// Tests for gRPC collection proto files, import directory picker, and missing proto detection (05:65, 04:81, #13).
+namespace desktop.shell
+
+priv const COMMON_PROTO: str = r#"syntax = "proto3";
+package shared;
+message Cup { string size = 1; }"#
+
+priv const ORDER_PROTO: str = r#"syntax = "proto3";
+package cafe;
+import "cup.proto";
+service Barista {
+  rpc Pour(shared.Cup) returns (shared.Cup);
+}"#
+
+priv fn grpc_collection_shop(mut c: ui.Cmds<Msg>) -> State needs {
+    model.contract.FilesControl, Folders, desktop.response.SavePanel, desktop.response.body.Pictures
+    model.contract.Files, desktop.catalog.Catalog, request.send.Sends, std.r#test.Asserts
+} {
+    model.contract.FilesControl.put("/shop/collection.api", "collection 1\nname: Cafe\n\n[proto.files]\npath: protos/order.proto\npath: protos/gone.proto\n")
+    model.contract.FilesControl.put("/shop/protos/order.proto", ORDER_PROTO)
+    model.contract.FilesControl.put("/shop/vendor/cup.proto", COMMON_PROTO)
+    let req = socket_file("Pour", "127.0.0.1:50051", "{}").replace("websocket 1", "grpc 1")
+    model.contract.FilesControl.put("/shop/two.api", req)
+    let s = initial(desktop.session.Snapshot { folder: "/shop", tabs: ["two.api"], active: "two.api" })
+    s.launch = false
+    s.motion = .Instant
+    settle(mut s, mut c)
+    s
+}
+
+test "gRPC picker uses collection proto files, flags missing files, adds import directories and resolves imports" {
+    provide { LoadShop, desktop.catalog.Catalog.Disk("/cache"), Folders.Fake(.Some("/shop/vendor")), desktop.response.SavePanel.Fake(.None) } {
+        let c = ui.Cmds.new<Msg>()
+        let s = grpc_collection_shop(mut c)
+        let id = s.tabs.active
+        assert s.missing_protos.contains("protos/gone.proto")
+        assert !s.missing_protos.contains("protos/order.proto")
+        assert s.documents[0].editor.rpc[0].sources.protos == ["protos/order.proto", "protos/gone.proto"]
+        // Selecting a missing proto file refuses cleanly with a Thai message.
+        rpc_event(mut s, id, .Toggle, mut c)
+        rpc_event(mut s, id, .UseProto("protos/gone.proto"), mut c)
+        assert s.documents[0].editor.rpc[0].trouble.contains("ไม่พบไฟล์")
+        // Selecting the present proto initially fails because vendor/ is not yet an import directory.
+        rpc_event(mut s, id, .UseProto("protos/order.proto"), mut c)
+        settle(mut s, mut c)
+        assert s.documents[0].editor.rpc[0].schema().is_none()
+        assert s.documents[0].editor.rpc[0].trouble.contains("cup.proto")
+        // Adding the import directory via the gRPC picker saves to collection.api and reloads methods!
+        rpc_event(mut s, id, .AddImport, mut c)
+        assert shows_panel(s)
+        settle(mut s, mut c)
+        assert !shows_panel(s)
+        assert s.workspace.collection.config.import_paths.len() == 1
+        assert s.workspace.collection.config.import_paths[0] == model.ImportPath { path: "vendor", enabled: true }
+        let saved = model.contract.FilesControl.text_of("/shop/collection.api") ?? ""
+        assert saved.contains("[proto.imports]") && saved.contains("path: vendor")
+        let page = s.documents[0].editor.rpc[0]
+        assert page.schema() is .Some(k) && k.book.method("/cafe.Barista/Pour").is_some()
+        // Toggling the import directory off persists and drops the import resolution.
+        rpc_event(mut s, id, .ToggleImport(0), mut c)
+        settle(mut s, mut c)
+        assert !s.workspace.collection.config.import_paths[0].enabled
+        assert s.documents[0].editor.rpc[0].trouble.contains("cup.proto")
+        // Jumping to Collection Protobuf settings opens the root collection tab directly on Protobuf.
+        rpc_event(mut s, id, .OpenProtobuf, mut c)
+        settle(mut s, mut c)
+        let root_id = root_tab_id(s)
+        assert s.tabs.active == root_id
+        assert document(s, root_id) is .Some(ri) && s.documents[ri].page is .Some(p) && p.is_protobuf()
+    }
+}
+
+test "adding an import directory never silently overwrites unsaved edits in collection settings" {
+    provide { LoadShop, desktop.catalog.Catalog.Disk("/cache"), Folders.Fake(.Some("/shop/vendor")), desktop.response.SavePanel.Fake(.None) } {
+        let c = ui.Cmds.new<Msg>()
+        let s = grpc_collection_shop(mut c)
+        let grpc_id = s.tabs.active
+        rpc_event(mut s, grpc_id, .OpenProtobuf, mut c)
+        settle(mut s, mut c)
+        let root_id = root_tab_id(s)
+        defaults_event(mut s, root_id, .Edit { field: .Name, change: ui.FieldChange { operation: .Commit, text: "Unsaved Name", selection: .{ anchor: 0, caret: 100 } } })
+        assert is_touched(s, root_id)
+        on(mut s, .Tabs(.Select(grpc_id)), mut c)
+        rpc_event(mut s, grpc_id, .AddImport, mut c)
+        settle(mut s, mut c)
+        // Root tab stays dirty with the user's unsaved name intact, and disk file was NOT silently overwritten.
+        assert is_touched(s, root_id)
+        let .Some(ri) = document(s, root_id) else { assert false; return }
+        assert s.documents[ri].editor.document.name == "Unsaved Name"
+        assert s.documents[ri].page is .Some(p) && p.extra.config.import_paths.any({ x => x.path == "vendor" })
+        assert !(model.contract.FilesControl.text_of("/shop/collection.api") ?? "").contains("Unsaved Name")
+    }
+}
+
+test "gRPC picker proto and import tabs lay out headless in both themes with zero idle frames" {
+    let page = desktop.request.grpc.initial()
+    page.open = true
+    page.sources = desktop.request.grpc.Sources {
+        protos: ["protos/order.proto", "protos/gone.proto"]
+        imports: [.{ path: "vendor", enabled: true }, .{ path: "absent", enabled: false }]
+    }
+    let _ = page.sources.missing_protos.insert("protos/gone.proto")
+    let _ = page.sources.missing_imports.insert("absent")
+    let req = model.Request { kind: .Grpc, grpc: .{ proto_path: "protos/order.proto" } }
+    for tab in [1u64, 2] {
+        page.picker_tab = tab
+        for dark in [true, false] {
+            let t = if dark { widget.theme.blood() } else { widget.theme.blood_light() }
+            let scene = ui.Scene.open<desktop.request.grpc.Msg>(512, 520.0, 420.0)
+            defer scene.close()
+            scene.prefer(.Instant)
+            let sh = ui.FakeShell {}
+            let first = scene.step_with(page, mut sh, ui.OutlineText {}, |p, mut v| {
+                v.col("root", ui.Box.fill().with_style(v.style(ui.Style { bg: .Some(t.void) }))) { mut v =>
+                    desktop.request.grpc.draw(p, req, mut v, t.clone(), ui.Size.new(520.0, 420.0), false)
+                }
+            })
+            assert !(first is .Idle)
+            if tab == 1 {
+                assert scene.rect_of(ui.key("root").child("protos").child("p0")).is_some()
+                assert scene.rect_of(ui.key("root").child("protos").child("p1").child("miss")).is_some()
+                assert scene.rect_of(ui.key("root").child("protos").child("actions").child("manage")).is_some()
+            } else {
+                assert scene.rect_of(ui.key("root").child("imports").child("imp0").child("on")).is_some()
+                assert scene.rect_of(ui.key("root").child("imports").child("imp1").child("miss")).is_some()
+                assert scene.rect_of(ui.key("root").child("imports").child("actions").child("add")).is_some()
+            }
+            for canvas in scene.slab.v.decl.canvases { assert canvas.dropped == 0 }
+            for _ in 0..5 {
+                assert scene.step_with(page, mut sh, ui.OutlineText {}, |p, mut v| {
+                    v.col("root", ui.Box.fill().with_style(v.style(ui.Style { bg: .Some(t.void) }))) { mut v =>
+                        desktop.request.grpc.draw(p, req, mut v, t.clone(), ui.Size.new(520.0, 420.0), false)
+                    }
+                }) is .Idle
+            }
+        }
+    }
+}

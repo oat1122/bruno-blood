@@ -1,0 +1,169 @@
+/// End-to-end gRPC Unix domain socket and wire-to-timeline tests (runnable on Linux and macOS).
+namespace desktop.request.grpc
+
+priv const UNIX_PROTO: str = r#"syntax = "proto3";
+package t;
+message Note { string text = 1; int64 number = 2; }
+service S {
+  rpc One(Note) returns (Note);
+  rpc Echo(stream Note) returns (stream Note);
+}"#
+
+priv fn unix_worker(hub: request.grpc.Hub) needs {
+    std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Unix, model.contract.Secrets
+} fails { std.sys.IoError } {
+    let link = request.send.Link.new()
+    defer link.release()
+    provide { net.r#loop.Tcp, model.contract.Keys.None } { request.grpc.work(hub, link)? }
+}
+
+priv fn unix_job(url: str, method: str) -> request.send.Job {
+    let job = request.send.Job { request: .{ kind: .Grpc, url: url.clone(), messages: [.{ content: r#"{"text":"hi","number":1}"# }] } }
+    job.request.grpc.method = "/t.S/$method"
+    job.context.options.proxy = .Direct
+    job
+}
+
+priv fn run_one(hub: request.grpc.Hub, move job: request.send.Job, schema: Shared<net.grpc.schema.Book>, say: Option<str>) -> Vec<request.grpc.Event> {
+    let out: Vec<request.grpc.Event> = []
+    provide { request.grpc.Calls.Live(hub) } {
+        let id = request.grpc.Calls.open(move job, schema.share())
+        if say is .Some(msg) {
+            let _ = request.grpc.Calls.say(id, msg.clone())
+            let _ = request.grpc.Calls.finish(id)
+        }
+        while request.grpc.Calls.next(id) is .Some(ev) {
+            let last = ev.is_last()
+            out.push(move ev)
+            if last { break }
+        }
+    }
+    out
+}
+
+priv fn reflect_once(hub: request.grpc.Hub, move job: request.send.Job) -> Result<net.grpc.schema.Book, model.contract.Failure> {
+    provide { request.grpc.Calls.Live(hub) } { try request.grpc.services(move job) }
+}
+
+priv fn proto_field(key: u8, data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [key]
+    let n = data.len()
+    while n > 127 {
+        out.push((n % 128 + 128).to_u8())
+        n /= 128
+    }
+    out.push(n.to_u8())
+    out.push_bytes(data)
+    out
+}
+
+priv fn proto_join(parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for p in parts { out.push_bytes(p) }
+    out
+}
+
+priv fn unix_known() -> net.grpc.call.peer.Known {
+    let text = proto_join([proto_field(10, "text"), [24u8, 1, 32, 1, 40, 9]])
+    let note = proto_join([proto_field(10, "note.proto"), proto_field(18, "t"), proto_field(34, proto_join([proto_field(10, "Note"), proto_field(18, text)])), proto_field(98, "proto3")])
+    let rpc = proto_join([proto_field(10, "One"), proto_field(18, ".t.Note"), proto_field(26, ".t.Note")])
+    let svc = proto_join([proto_field(10, "s.proto"), proto_field(18, "t"), proto_field(26, "note.proto"), proto_field(50, proto_join([proto_field(10, "S"), proto_field(18, rpc)])), proto_field(98, "proto3")])
+    net.grpc.call.peer.Known { version: "v1", services: ["t.S", "grpc.reflection.v1.ServerReflection"], files: [svc, note] }
+}
+
+@timeout(ms: 20000)
+test "gRPC unary, streaming, connection reuse and veiled timeline work over unix: and unix:///" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake } {
+        let dir = std.r#test.TempDir.with_prefix("d_unix")?
+        defer { let _ = try dir.close() }
+        let sock = dir.join("api.sock")?
+        let stand = net.grpc.call.peer.Stand.open_unix(sock, net.grpc.call.peer.Manner {}, net.grpc.call.peer.Known {})?
+        defer stand.release()
+        let hub = request.grpc.Hub.new(1)
+        defer hub.release()
+        let schema = Shared.new(net.grpc.schema.read([net.grpc.schema.File { path: "t.proto", text: UNIX_PROTO }])?)
+        defer schema.release()
+
+        let one = unix_job("unix:$sock", "One")
+        one.request.headers = [
+            .{ name: "X-Client", value: "local" }
+            .{ name: "Authorization", value: "Bearer {{tok}}" }
+        ]
+        one.layers = [.{ level: .Environment, variables: [.{ name: "tok", secret: .Some(.Unsaved(model.Secret.new("made-up-unix-token"))) }] }]
+        let echo = unix_job("unix://$sock", "Echo")
+
+        let (served, worked, first, second) = scope {
+            let peer = fork { stand.serve()? }
+            let worker = fork { unix_worker(hub)? }
+            let first = run_one(hub, move one, schema, .None)
+            let second = run_one(hub, move echo, schema, .Some(r#"{"text":"pong","number":7}"#))
+            hub.stop()
+            let worked = worker.join()
+            stand.stop()
+            (peer.join(), move worked, move first, move second)
+        }
+        served?
+        worked?
+
+        assert stand.seen().count({ line => line.ends_with(" open") }) == 1
+        assert first.any({ e => e is .Connected { reused: false, .. } })
+        assert first.any({ e => e is .Ended(x) && x.code == 0 })
+        assert second.any({ e => e is .Connected { reused: true, .. } })
+        assert second.any({ e => e is .Ended(x) && x.code == 0 })
+        assert first.any({ e =>
+            e is .Aimed { address, metadata, .. }
+                && address == "unix:$sock/t.S/One"
+                && metadata.any({ h => std.text.ascii_lower_str(h.name) == "x-client" && h.value == "local" })
+                && metadata.any({ h => std.text.ascii_lower_str(h.name) == "authorization" && h.value == request.send.HIDDEN })
+        })
+        assert !"$first".contains("made-up-unix-token")
+
+        // Feed the real Unix-socket events into the desktop Timeline and verify it stays veiled.
+        let ui_state = initial()
+        for ev in move first { hear(mut ui_state.answer, move ev, 1_000_000) }
+        assert ui_state.answer.status == "0 OK"
+        assert ui_state.answer.timeline.steps.len() >= 4
+        for i in 0u64..ui_state.answer.timeline.steps.len() {
+            let .Some(st) = ui_state.answer.timeline.steps.get(i) else { continue }
+            assert !st.summary.contains("made-up-unix-token") && !st.detail.contains("made-up-unix-token")
+            assert !st.headers.any({ h => h.value.contains("made-up-unix-token") })
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "gRPC reflection, unix-abstract refusal, missing socket and grpcurl -unix work end to end" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake } {
+        let dir = std.r#test.TempDir.with_prefix("d_uref")?
+        defer { let _ = try dir.close() }
+        let sock = dir.join("ref.sock")?
+        let missing = dir.join("absent.sock")?
+        let stand = net.grpc.call.peer.Stand.open_unix(sock, net.grpc.call.peer.Manner {}, unix_known())?
+        defer stand.release()
+        let hub = request.grpc.Hub.new(1)
+        defer hub.release()
+        let schema = Shared.new(net.grpc.schema.read([net.grpc.schema.File { path: "t.proto", text: UNIX_PROTO }])?)
+        defer schema.release()
+
+        let (served, worked, reflected, missed, abs) = scope {
+            let peer = fork { stand.serve()? }
+            let worker = fork { unix_worker(hub)? }
+            let reflected = reflect_once(hub, unix_job("unix:$sock", "One"))
+            let missed = run_one(hub, unix_job("unix:$missing", "One"), schema, .None)
+            let abs = run_one(hub, unix_job("unix-abstract:svc", "One"), schema, .None)
+            hub.stop()
+            let worked = worker.join()
+            stand.stop()
+            (peer.join(), move worked, move reflected, move missed, move abs)
+        }
+        served?
+        worked?
+        let book = reflected?
+        assert book.method("/t.S/One").is_some()
+        assert missed.any({ e => e is .Failed(f) && f.detail.contains(missing) })
+        assert abs.any({ e => e is .Failed(f) && f.detail.contains("unix-abstract") && f.detail.contains("macOS") })
+
+        let cmd = request.grpc.grpcurl(unix_job("unix:///tmp/cafe.sock", "One"), "/t.S/One", ["{}"])
+        assert cmd.contains("-plaintext") && cmd.contains("-unix") && cmd.contains("/tmp/cafe.sock")
+    }
+}
