@@ -1,0 +1,210 @@
+namespace desktop.ai
+
+priv fn multi_provider_settings() -> desktop.settings.Values {
+    .{
+        assistant: .{
+            on: true
+            providers: [
+                .{ id: "openai", name: "OpenAI", source: .OpenAI, enabled: false }
+                .{ id: "anthropic", name: "Anthropic", source: .Anthropic, enabled: false }
+                .{ id: "ep-chat", name: "Chat Local", source: .Custom, base: "http://localhost:11434/v1", keyed: false, enabled: true, models: ["chat-model"] }
+                .{ id: "ep-fast", name: "Fast Local", source: .Custom, base: "http://127.0.0.1:8080/v1", keyed: false, enabled: true, models: ["fast-model"] }
+            ]
+            chat_provider: "ep-chat"
+            chat_model: "chat-model"
+            complete_provider: "ep-fast"
+            complete_model: "fast-model"
+            completion: true
+            save_history: false
+        }
+    }
+}
+
+priv fn run_worker_once(mut s: State, mut settings: desktop.settings.State, queue: std.sync.Channel<Work>)
+    needs { ai.provider.Assistant, model.contract.Secrets, desktop.catalog.Catalog, ChatStore, std.sys.Clock, std.sys.Random } {
+    dispatch_settings(mut s, mut settings, queue)
+    queue.close()
+    work(queue) { move news => receive(mut s, move news, mut settings) }
+}
+
+test "presets exist for every section and clicking one opens redacted preview before sending" {
+    assert presets_for(.Tests).len() == 5
+    assert presets_for(.Tests).any({ p => p.label.contains("200") })
+    assert presets_for(.Tests).any({ p => p.label.contains("Schema") })
+    assert presets_for(.Pre).len() == 3 && presets_for(.Post).len() == 3 && presets_for(.Docs).len() == 4
+    provide { model.contract.Secrets.Fake, ai.provider.Assistant.Fake, desktop.catalog.Catalog.Fake, ChatStore.Fake, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let s = shop()
+        let id = s.tabs.active
+        let c = ui.Cmds.new<desktop.shell.Msg>()
+        desktop.shell.on(mut s, .Ai(.Toggle), mut c)
+        assert !s.assistant.open
+        let preset = presets_for(.Tests)[0]
+        desktop.shell.on(mut s, .Http { id, msg: .AiPreset { section: preset.section, prompt: preset.prompt.clone() } }, mut c)
+        assert s.assistant.open && s.assistant.mode is .Generate(.Tests) && s.assistant.phase is .Preparing
+        assert ai.provider.AssistantControl.questions().is_empty()
+        let queue = std.sync.Channel.new<Work>(0)
+        defer queue.release()
+        dispatch(mut s.assistant, queue, s.settings.values)
+        work(queue) { move news =>
+            desktop.shell.on(mut s, .Complete(Box.new(desktop.shell.Completion.Ai(Box.new(move news)))), mut c)
+            if !(s.assistant.phase is .Preparing) { queue.close() }
+        }
+        assert s.assistant.phase is .Review(_) && ai.provider.AssistantControl.questions().is_empty()
+        assert s.assistant.paper.text().contains("status code is 200")
+    }
+}
+
+test "chat and completion use independent providers and models from settings" {
+    provide { model.contract.Secrets.Fake, ai.provider.Assistant.Fake, desktop.catalog.Catalog.Fake, ChatStore.Fake, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let vals = multi_provider_settings()
+        let s = initial()
+        visit(mut s, .Some(page("a.api")), vals.assistant)
+        s.open = true
+        s.threads[s.at].draft.set("hello chat")
+        ai.provider.AssistantControl.reply(["chat ok"], [])
+        let settings = desktop.settings.initial(vals.clone())
+        let q1 = std.sync.Channel.new<Work>(0)
+        defer q1.release()
+        prepare(mut s, .{ input: example_input() })
+        dispatch(mut s, q1, settings.values)
+        work(q1) { move news =>
+            receive(mut s, move news, mut settings)
+            if s.phase is .Review(_) { let _ = press(mut s, .Send); dispatch(mut s, q1, settings.values) }
+            else if !(s.phase is .Reading(_)) { q1.close() }
+        }
+        let _ = press(mut s, .Mode(.Complete))
+        ai.provider.AssistantControl.reply(["42"], [])
+        let q2 = std.sync.Channel.new<Work>(0)
+        defer q2.release()
+        prepare(mut s, .{ input: example_input(), cursor: .Some(.{ before: "local n = " }) })
+        dispatch(mut s, q2, settings.values)
+        work(q2) { move news =>
+            receive(mut s, move news, mut settings)
+            if s.phase is .Review(_) { let _ = press(mut s, .Send); dispatch(mut s, q2, settings.values) }
+            else if !(s.phase is .Reading(_)) { q2.close() }
+        }
+        let qs = ai.provider.AssistantControl.questions()
+        assert qs.len() == 2
+        assert qs[0].provider.origin() == "http://localhost:11434" && qs[0].model == "chat-model"
+        assert qs[1].provider.origin() == "http://127.0.0.1:8080" && qs[1].model == "fast-model"
+    }
+}
+
+test "connection check fetches models, warns before smallest request, and explains failures in Thai" {
+    provide { model.contract.Secrets.Fake, ai.provider.Assistant.Fake, desktop.catalog.Catalog.Fake, ChatStore.Fake, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let s = initial()
+        let settings = desktop.settings.initial(multi_provider_settings())
+        desktop.settings.begin(mut settings)
+        let _ = desktop.settings.on(mut settings, .Section(.Assistant))
+        let _ = desktop.settings.on(mut settings, .Assistant(.SelectProfile("ep-chat")))
+        ai.provider.AssistantControl.list([.{ id: "fetched-a", name: "A" }, .{ id: "fetched-b", name: "B" }])
+        let _ = desktop.settings.on(mut settings, .Assistant(.Probe))
+        let q1 = std.sync.Channel.new<Work>(0)
+        defer q1.release()
+        run_worker_once(mut s, mut settings, q1)
+        let prof = settings.values.assistant.profile("ep-chat").get()?
+        assert prof.models.contains("fetched-a") && prof.models.contains("fetched-b")
+        assert ai.provider.AssistantControl.questions().is_empty()
+
+        // Endpoint without /models warns first and only sends tiny request after confirmation.
+        ai.provider.AssistantControl.refuse_models(.{ kind: .Address, status: 404 })
+        let _ = desktop.settings.on(mut settings, .Assistant(.Probe))
+        let q2 = std.sync.Channel.new<Work>(0)
+        defer q2.release()
+        run_worker_once(mut s, mut settings, q2)
+        assert ai.provider.AssistantControl.questions().is_empty()
+        ai.provider.AssistantControl.reply(["OK"], [])
+        let _ = desktop.settings.on(mut settings, .Assistant(.ConfirmProbe))
+        let q3 = std.sync.Channel.new<Work>(0)
+        defer q3.release()
+        run_worker_once(mut s, mut settings, q3)
+        assert ai.provider.AssistantControl.questions().len() == 1
+        assert ai.provider.AssistantControl.questions()[0].max_output == 1
+    }
+}
+
+test "panel resize clamps width, nudges by keyboard, resets, and never stops an active chat" {
+    let s = assistant()
+    let before = s.panel_width(1280.0)
+    assert before == WIDTH
+    let w1 = press(mut s, .Resize { msg: .Nudge(-24.0), available: 1280.0 })
+    assert w1 is .Width(_) && s.width == WIDTH + 24.0
+    let _ = press(mut s, .Resize { msg: .Grab(10.0), available: 1280.0 })
+    let _ = press(mut s, .Resize { msg: .Drag(-90.0), available: 1280.0 })
+    let w2 = press(mut s, .Resize { msg: .Release, available: 1280.0 })
+    assert w2 is .Width(_) && s.width > WIDTH + 100.0
+    let _ = press(mut s, .Resize { msg: .Nudge(-5000.0), available: 1280.0 })
+    assert s.width <= MAX_WIDTH
+    let _ = press(mut s, .Resize { msg: .Nudge(5000.0), available: 1280.0 })
+    assert s.width == MIN_WIDTH
+    let w3 = press(mut s, .Resize { msg: .Reset, available: 1280.0 })
+    let .Width(reset_w) = w3 else { assert false; return }
+    assert reset_w == WIDTH.to_u32() && s.width == WIDTH
+    // Updating only panel_width in options does not reset active draft.
+    let opts = enabled().assistant
+    opts.panel_width = 520
+    visit(mut s, .Some(page("a.api")), opts)
+    assert s.threads[s.at].draft.value == "อธิบายคำขอนี้" && s.width == 520.0
+}
+
+test "saved chat history is off by default, stores only cleared text in ChatStore, restores and deletes" {
+    assert !is_safe_id("") && !is_safe_id("../bad") && !is_safe_id("a/b") && is_safe_id("talk-123_ok")
+    provide { model.contract.Secrets.Fake, ai.provider.Assistant.Fake, desktop.catalog.Catalog.Fake, ChatStore.Fake, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Default save_history = false writes nothing.
+        let s_off = assistant()
+        ai.provider.AssistantControl.reply(["reply one"], [])
+        ask(mut s_off, .{ input: example_input() })
+        let q0 = std.sync.Channel.new<Work>(0)
+        defer q0.release()
+        let set_off = desktop.settings.initial(enabled())
+        run_worker_once(mut s_off, mut set_off, q0)
+        assert ChatStore.list("/demo", "a.api").is_empty()
+
+        // Turn save_history on: secrets are stripped before persisting, talk survives restart and can be deleted.
+        let vals = enabled()
+        vals.assistant.save_history = true
+        let s = initial()
+        visit(mut s, .Some(page("a.api")), vals.assistant)
+        s.open = true
+        s.threads[s.at].draft.set("check secret-77 captured-42")
+        ai.provider.AssistantControl.reply(["safe answer"], [])
+        let settings = desktop.settings.initial(vals.clone())
+        let q = std.sync.Channel.new<Work>(0)
+        defer q.release()
+        prepare(mut s, .{ input: example_input() })
+        dispatch(mut s, q, settings.values)
+        work(q) { move news =>
+            receive(mut s, move news, mut settings)
+            if s.phase is .Review(_) { let _ = press(mut s, .Send); dispatch(mut s, q, settings.values) }
+            else if !(s.phase is .Reading(_) | .Preparing) {
+                dispatch(mut s, q, settings.values)
+                q.close()
+            }
+        }
+        let saved = ChatStore.list("/demo", "a.api")
+        assert saved.len() == 1
+        let encoded = std.json.encode(saved[0])
+        covered(encoded)
+        assert encoded.contains("safe answer")
+
+        // Fresh state restores the saved talk and can delete it.
+        let fresh = initial()
+        visit(mut fresh, .Some(page("a.api")), vals.assistant)
+        fresh.open = true
+        let q_load = std.sync.Channel.new<Work>(0)
+        defer q_load.release()
+        run_worker_once(mut fresh, mut settings, q_load)
+        assert fresh.saved.len() == 1
+        let _ = press(mut fresh, .OpenTalk(saved[0].id.clone()))
+        assert fresh.display.contains("safe answer")
+        let _ = press(mut fresh, .NewTalk)
+        assert fresh.display.is_empty()
+        let _ = press(mut fresh, .DeleteTalk(saved[0].id.clone()))
+        assert fresh.confirm_delete == .Some(saved[0].id.clone()) && fresh.saved.len() == 1
+        let _ = press(mut fresh, .ConfirmDeleteTalk(saved[0].id.clone()))
+        let q_del = std.sync.Channel.new<Work>(0)
+        defer q_del.release()
+        run_worker_once(mut fresh, mut settings, q_del)
+        assert ChatStore.list("/demo", "a.api").is_empty() && fresh.saved.is_empty()
+    }
+}

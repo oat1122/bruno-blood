@@ -1,0 +1,202 @@
+namespace desktop.settings
+
+priv struct Panel {
+    tab: AiTab = .Providers
+    selected: str = ""
+    name: ui.TextField = ui.TextField {}
+    base: ui.TextField = ui.TextField {}
+    new_model: ui.TextField = ui.TextField {}
+    chat_model: ui.TextField = ui.TextField {}
+    complete_model: ui.TextField = ui.TextField {}
+    hidden_headers: ui.TextField = ui.TextField {}
+    hidden_variables: ui.TextField = ui.TextField {}
+    key: ui.TextField = ui.TextField {}
+    kept: bool = false
+    locked: bool = false
+    note: str = ""
+    probe_note: str = ""
+    probe_error: bool = false
+    probe_busy: bool = false
+    confirm_probe: Option<str> = .None
+    confirm_model: str = ""
+    confirm_remove: Option<str> = .None
+    show_all_models: bool = false
+    pending: Vec<KeyJob> = []
+    probes: Vec<ProbeJob> = []
+    turn: u64 = 0
+    probe_turn: u64 = 0
+}
+
+priv fn selected_index(s: State) -> Option<u64> {
+    let list = s.values.assistant.profiles()
+    for i in 0..list.len() { if list[i].id == s.assistant.selected { return .Some(i) } }
+    if !list.is_empty() { .Some(0) } else { .None }
+}
+priv fn selected_profile(s: State) -> Option<Profile> {
+    let list = s.values.assistant.profiles()
+    .Some(list[selected_index(s)?].clone())
+}
+
+/// Show only key presence and ignore stale responses.
+pub fn key_result(mut s: State, turn: u64, result: Option<bool>, refused: str) {
+    if turn != s.assistant.turn { return }
+    s.assistant.kept = result ?? s.assistant.kept
+    s.assistant.locked = result ?? true
+    s.assistant.note = if !refused.is_empty() { "⚠ $refused" } else { match result {
+        .Some(true) => "เก็บใน Keychain แล้ว"
+        .Some(false) => "ยังไม่มีคีย์"
+        .None => "⚠ ตรวจคีย์และสิทธิ์ Keychain แล้วลองอีกครั้ง"
+    } }
+}
+
+priv fn queue_key(mut s: State, move provider: ai.provider.Provider, move action: KeyAction) {
+    if !provider.needs_key() { return }
+    if action is .Keep(_) { s.assistant.locked = true }
+    s.assistant.turn += 1
+    s.assistant.pending.push(.{ turn: s.assistant.turn, provider: move provider, action })
+    s.assistant.note = "กำลังตรวจ Keychain…"
+}
+
+priv fn reset_key(mut s: State) {
+    s.assistant.turn += 1
+    s.assistant.kept = false
+    s.assistant.key = ui.TextField {}
+    s.assistant.note = ""
+    reset_probe(mut s)
+    if !(s.section is .Assistant && s.values.assistant.on) { return }
+    let .Some(p) = selected_profile(s) else { return }
+    if (try p.provider()) is .Ok(prov) { queue_key(mut s, move prov, .Check) }
+}
+
+priv fn sync_profile_fields(mut s: State) {
+    let .Some(p) = selected_profile(s) else { return }
+    s.assistant.selected = p.id.clone()
+    s.assistant.locked = p.source is .Custom && p.keyed && !p.base.is_empty()
+    s.assistant.name.set(p.name)
+    s.assistant.base.set(p.base)
+    s.assistant.new_model = ui.TextField {}
+    s.assistant.show_all_models = false
+    reset_key(mut s)
+}
+
+priv fn refresh(mut s: State) {
+    s.assistant.confirm_remove = .None
+    let a = s.values.assistant
+    if s.assistant.selected.is_empty() || a.profile(s.assistant.selected).is_none() {
+        s.assistant.selected = if a.chat_profile() is .Some(p) { p.id } else { "openai" }
+    }
+    s.assistant.chat_model.set(a.chat_model_id())
+    s.assistant.complete_model.set(a.complete_model)
+    s.assistant.hidden_headers.set(if a.hidden_headers.is_empty() && !a.hidden.is_empty() { a.hidden } else { a.hidden_headers })
+    s.assistant.hidden_variables.set(if a.hidden_variables.is_empty() && !a.hidden.is_empty() { a.hidden } else { a.hidden_variables })
+    sync_profile_fields(mut s)
+}
+
+priv fn adjust(mut s: State, move m: Choice) {
+    match m {
+        .Enable => { s.assistant.confirm_remove = .None; s.values.assistant.on = !s.values.assistant.on; reset_key(mut s) }
+        .Tab(tab) => { s.assistant.confirm_remove = .None; s.assistant.tab = tab }
+        .SelectProfile(id) => {
+            s.assistant.confirm_remove = .None
+            if id == s.assistant.selected { return }
+            s.assistant.selected = id.clone()
+            sync_profile_fields(mut s)
+        }
+        .AddProfile => {
+            s.assistant.confirm_remove = .None
+            ensure_profiles(mut s.values.assistant)
+            let (id, n) = next_endpoint_id(s.values.assistant.providers)
+            s.values.assistant.providers.push(Profile { id: id.clone(), name: "Endpoint $n", source: .Custom, enabled: true })
+            s.assistant.selected = move id
+            sync_profile_fields(mut s)
+        }
+        .RemoveProfile(id) => request_remove_profile(mut s, id)
+        .ConfirmRemoveProfile(id) => {
+            let .Some(want) = s.assistant.confirm_remove else { return }
+            if want != id { return }
+            s.assistant.confirm_remove = .None
+            remove_profile(mut s, id)
+        }
+        .CancelRemoveProfile => s.assistant.confirm_remove = .None
+        .ToggleProfile => {
+            ensure_profiles(mut s.values.assistant)
+            if selected_index(s) is .Some(i) { s.values.assistant.providers[i].enabled = !s.values.assistant.providers[i].enabled }
+        }
+        .ProfileName(change) => {
+            ensure_profiles(mut s.values.assistant)
+            let _ = s.assistant.name.apply_change(change)
+            if selected_index(s) is .Some(i) { s.values.assistant.providers[i].name = s.assistant.name.value.clone() }
+        }
+        .Base(change) => {
+            if s.assistant.locked { return }
+            ensure_profiles(mut s.values.assistant)
+            let _ = s.assistant.base.apply_change(change)
+            let .Some(i) = selected_index(s) else { return }
+            let probe = s.values.assistant.providers[i].clone()
+            probe.base = s.assistant.base.value.trim().clone()
+            s.values.assistant.providers[i].base = if (try probe.provider()).is_ok() { probe.base.clone() } else { "" }
+            reset_key(mut s)
+        }
+        .Keyed if s.assistant.locked => {}
+        .Keyed => {
+            ensure_profiles(mut s.values.assistant)
+            if selected_index(s) is .Some(i) { s.values.assistant.providers[i].keyed = !s.values.assistant.providers[i].keyed }
+            reset_key(mut s)
+        }
+        .Responses => {
+            ensure_profiles(mut s.values.assistant)
+            if selected_index(s) is .Some(i) { s.values.assistant.providers[i].responses = !s.values.assistant.providers[i].responses }
+        }
+        .Key(change) => { let _ = s.assistant.key.apply_change(change) }
+        .Keep => {
+            let field = std.mem.replace(mut s.assistant.key, ui.TextField {})
+            if field.value.is_empty() { return }
+            let .Some(p) = selected_profile(s) else { return }
+            if (try p.provider()) is .Ok(prov) { queue_key(mut s, move prov, .Keep(model.Secret.new(move field.value))) }
+        }
+        .Forget => {
+            s.assistant.confirm_remove = .None
+            s.assistant.key = ui.TextField {}
+            let .Some(p) = selected_profile(s) else { return }
+            if (try p.provider()) is .Ok(prov) { queue_key(mut s, move prov, .Forget) }
+        }
+        _ => adjust_more(mut s, m)
+    }
+}
+
+priv fn profile_may_have_key(s: State, prof: Profile) -> bool {
+    let .Ok(prov) = try prof.provider() else { return false }
+    if !prov.needs_key() { return false }
+    if prof.id == s.assistant.selected { s.assistant.kept || s.assistant.locked } else { true }
+}
+
+priv fn request_remove_profile(mut s: State, id: str) {
+    ensure_profiles(mut s.values.assistant)
+    let .Some(i) = s.values.assistant.providers.find_index({ p => p.id == id }) else { return }
+    let prof = s.values.assistant.providers[i].clone()
+    if !(prof.source is .Custom) { return }
+    if profile_may_have_key(s, prof) { s.assistant.confirm_remove = .Some(id.clone()); return }
+    s.assistant.confirm_remove = .None
+    remove_profile(mut s, id)
+}
+
+priv fn remove_profile(mut s: State, id: str) {
+    ensure_profiles(mut s.values.assistant)
+    let .Some(i) = s.values.assistant.providers.find_index({ p => p.id == id }) else { return }
+    let removed = s.values.assistant.providers[i].clone()
+    if !(removed.source is .Custom) { return }
+    if (try removed.provider()) is .Ok(prov) {
+        if prov.needs_key() && !shares_key(s.values.assistant.providers, i, prov) {
+            s.assistant.turn += 1
+            s.assistant.pending.push(.{ turn: s.assistant.turn, provider: move prov, action: .Forget })
+        }
+    }
+    let was_selected = s.assistant.selected == id
+    let _ = try s.values.assistant.providers.remove(i)
+    if !s.values.assistant.providers.any({ p => p.id == id }) {
+        if s.values.assistant.chat_provider == id { s.values.assistant.chat_provider = ""; s.values.assistant.chat_model = "" }
+        if s.values.assistant.complete_provider == id { s.values.assistant.complete_provider = ""; s.values.assistant.complete_model = "" }
+        if was_selected { s.assistant.selected = "openai" }
+    }
+    if was_selected { sync_profile_fields(mut s) }
+}

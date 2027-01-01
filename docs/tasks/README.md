@@ -19,12 +19,13 @@
 | 8 | [writing](writing.md) | ช่องแก้โค้ด | เสร็จ · Gemini เขียน Claude ตรวจ |
 | 9 | [runs](runs.md) | หน้ารันทั้งชุดและ tag · แสดงเหตุที่ request ต้องรอด้วย (`runner.batch.outlook`, `Event.Waiting`) | เสร็จ · Gemini เขียน Claude ตรวจ |
 | 10 | [wires](wires.md) | ส่วนที่เหลือของ GraphQL, gRPC และ OpenAPI | เสร็จ · Gemini เขียน Claude ตรวจ |
-| 11 | [system](system.md) | เมนู การตั้งค่า และการเปิดแอป | กำลังเขียน |
-| 12 | [helper](helper.md) | ผู้ช่วย AI หลายผู้ให้บริการ | กำลังเขียน |
+| 11 | [system](system.md) | เมนู การตั้งค่า และการเปิดแอป | เสร็จ · Gemini เขียน Claude ตรวจ |
+| 12 | [helper](helper.md) | ผู้ช่วย AI หลายผู้ให้บริการ | เสร็จ · Gemini เขียน Claude ตรวจ |
 | 13 | [grpcscript](grpcscript.md) | สคริปต์ของ gRPC (X15) | กำลังเขียน |
-| 14 | [libscripted](libscripted.md) | ตัวแปลง JavaScript ใช้ไลบรารีที่มีแล้ว | กำลังเขียน |
+| 14 | [libscripted](libscripted.md) | ตัวแปลง JavaScript ใช้ไลบรารีที่มีแล้ว | เสร็จ · Gemini เขียน Claude ตรวจ |
 | 15 | [wire](wire.md) | เทียบไบต์ที่ส่งออกกับ Bruno (B11) | กำลังเขียน |
-| 16 | [copilot](copilot.md) | GitHub Copilot (X17) · ต้องให้ user ลงทะเบียน OAuth app ก่อนจึงใช้จริงได้ | ยังไม่เริ่ม |
+| 16 | [copilot](copilot.md) | GitHub Copilot (X17) · ต้องให้ user ลงทะเบียน OAuth app ก่อนจึงใช้จริงได้ | กำลังเขียน |
+| 17 | [docsync](docsync.md) | เทียบเอกสารกับโค้ดจริงหลังรวมใบอื่นครบ | รอใบอื่น |
 
 ## งานตรวจ
 

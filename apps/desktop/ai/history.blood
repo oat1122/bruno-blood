@@ -1,0 +1,177 @@
+namespace desktop.ai
+
+/// One cleared line of a saved conversation. Never holds raw user text or secrets.
+@derive(Eq, Show, std.Json)
+pub struct SavedLine { person: bool, text: str }
+
+/// One saved conversation for a request, stored only in the app's own folder.
+@derive(Eq, Show, std.Json)
+pub struct Talk {
+    id: str = ""
+    folder: str = ""
+    path: str = ""
+    title: str = ""
+    updated_at: u64 = 0
+    lines: Vec<SavedLine> = []
+}
+
+/// App-folder persistence for opt-in cleared chat history.
+pub shareable service ChatStore {
+    /// Saved talks for one request, newest first.
+    fn list(folder: str, path: str) -> Vec<Talk>
+    /// Writes one cleared talk atomically inside the app's folder.
+    fn save(talk: Talk) fails { std.sys.IoError }
+    /// Permanently deletes one saved talk by id.
+    fn remove(id: str) fails { std.sys.IoError }
+}
+
+/// Rejects path separators, dots and overly long names before touching disk.
+pub fn is_safe_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 80 { return false }
+    std.bytes.of_str(id).all({ b =>
+        (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 95
+    })
+}
+
+/// Short readable title derived from the first cleared user prompt.
+pub fn title_from(lines: Vec<SavedLine>) -> str {
+    for line in lines {
+        if !line.person { continue }
+        let first = line.text.trim()
+        if first.is_empty() { continue }
+        let nl = std.bytes.find_byte(first, 0, first.len(), '\n')
+        let head = first[..nl].trim()
+        let end = 0u64
+        for _ in 0u64..44 {
+            if end >= head.len() { break }
+            end += std.text.scalar_len(head.byte(end))
+        }
+        return if end < head.len() { "${head[..end]}…" } else { head.clone() }
+    }
+    "บทสนทนา"
+}
+
+/// Decode one saved talk JSON file, rejecting malformed ids.
+pub fn decode_talk(text: str) -> Option<Talk> {
+    let talk = std.json.decode<Talk>(text) ?? { return .None }
+    if !is_safe_id(talk.id) || talk.lines.is_empty() { return .None }
+    .Some(move talk)
+}
+
+/// Sort talks newest-first by `updated_at`, then by `id` descending for stability.
+pub fn sort_newest(mut list: Vec<Talk>) {
+    let n = list.len()
+    for i in 1..n {
+        let j = i
+        while j > 0 {
+            let swap = list[j].updated_at > list[j - 1].updated_at ||
+                (list[j].updated_at == list[j - 1].updated_at && list[j].id > list[j - 1].id)
+            if !swap { break }
+            let cur = list[j].clone()
+            list[j] = list[j - 1].clone()
+            list[j - 1] = move cur
+            j -= 1
+        }
+    }
+}
+
+/// In-memory persistence for tests and isolated benchmarks.
+pub layer ChatStore.Fake: ChatStore {
+    let talks: Shared<Mutex<Vec<Talk>>> = Shared.new_mutex([])
+
+    fn list(folder: str, path: str) -> Vec<Talk> {
+        let found = talks.with_mutex { all =>
+            [t.clone() for t in all if t.folder == folder && t.path == path]
+        }
+        sort_newest(mut found)
+        found
+    }
+
+    fn save(talk: Talk) fails { std.sys.IoError } {
+        if !is_safe_id(talk.id) { fail std.sys.IoError { kind: .Invalid, path: talk.id.clone() } }
+        talks.with_mutex { mut all =>
+            all.retain { t => t.id != talk.id }
+            all.push(talk.clone())
+        }
+    }
+
+    fn remove(id: str) fails { std.sys.IoError } {
+        if !is_safe_id(id) { fail std.sys.IoError { kind: .Invalid, path: id.clone() } }
+        talks.with_mutex { mut all => all.retain { t => t.id != id } }
+    }
+}
+
+priv fn resize_panel(mut s: State, msg: widget.split.Msg, available: f32) -> Action {
+    let limits = resize_limits(available)
+    let max_w = std.num.max(MIN_WIDTH, limits.extent - limits.first)
+    let cur = s.panel_width(available)
+    let origin = std.num.max(0.0, limits.extent - cur)
+    match msg {
+        .Grab(at) => { s.width_drag = .Some(WidthDrag { grab: origin + at, was: cur }); return .None }
+        .Drag(at) => {
+            let .Some(d) = s.width_drag else { return .None }
+            s.width = std.num.clamp(d.was - (origin + at - d.grab), MIN_WIDTH, max_w)
+            return .None
+        }
+        .Release => { s.width_drag = .None; return .Width(s.width.to_u32()) }
+        .Cancel => {
+            if s.width_drag is .Some(d) { s.width = d.was }
+            s.width_drag = .None
+            return .None
+        }
+        .Nudge(delta) => {
+            s.width = std.num.clamp(cur - delta, MIN_WIDTH, max_w)
+            return .Width(s.width.to_u32())
+        }
+        .Reset => {
+            s.width_drag = .None
+            s.width = WIDTH
+            return .Width(WIDTH.to_u32())
+        }
+    }
+}
+
+priv fn start_new_talk(mut s: State) {
+    stop(mut s)
+    s.history_open = false
+    s.confirm_delete = .None
+    s.threads[s.at].talk_id = ""
+    s.threads[s.at].lines = []
+    s.back = 0
+    s.sent = ""
+    transcript(mut s)
+}
+
+priv fn open_saved_talk(mut s: State, id: str) {
+    let .Some(i) = s.saved.find_index({ t => t.id == id }) else { return }
+    let talk = s.saved[i].clone()
+    stop(mut s)
+    s.history_open = false
+    s.confirm_delete = .None
+    s.threads[s.at].talk_id = talk.id.clone()
+    s.threads[s.at].lines = [Line { person: l.person, text: l.text.clone() } for l in talk.lines]
+    s.back = 0
+    s.prose = widget.prose.State.new()
+    transcript(mut s)
+}
+
+priv fn ask_delete_talk(mut s: State, id: str, mut c: ui.Cmds<Msg>) {
+    let .Some(i) = s.saved.find_index({ t => t.id == id }) else { return }
+    s.confirm_delete = .Some(id.clone())
+    c.focus(panel().child("hist_list").child("talk_$i").child("keep"))
+}
+
+priv fn confirm_delete_talk(mut s: State, id: str) {
+    let .Some(want) = s.confirm_delete else { return }
+    if want != id { return }
+    s.confirm_delete = .None
+    let .Some(p) = s.page else { return }
+    s.saved.retain { t => t.id != id }
+    if s.threads[s.at].talk_id == id {
+        stop(mut s)
+        s.threads[s.at].talk_id = ""
+        s.threads[s.at].lines = []
+        transcript(mut s)
+    }
+    s.work.push(.RemoveTalk { id: id.clone(), folder: p.folder.clone(), path: p.path.clone() })
+}

@@ -31,6 +31,7 @@ Copy only reviewed data from `references/`. Keep the MIT notice. Never copy the 
   Compare `*.normalized.bin` after replacing the loopback Host port, Date, X-Nonce and X-UUID values with
   `<port>`, `<date>`, `<nonce>` and `<uuid>`. Replace the multipart header boundary and matching delimiter tokens
   with `<boundary>`. Preserve all other bytes, including length fields, order, casing, CRLF, encoding and binary content.
+- `wire/` (`sh compat/wire.sh`, Task B11) holds 85 fabricated `.bru` wire cases, the Colab-only Node recorder (`wire/record/`), goldens (`wire/goldens/`), documented allowances (`wire/differences.md`), and the Blood byte-level comparison test.
 - `js/` holds what JavaScript itself does, for the translator to Lua: `cases.jsonl` has 169 small scripts with everything that they gave
   to `out(...)`, `pairs.jsonl` every operator over pairs of 20 values. Node 24.24.0 on Colab, 2026-12-30. What JSON cannot say is `{"$":"NaN"}`.
   Its generator is `make-js/` on the branch `archive/reference-generators` (`node run.cjs`).

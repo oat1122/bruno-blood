@@ -25,9 +25,7 @@ pub fn postman(q: convert.js.lua.Query) -> convert.js.lua.Decision
   list that you gave, `lua_line` the line of `js.missing` in the new file (warning mark). Lines start at one.
   `source` is the statement as it was. It can hold passwords and tokens: show it, never send it anywhere.
 - `reason` is a sentence for a person: `pm.visualizer: there is no page to draw on here. Print the values, …`.
-- Local files (`model.ScriptFile`): `require("./lib/sign.js")` becomes `require("./lib/sign")`. Turn the file itself
-  with `turn_file` and write it to the same place with the ending `.lua`. `turn_file` uses the rules of Bruno:
-  Postman has no files. A JSON file cannot be loaded and is an issue.
+- Local files (`model.ScriptFile`): `require("./lib/sign.js")` in a request, folder or collection script becomes `require("lib/sign")` (resolved from the collection root, as in Bruno; a root file colliding with a built-in library becomes `"hash.lua"`). Inside a module file turned with `turn_file`, `require("./constants.js")` stays `require("./constants")` relative to that module. Turn the file itself with `turn_file` and write it to the same place with the ending `.lua`. `turn_file` uses the rules of Bruno: Postman has no files. A JSON file cannot be loaded and is an issue.
 - The modules in [LIBRARIES.md](LIBRARIES.md) and `js` load only where a script needs them.
 - A turned file can be read again and again. Do not turn a file that is Lua already.
 

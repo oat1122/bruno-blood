@@ -1,0 +1,107 @@
+namespace desktop.session
+
+test "second launch hands off its target to primary and stale files do not lock out a fresh start" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("single-inst")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        // Simulate leftover files from a crashed app (no live flock held).
+        std.sys.write_text(std.path.join(dir, "instance.lock"), "999999")?
+        std.sys.write_text(socket_path(dir), "stale")?
+
+        let .Primary(primary) = claim(dir, Handoff {}) else { assert false; return }
+        let sock = primary.sock_path.clone()
+        let stop = std.sync.Atomic.new(false)
+        let inbox = std.sync.Channel.new<Handoff>(4)
+        defer inbox.release()
+        let first_got: Option<Handoff> = .None
+        let second_got: Option<Handoff> = .None
+        let second_ok = false
+        let third_ok = false
+        scope {
+            let server = fork { primary.serve(stop) { move h => let _ = inbox.send(move h) } }
+            second_ok = claim(dir, Handoff { target: "/work/orders-api" }) is .HandedOff
+            third_ok = claim(dir, Handoff {}) is .HandedOff
+            if (try inbox.recv()) is .Ok(h) { first_got = .Some(move h) }
+            if (try inbox.recv()) is .Ok(h) { second_got = .Some(move h) }
+            stop.store(true, .Release)
+            wake_stop(sock)
+            server.join_ok()
+        }
+        primary.release()
+        assert second_ok && third_ok
+        assert first_got == .Some(Handoff { target: "/work/orders-api" })
+        assert second_got == .Some(Handoff { target: "" })
+
+        // After primary exits cleanly, a fresh start acquires the lock again.
+        let .Primary(next) = claim(dir, Handoff {}) else { assert false; return }
+        next.release()
+    }
+}
+
+@timeout(ms: 8000)
+test "silent client never blocks shutdown or subsequent handoffs" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("silent-inst")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let .Primary(primary) = claim(dir, Handoff {}) else { assert false; return }
+        let sock = primary.sock_path.clone()
+        let stop = std.sync.Atomic.new(false)
+        let inbox = std.sync.Channel.new<Handoff>(4)
+        defer inbox.release()
+        let after_got: Option<Handoff> = .None
+        let stop_ns: u64 = 0
+        scope {
+            let server = fork { primary.serve(stop) { move h => let _ = inbox.send(move h) } }
+            // Client 1 connects and sends nothing; total read timeout (1s) must free serve for the next real launch.
+            let .Ok(silent1) = try std.sys.Unix.connect(sock) else {
+                stop.store(true, .Release)
+                wake_stop(sock)
+                server.join_ok()
+                assert false
+                return
+            }
+            defer std.sys.Net.close_quiet(move silent1)
+            let real_ok = claim(dir, Handoff { target: "/work/after-silent" }) is .HandedOff
+            if real_ok && (try inbox.recv()) is .Ok(h) { after_got = .Some(move h) }
+
+            // Client 2 connects and stays completely silent; stop + wake_stop must end serve within 2 seconds.
+            let .Ok(silent2) = try std.sys.Unix.connect(sock) else {
+                stop.store(true, .Release)
+                wake_stop(sock)
+                server.join_ok()
+                assert false
+                return
+            }
+            defer std.sys.Net.close_quiet(move silent2)
+            std.sys.Clock.sleep(std.time.millis(50))
+            let start = std.perf.now_ns()
+            stop.store(true, .Release)
+            wake_stop(sock)
+            server.join_ok()
+            stop_ns = std.perf.now_ns() - start
+        }
+        primary.release()
+        assert after_got == .Some(Handoff { target: "/work/after-silent" })
+        assert stop_ns < 2_000_000_000
+    }
+}
+
+test "launch_target skips flags and launch_target_in resolves relative paths against cwd" {
+    assert launch_target(["--measure", "http://localhost"]) == Handoff { target: "http://localhost" }
+    assert launch_target(["-v", "/Users/me/shop"]) == Handoff { target: "/Users/me/shop" }
+    assert launch_target(["--flag"]) == Handoff { target: "" }
+    assert launch_target([]) == Handoff { target: "" }
+    assert launch_target_in(["."], "/Users/me/work") == Handoff { target: "/Users/me/work" }
+    assert launch_target_in(["shop"], "/Users/me/work") == Handoff { target: "/Users/me/work/shop" }
+    assert launch_target_in(["-v", "./sub/api.json"], "/Users/me/work") == Handoff { target: "/Users/me/work/sub/api.json" }
+    assert launch_target_in(["../other"], "/Users/me/work") == Handoff { target: "/Users/me/other" }
+    assert launch_target_in(["/abs/dir/."], "/Users/me/work") == Handoff { target: "/abs/dir" }
+}
+
+test "long directory path falls back to a short Unix socket path under 100 bytes" {
+    let deep = "/a/very/long/nested/directory/name/that/definitely/exceeds/the/macos/sun_path/limit/of/one/hundred/and/four/bytes"
+    let sock = socket_path(deep)
+    assert sock.len() < MAX_UNIX_PATH
+}
