@@ -1,0 +1,238 @@
+// Lossless `.env` parsing, patching, masking and atomic disk operations.
+namespace collection.edit
+
+/// One parsed variable assignment inside a `.env` file, with exact byte spans.
+pub struct DotEnvEntry {
+    index: u64 = 0
+    name: str = ""
+    value: str = ""
+    start: u64 = 0
+    end: u64 = 0
+    name_start: u64 = 0
+    name_end: u64 = 0
+    value_start: u64 = 0
+    value_end: u64 = 0
+    eol_start: u64 = 0
+    quote: u8 = 0
+}
+
+/// One row from the table editor; `origin` points to the parsed entry it came from.
+@derive(Eq)
+pub struct DotEnvRow {
+    origin: Option<u64> = .None
+    name: str = ""
+    value: str = ""
+}
+
+/// Whether `name` is `.env` or `.env.<suffix>` directly inside a folder.
+pub fn is_dotenv_name(name: str) -> bool {
+    if name == ".env" { return true }
+    if name.len() <= 5 || !name.starts_with(".env.") || name.contains("..") { return false }
+    for i in 5..name.len() {
+        let c = name.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '_' && c != '-' && c != '.' { return false }
+    }
+    true
+}
+
+/// Whether `name` is a valid key in a `.env` file.
+pub fn is_dotenv_var_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '_' && c != '-' && c != '.' { return false }
+    }
+    true
+}
+
+/// Parses every assignment line of `source` with exact byte spans.
+pub fn parse_dotenv(source: str) -> Vec<DotEnvEntry> {
+    let out: Vec<DotEnvEntry> = []
+    let at = if source.starts_with("\u{FEFF}") { 3u64 } else { 0u64 }
+    while at < source.len() {
+        let line_end = source.find_from("\n", at) ?? source.len()
+        let content_end = if line_end > at && source.byte(line_end - 1) == '\r' { line_end - 1 } else { line_end }
+        let next = if line_end < source.len() { line_end + 1 } else { source.len() }
+        if parse_entry(source, at, content_end, next, out.len()) is .Some(entry) {
+            at = entry.end
+            out.push(move entry)
+        } else { at = next }
+    }
+    out
+}
+
+priv fn skip_space(s: str, from: u64, limit: u64) -> u64 {
+    let i = from
+    while i < limit && (s.byte(i) == ' ' || s.byte(i) == '\t') { i += 1 }
+    i
+}
+
+priv fn parse_entry(s: str, start: u64, content_end: u64, next_line: u64, index: u64) -> Option<DotEnvEntry> {
+    let i = skip_space(s, start, content_end)
+    if i + 7 <= content_end && s[i..].starts_with("export ") { i = skip_space(s, i + 7, content_end) }
+    let name_start = i
+    while i < content_end && (std.text.is_ascii_alnum(s.byte(i)) || s.byte(i) == '_' || s.byte(i) == '-' || s.byte(i) == '.') { i += 1 }
+    if i == name_start { return .None }
+    let name_end = i
+    i = skip_space(s, i, content_end)
+    if i >= content_end || s.byte(i) != '=' { return .None }
+    let value_start = skip_space(s, i + 1, content_end)
+    if value_start < content_end {
+        let q = s.byte(value_start)
+        if q == '"' || q == '\'' || q == '`' {
+            let j = value_start + 1
+            while j < s.len() && s.byte(j) != q { j += if s.byte(j) == '\\' { 2 } else { 1 } }
+            if j < s.len() {
+                let inside = s[value_start + 1..j].clone()
+                let value = if q == '"' { inside.replace("\\\"", "\"").replace("\\n", "\n").replace("\\r", "\r") } else { inside }
+                let nl = s.find_from("\n", j + 1) ?? s.len()
+                let eol = if nl > j + 1 && s.byte(nl - 1) == '\r' { nl - 1 } else { nl }
+                let end = if nl < s.len() { nl + 1 } else { s.len() }
+                return .Some(DotEnvEntry {
+                    index, name: s[name_start..name_end].clone(), value, start, end, name_start, name_end
+                    value_start, value_end: j + 1, eol_start: eol, quote: q
+                })
+            }
+        }
+    }
+    let hash = s.find_from("#", value_start) ?? content_end
+    let vend = std.num.min(hash, content_end)
+    while vend > value_start && (s.byte(vend - 1) == ' ' || s.byte(vend - 1) == '\t') { vend -= 1 }
+    .Some(DotEnvEntry {
+        index, name: s[name_start..name_end].clone(), value: s[value_start..vend].clone(), start, end: next_line
+        name_start, name_end, value_start, value_end: vend, eol_start: content_end, quote: 0
+    })
+}
+
+/// Formats a changed or newly added value, keeping `preferred` quotes when safe.
+pub fn format_dotenv_value(value: str, preferred: u8) -> str {
+    if preferred == '\'' && !value.contains("'") && !value.contains("\n") && !value.contains("\r") && !value.ends_with("\\") {
+        return "'$value'"
+    }
+    if preferred == '`' && !value.contains("`") && !value.contains("\n") && !value.contains("\r") && !value.ends_with("\\") {
+        return "`$value`"
+    }
+    if preferred == '"' { return double_quoted(value) }
+    if needs_quotes(value) {
+        if !value.contains("'") && !value.contains("\n") && !value.contains("\r") && !value.ends_with("\\") && value.contains("\"") {
+            return "'$value'"
+        }
+        return double_quoted(value)
+    }
+    value.clone()
+}
+
+priv fn double_quoted(value: str) -> str {
+    let body = value.replace("\"", "\\\"").replace("\r", "\\r").replace("\n", "\\n")
+    "\"$body\""
+}
+
+priv fn needs_quotes(value: str) -> bool {
+    if value.is_empty() { return false }
+    let first = value.byte(0)
+    let last = value.byte(value.len() - 1)
+    if first == ' ' || first == '\t' || last == ' ' || last == '\t' || first == '"' || first == '\'' || first == '`' { return true }
+    value.contains("#") || value.contains("\n") || value.contains("\r")
+}
+
+/// Applies table `rows` onto `source`, keeping comments, order and quoting of untouched lines byte for byte.
+pub fn patch_dotenv(source: str, rows: Vec<DotEnvRow>) -> str {
+    let entries = parse_dotenv(source)
+    if same_entries(entries, rows) { return source.clone() }
+    let nl = if source.contains("\r\n") { "\r\n" } else { "\n" }
+    let by_origin = Map.new<u64, u64>()
+    let kept_rows: Vec<u64> = []
+    let in_order = true
+    let last_origin = 0u64
+    let has_last = false
+    for r in 0..rows.len() {
+        let .Some(orig) = rows[r].origin else { continue }
+        if orig >= entries.len() || by_origin.lookup(orig).is_some() { continue }
+        by_origin.insert(orig, r)
+        kept_rows.push(r)
+        if has_last && orig <= last_origin { in_order = false }
+        last_origin = orig
+        has_last = true
+    }
+    let out = ""
+    let pos = 0u64
+    let slot = 0u64
+    for i in 0..entries.len() {
+        let e = entries[i]
+        out.push(source[pos..e.start])
+        if by_origin.lookup(i) is .Some(r) {
+            if in_order {
+                out.push(render_entry(source, e, rows[r], true))
+            } else {
+                let row = rows[kept_rows[slot]]
+                let src_entry = entries[row.origin ?? i]
+                out.push(render_entry(source, src_entry, row, false))
+                out.push(source[e.eol_start..e.end])
+                slot += 1
+            }
+        }
+        pos = e.end
+    }
+    out.push(source[pos..source.len()])
+    for r in 0..rows.len() {
+        let is_new = match rows[r].origin { .Some(o) => o >= entries.len() || by_origin.lookup(o) != .Some(r), .None => true }
+        if !is_new { continue }
+        if !out.is_empty() && !out.ends_with("\n") { out.push(nl) }
+        out.push("${rows[r].name}=${format_dotenv_value(rows[r].value, 0)}$nl")
+    }
+    out
+}
+
+priv fn same_entries(entries: Vec<DotEnvEntry>, rows: Vec<DotEnvRow>) -> bool {
+    if entries.len() != rows.len() { return false }
+    for i in 0..entries.len() {
+        if rows[i].origin != .Some(i) || rows[i].name != entries[i].name || rows[i].value != entries[i].value { return false }
+    }
+    true
+}
+
+priv fn render_entry(source: str, e: DotEnvEntry, row: DotEnvRow, with_eol: bool) -> str {
+    let stop = if with_eol { e.end } else { e.eol_start }
+    if row.name == e.name && row.value == e.value { return source[e.start..stop].clone() }
+    let out = ""
+    out.push(source[e.start..e.name_start])
+    out.push(row.name)
+    out.push(source[e.name_end..e.value_start])
+    if row.value == e.value { out.push(source[e.value_start..e.value_end]) }
+    else { out.push(format_dotenv_value(row.value, e.quote)) }
+    out.push(source[e.value_end..stop])
+    out
+}
+
+/// Replaces every assigned value with bullets while keeping keys and comments readable.
+pub fn mask_dotenv(source: str) -> str {
+    let entries = parse_dotenv(source)
+    let out = ""
+    let pos = 0u64
+    for e in entries {
+        out.push(source[pos..e.value_start])
+        if !e.value.is_empty() { out.push("••••••••") }
+        pos = e.value_end
+    }
+    out.push(source[pos..source.len()])
+    out
+}
+
+/// Creates a `.env` file atomically. Fails with `Changed` if it already exists.
+pub fn create_dotenv(folder: str, name: str, text: str) needs { model.contract.Files } fails { Error } {
+    if !is_dotenv_name(name) { fail Error.Refused("invalid .env filename: $name") }
+    carry_out([.Write { path: "$folder/$name", was: .None, now: text.clone() }])?
+}
+
+/// Replaces a `.env` file atomically only if its bytes on disk still equal `was`.
+pub fn save_dotenv(folder: str, name: str, was: str, now: str) needs { model.contract.Files } fails { Error } {
+    if !is_dotenv_name(name) { fail Error.Refused("invalid .env filename: $name") }
+    if was == now { return }
+    carry_out([.Write { path: "$folder/$name", was: .Some(was.clone()), now: now.clone() }])?
+}
+
+/// Moves a `.env` file to Trash only if its bytes on disk still equal `was`.
+pub fn delete_dotenv(folder: str, name: str, was: str) needs { model.contract.Files } fails { Error } {
+    if !is_dotenv_name(name) { fail Error.Refused("invalid .env filename: $name") }
+    carry_out([.Trash { path: "$folder/$name", was: .Some(std.bytes.of_str(was)) }])?
+}
