@@ -61,6 +61,10 @@ run() {
     /usr/bin/grep -nE '^error|^refused |fail cases|timeout cases|listed=|^ok: |panicked' "$out/$id.txt" | cut -c1-600 | tail -60
     mac=$(/usr/bin/grep -cE '^refused .*os = "macos"' "$out/$id.txt")
     [ "$mac" = 0 ] || say "$mac เทสต์ต้องรันบน Mac ด้วย tools/blood.sh test"
+    # เทสต์ทั้งกลุ่มรวมเป็นโปรแกรมเดียว ไฟล์เดียวที่ใช้ TLS ของ macOS ทำให้ทั้งกลุ่มเปิดไม่ขึ้นบน Linux
+    tls=$(/usr/bin/grep -c 'undefined symbol: kSec' "$out/$id.txt")
+    [ "$tls" = 0 ] || say "$tls เทสต์ไม่ได้รัน เพราะไฟล์เหล่านี้ใช้ TLS ของ macOS ให้แยกไปรันบน Mac แล้วสั่งที่เหลือใหม่:" \
+        $(shift; for a in "$@"; do [ ! -e "$a" ] || /usr/bin/grep -rl --include='*_tests.blood' 'mac\.tls' "$a"; done)
     say "ออกด้วย $code · ผลเต็ม build/colab/$id.txt"
     exit "$code"
 }
