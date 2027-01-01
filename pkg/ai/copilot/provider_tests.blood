@@ -1,0 +1,199 @@
+namespace ai.copilot
+
+priv fn ask_and_collect(r: Rig, s: Session, m: CatalogModel, turns: Vec<ai.provider.Turn>, tools: Vec<ai.provider.Tool> = [], max_out: u64 = 0) -> Result<Vec<ai.provider.Event>, Error>
+    needs { ai.provider.Assistant, model.contract.Secrets, std.sys.Clock } {
+    provide { request.send.Exchanges(r.hub), ShiftClock(r.offset_s), ai.provider.Assistant.Live(r.desk) } {
+        ai.provider.Assistant.set(.{ on: true, silence_ms: 5000 })
+        let id = try ask(s, m, ai.redact.own("Be brief."), turns, tools, max_out)
+        match move id {
+            .Err(e) => Result<Vec<ai.provider.Event>, Error>.Err(e)
+            .Ok(ask_id) => {
+                let out: Vec<ai.provider.Event> = []
+                while ai.provider.Assistant.next(ask_id) is .Some(ev) { out.push(ev) }
+                .Ok(move out)
+            }
+        }
+    }
+}
+
+priv fn run_provider(r: Rig, s: Session, m: CatalogModel) -> Result<ai.provider.Provider, Error>
+    needs { model.contract.Secrets, std.sys.Clock } {
+    provide { request.send.Exchanges(r.hub), ShiftClock(r.offset_s) } { try provider(s, m) }
+}
+
+priv fn collect_with_provider(r: Rig, p: ai.provider.Provider, model_id: str, text: str) -> Vec<ai.provider.Event>
+    needs { ai.provider.Assistant, model.contract.Secrets, std.sys.Clock } {
+    provide { request.send.Exchanges(r.hub), ShiftClock(r.offset_s), ai.provider.Assistant.Live(r.desk) } {
+        ai.provider.Assistant.set(.{ on: true, silence_ms: 5000 })
+        let q = ai.provider.Question { provider: p.clone(), model: model_id.clone(), system: ai.redact.own("Be brief."), turns: [.Person(ai.redact.own(text))] }
+        let id = ai.provider.Assistant.ask(move q)
+        let out: Vec<ai.provider.Event> = []
+        while ai.provider.Assistant.next(id) is .Some(ev) { out.push(ev) }
+        out
+    }
+}
+
+priv fn sse_lines(items: Vec<str>) -> str {
+    let out = ""
+    for line in items { out.push("data: $line\n\n") }
+    out
+}
+
+priv fn joined_text(events: Vec<ai.provider.Event>) -> str {
+    let out = ""
+    for e in events { if e is .Text(t) { out.push(t) } }
+    out
+}
+
+priv fn chat_model(tools: bool = true, max_output: u64 = 4096) -> CatalogModel {
+    CatalogModel { id: "copilot-chat-1", name: "Copilot Chat", format: .ChatCompletions, supports_chat: true, supports_tools: tools, max_output }
+}
+
+priv fn responses_model() -> CatalogModel {
+    CatalogModel { id: "copilot-resp-1", name: "Copilot Resp", format: .Responses, supports_chat: false, supports_responses: true, supports_tools: true, reasoning: true, max_output: 8192 }
+}
+
+test "Chat Completions through ai.provider sends honest Copilot headers, X-Initiator user/agent, and clamps max_output" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, ai.provider.Assistant.Fake } {
+        let exp = std.sys.Clock.wall().ns / 1_000_000_000 + 1800
+        let turn1_sse = sse_lines([
+            r#"{"choices":[{"index":0,"delta":{"content":"ตรวจ"},"finish_reason":null}]}"#
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read_req","arguments":"{\"path\":\"a.api\"}"}}]},"finish_reason":null}]}"#
+            r#"{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#, "[DONE]"
+        ])
+        let turn2_sse = sse_lines([
+            r#"{"choices":[{"index":0,"delta":{"content":"เสร็จแล้ว ✅"},"finish_reason":"stop"}]}"#, "[DONE]"
+        ])
+        let ev1: Vec<ai.provider.Event> = []
+        let ev2: Vec<ai.provider.Event> = []
+        let tool_refused: Option<Error> = .None
+        let heard = stage([], [
+            token_reply(SHORT_TOKEN, exp, 1500)
+            http_json("500 Server Error", "{}")
+        ], [
+            [.Say("$SSE_HEAD$turn1_sse")]
+            [.Say("$SSE_HEAD$turn2_sse")]
+        ]) { r =>
+            let .Ok(ep) = (try rig_endpoints(r)) else { return }
+            let s = Session.new(ep)
+            defer s.release()
+            if (try seed_github(s)).is_err() { return }
+            let tool = ai.provider.Tool { name: "read_req", description: ai.redact.own("Read"), schema: ai.redact.own(r#"{"type":"object"}"#) }
+            // Model without supports_tools refuses tools before sending anything.
+            tool_refused = ask_and_collect(r, s, chat_model(false), [.Person(ai.redact.own("Hi"))], [tool.clone()]).err()
+            // Turn 1: user-initiated, max_output 99999 clamped to 4096.
+            let m = chat_model(true, 4096)
+            if ask_and_collect(r, s, m.clone(), [.Person(ai.redact.own("Check"))], [tool.clone()], 99999) is .Ok(a) {
+                ev1 = move a
+            }
+            let reply1 = ai.provider.earlier(ai.redact.own("ตรวจ"))
+            for e in ev1 { if e is .Finished { reply, .. } { reply1 = reply.clone() } }
+            // Turn 2: tool result follow-up -> X-Initiator: agent!
+            let turns2: Vec<ai.provider.Turn> = [
+                .Person(ai.redact.own("Check")), .Assistant(move reply1)
+                .Results([.{ call: "call_1", content: ai.redact.own("GET /ok") }])
+            ]
+            if ask_and_collect(r, s, m, turns2, [tool]) is .Ok(b) { ev2 = move b }
+        }?
+        assert tool_refused is .Some(Error { kind: .Rejected, .. })
+        assert joined_text(ev1) == "ตรวจ" && joined_text(ev2) == "เสร็จแล้ว ✅"
+        assert heard.copilot.len() == 2
+        assert heard.copilot[0].starts_with("POST /chat/completions HTTP/1.1\r\n")
+        assert heard.copilot[0].contains("Authorization: Bearer $SHORT_TOKEN\r\n")
+        assert heard.copilot[0].contains("User-Agent: bruno-blood/0.1.0\r\n")
+        assert heard.copilot[0].contains("Editor-Version: bruno-blood/0.1.0\r\n")
+        assert heard.copilot[0].contains("X-GitHub-Api-Version: 2025-10-01\r\n")
+        assert heard.copilot[0].contains("OpenAI-Intent: conversation-panel\r\n")
+        assert heard.copilot[0].contains("X-Interaction-Type: conversation-panel\r\n")
+        assert heard.copilot[0].contains("X-Initiator: user\r\n")
+        assert heard.copilot[0].contains(r#""max_tokens":4096"#)
+        assert !heard.copilot[0].contains(GH_TOKEN) && !heard.copilot[0].contains("Bruno/")
+        assert heard.copilot[1].contains("X-Initiator: agent\r\n")
+    }
+}
+
+test "Responses API through ai.provider sends store=false and include reasoning.encrypted_content" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, ai.provider.Assistant.Fake } {
+        let exp = std.sys.Clock.wall().ns / 1_000_000_000 + 1800
+        let resp_sse = sse_lines([
+            r#"{"type":"response.output_text.delta","delta":"สวัสดีจาก Responses 🎉"}"#
+            r#"{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":10,"output_tokens":5}}}"#
+        ])
+        let events: Vec<ai.provider.Event> = []
+        let heard = stage([], [
+            token_reply(SHORT_TOKEN, exp, 1500)
+            http_json("500 Server Error", "{}")
+        ], [[.Say("$SSE_HEAD$resp_sse")]]) { r =>
+            let .Ok(ep) = (try rig_endpoints(r)) else { return }
+            let s = Session.new(ep)
+            defer s.release()
+            if (try seed_github(s)).is_err() { return }
+            if ask_and_collect(r, s, responses_model(), [.Person(ai.redact.own("Hello"))]) is .Ok(e) { events = move e }
+        }?
+        assert joined_text(events) == "สวัสดีจาก Responses 🎉"
+        assert heard.copilot.len() == 1
+        assert heard.copilot[0].starts_with("POST /responses HTTP/1.1\r\n")
+        assert heard.copilot[0].contains(r#""store":false"#)
+        assert heard.copilot[0].contains(r#""include":["reasoning.encrypted_content"]"#)
+        assert heard.copilot[0].contains("X-Initiator: user\r\n")
+    }
+}
+
+test "neither GitHub token nor short Copilot token can leak in prompts, streamed replies, or errors" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, ai.provider.Assistant.Fake } {
+        let exp = std.sys.Clock.wall().ns / 1_000_000_000 + 1800
+        let gh_a = GH_TOKEN[..12].clone()
+        let gh_b = GH_TOKEN[12..].clone()
+        let sh_a = SHORT_TOKEN[..11].clone()
+        let sh_b = SHORT_TOKEN[11..].clone()
+        let echo_sse = sse_lines([
+            "{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"A $gh_a\"},\"finish_reason\":null}]}"
+            "{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"$gh_b B $sh_a\"},\"finish_reason\":null}]}"
+            "{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"$sh_b!\"},\"finish_reason\":\"stop\"}]}"
+            "[DONE]"
+        ])
+        let echoed: Vec<ai.provider.Event> = []
+        let blocked_gh: Vec<ai.provider.Event> = []
+        let blocked_short: Vec<ai.provider.Event> = []
+        let err_ev: Vec<ai.provider.Event> = []
+        let after_signout: Vec<ai.provider.Event> = []
+        let heard = stage([], [
+            token_reply(SHORT_TOKEN, exp, 1500)
+            http_json("500 Server Error", "{}")
+        ], [
+            [.Say("$SSE_HEAD$echo_sse")]
+            http_json("403 Forbidden", "{\"error\":{\"code\":\"org_policy_blocked\",\"message\":\"Disabled by organization policy $GH_TOKEN $SHORT_TOKEN\"}}")
+        ]) { r =>
+            let .Ok(ep) = (try rig_endpoints(r)) else { return }
+            let s = Session.new(ep)
+            defer s.release()
+            if (try seed_github(s)).is_err() { return }
+            let m = chat_model()
+            let .Ok(p) = run_provider(r, s, m.clone()) else { return }
+            echoed = collect_with_provider(r, p.clone(), m.id, "Echo please")
+            // Putting either token into the prompt stops before anything leaves!
+            blocked_gh = collect_with_provider(r, p.clone(), m.id, "My token is $GH_TOKEN")
+            blocked_short = collect_with_provider(r, p.clone(), m.id, "My short is $SHORT_TOKEN")
+            // Error response echoing both tokens is masked and classified as OrgForbids!
+            err_ev = collect_with_provider(r, p.clone(), m.id, "Trigger 403")
+            // After sign_out, cached Provider cannot send anything.
+            let _ = run_sign_out(r, s)
+            after_signout = collect_with_provider(r, p, m.id, "After sign out")
+        }?
+        // Only the 2 non-blocked requests reached Copilot server!
+        assert heard.copilot.len() == 2
+        assert joined_text(echoed) == "A <hidden> B <hidden>!"
+        assert_no_tokens("echoed events", "$echoed")
+        assert blocked_gh.len() == 1 && blocked_gh[0] is .Failed(ai.provider.Failure { kind: .Rejected, .. })
+        assert blocked_short.len() == 1 && blocked_short[0] is .Failed(ai.provider.Failure { kind: .Rejected, .. })
+        assert_no_tokens("blocked_gh", "$blocked_gh")
+        assert_no_tokens("blocked_short", "$blocked_short")
+        assert err_ev.len() == 1
+        if err_ev[0] is .Failed(f) {
+            let cop_err = classify_provider_failure(f)
+            assert cop_err.kind == .OrgForbids && cop_err.detail == "Disabled by organization policy <hidden> <hidden>"
+            assert_no_tokens("classified error", "$cop_err")
+        } else { assert false }
+        assert after_signout.len() == 1 && after_signout[0] is .Failed(ai.provider.Failure { kind: .NoKey, .. })
+    }
+}

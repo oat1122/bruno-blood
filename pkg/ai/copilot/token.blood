@@ -1,0 +1,138 @@
+namespace ai.copilot
+
+/// Renew the short Copilot token at least this many seconds before `expires_at`.
+priv const RENEW_MARGIN_S: i64 = 60
+
+priv fn now_unix_s() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+priv fn is_fresh(st: ShortToken, now_s: i64) -> bool { now_s < st.refresh_at && now_s < st.expires_at }
+
+/// Returns a fresh short Copilot token from the Keychain, renewing it before expiry with
+/// single-flight coordination so concurrent callers trigger at most one renewal at a time.
+priv fn ensure_short_token(s: Session, route: model.contract.WireOptions, force: bool) -> ShortToken
+    needs { model.contract.Transport, model.contract.Secrets, std.sys.Clock } fails { Error } {
+    let now_s = now_unix_s()
+    if !force && read_short_token(s.endpoints)? is .Some(st) && is_fresh(st, now_s) { return st }
+
+    let (epoch, leader, gen) = s.board.with { mut b =>
+        if !b.renewing {
+            b.renewing = true
+            (b.auth_epoch, true, b.renew_gen)
+        } else {
+            (b.auth_epoch, false, b.renew_gen)
+        }
+    }
+
+    if !leader { return wait_for_renewal(s, epoch, gen)? }
+
+    let outcome = try { renew_as_leader(s, epoch, route, force)? }
+    let saved_err: Option<Error> = if outcome is .Err(err) { .Some(err.clone()) } else { .None }
+    s.board.with { mut b =>
+        b.renewing = false
+        b.renew_gen += 1
+        b.renew_error = saved_err.clone()
+        if saved_err is .Some(e) { b.last_error = .Some(e.clone()) }
+    }
+    outcome?
+}
+
+priv fn wait_for_renewal(s: Session, epoch: u64, gen: u64) -> ShortToken
+    needs { model.contract.Secrets, std.sys.Clock } fails { Error } {
+    loop {
+        let (waiting, current_epoch, err) = s.board.with { b =>
+            (b.renewing && b.renew_gen == gen, b.auth_epoch, b.renew_error.clone())
+        }
+        if current_epoch != epoch { fail Error { kind: .Cancelled } }
+        if !waiting {
+            if err is .Some(e) { fail e }
+            let .Some(st) = read_short_token(s.endpoints)? else { fail Error { kind: .NotSignedIn } }
+            return st
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000 })
+    }
+}
+
+priv fn renew_as_leader(s: Session, epoch: u64, route: model.contract.WireOptions, force: bool) -> ShortToken
+    needs { model.contract.Transport, model.contract.Secrets, std.sys.Clock } fails { Error } {
+    if !force && read_short_token(s.endpoints)? is .Some(st) && is_fresh(st, now_unix_s()) { return st }
+    let .Some(gh) = read_github_token(s.endpoints)? else { fail Error { kind: .NotSignedIn } }
+    let url = allowed_github_api(s.endpoints, "${s.endpoints.github_api}/copilot_internal/v2/token")?
+    let headers = editor_headers()
+    headers.push(.{ name: "Authorization", value: "Bearer ${gh.open()}" })
+    headers.push(.{ name: "Accept", value: "application/json" })
+    let req = model.contract.WireRequest {
+        method: .Get, url, headers, body: .Empty
+        options: safe_options(route, s.endpoints.local_only, REQUEST_TIMEOUT_MS)
+    }
+    let veil: Option<request.send.Veil> = .Some(request.send.Veil.new([gh.clone()]))
+    let reply = send_wire(s, .None, move req, veil.clone())?
+    if reply.status != 200 { fail classify_http(reply.status, reply.head, reply.body, veil) }
+
+    let st = parse_short_token_reply(s, gh, reply.body, route)?
+    if (s.board.with { b => b.auth_epoch != epoch }) { fail Error { kind: .SignedOut } }
+    try { model.contract.Secrets.put(session_slot(s.endpoints), pack_short_token(st))? } catch { e => fail keychain_err(e) }
+    s.board.with { mut b => b.signed_in = true }
+    st
+}
+
+priv fn parse_short_token_reply(s: Session, gh: model.Secret, body: [u8], route: model.contract.WireOptions) -> ShortToken
+    needs { model.contract.Transport, std.sys.Clock } fails { Error } {
+    let c = std.json.Cursor.new(body)
+    let is_obj = try { c.kind()? is .Object } catch { std.json.Bad { .. } => false }
+    if !is_obj { fail Error { kind: .Broken, detail: "Copilot token response is not a JSON object." } }
+    let token = json_str(c, "token")
+    if !valid_token(token) { fail Error { kind: .Broken, detail: "Copilot token response is missing a valid token." } }
+    let now_s = now_unix_s()
+    let expires_at = json_i64(c, "expires_at")
+    let expires_in = json_i64(c, "expires_in")
+    if expires_at <= 0 && expires_in > 0 { expires_at = now_s + expires_in }
+    if expires_at <= now_s { fail Error { kind: .Broken, detail: "Copilot token is already expired." } }
+    let refresh_in = json_i64(c, "refresh_in")
+    let refresh_at = compute_refresh_at(now_s, expires_at, refresh_in)
+
+    let announced = if json_object(c, "endpoints") is .Some(ep) { json_str(ep, "api") } else { "" }
+    let endpoint = if !announced.is_empty() {
+        allowed_copilot_api(s.endpoints, announced)?
+    } else {
+        discover_copilot_endpoint(s, gh, route)?
+    }
+    ShortToken { token: model.Secret.new(move token), expires_at, refresh_at, endpoint }
+}
+
+priv fn compute_refresh_at(now_s: i64, expires_at: i64, refresh_in: i64) -> i64 {
+    let life = expires_at - now_s
+    let by_margin = if life > RENEW_MARGIN_S { expires_at - RENEW_MARGIN_S } else { now_s + life / 2 }
+    if refresh_in > 0 {
+        let by_refresh = now_s.saturating_add(refresh_in)
+        return std.num.min(by_refresh, by_margin)
+    }
+    by_margin
+}
+
+/// Queries GitHub GraphQL for `viewer.copilotEndpoints.api`, falling back to `endpoints.copilot_api` on failure.
+/// Still rejects any explicitly returned untrusted host so a token can never be sent elsewhere.
+priv fn discover_copilot_endpoint(s: Session, gh: model.Secret, route: model.contract.WireOptions) -> str
+    needs { model.contract.Transport } fails { Error } {
+    let fallback = allowed_copilot_api(s.endpoints, s.endpoints.copilot_api)?
+    let url = allowed_github_api(s.endpoints, "${s.endpoints.github_api}/graphql")?
+    let body = r#"{"query":"query { viewer { copilotEndpoints { api } } }"}"#
+    let headers: Vec<model.contract.Header> = [
+        .{ name: "User-Agent", value: USER_AGENT.clone() }
+        .{ name: "Authorization", value: "Bearer ${gh.open()}" }
+        .{ name: "Content-Type", value: "application/json" }
+    ]
+    let req = model.contract.WireRequest {
+        method: .Post, url, headers, body: .Whole(.Bytes(std.bytes.of_str(body)))
+        options: safe_options(route, s.endpoints.local_only, REQUEST_TIMEOUT_MS)
+    }
+    let veil: Option<request.send.Veil> = .Some(request.send.Veil.new([gh.clone()]))
+    let reply = send_wire(s, .None, move req, veil) catch { _ => return fallback }
+    if reply.status != 200 { return fallback }
+    let c = std.json.Cursor.new(reply.body)
+    let .Some(data) = json_object(c, "data") else { return fallback }
+    let .Some(viewer) = json_object(data, "viewer") else { return fallback }
+    let .Some(eps) = json_object(viewer, "copilotEndpoints") else { return fallback }
+    let api = json_str(eps, "api")
+    if api.is_empty() { return fallback }
+    allowed_copilot_api(s.endpoints, api)?
+}
