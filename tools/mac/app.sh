@@ -31,6 +31,10 @@ for size in 16 32 128 256 512; do
 done
 iconutil -c icns "$set" -o "$new/Contents/Resources/AppIcon.icns"
 
+version=$(sed -n 's/^[[:space:]]*version:[[:space:]]*"\([^"]*\)".*/\1/p' "$root/apps/desktop/package.blood" | head -n 1)
+[ -n "$version" ] || { echo "ไม่พบ version ใน apps/desktop/package.blood" >&2; exit 1; }
+commit=$(git -C "$root" rev-parse --short=12 HEAD 2>/dev/null || true)
+
 plist=$new/Contents/Info.plist
 plutil -create xml1 "$plist"
 put() { plutil -insert "$1" "-$2" "$3" "$plist"; }
@@ -39,7 +43,8 @@ put CFBundleIdentifier string "$id"
 put CFBundleName string "$name"
 put CFBundlePackageType string APPL
 put CFBundleIconFile string AppIcon
-put CFBundleShortVersionString string 0.1.0
+put CFBundleShortVersionString string "$version"
+[ -z "$commit" ] || put BrunoBloodCommit string "$commit"
 put CFBundleVersion string 1
 put LSMinimumSystemVersion string 15.0
 put NSHighResolutionCapable bool true

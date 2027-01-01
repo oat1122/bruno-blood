@@ -1,0 +1,91 @@
+// Linux- and macOS-runnable tests for remote branch listing, branch-targeted clone, and stat-only SSH key path handling.
+namespace collection.git
+
+priv struct SeenCall {
+    args: Vec<str>
+    env: Vec<str>
+    batch: bool
+}
+
+priv layer SpyGit(log: Shared<Mutex<Vec<SeenCall>>>, remote_url: str, dest: str): Git {
+    fn run(call: Invocation, _transfer: Transfer) -> Output fails { Problem } {
+        log.with_mutex { mut list => list.push(SeenCall { args: call.args.clone(), env: call.env.clone(), batch: call.batch }) }
+        let out = Output {}
+        if call.args.contains("--get-url") {
+            out.out.push_str("$remote_url\n")
+        } else if call.args.contains("--symref") {
+            out.out.push_str("ref: refs/heads/main\tHEAD\n1111111111111111111111111111111111111111\tHEAD\n2222222222222222222222222222222222222222\trefs/heads/feature/v2\n3333333333333333333333333333333333333333\trefs/heads/main\n")
+        } else if call.args.contains("--show-toplevel") {
+            out.out.push_str("$dest\n")
+        } else if call.args.contains("--show-prefix") {
+            out.out.push_str("\n")
+        } else if call.args.contains("--git-path") {
+            out.out.push_str("$dest/.git/MARKER\n")
+        }
+        out
+    }
+}
+
+test "format_ssh_command quotes single quotes and rejects relative or control-char paths" {
+    assert format_ssh_command("")? == ""
+    let cmd = format_ssh_command("/Users/me/.ssh/id_ed25519")?
+    assert cmd == "ssh -i '/Users/me/.ssh/id_ed25519' -o IdentitiesOnly=yes -o BatchMode=yes"
+    let quoted = format_ssh_command("/Users/o'neil/.ssh/team key")?
+    assert quoted == "ssh -i '/Users/o'\\''neil/.ssh/team key' -o IdentitiesOnly=yes -o BatchMode=yes"
+    assert (try format_ssh_command("relative/id_rsa")).is_err()
+    assert (try format_ssh_command("/tmp/bad\nkey")).is_err()
+    assert (try format_ssh_command("/tmp/bad\0key")).is_err()
+}
+
+test "parse_ls_remote extracts default branch first and sorts remaining branches" {
+    let sample = "ref: refs/heads/develop\tHEAD\n1111111111111111111111111111111111111111\tHEAD\n2222222222222222222222222222222222222222\trefs/heads/release\n3333333333333333333333333333333333333333\trefs/heads/develop\n4444444444444444444444444444444444444444\trefs/heads/alpha\n"
+    let parsed = parse_ls_remote(sample)
+    assert parsed.default_branch == "develop"
+    assert parsed.branches == ["develop", "alpha", "release"]
+}
+
+test "remote_branches and clone_with pass branch and GIT_SSH_COMMAND without reading the key file" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("clone-spy")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let dest = "$dir/picked"
+        let url = "git@example.invalid:team/orders.git"
+        let log = Shared.new_mutex(Vec.new<SeenCall>())
+        defer Shared.release_mutex(move log)
+
+        // Mode 0000 unreadable key file proves we only `stat` metadata and NEVER open/read the key.
+        let fake_key = "$dir/unreadable-key"
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(fake_key), .ReadWriteCreateNew, 0o000)?
+        std.sys.Fs.close_quiet(move fd)
+
+        provide { SpyGit(log, url, dest) } {
+            // Invalid branch, missing key, and directory key are refused before creating destination.
+            assert (try clone_with(url, "$dir/bad-branch", .{ branch: "--upload-pack=evil" }, Transfer {})).is_err()
+            assert (try clone_with(url, "$dir/bad-key", .{ ssh_key: "$dir/missing" }, Transfer {})).is_err()
+            assert (try clone_with(url, "$dir/dir-key", .{ ssh_key: dir.clone() }, Transfer {})).is_err()
+            assert !std.sys.Fs.exists("$dir/bad-branch")? && !std.sys.Fs.exists("$dir/bad-key")?
+
+            let listed = remote_branches(url, fake_key, Transfer {})?
+            assert listed.default_branch == "main" && listed.branches == ["main", "feature/v2"]
+
+            let repo = clone_with(url, dest, .{ branch: "feature/v2", ssh_key: fake_key.clone() }, Transfer {})?
+            assert repo.root == dest
+        }
+
+        let want_env = "GIT_SSH_COMMAND=ssh -i '$fake_key' -o IdentitiesOnly=yes -o BatchMode=yes"
+        let saw_ls = false
+        let saw_clone = false
+        log.with_mutex { calls =>
+            for c in calls {
+                if c.args.contains("--symref") {
+                    saw_ls = c.env.contains(want_env) && !c.batch
+                }
+                if c.args.contains("clone") {
+                    saw_clone = c.args.contains("--branch") && c.args.contains("feature/v2") && c.env.contains(want_env) && !c.batch
+                }
+            }
+        }
+        assert saw_ls && saw_clone
+    }
+}

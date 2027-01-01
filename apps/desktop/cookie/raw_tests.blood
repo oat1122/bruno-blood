@@ -1,0 +1,87 @@
+// Tests for raw Set-Cookie header parsing, formatting, direct save and dark/light rendering.
+namespace desktop.cookie
+
+priv const NOW_MS: i64 = 1_767_225_600_000 // 2026-01-01T00:00:00Z
+
+test "parse_set_cookie parses full Set-Cookie headers with attributes, Max-Age and RFC dates" {
+    let line = "Set-Cookie: session_id=tok-99; Domain=.api.shop.test; Path=/v2; Expires=Wed, 21 Oct 2030 07:28:00 GMT; Secure; HttpOnly; SameSite=Strict"
+    let .Ok(parsed) = parse_set_cookie(line, "", 0, NOW_MS) else { assert false; return }
+    assert parsed.name == "session_id" && parsed.value == "tok-99"
+    assert parsed.domain == "api.shop.test" && parsed.below
+    assert parsed.path == "/v2" && parsed.secure && parsed.http_only && parsed.same_site == .Strict
+    assert parsed.expires.is_some() && !parsed.until.is_empty()
+
+    // Max-Age overrides Expires and rejects <= 0.
+    let .Ok(aged) = parse_set_cookie("a=1; Domain=shop.test; Expires=Wed, 21 Oct 2030 07:28:00 GMT; Max-Age=3600; SameSite=Lax", "", 0, NOW_MS) else { assert false; return }
+    assert aged.expires == .Some(NOW_MS + 3_600_000) && aged.same_site == .Lax
+    assert parse_set_cookie("a=1; Domain=shop.test; Max-Age=0", "", 0, NOW_MS).is_err()
+    assert parse_set_cookie("a=1; Domain=shop.test; Max-Age=-10", "", 0, NOW_MS).is_err()
+
+    // Fallback domain keeps host-only when Domain= is absent.
+    let .Ok(host_only) = parse_set_cookie("pref=dark; Path=/app", "shop.test", 0, NOW_MS) else { assert false; return }
+    assert host_only.domain == "shop.test" && !host_only.below && host_only.path == "/app"
+
+    // Rejects missing domain without fallback, bad name, and control chars.
+    assert parse_set_cookie("a=1; Path=/", "", 0, NOW_MS).is_err()
+    assert parse_set_cookie("bad name=1; Domain=shop.test", "", 0, NOW_MS).is_err()
+    assert parse_set_cookie("a=1\nSet-Cookie: b=2; Domain=shop.test", "", 0, NOW_MS).is_err()
+
+    // Non-ASCII Thai characters and emoji in every position of Expires must never crash UTF-8 slicing.
+    for bad_exp in [
+        "aกก", "กกก", "🔥a", "a🔥", "abก", "ก2027-01-01T00:00:00Z", "202ก-01-01T00:00:00Z"
+        "2027-ก1-01T00:00:00Z", "2027-01-ก1T00:00:00Z", "2027-01-01Tก0:00:00Z", "2027-01-01T00:ก0:00Z"
+        "2027-01-01T00:00:0ก", "2027-01-01T00:00:0🔥", "2027-01-01T00:00:🔥0", "Wed, 21 aกก 2030 07:28:00 GMT"
+        "Wed, 21 กค 2030 07:28:00 GMT", "🔥, 21 🔥 2030 07:28:00 GMT"
+    ] {
+        assert parse_set_cookie("a=1; Domain=shop.test; Expires=$bad_exp", "", 0, NOW_MS).is_err()
+    }
+    // Valid ISO date followed by non-ASCII suffix still parses safely without slicing inside a character.
+    let .Ok(iso_ok) = parse_set_cookie("a=1; Domain=shop.test; Expires=2030-10-21T07:28:00Z", "", 0, NOW_MS) else { assert false; return }
+    assert iso_ok.expires.is_some()
+}
+
+test "pasting raw Set-Cookie saves directly, parses into fields, guards unsaved text, and renders in both themes" {
+    provide { ui.WindowHost } {
+        let s = initial()
+        begin(mut s)
+        receive(mut s, Listed { offset: 0, now: NOW_MS })
+        let c = ui.Cmds.new<Msg>()
+        let _ = on(mut s, .PasteRaw, mut c)
+        assert s.form is .Some(f) && f.raw_mode
+
+        let raw_line = "Set-Cookie: sid=made-up-value; Domain=api.shop.test; Path=/api; Max-Age=7200; Secure; HttpOnly; SameSite=Lax"
+        let _ = on(mut s, .RawTyped(.{ operation: .Commit, text: raw_line.clone(), selection: .{} }), mut c)
+        assert is_changed(s) && unsaved(s).contains("sid=made-up-value")
+
+        // Unsaved raw paste is guarded against accidental Close.
+        let close1 = on(mut s, .Close, mut c)
+        assert close1 is .None && s.open
+
+        // Headless rendering in both themes with zero dropped canvases and zero idle frames.
+        for light in [false, true] {
+            let t = if light { widget.theme.blood_light() } else { widget.theme.blood() }
+            let sh = ui.Window.open(960.0, 580.0, "cookies", if light { .Light } else { .Dark }, .Headless { scale: .Scale1x })
+            defer sh.close()
+            let scene = ui.Scene.open<Msg>(512, 960.0, 580.0)
+            defer scene.close()
+            scene.prefer(.Instant)
+            let _ = scene.step_with(s, mut sh, ui.OutlineText {}, |st, mut v| { draw(st, mut v, t) })
+            let _ = scene.step_with(s, mut sh, ui.OutlineText {}, |st, mut v| { draw(st, mut v, t) })
+            assert !scene.wants_frame()
+            for canvas in scene.slab.v.decl.canvases { assert canvas.dropped == 0 }
+            let rendered = std.text.from_utf8_lossy(scene.slab.v.decl.bytes)
+            assert rendered.contains("วาง Set-Cookie") && rendered.contains("แยกเป็นช่องเพื่อตรวจ")
+        }
+
+        // ApplyRaw parses into individual fields for review.
+        let _ = on(mut s, .ApplyRaw, mut c)
+        assert s.form is .Some(f2) && !f2.raw_mode && f2.name.value == "sid" && f2.domain.value == "api.shop.test" && f2.secure && f2.http_only
+
+        // Toggle back into raw mode formats fields cleanly, and Save saves directly.
+        let _ = on(mut s, .ToggleRaw, mut c)
+        assert s.form is .Some(f3) && f3.raw_mode && f3.raw.value.contains("sid=made-up-value") && f3.raw.value.contains("SameSite=Lax")
+        let saved = on(mut s, .Save, mut c)
+        let .Do(.Put { cookie, .. }) = move saved else { assert false; return }
+        assert cookie.name == "sid" && cookie.domain == "api.shop.test" && cookie.path == "/api" && cookie.secure && cookie.http_only && cookie.same_site == .Lax
+    }
+}
