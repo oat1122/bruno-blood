@@ -1,0 +1,103 @@
+/// Tests for the gRPC response Timeline tab: events, timestamps, secret veiling, bounding and layout.
+namespace desktop.request.grpc
+
+test "gRPC timeline records call lifecycle, messages, metadata and status with secrets veiled" {
+    let s = initial()
+    let r = model.Request { kind: .Grpc }
+    let job = request.send.Job { request: .{ kind: .Grpc } }
+    job.secrets = [(.{ folder: "/shop", name: "tok" }, model.Secret.new("made-up-secret-99"))]
+    protect(mut s.answer, job)
+
+    hear(mut s.answer, .Started { at: 1_000_000_000 }, 10_000_000_000)
+    hear(mut s.answer, .Aimed {
+        address: "grpc://127.0.0.1:50051/shop.Cafe/Echo?token=made-up-secret-99"
+        left_out: ["Content-Type"]
+        metadata: [
+            .{ name: "Authorization", value: "Bearer plain-auth-header" }
+            .{ name: "x-trace", value: "made-up-secret-99" }
+        ]
+    }, 10_000_000_000)
+    hear(mut s.answer, .Connected { remote: "127.0.0.1:50051", reused: false }, 10_000_000_000)
+    hear(mut s.answer, .TlsDone { version: "TLS 1.3", protocol: "h2" }, 10_000_000_000)
+    hear(mut s.answer, .Answered { status: 200, metadata: [.{ name: "x-req-id", value: "42" }, .{ name: "set-cookie", value: "sid=abc" }] }, 10_000_000_000)
+    hear(mut s.answer, .Batch([
+        .Said { at: 1_005_000_000, json: "{\"secret\":\"made-up-secret-99\"}", size: 28 }
+        .Heard { at: 1_012_000_000, json: "{\"ok\":true}", size: 11 }
+    ]), 10_000_000_000)
+    hear(mut s.answer, .Ended(.{
+        code: 0, name: "OK", trailers: [.{ name: "x-done", value: "made-up-secret-99" }]
+        timing: .{ connect: 2_000_000, tls: 3_000_000, wait: 7_000_000, total: 12_000_000 }
+    }), 10_000_000_000)
+
+    let tl = s.answer.timeline
+    assert tl.steps.len() == 7
+    let .Some(s0) = tl.steps.get(0) else { assert false; return }
+    let .Some(s3) = tl.steps.get(3) else { assert false; return }
+    let .Some(s4) = tl.steps.get(4) else { assert false; return }
+    let .Some(s5) = tl.steps.get(5) else { assert false; return }
+    let .Some(s6) = tl.steps.get(6) else { assert false; return }
+    assert s0.kind is .Request && s0.headers.len() == 2
+    assert !s0.summary.contains("made-up-secret-99")
+    assert !s0.headers[1].value.contains("made-up-secret-99")
+    assert s3.kind is .Metadata && s3.headers.len() == 2
+    assert s4.kind is .Sent && !s4.detail.contains("made-up-secret-99") && s4.elapsed == 5_000_000
+    assert s5.kind is .Heard && s5.elapsed == 12_000_000
+    assert s6.kind is .Ended && s6.summary == "0 OK" && !s6.headers[0].value.contains("made-up-secret-99")
+    assert has_secret_timeline(tl) && !tl.reveal
+
+    let _ = on(mut s, mut r, .Tab(3))
+    assert s.answer.tab == 3
+    let first_id = if s.answer.timeline.steps.get(0) is .Some(st) { st.id } else { 0u64 }
+    let _ = on(mut s, mut r, .ToggleStep(first_id))
+    assert s.answer.timeline.opened.contains(first_id)
+    let _ = on(mut s, mut r, .RevealTimeline)
+    assert s.answer.timeline.reveal
+    let _ = on(mut s, mut r, .ClearTimeline)
+    assert s.answer.timeline.steps.is_empty() && !s.answer.timeline.reveal
+}
+
+test "gRPC timeline bounds entries for large streams and renders headlessly in both themes without idle frames" {
+    let s = initial()
+    let r = model.Request { kind: .Grpc }
+    hear(mut s.answer, .Started { at: 1000 }, 1000)
+    hear(mut s.answer, .Aimed {
+        address: "grpc://localhost:50051/shop.Cafe/Watch"
+        left_out: []
+        metadata: [.{ name: "Authorization", value: "Bearer hidden-by-pane" }]
+    }, 1000)
+    for i in 0u64..10 {
+        let batch = [request.grpc.Item.Heard { at: (i * 100 + j) * 1000, json: "{\"n\":$j}", size: 8 } for j in 0u64..100]
+        hear(mut s.answer, .Batch(move batch), 1000)
+    }
+    hear(mut s.answer, .Ended(.{ code: 0, name: "OK", timing: .{ total: 10_000_000 } }), 1000)
+    assert s.answer.timeline.steps.len() == MAX_TIMELINE && s.answer.timeline.dropped > 0
+    let _ = on(mut s, mut r, .Tab(3))
+    let first_id = if s.answer.timeline.steps.get(0) is .Some(st) { st.id } else { 0u64 }
+    let _ = on(mut s, mut r, .ToggleStep(first_id))
+
+    for light in [false, true] {
+        let t = if light { widget.theme.blood_light() } else { widget.theme.blood() }
+        let scene = ui.Scene.open<Msg>(512, 520.0, 420.0)
+        defer scene.close()
+        scene.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let kind = scene.step_with(s.answer, mut sh, ui.OutlineText {}, |a, mut v| {
+            v.col("root", ui.Box.fill()) { mut v =>
+                response(a, mut v, .{ theme: t.clone(), size: ui.Size.new(520.0, 420.0), zone: 0, now: 0 })
+            }
+        })
+        assert !(kind is .Idle)
+        for canvas in scene.slab.v.decl.canvases { assert canvas.dropped == 0 }
+        assert scene.rect_of(ui.key("root").child("tlbar")).is_some()
+        assert scene.rect_of(ui.key("root").child("timeline")).is_some()
+        // Secret header is veiled in the accessibility/rendered tree while reveal is false.
+        assert !std.text.from_utf8_lossy(scene.a11y.curr.name_bytes()).contains("hidden-by-pane")
+        for _ in 0..5 {
+            assert scene.step_with(s.answer, mut sh, ui.OutlineText {}, |a, mut v| {
+                v.col("root", ui.Box.fill()) { mut v =>
+                    response(a, mut v, .{ theme: t.clone(), size: ui.Size.new(520.0, 420.0), zone: 0, now: 0 })
+                }
+            }) is .Idle
+        }
+    }
+}

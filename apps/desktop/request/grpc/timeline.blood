@@ -1,0 +1,227 @@
+/// Timeline of gRPC calls: when messages, metadata and status went out or arrived, with secrets veiled.
+namespace desktop.request.grpc
+
+/// Maximum events kept in one timeline so large streams remain bounded.
+pub const MAX_TIMELINE: u64 = 500
+priv const PREVIEW_LIMIT: u64 = 4096
+
+@derive(Copy, Eq)
+pub enum StepKind { Request, Connected, Tls, Metadata, Sent, Heard, Unread, Ended, Failed, Cancelled }
+
+pub struct Step {
+    id: u64 = 0
+    kind: StepKind
+    /// Wall-clock nanoseconds.
+    at: i64 = 0
+    /// Elapsed nanoseconds since the start of the call.
+    elapsed: u64 = 0
+    title: str
+    summary: str
+    detail: str = ""
+    headers: Vec<model.contract.Header> = []
+    timing: Option<model.contract.Timing> = .None
+    bad: bool = false
+}
+
+@derive(std.Default)
+pub struct Timeline {
+    steps: std.VecDeque<Step> = std.VecDeque.new<Step>()
+    next_id: u64 = 1
+    dropped: u64 = 0
+    started_mono: u64 = 0
+    started_wall: i64 = 0
+    opened: Set<u64> = Set.new()
+    reveal: bool = false
+}
+
+priv fn push_step(mut tl: Timeline, move step: Step) {
+    step.id = tl.next_id
+    tl.next_id += 1
+    if tl.steps.len() >= MAX_TIMELINE {
+        if tl.steps.pop_front() is .Some(old) { let _ = tl.opened.remove(old.id) }
+        tl.dropped += 1
+    }
+    tl.steps.push_back(move step)
+}
+
+priv fn now_stamp(tl: Timeline, ahead: i64) -> (i64, u64) {
+    let mono = std.perf.now_ns()
+    let wall = if ahead != 0 { ahead + mono.to_i64() } else if tl.started_wall != 0 { tl.started_wall } else { 0 }
+    let elapsed = if tl.started_mono != 0 { mono.saturating_sub(tl.started_mono) } else { 0 }
+    (wall, elapsed)
+}
+
+priv fn preview(text: str) -> str {
+    if text.len() <= PREVIEW_LIMIT { return text.clone() }
+    let cut = text.floor_char_boundary(PREVIEW_LIMIT)
+    "${text[..cut]}\n… (ตัดแสดงเฉพาะ ${PREVIEW_LIMIT} ไบต์แรก)"
+}
+
+/// Records one veiled gRPC event into the timeline.
+pub fn record_event(mut tl: Timeline, event: request.grpc.Event, ahead: i64) {
+    match event {
+        .Started { at } => {
+            tl.started_mono = at
+            tl.started_wall = ahead + at.to_i64()
+        }
+        .Aimed { address, left_out, metadata } => {
+            let (at, elapsed) = now_stamp(tl, ahead)
+            let detail = if left_out.is_empty() { "" } else { "ข้าม header ของ HTTP: ${std.text.join(left_out, ", ")}" }
+            push_step(mut tl, .{ kind: .Request, at, elapsed, title: "คำขอ", summary: address.clone(), detail, headers: metadata.clone() })
+        }
+        .Connected { remote, reused } => {
+            let (at, elapsed) = now_stamp(tl, ahead)
+            let summary = if reused { "$remote (ใช้การเชื่อมต่อเดิม)" } else { remote.clone() }
+            push_step(mut tl, .{ kind: .Connected, at, elapsed, title: "เชื่อมต่อ", summary })
+        }
+        .TlsDone { version, protocol } => {
+            let (at, elapsed) = now_stamp(tl, ahead)
+            push_step(mut tl, .{ kind: .Tls, at, elapsed, title: "TLS", summary: "$version $protocol" })
+        }
+        .Answered { status, metadata } => {
+            let (at, elapsed) = now_stamp(tl, ahead)
+            push_step(mut tl, .{ kind: .Metadata, at, elapsed, title: "Metadata", summary: "HTTP $status · ${metadata.len()} รายการ", headers: metadata.clone() })
+        }
+        .Batch(items) => {
+            let n = items.len()
+            let skip = if n > MAX_TIMELINE { n - MAX_TIMELINE } else { 0u64 }
+            tl.dropped += skip
+            for i in skip..n {
+                match items[i] {
+                    .Said { at, json, size } => {
+                        let elapsed = if tl.started_mono != 0 { at.saturating_sub(tl.started_mono) } else { 0 }
+                        push_step(mut tl, .{ kind: .Sent, at: ahead + at.to_i64(), elapsed, title: "ส่งข้อความ", summary: "PB $size B", detail: preview(json) })
+                    }
+                    .Heard { at, json, size } => {
+                        let elapsed = if tl.started_mono != 0 { at.saturating_sub(tl.started_mono) } else { 0 }
+                        push_step(mut tl, .{ kind: .Heard, at: ahead + at.to_i64(), elapsed, title: "ได้รับข้อความ", summary: "PB $size B", detail: preview(json) })
+                    }
+                    .Unread { at, reason, bytes } => {
+                        let elapsed = if tl.started_mono != 0 { at.saturating_sub(tl.started_mono) } else { 0 }
+                        push_step(mut tl, .{ kind: .Unread, at: ahead + at.to_i64(), elapsed, title: "อ่านข้อความไม่ได้", summary: "PB ${bytes.len()} B", detail: reason.clone(), bad: true })
+                    }
+                }
+            }
+        }
+        .Ended(end) => {
+            let (at, fallback) = now_stamp(tl, ahead)
+            let elapsed = if end.timing.total > 0 { end.timing.total } else { fallback }
+            let lines: Vec<str> = []
+            if !end.said && end.http != 0 { lines.push("HTTP ${end.http} ${desktop.response.pane.reason(end.http)}") }
+            if !end.message.is_empty() { lines.push(end.message.clone()) }
+            for d in end.details { lines.push(d.clone()) }
+            let bad = end.code != 0 || !end.said
+            push_step(mut tl, .{
+                kind: .Ended, at, elapsed, title: "สถานะ", summary: "${end.code} ${end.name}"
+                detail: std.text.join(lines, "\n"), headers: end.trailers.clone(), timing: .Some(end.timing), bad
+            })
+        }
+        .Failed(why) => {
+            let (at, elapsed) = now_stamp(tl, ahead)
+            let (what, advice) = desktop.response.pane.explain(why)
+            push_step(mut tl, .{ kind: .Failed, at, elapsed, title: "เรียกไม่สำเร็จ", summary: what, detail: "$advice\n${why.detail}", bad: true })
+        }
+        .Cancelled => {
+            let (at, elapsed) = now_stamp(tl, ahead)
+            push_step(mut tl, .{ kind: .Cancelled, at, elapsed, title: "ยกเลิกแล้ว", summary: "หยุดการเรียกก่อนจบ" })
+        }
+    }
+}
+
+pub fn clear_timeline(mut tl: Timeline) {
+    tl.steps.clear()
+    tl.dropped = 0
+    tl.opened.clear()
+    tl.reveal = false
+}
+
+/// Whether any step holds a header or URL value that is masked until asked for.
+pub fn has_secret_timeline(tl: Timeline) -> bool {
+    for i in 0..tl.steps.len() {
+        let .Some(step) = tl.steps.get(i) else { continue }
+        if desktop.response.pane.has_secret(step.headers) { return true }
+        let safe = if step.kind is .Request { desktop.response.pane.safe_url(step.summary) } else { desktop.response.pane.safe_text(step.summary) }
+        if safe != step.summary || desktop.response.pane.safe_text(step.detail) != step.detail { return true }
+    }
+    false
+}
+
+priv fn step_ink(t: widget.theme.Theme, step: Step) -> ui.Color {
+    if step.bad { return t.flare }
+    match step.kind {
+        .Request => t.sand
+        .Connected | .Tls => t.ash
+        .Metadata => t.iris
+        .Sent => t.sand
+        .Heard => t.moss
+        .Ended => t.moss
+        .Cancelled => t.sand
+        .Unread | .Failed => t.flare
+    }
+}
+
+/// Renders the gRPC Timeline tab with collapsible steps, timestamps and secret veiling.
+pub fn draw_timeline(tl: Timeline, mut v: ui.View<Msg>, look: desktop.response.stream.Layout) {
+    let t = look.theme
+    let small = widget.theme.Theme { row: 26.0, md: 6.0, ..t.clone() }
+    let width = std.num.max(120.0, look.size.w - 16.0)
+    v.row("tlbar", ui.Box { h: .Fixed(32.0), align: .Center, gap: t.sm, pad: ui.Insets.xy(t.sm, 0.0) }) { mut v =>
+        v.text("count", "${tl.steps.len()} เหตุการณ์", v.style(ui.Style { font: t.small(), color: .Some(t.ash) }))
+        v.space()
+        if has_secret_timeline(tl) {
+            widget.control.button(mut v, small, .{ key: "reveal", label: if tl.reveal { "ซ่อนค่าลับ" } else { "แสดงค่าลับ" }, kind: .Quiet }, .RevealTimeline)
+        }
+        if !tl.steps.is_empty() {
+            widget.control.button(mut v, small, .{ key: "clear", label: "ล้าง", kind: .Quiet }, .ClearTimeline)
+        }
+    }
+    if tl.steps.is_empty() {
+        v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(t.md) }) { mut v =>
+            v.text("hint", "ยังไม่มีเหตุการณ์ใน Timeline", v.style(ui.Style { font: t.label(), color: .Some(t.ash) }))
+        }
+        return
+    }
+    v.scroll("timeline", ui.Box { h: .Fill, gap: 2.0, pad: ui.Insets.xy(t.sm, t.xs) }) { mut v =>
+        if tl.dropped > 0 {
+            v.text_box("dropped", "ซ่อนเหตุการณ์เก่ากว่า ${tl.dropped} รายการ", .Fill, .Fixed(22.0), v.style(ui.Style { font: t.small(), color: .Some(t.sand) }))
+        }
+        for i in 0..tl.steps.len() {
+            if tl.steps.get(i) is .Some(step) { draw_step(tl, step, mut v, t, look.zone, width) }
+        }
+    }
+}
+
+priv fn draw_step(tl: Timeline, step: Step, mut v: ui.View<Msg>, t: widget.theme.Theme, zone: i64, width: f32) {
+    let open = tl.opened.contains(step.id)
+    let summary = if tl.reveal { step.summary.clone() }
+        else if step.kind is .Request { desktop.response.pane.safe_url(step.summary) }
+        else { desktop.response.pane.safe_text(step.summary) }
+    let stamp = if step.at > 0 { desktop.response.stream.time_of_day(step.at, zone) } else { "" }
+    let delta = if step.elapsed > 0 { "+${desktop.response.pane.time(step.elapsed)}" } else { "" }
+    let surface = v.style(ui.Style { hover_bg: .Some(t.panel), focus_for: v.scope_id().child("step${step.id}"), border_w: 1.0, border: .Some(ui.Color.clear()), pressed_border: .Some(t.flare), clip_children: true })
+    v.row("step${step.id}", ui.Box { h: .Fixed(30.0), align: .Center, gap: t.sm, style: surface, pad: ui.Insets.xy(t.xs, 0.0) }) { mut v =>
+        v.text("fold", if open { "▾" } else { "▸" }, v.style(ui.Style { font: t.mono(), color: .Some(t.ash) }))
+        if step.bad { widget.control.icon(mut v, .Warning, t.flare) }
+        v.text("kind", step.title, v.style(ui.Style { font: t.label(), color: .Some(step_ink(t, step)) }))
+        v.text_box("summary", summary, .Fill, .Fixed(22.0), v.style(ui.Style { font: t.mono(), color: .Some(t.bone), clip_children: true }))
+        if !delta.is_empty() { v.text("delta", delta, v.style(ui.Style { font: t.mono(), color: .Some(t.ash) })) }
+        if !stamp.is_empty() && width >= 340.0 { v.text("clock", stamp, v.style(ui.Style { font: t.mono(), color: .Some(t.ash) })) }
+    }
+    v.on_click(.ToggleStep(step.id))
+    v.describe_label("${step.title} $summary $delta $stamp")
+    if !open { return }
+    v.col("more${step.id}", ui.Box { h: .Hug, gap: t.xs, pad: ui.Insets { left: t.lg, bottom: t.sm } }) { mut v =>
+        let detail = if tl.reveal { step.detail.clone() } else { desktop.response.pane.safe_text(step.detail) }
+        if !detail.is_empty() {
+            v.text_box("detail", detail, .Fill, .Hug, v.style(ui.Style { font: t.mono(), color: .Some(if step.bad { t.sand } else { t.bone }) }))
+        }
+        if !step.headers.is_empty() {
+            let label = match step.kind { .Request => "Metadata ที่ส่ง", .Ended => "Trailers", _ => "Metadata ที่ได้รับ" }
+            v.text("hlbl", label, v.style(ui.Style { font: t.small(), color: .Some(t.sand) }))
+            desktop.response.pane.fields(mut v, t, "hdrs${step.id}", step.headers, tl.reveal, std.num.max(80.0, width - t.lg))
+        }
+        if step.timing is .Some(tm) && tm.total > 0 {
+            desktop.response.pane.bars(mut v, t, tm, std.num.max(80.0, width - t.lg))
+        }
+    }
+}
