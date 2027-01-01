@@ -22,6 +22,6 @@ Call [recognise_folder](../source/API.md) on the result before opening anything.
 - Single-disk ZIP or ZIP64, stored or raw DEFLATE, with or without signed or unsigned data descriptors. Local records must cover the bytes before the central directory without gaps. The archive comment ends at EOF.
 - UTF-8 names, Info-ZIP Unicode Path fields with matching CRC, and CP437 for unflagged names that are invalid UTF-8.
 - At most 256 MiB input, 16,384 entries, 128 MiB total unpacked, 64 MiB per entry, expansion up to 200 times per entry, 32 path components, 1,024 bytes per path and 255 per component.
-- Refuses links, special files, encrypted records, unsafe paths, case and NFC aliases, file/directory conflicts and nested ZIP signatures. CRC, declared size and consumed DEFLATE length must match.
+- Refuses links, special files, encrypted records, unsafe paths, case and NFC aliases, and file/directory conflicts. An archive in an archive is a file like any other. CRC, declared size and consumed DEFLATE length must match.
 
-Errors are Invalid, Encrypted, Method, Link, Path, Collision, Limit, Size, Checksum, Nested, Disk or Cleanup.
+Errors are Invalid, Encrypted, Method, Link, Path, Collision, Limit, Size, Checksum, Disk or Cleanup.
