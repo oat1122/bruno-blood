@@ -1,0 +1,119 @@
+// Pre-run wait reasons from `runner.plan.outlook` / `runner.batch.outlook` and `Event.Waiting` sentences.
+namespace desktop.runner
+
+/// Loaded suite and pre-analyzed script access for fast pre-run outlook updates when reordering or toggling options.
+pub struct Preview {
+    suite: runner.plan.Suite = runner.plan.Suite {}
+    layers: Vec<model.contract.VarLayer> = []
+    access: Map<str, runner.plan.Access> = Map.new()
+}
+
+/// Maximum number of requests read ahead for full script/variable outlook on the choosing screen.
+priv const PREVIEW_LIMIT: u64 = 256
+
+priv fn script_key(job: request.send.Job) -> str {
+    let out = job.context.collection.defaults.script.lua.clone()
+    for f in job.context.folders { out.push("\0"); out.push(f.defaults.script.lua) }
+    out.push("\0")
+    out.push(job.request.script.lua)
+    out
+}
+
+/// Builds a `Preview` on a worker using `runner.batch.outlook` / `runner.pipeline.access`.
+priv fn build_preview(move source: Source, selection: runner.plan.Selection, kit: runner.pipeline.Kit) -> Preview
+    needs { model.contract.Files, model.contract.Secrets } {
+    let Source { items, context, layers, edits, workspace, send_cookies, store_cookies, .. } = move source
+    let barred = desktop.catalog.admit(mut context)
+    let suite = runner.plan.load(items, move context, selection)
+    suite.workspace = move workspace
+    suite.send_cookies = send_cookies
+    suite.store_cookies = store_cookies
+    for i in 0..suite.entries.len() {
+        let id = suite.entries[i].request.id
+        if edits.find_index({ r => r.id == id }) is .Some(at) {
+            let name = suite.entries[i].request.name.clone()
+            suite.entries[i].request = edits[at].clone()
+            suite.entries[i].request.name = move name
+        }
+        if !barred.is_empty() { suite.entries[i].problem = barred.clone() }
+    }
+    let access = Map.new<str, runner.plan.Access>()
+    let terms = runner.plan.Terms { layers: layers.clone() }
+    let _ = runner.plan.outlook(suite, terms) { job =>
+        let key = script_key(job)
+        if access.get_cloned(key) is .Some(found) { found }
+        else {
+            let found = runner.pipeline.access(kit, job)
+            access.insert(key, found.clone())
+            found
+        }
+    }
+    Preview { suite: move suite, layers, access: move access }
+}
+
+/// Effective `parallel` label of `items[i]`, inheriting from parent folders without reading files.
+priv fn effective_parallel(items: Vec<model.Item>, i: u64) -> model.Parallel {
+    let label = items[i].parallel
+    let parent = items[i].parent
+    while parent.exists() {
+        let .Some(at) = items.find_index({ item => item.id == parent }) else { break }
+        label = label.within(items[at].parallel)
+        parent = items[at].parent
+    }
+    label
+}
+
+/// Why everything runs serially based on the current form switches and delay field.
+priv fn form_serial(s: State) -> runner.plan.Why {
+    if s.bail { return .Bail }
+    if s.serial { return .Serial }
+    if whole(s.delay, 1, 600_000).is_some() { return .Delay }
+    .Nothing
+}
+
+/// Recomputes why each chosen request will wait in the current order.
+priv fn refresh_outlook(mut s: State) {
+    s.outlook.clear()
+    let chosen: Vec<Item> = [item.clone() for item in s.items if !s.off.contains(item.id)]
+    if chosen.len() < 2 { return }
+    let terms = runner.plan.Terms { all: form_serial(s) }
+    let holds = if s.preview is .Some(held) {
+        let p = held.get()
+        terms.layers = p.layers.clone()
+        let by_id = Map.new<model.Id, u64>()
+        for i in 0..p.suite.entries.len() { by_id.insert(p.suite.entries[i].request.id, i) }
+        let sub = runner.plan.Suite {
+            context: p.suite.context.clone(), folders: p.suite.folders.clone()
+            workspace: p.suite.workspace.clone(), send_cookies: p.suite.send_cookies, store_cookies: p.suite.store_cookies
+        }
+        for item in chosen {
+            if by_id.lookup(item.id) is .Some(at) { sub.entries.push(p.suite.entries[at].clone()) }
+            else { sub.entries.push(.{ request: .{ id: item.id, name: item.name.clone(), method: item.method.clone(), kind: item.kind, parallel: item.parallel } }) }
+        }
+        runner.plan.outlook(sub, terms) { job =>
+            p.access.get_cloned(script_key(job)) ?? runner.plan.Access { checks_only: true }
+        }
+    } else {
+        let sub = runner.plan.Suite {
+            entries: [.{ request: .{ id: item.id, name: item.name.clone(), method: item.method.clone(), kind: item.kind, parallel: item.parallel } } for item in chosen]
+        }
+        runner.plan.outlook(sub, terms) { _ => runner.plan.Access { checks_only: true } }
+    }
+    for i in 0..holds.len() {
+        let h = holds[i]
+        if h.why is .Nothing { continue }
+        let who = if h.by == i || h.by >= chosen.len() { "" } else { chosen[h.by].name.clone() }
+        let text = h.why.text(who, h.variable)
+        if !text.is_empty() { s.outlook.insert(chosen[i].id, move text) }
+    }
+}
+
+/// The pre-run wait explanation for a request in the choosing list, or empty when it can go right away.
+pub fn State.outlook_of(s: State, id: model.Id) -> str { s.outlook.get_cloned(id) ?? "" }
+
+/// Short Thai sentence for an `Event.Waiting`, or empty when `because` is `Nothing`.
+priv fn wait_sentence(names: Vec<str>, index: u64, because: runner.plan.Why, by: u64, variable: str) -> str {
+    if because is .Nothing { return "" }
+    let who = if by == index || by >= names.len() { "" } else { names[by].clone() }
+    because.text(who, variable)
+}

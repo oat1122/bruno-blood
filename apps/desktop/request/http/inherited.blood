@@ -1,5 +1,56 @@
 namespace desktop.request.http
 
+priv struct RuntimeHeader {
+    name: str
+    value: str
+    omittable: bool
+    enabled: bool
+    note: str = ""
+}
+
+priv fn is_header_omitted(s: State, name: str) -> bool {
+    s.document.settings.omit_headers.any({ key => std.text.eq_ignore_ascii_case(key, name) })
+}
+
+priv fn is_header_claimed(s: State, name: str) -> bool {
+    s.document.headers.any({ r => r.enabled && std.text.eq_ignore_ascii_case(r.name, name) })
+        || s.inherited.any({ r => r.enabled && std.text.eq_ignore_ascii_case(r.name, name) })
+}
+
+/// Automatic headers added by the app at send time that are not overridden by user or inherited headers.
+priv fn runtime_headers(s: State) -> Vec<RuntimeHeader> {
+    if s.root || s.inner || !(s.document.kind is .Http | .Graphql) { return [] }
+    let out: Vec<RuntimeHeader> = []
+    let fixed: Vec<(str, str, bool)> = [
+        ("Accept", "application/json, text/plain, */*", true)
+        ("User-Agent", request.AGENT.clone(), true)
+        ("Accept-Encoding", "gzip, compress, deflate, br", true)
+    ]
+    if !(s.document.settings.http_version is .Http2) {
+        fixed.push(("Connection", "keep-alive", true))
+    }
+    for (name, value, omittable) in move fixed {
+        if is_header_claimed(s, name) { continue }
+        out.push(RuntimeHeader { name: name.clone(), value, omittable, enabled: !is_header_omitted(s, name) })
+    }
+    if !(s.document.body.mode is .None) && !is_header_claimed(s, "Content-Type") {
+        let mime = request.prepare.media(s.document.body.mode)
+        if !mime.is_empty() {
+            out.push(RuntimeHeader { name: "Content-Type", value: mime, omittable: false, enabled: true, note: "ตามชนิดของ body" })
+        }
+    }
+    out
+}
+
+priv fn toggle_runtime_header(mut s: State, name: str) -> Action {
+    let was = is_header_omitted(s, name)
+    s.document.settings.omit_headers.retain { key => !std.text.eq_ignore_ascii_case(key, name) }
+    if !was { s.document.settings.omit_headers.push(name.clone()) }
+    // Keep the Settings tab's Omit text field synchronized with this toggle.
+    let _ = s.fields.remove(.Omit)
+    .Changed
+}
+
 priv fn inherited_headers(s: State, mut v: ui.View<Msg>, layout: Layout) {
     let rows: Vec<model.Pair> = []
     for row in s.inherited {
@@ -8,20 +59,56 @@ priv fn inherited_headers(s: State, mut v: ui.View<Msg>, layout: Layout) {
         rows.retain { r => !std.text.eq_ignore_ascii_case(r.name, row.name) }
         rows.push(row.clone())
     }
-    if rows.is_empty() { return grid(s, mut v, layout) }
     let t = layout.theme
-    let h = std.num.min(78.0, rows.len().to_f32()*26.0)
-    v.col("above", ui.Box { h: .Fixed(h) }) { mut v =>
-        v.scroll("inherited", ui.Box.fill()) { mut v =>
-            for row in rows {
-                v.row("${row.id.number()}", ui.Box { h: .Fixed(26.0), gap: t.sm, align: .Center }) { mut v =>
-                    v.text("source", "สืบทอด", v.style(ui.Style { font: t.label(), color: .Some(t.ash) }))
-                    let value = if credential(row.name) { "••••" } else { row.value.clone() }
-                    v.text_box("pair", "${row.name}: $value", .Fill, .Fixed(26.0), v.style(ui.Style { font: t.mono(), color: .Some(t.ash), clip_children: true }))
+    let above_h = if rows.is_empty() { 0.0f32 } else { std.num.min(78.0, rows.len().to_f32() * 26.0) }
+    if !rows.is_empty() {
+        v.col("above", ui.Box { h: .Fixed(above_h) }) { mut v =>
+            v.scroll("inherited", ui.Box.fill()) { mut v =>
+                for row in rows {
+                    v.row("${row.id.number()}", ui.Box { h: .Fixed(26.0), gap: t.sm, align: .Center }) { mut v =>
+                        v.text("source", "สืบทอด", v.style(ui.Style { font: t.label(), color: .Some(t.ash) }))
+                        let value = if credential(row.name) { "••••" } else { row.value.clone() }
+                        v.text_box("pair", "${row.name}: $value", .Fill, .Fixed(26.0), v.style(ui.Style { font: t.mono(), color: .Some(t.ash), clip_children: true }))
+                    }
+                }
+            }
+        }
+        if above_h < rows.len().to_f32() * 26.0 { widget.form.reader(mut v, "Header ที่สืบทอด") { turn => .Read(turn) } }
+    }
+    let auto = if layout.embedded || s.grid.bulk || s.grid.is_expanded() { [] } else { runtime_headers(s) }
+    let runtime_h = if auto.is_empty() { 0.0f32 } else if !s.show_runtime { 28.0f32 } else {
+        let want = 28.0 + std.num.min(116.0, auto.len().to_f32() * 28.0)
+        std.num.min(want, std.num.max(28.0, layout.size.h - above_h - 140.0))
+    }
+    let grid_h = std.num.max(0.0, layout.size.h - above_h - runtime_h)
+    grid(s, mut v, Layout { theme: t.clone(), size: ui.Size.new(layout.size.w, grid_h) })
+    if auto.is_empty() { return }
+    let active_count = auto.count({ h => h.enabled })
+    let arrow = if s.show_runtime { "▾" } else { "▸" }
+    let head_st = v.style(ui.Style { font: t.small(), color: .Some(t.ash), bg: .Some(t.panel), hover_bg: .Some(t.raised), pad: ui.Insets.xy(t.sm, 4.0), corners: .Sharp })
+    v.col("runtime", ui.Box { h: .Fixed(runtime_h), style: v.style(ui.Style { border_w: 1.0, border: .Some(t.line), bg: .Some(t.void) }) }) { mut v =>
+        v.button_box("toggle", "$arrow Header ที่แอปเติมให้อัตโนมัติ ($active_count/${auto.len()})", .Fill, .Fixed(26.0), head_st, .ToggleRuntime)
+        if !s.show_runtime || runtime_h <= 28.0 { return }
+        let small = widget.theme.Theme { row: 26.0, ..t.clone() }
+        v.scroll("list", ui.Box.fill()) { mut v =>
+            for h in auto {
+                let ink = if h.enabled { t.ash } else { t.ash.with_alpha(0.55) }
+                let key = std.text.ascii_lower_str(h.name)
+                v.row(key, ui.Box { h: .Fixed(28.0), gap: t.sm, align: .Center, pad: ui.Insets.xy(t.sm, 0.0) }) { mut v =>
+                    if h.omittable {
+                        widget.control.switch(mut v, small, .{ key: "on", label: "", checked: h.enabled }, .OmitRuntime(h.name.clone()))
+                        v.describe_label("ส่ง ${h.name} อัตโนมัติ")
+                    } else {
+                        v.text_box("fixed", "อัตโนมัติ", .Fixed(46.0), .Hug, v.style(ui.Style { font: t.small(), color: .Some(t.ash) }))
+                    }
+                    v.text_box("pair", "${h.name}: ${h.value}", .Fill, .Fixed(26.0), v.style(ui.Style { font: t.mono(), color: .Some(ink), clip_children: true }))
+                    if !h.enabled {
+                        v.text("off", "ปิดไว้", v.style(ui.Style { font: t.small(), color: .Some(t.sand) }))
+                    } else if !h.note.is_empty() {
+                        v.text("note", h.note, v.style(ui.Style { font: t.small(), color: .Some(t.ash) }))
+                    }
                 }
             }
         }
     }
-    if h < rows.len().to_f32()*26.0 { widget.form.reader(mut v, "Header ที่สืบทอด") { turn => .Read(turn) } }
-    grid(s, mut v, Layout { theme: t.clone(), size: ui.Size.new(layout.size.w, std.num.max(0.0, layout.size.h-h)) })
 }

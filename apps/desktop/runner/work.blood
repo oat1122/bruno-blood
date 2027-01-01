@@ -21,6 +21,8 @@ pub struct Source {
 pub enum Job {
     /// Finds out what the list shows.
     List { run: u64, items: Vec<model.Item>, selection: runner.plan.Selection }
+    /// Finds out what the list shows, and builds a pre-run outlook when the list is small enough.
+    ListSource { run: u64, source: Source, selection: runner.plan.Selection }
     /// Reads the files.
     Load { run: u64, source: Source, selection: runner.plan.Selection }
     Fire { run: u64, suite: runner.plan.Suite, options: runner.batch.Options, trusted: bool }
@@ -30,6 +32,8 @@ pub enum Job {
 
 pub enum Done {
     Listed { run: u64, items: Vec<Item> }
+    /// Pre-run outlook data matching the latest list run.
+    Outlook { run: u64, preview: Box<Preview> }
     /// Ready to go, except for the values of `names`, which the person has to give.
     Loaded { run: u64, suite: runner.plan.Suite, names: Vec<str> }
     /// What happened since the last one. It also comes when nothing did, so that the bars grow.
@@ -43,6 +47,8 @@ pub struct Step {
     row: u64
     now: u64
     what: What
+    /// Short Thai sentence from `Event.Waiting` (`runner.plan.Why.text`), when present.
+    note: str = ""
     /// What went over the network for a row that is over, without the bodies of the answers. The secrets are hidden,
     /// cookies outside of their headers are not.
     wire: Vec<model.contract.Exchange> = []
@@ -76,6 +82,14 @@ pub fn work(move job: Job, tools: Tools, post: |move Done| -> ()) needs {
 } {
     match move job {
         .Halt(_) => {}
+        .ListSource { run, source, selection } => {
+            let items = [item_of(source.items, i) for i in runner.plan.places(source.items, selection)]
+            let count = items.len()
+            post(.Listed { run, items: move items })
+            if count > 1 && count <= PREVIEW_LIMIT && tools.kit is .Some(kit) {
+                post(.Outlook { run, preview: Box.new(build_preview(move source, selection, kit)) })
+            }
+        }
         .Fire { run, suite, options, trusted } => {
             let .Some(kit) = tools.kit else {
                 post(.Ended { run, now: 0, total: .{ stopped: true, problems: ["เตรียมตัวรันสคริปต์ไม่สำเร็จ ปิดแล้วเปิดแอปใหม่"] }, changes: [] })
@@ -145,6 +159,7 @@ priv fn courier(hub: request.send.Hub) needs {
 pub fn answer(move job: Job) -> Option<Done> needs { model.contract.Files, model.contract.Secrets } {
     match move job {
         .List { run, items, selection } => .Some(.Listed { run, items: [item_of(items, i) for i in runner.plan.places(items, selection)] })
+        .ListSource { run, source, selection } => .Some(.Listed { run, items: [item_of(source.items, i) for i in runner.plan.places(source.items, selection)] })
         .Load { run, source, selection } => {
             let Source { items, context, layers, suspects, edits, workspace, send_cookies, store_cookies } = move source
             let barred = desktop.catalog.admit(mut context)
@@ -174,7 +189,10 @@ pub fn answer(move job: Job) -> Option<Done> needs { model.contract.Files, model
 
 priv fn item_of(items: Vec<model.Item>, i: u64) -> Item {
     let item = items[i]
-    Item { id: item.id, name: item.name.clone(), method: item.method.clone(), kind: if item.kind is .Request(kind) { kind } else { .Http }, folder: above(item.path) }
+    Item {
+        id: item.id, name: item.name.clone(), method: item.method.clone()
+        kind: if item.kind is .Request(kind) { kind } else { .Http }, folder: above(item.path), parallel: effective_parallel(items, i)
+    }
 }
 
 priv fn fire(order: Order, halts: std.sync.Channel<u64>, post: |move Done| -> ())
@@ -212,7 +230,8 @@ priv fn watched(order: Order, halts: std.sync.Channel<u64>, stop: runner.batch.S
 
 priv fn reported(order: Order, stop: runner.batch.Stop, board: std.sync.Mutex<Vec<Step>>, start: u64) -> runner.batch.Summary
     needs { request.send.Sends, request.cookie.Cookies, runner.pipeline.Outside, std.tasks.Tasks } {
-    provide { runner.batch.Steps.Scripts(order.kit, order.rights), Log(board, start, order.suite.entries.len()) } {
+    let names = [e.request.name.clone() for e in order.suite.entries]
+    provide { runner.batch.Steps.Scripts(order.kit, order.rights), Log(board, start, order.suite.entries.len(), names) } {
         runner.batch.run(order.suite, order.options, stop)
     }
 }
@@ -220,14 +239,18 @@ priv fn reported(order: Order, stop: runner.batch.Stop, board: std.sync.Mutex<Ve
 priv fn taken(board: std.sync.Mutex<Vec<Step>>) -> Vec<Step> { board.with { mut steps => std.mem.take(mut steps) } }
 
 /// Keeps what the runner reports for the next look.
-priv layer Log(board: std.sync.Mutex<Vec<Step>>, start: u64, count: u64): runner.batch.Reports {
+priv layer Log(board: std.sync.Mutex<Vec<Step>>, start: u64, count: u64, names: Vec<str>): runner.batch.Reports {
     fn emit(move event: runner.batch.Event) {
         let now = std.perf.now_ns() - start
         let wire: Vec<model.contract.Exchange> = []
+        let note = ""
         let (at, what) = match move event {
-            // Every row begins like this.
-            .State(_) | .Waiting { why: .Queue, .. } => return
-            .Waiting { at, why } => (at, What.Waiting(why))
+            .State(_) => return
+            .Waiting { at, why, variable, because, by, .. } => {
+                if why is .Queue && because is .Nothing { return }
+                note = wait_sentence(names, at.index, because, by, variable)
+                (at, What.Waiting(why))
+            }
             .Running(at) => (at, What.Running)
             .Result { at, result, reason, printed, speakers } => {
                 wire = std.mem.take(mut result.timeline.exchanges)
@@ -235,6 +258,6 @@ priv layer Log(board: std.sync.Mutex<Vec<Step>>, start: u64, count: u64): runner
                 (at, What.Over(row_of(move result, wire, reason, move printed, speakers)))
             }
         }
-        board.with { mut steps => steps.push(Step { row: at.round.to_u64() * count + at.index, now, what: move what, wire: move wire }) }
+        board.with { mut steps => steps.push(Step { row: at.round.to_u64() * count + at.index, now, what: move what, note: move note, wire: move wire }) }
     }
 }
