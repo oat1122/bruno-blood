@@ -1,0 +1,126 @@
+namespace desktop.response
+
+priv struct Preference { tab: model.Id, style: desktop.response.body.Format, query: str }
+
+priv struct Reading {
+    style: desktop.response.body.Format = .Auto
+    menu: bool = false
+    ask: bool = false
+    filtering: bool = false
+    query: ui.TextField = ui.TextField {}
+    message: str = ""
+    pending: bool = false
+    away: bool = false
+    node: Option<bool> = .None
+}
+
+priv fn preference(s: State, id: model.Id) -> Reading {
+    let r = Reading {}
+    for p in s.choices {
+        if p.tab != id { continue }
+        r.style = p.style
+        r.query.set(p.query)
+        r.filtering = p.style is .Auto | .Json && !p.query.is_empty()
+        r.pending = r.filtering || !(p.style is .Auto)
+    }
+    r
+}
+
+priv fn revise(mut s: State, i: u64) {
+    let tab = s.replies[i].tab
+    let style = s.replies[i].reading.style
+    let query = s.replies[i].reading.query.value.clone()
+    s.choices.retain { p => p.tab != tab }
+    s.choices.push(Preference { tab, style, query })
+    s.replies[i].reading.pending = true
+    s.replies[i].reading.message = ""
+    if s.replies[i].reading.away { s.interrupt = true }
+}
+
+/// One worker owns the source until it returns, including on cancellation.
+pub struct Inspection {
+    priv turn: u64
+    priv ready: desktop.response.body.Ready
+    priv style: desktop.response.body.Format
+    priv mime: str
+    priv path: str
+    priv node: Option<bool>
+    priv caret: u64
+    priv shown: desktop.response.body.Mode
+    priv message: str = ""
+    priv copied: Option<str> = .None
+}
+
+priv fn schedule(mut s: State) {
+    if s.scanning.is_some() { return }
+    for r in mut s.replies {
+        if !r.reading.pending || !(r.stage is .Done) { continue }
+        let mime = r.header("content-type")
+        let ready = std.mem.replace(mut r.body.ready, .{ kind: .Text })
+        let path = if r.reading.filtering { r.reading.query.value.clone() } else { "" }
+        s.pending.push(.Inspect(Inspection {
+            turn: r.turn, ready, style: r.reading.style, mime, path, node: std.mem.take(mut r.reading.node)
+            caret: r.body.page.selection().head, shown: r.body.mode
+        }))
+        s.scanning = .Some(r.turn)
+        r.reading.pending = false
+        r.reading.away = true
+        return
+    }
+}
+
+/// Pass the cancellation to the disk worker without waiting for its queue.
+pub fn interrupt(mut s: State) -> bool { std.mem.replace(mut s.interrupt, false) }
+
+/// Filter, reinterpret or copy a node away from the window thread.
+pub fn inspect(move input: Inspection, stop: std.sync.Atomic<bool>) -> Done needs { desktop.response.body.Pictures } {
+    let w = move input
+    if w.node is .Some(path) {
+        w.copied = at_caret(w, path)
+        return .Read(move w)
+    }
+    if w.ready.style != w.style {
+        let bytes = (move w.ready).into_raw()
+        let limit = std.num.max(33554432, bytes.len() / 2 * 5)
+        w.ready = desktop.response.body.read_as(move bytes, w.mime, .{ style: w.style, limit })
+        if w.ready.kind is .Image { w.ready.picture = desktop.response.body.Pictures.decode(w.ready.bytes) }
+    }
+    w.ready.result = ""
+    if w.path.is_empty() || !(w.ready.kind is .Json) { return .Read(move w) }
+    let hits = desktop.response.jsonpath.filter(w.ready.text, w.path, stop)
+    if !hits.problem.is_empty() { w.message = move hits.problem }
+    else if !stop.load(.Acquire) {
+        w.message = "พบ ${hits.count} รายการ"
+        match desktop.response.body.lay_out_until(hits.text, 67108864, stop) {
+            .Laid(bytes) => w.ready.result = bytes.into_str_lossy()
+            .AsIs => w.ready.result = move hits.text
+            .TooLarge => w.message = "ผลจัดบรรทัดเกิน 64 MiB"
+            .Broken { .. } => w.message = "อ่าน JSON ไม่ได้"
+        }
+    }
+    .Read(move w)
+}
+
+priv fn at_caret(w: Inspection, path: bool) -> Option<str> from {} {
+    let text = desktop.response.body.words(w.shown, w.ready).to_owned()
+    if w.ready.kind is .Markup { return desktop.response.body.element(text, w.caret, path) }
+    let value = desktop.response.jsonpath.node(text, w.caret, path) ?? return .None
+    .Some(move value)
+}
+
+priv fn complete(mut s: State, move w: Inspection) -> Option<widget.control.Notice> {
+    if s.scanning != .Some(w.turn) { return .None }
+    s.scanning = .None
+    let .Some(i) = s.replies.find_index({ r => r.turn == w.turn }) else { return .None }
+    s.replies[i].reading.away = false
+    if w.node.is_some() || s.replies[i].reading.pending {
+        s.replies[i].body.ready = move w.ready
+        if w.node.is_none() { return .None }
+        if w.copied.is_none() { return .Some(.Error("ไม่พบค่าที่เคอร์เซอร์")) }
+        s.copied = move w.copied
+        return .Some(.Success("คัดลอกแล้ว"))
+    }
+    s.replies[i].reading.message = move w.message
+    s.replies[i].body.show(move w.ready)
+    .None
+}

@@ -41,9 +41,22 @@ priv const SENDS: u64 = 8
 priv const READERS: u64 = 32
 
 /// Takes the jobs for the disk until the queue closes. Each result wakes the window through `writer`.
-priv fn worker(work: std.sync.Channel<desktop.shell.Job>, replies: std.sync.Channel<desktop.shell.Completion>, writer: std.os.Fd)
-    needs { desktop.catalog.Catalog, model.contract.Files, desktop.response.body.Pictures, desktop.settings.Store, store.history.History, std.sys.Net, std.sys.Random, std.sys.Clock } {
-    while (try work.recv()) is .Ok(job) {
+priv fn worker(queue: Queue, dir: str)
+    needs { desktop.catalog.Catalog, model.contract.Files, desktop.response.body.Pictures, desktop.settings.Store, store.history.History, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Fs } {
+    let replies = queue.replies
+    let writer = queue.writer
+    let files: Vec<str> = []
+    while (try queue.files.recv()) is .Ok(job) {
+        if job is .Reply(.Inspect(_)) | .Reply(.External(_)) {
+            let .Reply(task) = move job else { continue }
+            let answer = match move task {
+                .Inspect(work) => desktop.response.inspect(move work, queue.interrupt)
+                .External(p) => desktop.response.Done.Written(desktop.response.temporary(dir, p, mut files))
+                _ => continue
+            }
+            if replies.send(.Replied(move answer)) is .Ok(_) { let _ = std.sys.Net.send(writer, [1u8]) ?? continue }
+            continue
+        }
         let known: Option<desktop.shell.Completion> = match job {
             .Past { from, past } => .Some(desktop.shell.keep_sent(.Sent { from, past: past.clone() }))
             .Recall { number, entry } => .Some(desktop.shell.recall(number, entry))
@@ -61,6 +74,7 @@ priv fn worker(work: std.sync.Channel<desktop.shell.Job>, replies: std.sync.Chan
             if replies.send(move answer) is .Ok(_) { let _ = try std.sys.Net.send(writer, [1u8]) }
         }
     }
+    desktop.response.remove_previews(files)
 }
 
 // The send veil is handed out only once, to the reader that also prepares history.
@@ -215,6 +229,7 @@ priv fn switchboard(hub: request.websocket.Hub, lines: std.sync.Channel<desktop.
 
 @derive(Copy)
 priv struct Queue {
+    interrupt: view std.sync.Atomic<bool>
     lookup: view desktop.search.Worker
     assistant: view std.sync.Channel<desktop.ai.Work>
     files: view std.sync.Channel<desktop.shell.Job>
@@ -393,9 +408,11 @@ priv fn drive(mut s: desktop.shell.State, queue: Queue, mut measure: desktop.she
         desktop.ai.dispatch(mut s.assistant, queue.assistant, s.settings.values)
         for key in move desktop.settings.key_jobs(mut s.settings) { let _ = queue.assistant.send(.Key(move key)) }
         let panel = desktop.shell.shows_panel(s)
+        if desktop.response.interrupt(mut s.replies) { set_interrupt(queue.interrupt, true) }
         let jobs = desktop.shell.jobs(mut s)
         if panel || !jobs.is_empty() { r.invalidate_all(); r.wake_now() }
         for job in move jobs {
+            if job is .Reply(.Inspect(_)) { set_interrupt(queue.interrupt, false) }
             if job is .Cookies(work) {
                 if queue.cookies.send(work.clone()) is .Err(_) { return }
                 continue
@@ -470,10 +487,12 @@ priv fn run(mut measure: desktop.shell.Measurement, sync_home: str, move given: 
     defer brain.release()
     let lookup = desktop.search.Worker.new()
     defer lookup.release()
-    let queue = Queue { lookup, assistant, syncs, fetching, files, sends, folders, loads, stop, runs, halts, scripts, replies, cookies, gits, terminals, bell, mocks, lines, transfer, reader, writer }
+    let temp = scratch()
+    let interrupt = std.sync.Atomic.new(false)
+    let queue = Queue { interrupt, lookup, assistant, syncs, fetching, files, sends, folders, loads, stop, runs, halts, scripts, replies, cookies, gits, terminals, bell, mocks, lines, transfer, reader, writer }
     scope {
         let quiet = fork { beside(queue, sync_home) }
-        let desk = fork { worker(files, replies, writer) }
+        let desk = fork { worker(queue, temp) }
         // One more, which carries the connections of HTTP/2.
         let couriers = [fork { courier(hub)? } for _ in 0..SENDS + 1]
         let names = [fork { request.send.resolve(hub) } for _ in 0..2]
@@ -493,6 +512,7 @@ priv fn run(mut measure: desktop.shell.Measurement, sync_home: str, move given: 
         let kept = try desktop.session.Store.write(desktop.shell.snapshot(s))
         if desktop.shell.unsaved_settings(s) is .Some(values) { let _ = keep(values) }
         folders.close()
+        interrupt.store(true, .Release)
         files.close()
         sends.close()
         hub.stop()
@@ -701,3 +721,5 @@ priv fn searching(w: desktop.search.Worker, writer: std.os.Fd)
         }
     }
 }
+
+priv fn set_interrupt(stop: std.sync.Atomic<bool>, value: bool) { stop.store(value, .Release) }
