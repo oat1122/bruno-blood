@@ -1,0 +1,287 @@
+namespace collection.edit
+
+priv struct RvCut {
+    limit: u64
+    calls: u64 = 0
+    tripped: bool = false
+    kind: model.contract.FileErrorKind
+}
+
+priv fn rv_tick(state: Shared<Mutex<RvCut>>, path: str) fails { model.contract.FileError } {
+    let hit: Option<model.contract.FileErrorKind> = state.with_mutex { mut s =>
+        if s.tripped || s.calls >= s.limit {
+            s.tripped = true
+            .Some(s.kind)
+        } else {
+            s.calls += 1
+            .None
+        }
+    }
+    if hit is .Some(kind) { fail model.contract.FileError { kind, path: path.clone(), detail: "cut" } }
+}
+
+/// Cuts every mutating call once `limit` mutations have happened (simulates abrupt stop or full disk).
+priv layer RvCutAt(state: Shared<Mutex<RvCut>>): model.contract.Files needs { model.contract.Files } {
+    fn write(path: str, content: [u8]) fails { model.contract.FileError } { rv_tick(state, path)?; model.contract.Files.write(path, content)? }
+    fn create(path: str, content: [u8]) fails { model.contract.FileError } { rv_tick(state, path)?; model.contract.Files.create(path, content)? }
+    fn replace(path: str, was: [u8], content: [u8]) fails { model.contract.FileError } { rv_tick(state, path)?; model.contract.Files.replace(path, was, content)? }
+    fn supersede(path: str, content: [u8]) fails { model.contract.FileError } { rv_tick(state, path)?; model.contract.Files.supersede(path, content)? }
+    fn remove(path: str, was: [u8]) fails { model.contract.FileError } { rv_tick(state, path)?; model.contract.Files.remove(path, was)? }
+    fn make_folder(path: str) fails { model.contract.FileError } { rv_tick(state, path)?; model.contract.Files.make_folder(path)? }
+    fn move_to(from: str, to: str) fails { model.contract.FileError } { rv_tick(state, to)?; model.contract.Files.move_to(from, to)? }
+    fn trash(path: str) fails { model.contract.FileError } { rv_tick(state, path)?; model.contract.Files.trash(path)? }
+    fn dissolve(path: str) fails { model.contract.FileError } { rv_tick(state, path)?; model.contract.Files.dissolve(path)? }
+    fn remember(plan: [u8]) -> str fails { model.contract.FileError } { rv_tick(state, "plan")?; model.contract.Files.remember(plan)? }
+    fn forget(name: str) fails { model.contract.FileError } { rv_tick(state, name)?; model.contract.Files.forget(name)? }
+    fn follow(name: str, made: Vec<model.contract.Made>, paths: Vec<str>) fails { model.contract.FileError } { rv_tick(state, name)?; model.contract.Files.follow(name, made, paths)? }
+    fn secure(name: str) fails { model.contract.FileError } { rv_tick(state, name)?; model.contract.Files.secure(name)? }
+    ..
+}
+
+/// Denies every write/create/mkdir/move under `prefix` (simulates a read-only folder).
+priv layer RvReadOnly(prefix: str): model.contract.Files needs { model.contract.Files } {
+    fn write(path: str, content: [u8]) fails { model.contract.FileError } { rv_deny(prefix, path)?; model.contract.Files.write(path, content)? }
+    fn create(path: str, content: [u8]) fails { model.contract.FileError } { rv_deny(prefix, path)?; model.contract.Files.create(path, content)? }
+    fn replace(path: str, was: [u8], content: [u8]) fails { model.contract.FileError } { rv_deny(prefix, path)?; model.contract.Files.replace(path, was, content)? }
+    fn make_folder(path: str) fails { model.contract.FileError } { rv_deny(prefix, path)?; model.contract.Files.make_folder(path)? }
+    fn move_to(from: str, to: str) fails { model.contract.FileError } { rv_deny(prefix, to)?; model.contract.Files.move_to(from, to)? }
+    ..
+}
+
+priv fn rv_deny(prefix: str, path: str) fails { model.contract.FileError } {
+    if path == prefix || path.starts_with("$prefix/") {
+        fail model.contract.FileError { kind: .Denied, path: path.clone(), detail: "read-only" }
+    }
+}
+
+/// Enforces the 255-byte per-segment filename limit of APFS/ext4 on `Files.Fake`.
+priv layer RvNameMax: model.contract.Files needs { model.contract.Files } {
+    fn create(path: str, content: [u8]) fails { model.contract.FileError } { rv_check_len(path)?; model.contract.Files.create(path, content)? }
+    fn move_to(from: str, to: str) fails { model.contract.FileError } { rv_check_len(from)?; rv_check_len(to)?; model.contract.Files.move_to(from, to)? }
+    fn remove(path: str, was: [u8]) fails { model.contract.FileError } { rv_check_len(path)?; model.contract.Files.remove(path, was)? }
+    ..
+}
+
+priv fn rv_check_len(path: str) fails { model.contract.FileError } {
+    for seg in path.split("/") {
+        if seg.len() > 255 { fail model.contract.FileError { kind: .Other, path: path.clone(), detail: "ENAMETOOLONG" } }
+    }
+}
+
+/// Returns unfinished plans in oldest-first order (as Journal does on equal mtime before the fix).
+priv layer RvReversedPlans: model.contract.Files needs { model.contract.Files } {
+    fn unfinished() -> Vec<(str, Vec<u8>)> fails { model.contract.FileError } {
+        let all = model.contract.Files.unfinished()?
+        [all[all.len() - 1 - i].clone() for i in 0..all.len()]
+    }
+    ..
+}
+
+/// Fails on a target move and then keeps failing undo (remove/replace) so go_through leaves main plan open.
+priv layer RvFailMoveAndUndo(target: str): model.contract.Files needs { model.contract.Files } {
+    let broken: Shared<Mutex<bool>> = Shared.new_mutex(false)
+    fn move_to(from: str, to: str) fails { model.contract.FileError } {
+        if to == target {
+            broken.with_mutex { mut b => b = true }
+            fail model.contract.FileError { kind: .NoSpace, path: to.clone(), detail: "disk full" }
+        }
+        model.contract.Files.move_to(from, to)?
+    }
+    fn remove(path: str, was: [u8]) fails { model.contract.FileError } {
+        if broken.with_mutex({ mut b => b }) && !path.contains(DRAFT) {
+            fail model.contract.FileError { kind: .NoSpace, path: path.clone(), detail: "disk full on undo" }
+        }
+        model.contract.Files.remove(path, was)?
+    }
+    ..
+}
+
+test "stopping a 20-file bulk replace at every step leaves all old or all new after recovery" {
+    let saw_old = false
+    let saw_new = false
+    for step in 0u64..120 {
+        provide { model.contract.Files.Fake, HandsOnFake, std.tasks.PoolTasks } {
+            found("")
+            model.contract.Files.make_folder("/shop/Fresh")?
+            let files = eighteen("/shop")
+            let state = Shared.new_mutex(RvCut { limit: step, kind: .Other })
+            defer Shared.release_mutex(move state)
+            let (_, err) = provide { RvCutAt(state) } { replace(files) }
+            let tripped = state.with_mutex { mut s => s.tripped }
+            let tree = open("/shop", mut collection.open.Index.empty(), [], mut model.Ids.new())?
+            let (count, odd) = arrived(files)?
+            let kept = [one.path.clone() for one in tree.left if one.fate is .Kept || one.error.is_some()]
+            assert odd == "" && kept.is_empty() && model.contract.Files.unfinished()?.is_empty()
+            assert count == 0 || count == files.len()
+            if count == 0 { saw_old = true } else { saw_new = true }
+            if !tripped {
+                assert err.is_none() && count == files.len()
+                break
+            }
+        }
+    }
+    assert saw_old && saw_new
+}
+
+test "stopping create_at with 20 files at every step leaves whole collection or none after clear_drafts" {
+    let saw_none = false
+    let saw_all = false
+    for step in 0u64..80 {
+        provide { model.contract.Files.Fake, std.tasks.PoolTasks } {
+            model.contract.FilesControl.put("/out/keep", "")
+            let state = Shared.new_mutex(RvCut { limit: step, kind: .NoSpace })
+            defer Shared.release_mutex(move state)
+            let doc: collection.format.Document = .Collection(model.Collection { name: "BulkNew" })
+            let made = provide { RvCutAt(state) } {
+                try create_at("/out/BulkNew", mut doc) { folder =>
+                    try {
+                        try {
+                            model.contract.Files.make_folder("$folder/sub")?
+                            for i in 0..20u64 { model.contract.Files.create("$folder/sub/Item $i.api", "http 1\nname: Item $i\n")? }
+                        } catch { e => fail Error.Disk(e) }
+                    }
+                }
+            }
+            let tripped = state.with_mutex { mut s => s.tripped }
+            let left = clear_drafts("/out")
+            let bad = [one.path.clone() for one in left if one.fate is .Kept || one.error.is_some()]
+            assert bad.is_empty() && model.contract.Files.unfinished()?.is_empty()
+            let names = [info.name.clone() for info in model.contract.Files.list("/out")? if info.name != "keep"]
+            assert !names.any({ n => n.starts_with(".") })
+            if names.is_empty() {
+                saw_none = true
+            } else {
+                assert names == ["BulkNew"]
+                for i in 0..20u64 { assert text_at("/out/BulkNew/sub/Item $i.api") == "http 1\nname: Item $i\n" }
+                saw_all = true
+            }
+            if !tripped {
+                assert made.is_ok() && names == ["BulkNew"]
+                break
+            }
+        }
+    }
+    assert saw_none && saw_all
+}
+
+test "full disk and read-only folder during bulk replace and create_at fail cleanly and protect rival files" {
+    // 1. Full disk (NoSpace) at every step of bulk replace recovers cleanly
+    for step in [0u64, 1, 5, 20, 25, 35, 42] {
+        provide { model.contract.Files.Fake, HandsOnFake, std.tasks.PoolTasks } {
+            found("")
+            model.contract.Files.make_folder("/shop/Fresh")?
+            let files = eighteen("/shop")
+            let state = Shared.new_mutex(RvCut { limit: step, kind: .NoSpace })
+            defer Shared.release_mutex(move state)
+            let (_, err) = provide { RvCutAt(state) } { replace(files) }
+            assert err.is_some()
+            let _ = open("/shop", mut collection.open.Index.empty(), [], mut model.Ids.new())?
+            let (count, odd) = arrived(files)?
+            assert odd == "" && (count == 0 || count == files.len()) && model.contract.Files.unfinished()?.is_empty()
+        }
+    }
+
+    // 2. Read-only destination subfolder leaves nothing changed and no drafts
+    provide { model.contract.Files.Fake, HandsOnFake, std.tasks.PoolTasks } {
+        found("")
+        model.contract.Files.make_folder("/shop/Fresh")?
+        let files = eighteen("/shop")
+        let (done, err) = provide { RvReadOnly("/shop/Fresh") } { replace(files) }
+        assert done == 0 && err is .Some(.Disk(e)) && e.kind is .Denied
+        let (count, odd) = arrived(files)?
+        assert count == 0 && odd == "" && model.contract.Files.unfinished()?.is_empty()
+    }
+
+    // 3. Read-only parent for create_at fails with Denied and leaves no drafts
+    provide { model.contract.Files.Fake } {
+        model.contract.FilesControl.put("/ro/keep", "")
+        let doc: collection.format.Document = .Collection(model.Collection { name: "RoCol" })
+        let res = provide { RvReadOnly("/ro") } { try create_at("/ro/RoCol", mut doc) { _ => .Ok(()) } }
+        assert res is .Err(.Disk(e)) && e.kind is .Denied
+        assert model.contract.Files.list("/ro")?.len() == 1 && model.contract.Files.unfinished()?.is_empty()
+    }
+
+    // 4. Rival modifying an existing file before bulk replace is never overwritten
+    provide { model.contract.Files.Fake, HandsOnFake, std.tasks.PoolTasks } {
+        found("")
+        model.contract.Files.make_folder("/shop/Fresh")?
+        let files = eighteen("/shop")
+        model.contract.FilesControl.put("/shop/One.api", "http 1\nname: Rival\n")
+        let (done, err) = replace(files)
+        assert done == 0 && err == .Some(.Changed("/shop/One.api"))
+        assert text_at("/shop/One.api") == "http 1\nname: Rival\n"
+    }
+}
+
+test "5000 new files in bulk replace succeed atomically on fake disk" {
+    provide { model.contract.Files.Fake, std.tasks.PoolTasks } {
+        model.contract.FilesControl.put("/big/collection.api", "collection 1\nname: Big\n")
+        let files: Vec<Replacement> = [.{ path: "/big/Item $i.api", was: "", text: "http 1\nname: Item $i\n" } for i in 0u64..5000]
+        let (done, err) = replace(files)
+        assert done == 5000 && err.is_none()
+        assert model.contract.Files.unfinished()?.is_empty()
+        assert text_at("/big/Item 0.api") == "http 1\nname: Item 0\n"
+        assert text_at("/big/Item 4999.api") == "http 1\nname: Item 4999\n"
+        assert ![info.name.clone() for info in model.contract.Files.list("/big")?].any({ n => n.starts_with(".") })
+    }
+}
+
+// Defect BULK-10: settle_plans runs .Draft before main plan when unfinished() returns oldest-first (equal mtime in Journal),
+// trashing waiting files and causing main plan's present_first() to see is_gone=true and strand 15 files on disk!
+test "defect: recovery settles main plan before its Draft plan even when unfinished lists Draft first" {
+    provide { model.contract.Files.Fake, HandsOnFake, std.tasks.PoolTasks } {
+        found("")
+        model.contract.Files.make_folder("/shop/Fresh")?
+        let files = eighteen("/shop")
+        let _ = provide { DeadAt("/shop/Sub/Item 16.api") } { replace(files) }
+        // Simulate a power cut where Item 5's note survived in main plan, while its move out of draft was lost (it still waits in draft).
+        let drafts = [info.name.clone() for info in model.contract.Files.list("/shop")? if info.name.starts_with(DRAFT)]
+        assert drafts.len() == 1
+        let draft = "/shop/${drafts[0]}"
+        model.contract.Files.move_to("/shop/Fresh/Item 5.api", "$draft/5 Item 5.api")?
+        // Now recover when unfinished() lists the older .Draft plan before the newer main plan.
+        let tree = provide { RvReversedPlans } { open("/shop", mut collection.open.Index.empty(), [], mut model.Ids.new())? }
+        let kept = [one.path.clone() for one in tree.left if one.fate is .Kept || one.error.is_some()]
+        let (count, odd) = arrived(files)?
+        assert count == 0 && odd == "" && kept.is_empty() && model.contract.Files.unfinished()?.is_empty()
+    }
+}
+
+// Defect BULK-11: carry_out_then unconditionally clears ready.draft and forgets ready.plan even when undo failed and left main plan open
+test "defect: carry_out_then keeps ready.draft intact when undo fails and leaves main plan open for recovery" {
+    provide { model.contract.Files.Fake, HandsOnFake, std.tasks.PoolTasks } {
+        found("")
+        model.contract.Files.make_folder("/shop/Fresh")?
+        let files = eighteen("/shop")
+        let (_, err) = provide { RvFailMoveAndUndo("/shop/Sub/Item 16.api") } { replace(files) }
+        assert err.is_some()
+        // Main plan stayed open because undo failed; its draft folder and draft plan must NOT have been deleted yet.
+        let unfinished = model.contract.Files.unfinished()?
+        assert unfinished.len() == 2
+        let drafts = [info.name.clone() for info in model.contract.Files.list("/shop")? if info.name.starts_with(DRAFT)]
+        assert drafts.len() == 1
+        // Next-start recovery cleanly rolls everything back and removes the draft.
+        let tree = open("/shop", mut collection.open.Index.empty(), [], mut model.Ids.new())?
+        let kept = [one.path.clone() for one in tree.left if one.fate is .Kept || one.error.is_some()]
+        let (count, odd) = arrived(files)?
+        assert count == 0 && odd == "" && kept.is_empty() && model.contract.Files.unfinished()?.is_empty()
+    }
+}
+
+// Defect BULK-12: spot() prepends "$at " to last_part(path), which exceeds 255-byte NAME_MAX on long valid filenames
+test "defect: bulk replace with 254-byte valid filenames keeps draft spot names within 255-byte NAME_MAX" {
+    provide { model.contract.Files.Fake, RvNameMax, std.tasks.PoolTasks } {
+        model.contract.FilesControl.put("/long/collection.api", "collection 1\nname: Long\n")
+        let files: Vec<Replacement> = []
+        for i in 0u64..18 {
+            let pad = std.text.repeat("a", 248)
+            let suffix = if i < 10 { "0$i" } else { "$i" }
+            let name = "${pad}${suffix}.api"
+            assert name.len() == 254
+            files.push(.{ path: "/long/$name", was: "", text: "http 1\nname: L$i\n" })
+        }
+        let (done, err) = replace(files)
+        assert done == 18 && err.is_none()
+        assert model.contract.Files.unfinished()?.is_empty()
+    }
+}

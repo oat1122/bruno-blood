@@ -1,0 +1,167 @@
+// Review tests for hostile WSDL inputs, recursion, limits, secrets, and silent drops.
+namespace convert.wsdl
+
+priv fn rv_wsdl_schema(inside: str) -> str {
+    schema_of(inside, "")
+}
+
+test "review wsdl: XML entity bombs never expand and time stays bounded" {
+    let prev_ns: u64 = 0
+    for rounds in [2u64, 4, 6, 8, 10] {
+        let dtd = "<!DOCTYPE d [<!ENTITY e0 \"0123456789\">"
+        for i in 1..rounds + 1 {
+            dtd.push("<!ENTITY e$i \"&e${i - 1};&e${i - 1};&e${i - 1};&e${i - 1};\">")
+        }
+        dtd.push("]>")
+        let doc = "$dtd<definitions name=\"&e$rounds;\"/>"
+        let start = std.perf.now_ns()
+        let found = alone(doc)?
+        let elapsed = std.perf.now_ns() - start
+        assert found.collection.name == "&e$rounds;"
+        assert elapsed < 1_000_000_000
+        prev_ns = elapsed
+    }
+    let _ = prev_ns
+}
+
+test "review wsdl: exponential XSD group expansion is bounded and ends cleanly" {
+    let body = "<xsd:element name=\"SignRequest\"><xsd:complexType><xsd:sequence><xsd:group ref=\"tns:G0\"/></xsd:sequence></xsd:complexType></xsd:element>"
+    for i in 0u64..20 {
+        body.push("<xsd:group name=\"G$i\"><xsd:sequence><xsd:group ref=\"tns:G${i + 1}\"/><xsd:group ref=\"tns:G${i + 1}\"/></xsd:sequence></xsd:group>")
+    }
+    body.push("<xsd:group name=\"G20\"><xsd:sequence><xsd:element name=\"leaf\" type=\"xsd:string\"/></xsd:sequence></xsd:group>")
+    let found = alone(rv_wsdl_schema(body))?
+    let xml = requests(found)[0].body.xml
+    assert xml.len() <= MOST_EXAMPLE + 2000 && xml.ends_with("</soap:Body></soap:Envelope>")
+}
+
+test "review wsdl: external entities and external schema URLs are never fetched and leak no fragments or sign-ins" {
+    // Defect: shown_address does not strip #fragment, leaking secrets in fragments and misparsing @ in fragments.
+    let dtd = "<!DOCTYPE d SYSTEM \"http://evil.invalid/dtd\"><!DOCTYPE x [<!ENTITY xx SYSTEM \"file:///etc/passwd\"><!ENTITY % pe SYSTEM \"http://evil.invalid/p.dtd\">]>"
+    let src = "$dtd${wsdl_of("<xsd:schema targetNamespace=\"http://example.com/sign\"><xsd:import namespace=\"urn:ext\" schemaLocation=\"http://user:s3cr3t@evil.invalid/a.xsd#token=fragsecret\"/><xsd:import namespace=\"urn:ext2\" schemaLocation=\"http://evil.invalid/b.xsd?xsd=1#token=fragsecret2\"/><xsd:element name=\"SignRequest\" type=\"xsd:string\"/></xsd:schema>", "element=\"tns:SignRequest\"")}"
+    assert references(src, "").is_empty()
+    let found = alone(src)?
+    let notes = details(found)
+    assert notes.contains("was not fetched")
+    assert !notes.contains("s3cr3t") && !notes.contains("fragsecret") && !notes.contains("fragsecret2")
+}
+
+test "review wsdl: complexType restricting a soapenc:Array does not panic and keeps arrayType namespace scope" {
+    // Defect: restricting a soapenc:Array truncates c.items to empty while leaving c.entry set, panicking on c.items[len - 1].
+    let types = r#"<xsd:complexType name="BaseArr">
+  <xsd:complexContent>
+    <xsd:restriction base="e:Array" xmlns:e="http://schemas.xmlsoap.org/soap/encoding/">
+      <xsd:attribute ref="e:arrayType" w:arrayType="xsd:string[]" xmlns:w="http://schemas.xmlsoap.org/wsdl/"/>
+    </xsd:restriction>
+  </xsd:complexContent>
+</xsd:complexType>
+<xsd:complexType name="SubArr">
+  <xsd:complexContent>
+    <xsd:restriction base="tns:BaseArr"/>
+  </xsd:complexContent>
+</xsd:complexType>
+<xsd:complexType name="ArrWithSeq">
+  <xsd:complexContent>
+    <xsd:restriction base="e:Array" xmlns:e="http://schemas.xmlsoap.org/soap/encoding/">
+      <xsd:sequence><xsd:element name="extra" type="xsd:int"/></xsd:sequence>
+      <xsd:attribute ref="e:arrayType" w:arrayType="p:Item[]" xmlns:w="http://schemas.xmlsoap.org/wsdl/" xmlns:p="http://example.com/sign"/>
+    </xsd:restriction>
+  </xsd:complexContent>
+</xsd:complexType>
+<xsd:complexType name="Item"><xsd:sequence><xsd:element name="v" type="xsd:int"/></xsd:sequence></xsd:complexType>
+<xsd:element name="SignRequest">
+  <xsd:complexType><xsd:sequence>
+    <xsd:element name="a" type="tns:SubArr"/>
+    <xsd:element name="b" type="tns:ArrWithSeq"/>
+  </xsd:sequence></xsd:complexType>
+</xsd:element>"#
+    let found = alone(rv_wsdl_schema(types))?
+    let body = inside_body(found)
+    assert body.contains("<a></a>") && body.contains("arrayType=\"tns:Item[1]\"")
+}
+
+test "review wsdl: self-referential SOAP array and simpleType list/union cycles terminate" {
+    let types = r#"<xsd:complexType name="SelfArr">
+  <xsd:complexContent>
+    <xsd:restriction base="e:Array" xmlns:e="http://schemas.xmlsoap.org/soap/encoding/">
+      <xsd:attribute ref="e:arrayType" w:arrayType="tns:SelfArr[]" xmlns:w="http://schemas.xmlsoap.org/wsdl/"/>
+    </xsd:restriction>
+  </xsd:complexContent>
+</xsd:complexType>
+<xsd:simpleType name="LoopList"><xsd:list itemType="tns:LoopList"/></xsd:simpleType>
+<xsd:simpleType name="LoopUnion"><xsd:union memberTypes="tns:LoopUnion xsd:int"/></xsd:simpleType>
+<xsd:complexType name="R1"><xsd:complexContent><xsd:restriction base="tns:R2"/></xsd:complexContent></xsd:complexType>
+<xsd:complexType name="R2"><xsd:complexContent><xsd:restriction base="tns:R1"/></xsd:complexContent></xsd:complexType>
+<xsd:element name="SignRequest"><xsd:complexType><xsd:sequence>
+  <xsd:element name="arr" type="tns:SelfArr"/>
+  <xsd:element name="l" type="tns:LoopList"/>
+  <xsd:element name="u" type="tns:LoopUnion"/>
+  <xsd:element name="r" type="tns:R1"/>
+</xsd:sequence></xsd:complexType></xsd:element>"#
+    let found = alone(rv_wsdl_schema(types))?
+    let body = inside_body(found)
+    assert body.contains("<l>?</l>") && body.contains("<u>?</u>") && body.contains("<r></r>")
+    assert body.contains("<!-- Recursive type detected -->")
+}
+
+test "review wsdl: depth 100,000 elements and DOCTYPE brackets fail cleanly without stack overflow" {
+    let open = "<a>".repeat(100_000)
+    let close = "</a>".repeat(100_000)
+    let deep = "<definitions>$open$close</definitions>"
+    assert (try alone(deep)) is .Err(p) && p.detail.contains("96")
+    let deep_dtd = "<!DOCTYPE d ${"[".repeat(100_000)}${"]".repeat(100_000)}><definitions name=\"ok\"/>"
+    let found = alone(deep_dtd)?
+    assert found.collection.name == "ok"
+}
+
+test "review wsdl: UTF-8 BOM in main and included files, and UTF-16 NUL bytes fail cleanly" {
+    let bom_main = "\u{FEFF}${wsdl_of("<xsd:schema targetNamespace=\"http://example.com/sign\"><xsd:include schemaLocation=\"inc.xsd\"/></xsd:schema>", "element=\"tns:SignRequest\"")}"
+    let bom_inc = "\u{FEFF}<xsd:schema xmlns:xsd=\"http://www.w3.org/2001/XMLSchema\"><xsd:element name=\"SignRequest\" type=\"xsd:int\"/></xsd:schema>"
+    assert is_wsdl(bom_main) && references(bom_main, "") == ["inc.xsd"]
+    let found = read(bom_main, [Included { place: "inc.xsd", text: bom_inc }], mut model.Ids.new())?
+    assert inside_body(found) == "<tns:SignRequest>0</tns:SignRequest>"
+    let utf16_like = "<\u{0}d\u{0}e\u{0}f\u{0}i\u{0}n\u{0}i\u{0}t\u{0}i\u{0}o\u{0}n\u{0}s\u{0}/\u{0}>"
+    assert !is_wsdl(utf16_like) && (try alone(utf16_like)) is .Err(_)
+}
+
+test "review wsdl: 50 MB WSDL in memory succeeds or fails cleanly within limits" {
+    let pad = "a".repeat(50_000_000)
+    let big_doc = "<definitions name=\"Big\" xmlns=\"http://schemas.xmlsoap.org/wsdl/\"><documentation>$pad</documentation></definitions>"
+    let found = alone(big_doc)?
+    assert found.collection.name == "Big" && found.collection.docs.len() == 50_000_000
+    let many_nodes = "<definitions>${"<a/>".repeat(1_050_000)}</definitions>"
+    assert (try alone(many_nodes)) is .Err(p) && p.detail.contains("too large")
+}
+
+test "review wsdl: nothing is lost without a word for missing attribute ref, missing header/input message, and binding policy" {
+    // Defect: missing attribute ref, missing soap:header message/part, missing input message, binding Policy/PolicyReference, and unnamed RPC part are dropped silently.
+    let wsdl = r##"<definitions xmlns="http://schemas.xmlsoap.org/wsdl/" xmlns:s="http://schemas.xmlsoap.org/wsdl/soap/"
+  xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:wsp="http://schemas.xmlsoap.org/ws/2004/09/policy" xmlns:t="urn:t" targetNamespace="urn:t">
+<types><xsd:schema targetNamespace="urn:t">
+  <xsd:element name="Req"><xsd:complexType><xsd:sequence><xsd:element name="x" type="xsd:int"/></xsd:sequence><xsd:attribute ref="t:NoSuchAttr"/></xsd:complexType></xsd:element>
+</xsd:schema></types>
+<message name="M"><part name="body" element="t:Req"/></message>
+<message name="RpcBad"><part type="xsd:string"/></message>
+<portType name="P">
+  <operation name="Good"><input message="t:M"/></operation>
+  <operation name="NoMsg"><input message="t:MissingMsg"/></operation>
+  <operation name="RpcOp"><input message="t:RpcBad"/></operation>
+</portType>
+<binding name="B" type="t:P">
+  <wsp:PolicyReference URI="#sec"/>
+  <s:binding style="document"/>
+  <operation name="Good"><input><s:header message="t:MissingHdr" part="h"/><s:header message="t:M" part="missingPart"/><s:body parts="body"/></input></operation>
+  <operation name="NoMsg"><input><s:body use="literal"/></input></operation>
+  <operation name="RpcOp"><s:operation style="rpc"/><input><s:body use="literal"/></input></operation>
+</binding>
+<service name="S"><port name="P1" binding="t:B"><s:address location="http://localhost/s"/></port></service>
+</definitions>"##
+    let found = alone(wsdl)?
+    let notes = details(found)
+    assert notes.contains("NoSuchAttr")
+    assert notes.contains("MissingHdr")
+    assert notes.contains("missingPart")
+    assert notes.contains("MissingMsg")
+    assert notes.contains("policies")
+    assert notes.contains("part")
+}

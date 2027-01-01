@@ -1,0 +1,83 @@
+// Review tests for Insomnia exchange: BOM/UTF-16/broken UTF-8, hostile names, and zero secret leaks on disk.
+namespace collection.exchange.insomnia
+
+test "review insomnia exchange: UTF-16 and broken UTF-8 fail cleanly, BOM succeeds" {
+    provide { model.contract.Files.Fake } {
+        let utf16: Vec<u8> = [0xFFu8, 0xFE, 0x7B, 0x00, 0x7D, 0x00]
+        model.contract.Files.create("/u16.json", utf16)?
+        assert (try read("/u16.json", mut model.Ids.new())) is .Err(p) && p.kind is .NotText
+        let broken: Vec<u8> = [0x7Bu8, 0x80, 0xFF, 0x7D]
+        model.contract.Files.create("/bad.json", broken)?
+        assert (try read("/bad.json", mut model.Ids.new())) is .Err(p) && p.kind is .NotText
+        model.contract.FilesControl.put("/bom.yaml", "\u{FEFF}type: collection.insomnia.rest/5.0\nname: Bom\ncollection:\n  - {name: A, method: GET, url: /}\n")
+        assert read("/bom.yaml", mut model.Ids.new())?.entries.len() == 1
+    }
+}
+
+test "review insomnia exchange: hostile names (slash, dotdot, NUL, 300B, case/Unicode collisions) save safely" {
+    provide { model.contract.Files.Fake, model.contract.Secrets.Fake, std.tasks.PoolTasks } {
+        let long300 = "y".repeat(300)
+        let src = r#"{"type":"collection.insomnia.rest/5.0","name":"../evil\u0000col","collection":[
+          {"name":"a/b","method":"GET","url":"/1"},
+          {"name":"..","method":"GET","url":"/2"},
+          {"name":"x\u0000y","method":"GET","url":"/3"},
+          {"name":"LONG1","method":"GET","url":"/4"},
+          {"name":"LONG2","method":"GET","url":"/5"},
+          {"name":"Item","method":"GET","url":"/6"},
+          {"name":"item","method":"GET","url":"/7"},
+          {"name":"café","method":"GET","url":"/8"},
+          {"name":"cafe\u0301","method":"GET","url":"/9"}
+        ],"environments":{"name":"Prod","data":{"a":"1"},"subEnvironments":[
+          {"name":"prod","data":{"b":"2"}},
+          {"name":"café","data":{"c":"3"}},
+          {"name":"cafe\u0301","data":{"d":"4"}}
+        ]}}"#.replace("LONG1", "${long300}a").replace("LONG2", "${long300}b")
+        model.contract.FilesControl.put("/in.json", src)
+        model.contract.FilesControl.put("/out/keep", "")
+        let ids = model.Ids.new()
+        let found = read("/in.json", mut ids)?
+        let seen = std.BTreeSet.new<str>()
+        for entry in found.entries {
+            let p = entry.item.path
+            assert !p.starts_with("/") && !p.contains("..") && !p.contains("\u{0}") && p.len() <= collection.exchange.LONGEST
+            assert seen.insert(collection.exchange.same_case(collection.edit.composed([p.clone()])[0]))
+        }
+        let saved = collection.exchange.save(move found, "/out")?
+        assert saved.requests == 9 && !saved.folder.contains("..") && !saved.folder.contains("\u{0}")
+        let envs = model.contract.Files.list("${saved.folder}/environments")?
+        assert envs.len() == 4
+    }
+}
+
+test "review insomnia exchange: every secret including folder Authorization header lands in Keychain, never in a plain file" {
+    // Defect: folder Authorization Bearer header currently leaks into folder.api in plaintext!
+    provide { model.contract.Files.Fake, model.contract.Secrets.Fake, std.tasks.PoolTasks } {
+        let src = r#"{"_type":"export","__export_format":4,"resources":[
+          {"_id":"w","_type":"workspace","name":"Sec"},
+          {"_id":"f","_type":"request_group","parentId":"w","name":"AuthFolder","headers":[{"name":"Authorization","value":"Bearer SEC_FOLDER_HDR"}]},
+          {"_id":"r1","_type":"request","parentId":"f","name":"BasicR","method":"GET","url":"http://u:SEC_URL_PW@localhost/a"},
+          {"_id":"r2","_type":"request","parentId":"f","name":"AwsR","method":"GET","url":"http://localhost/b","authentication":{"type":"iam","accessKeyId":"ak","secretAccessKey":"SEC_AWS_KEY","sessionToken":"SEC_AWS_TOK","service":"s3","region":"us-east-1"}},
+          {"_id":"r3","_type":"request","parentId":"f","name":"OauthR","method":"GET","url":"http://localhost/c","authentication":{"type":"oauth2","grantType":"password","username":"u","password":"SEC_O2_PW","clientId":"c","clientSecret":"SEC_O2_CS","accessTokenUrl":"http://localhost/tok"}},
+          {"_id":"r4","_type":"request","parentId":"f","name":"OffAuth","method":"GET","url":"http://localhost/d","authentication":{"type":"apikey","disabled":true,"key":"X-K","value":"SEC_OFF_KEY"}},
+          {"_id":"e1","_type":"environment","parentId":"w","name":"Base","isPrivate":true,"data":{"p":"SEC_PRIV_BASE"}},
+          {"_id":"e2","_type":"environment","parentId":"e1","name":"Sub","data":{"q":"open"}}
+        ]}"#
+        model.contract.FilesControl.put("/sec.json", src)
+        model.contract.FilesControl.put("/out/keep", "")
+        let ids = model.Ids.new()
+        let saved = collection.exchange.save(read("/sec.json", mut ids)?, "/out")?
+        let secrets = ["SEC_FOLDER_HDR", "SEC_URL_PW", "SEC_AWS_KEY", "SEC_AWS_TOK", "SEC_O2_PW", "SEC_O2_CS", "SEC_OFF_KEY", "SEC_PRIV_BASE"]
+        for issue in saved.report { for s in secrets { assert !issue.problem.detail.contains(s) } }
+        let keys = model.contract.Secrets.keys(saved.folder)?
+        assert keys.len() >= 8
+        let all_files: Vec<str> = [
+            "${saved.folder}/collection.api", "${saved.folder}/AuthFolder/folder.api", "${saved.folder}/AuthFolder/BasicR.api"
+            "${saved.folder}/AuthFolder/AwsR.api", "${saved.folder}/AuthFolder/OauthR.api", "${saved.folder}/AuthFolder/OffAuth.api"
+            "${saved.folder}/environments/Base.api", "${saved.folder}/environments/Sub.api"
+        ]
+        for path in all_files {
+            let text = std.text.from_utf8_lossy(model.contract.Files.read(path)?)
+            for s in secrets { assert !text.contains(s) }
+        }
+    }
+}

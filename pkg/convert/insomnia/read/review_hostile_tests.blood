@@ -1,0 +1,74 @@
+// Review tests for hostile Insomnia inputs, limits, secrets in folders, and silent drops.
+namespace convert.insomnia
+
+test "review insomnia: YAML alias expansion stays bounded as bomb grows" {
+    for levels in [2u64, 4, 6, 8, 10, 12] {
+        let src = "type: collection.insomnia.rest/5.0\ncollection: []\na0: &a0 [x, x]\n"
+        for i in 1..levels + 1 { src.push("a$i: &a$i [*a${i - 1}, *a${i - 1}]\n") }
+        let start = std.perf.now_ns()
+        let res = try read(src, mut model.Ids.new())
+        let elapsed = std.perf.now_ns() - start
+        assert elapsed < 2_000_000_000
+        if levels >= 12 { assert res is .Err(_) } else { assert res is .Ok(_) }
+    }
+}
+
+test "review insomnia: depth 100,000 in JSON, YAML, and v4 parent chain fails cleanly without stack overflow" {
+    let deep_json = "{\"type\":\"collection.insomnia.rest/5.0\",\"collection\":[],\"environments\":{\"data\":{\"a\":${"[".repeat(100_000)}1${"]".repeat(100_000)}}}}"
+    assert (try read(deep_json, mut model.Ids.new())) is .Err(_)
+    let deep_yaml = "type: collection.insomnia.rest/5.0\na: ${"[".repeat(100_000)}${"]".repeat(100_000)}\n"
+    assert (try read(deep_yaml, mut model.Ids.new())) is .Err(_)
+    // v4 parent chain of 1000 folders (exceeds DEEPEST = 96; note 100k items would exceed MOST_VALUES first)
+    let items: Vec<str> = []
+    for i in 0u64..1000 {
+        let parent = if i == 0 { "w" } else { "f${i - 1}" }
+        items.push("{\"_id\":\"f$i\",\"_type\":\"request_group\",\"parentId\":\"$parent\",\"name\":\"F\"}")
+    }
+    assert is_too_large(try read(four_of(std.text.join(items, ",")), mut model.Ids.new()))
+}
+
+test "review insomnia: UTF-8 BOM on JSON v4, JSON v5, and YAML v5, and NUL-interleaved UTF-16 fail cleanly" {
+    let bom_v4 = "\u{FEFF}${four_of("{\"_id\":\"r\",\"_type\":\"request\",\"parentId\":\"w\",\"name\":\"A\",\"method\":\"GET\",\"url\":\"/\"}")}"
+    assert is_export(bom_v4) && read(bom_v4, mut model.Ids.new())?.entries.len() == 1
+    let bom_v5_json = "\u{FEFF}{\"type\":\"collection.insomnia.rest/5.0\",\"name\":\"V5\",\"collection\":[{\"name\":\"A\",\"method\":\"GET\",\"url\":\"/\"}]}"
+    assert is_export(bom_v5_json) && read(bom_v5_json, mut model.Ids.new())?.entries.len() == 1
+    let bom_v5_yaml = "\u{FEFF}type: collection.insomnia.rest/5.0\nname: V5\ncollection:\n  - {name: A, method: GET, url: /}\n"
+    assert is_export(bom_v5_yaml) && read(bom_v5_yaml, mut model.Ids.new())?.entries.len() == 1
+    let utf16_like = "{\u{0}\"\u{0}t\u{0}y\u{0}p\u{0}e\u{0}\"\u{0}:\u{0}1\u{0}}"
+    assert !is_export(utf16_like) && (try read(utf16_like, mut model.Ids.new())) is .Err(_)
+}
+
+test "review insomnia: 50 MB JSON and YAML in memory are handled cleanly" {
+    let pad = "a".repeat(50_000_000)
+    let big_json = "{\"type\":\"collection.insomnia.rest/5.0\",\"name\":\"Big\",\"collection\":[{\"name\":\"One\",\"method\":\"POST\",\"url\":\"/\",\"body\":{\"mimeType\":\"text/plain\",\"text\":\"$pad\"}}]}"
+    let found = read(big_json, mut model.Ids.new())?
+    assert only(found).body.text.len() == 50_000_000
+    let big_yaml = "type: collection.insomnia.rest/5.0\nname: BigY\ncollection:\n  - name: One\n    method: POST\n    url: /\n    body:\n      mimeType: text/plain\n      text: \"$pad\"\n"
+    let found_y = read(big_yaml, mut model.Ids.new())?
+    assert only(found_y).body.text.len() == 50_000_000
+}
+
+test "review insomnia: folder Authorization Bearer and Basic headers move to folder auth (Keychain) and children inherit" {
+    // Defect: folder() never calls from_header, so Authorization: Bearer/Basic on a folder stays plaintext in folder.api!
+    let v4 = four_of(r#"{"_id":"f1","_type":"request_group","parentId":"w","name":"SecretFolder","headers":[{"name":"Authorization","value":"Bearer folder-secret-token"},{"name":"X-Keep","value":"1"}]},
+{"_id":"r1","_type":"request","parentId":"f1","name":"Child","method":"GET","url":"http://localhost/"},
+{"_id":"f2","_type":"request_group","parentId":"w","name":"BasicFolder","headers":[{"name":"Authorization","value":"Basic dTpmb2xkZXItcGFzcw=="}]}"#)
+    let found = read(v4, mut model.Ids.new())?
+    let f1 = folder_at(found, 0)
+    assert f1.defaults.auth.mode is .Bearer && f1.defaults.auth.bearer is .Unsaved(s) && s.open() == "folder-secret-token"
+    assert f1.defaults.headers.len() == 1 && f1.defaults.headers[0].name == "X-Keep"
+    assert request_at(found, 1).auth.mode is .Inherit
+    let f2 = folder_at(found, 2)
+    assert f2.defaults.auth.mode is .Basic && f2.defaults.auth.basic.username == "u" && f2.defaults.auth.basic.password is .Unsaved(p) && p.open() == "folder-pass"
+    assert f2.defaults.headers.is_empty()
+}
+
+test "review insomnia: nothing is lost without a word for non-array multipart params, empty file body, and non-object vault" {
+    // Defect: non-array body.params in multipart, empty fileName on octet-stream body, and non-object __insomnia_vault are dropped silently.
+    let bad_mp = read(one_with(r#""body":{"mimeType":"multipart/form-data","params":"not-a-list"}"#), mut model.Ids.new())?
+    assert details(bad_mp).contains("body.params")
+    let empty_file = read(one_with(r#""body":{"mimeType":"application/octet-stream","fileName":""}"#), mut model.Ids.new())?
+    assert details(empty_file).contains("fileName")
+    let bad_vault = read(four_of(r#"{"_id":"e","_type":"environment","parentId":"w","name":"Base","data":{"__insomnia_vault":"encrypted-blob"}}"#), mut model.Ids.new())?
+    assert details(bad_vault).contains("vault") && !details(bad_vault).contains("encrypted-blob")
+}
