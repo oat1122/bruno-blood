@@ -14,7 +14,7 @@
 | 3 | [tree](tree.md) | คัดลอก เลือกหลายแถว และลากข้าม collection | เสร็จ · Gemini เขียน Claude ตรวจ |
 | 4 | [envs](envs.md) | หน้า environment และไฟล์ `.env` | เสร็จ · Gemini เขียน Claude ตรวจ |
 | 5 | [signin](signin.md) | token, auth ที่รับมาจากโฟลเดอร์ และ certificate | เสร็จ · Gemini เขียน Claude ตรวจ |
-| 6 | [closing](closing.md) | ปิดแท็บ บันทึกอัตโนมัติ และเส้นแบ่งหน้าจอ | เขียนแล้ว รอตรวจ |
+| 6 | [closing](closing.md) | ปิดแท็บ บันทึกอัตโนมัติ และเส้นแบ่งหน้าจอ | เสร็จ · Gemini เขียน Claude ตรวจ |
 | 7 | [spaces](spaces.md) | workspace หลายอัน และค้นหาข้าม collection | เสร็จ · Gemini เขียน Claude ตรวจ |
 | 8 | [writing](writing.md) | ช่องแก้โค้ด | เสร็จ · Gemini เขียน Claude ตรวจ |
 | 9 | [runs](runs.md) | หน้ารันทั้งชุดและ tag · แสดงเหตุที่ request ต้องรอด้วย (`runner.batch.outlook`, `Event.Waiting`) | เสร็จ · Gemini เขียน Claude ตรวจ |
