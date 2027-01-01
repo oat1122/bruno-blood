@@ -1,0 +1,131 @@
+namespace store.disk
+
+priv struct RvFdStats {
+    open: u64 = 0
+    peak: u64 = 0
+    total_opens: u64 = 0
+}
+
+/// Cross-platform Renames implementation over std.sys.Fs (so Volume + Journal + gather can run on Linux too)
+/// that counts live open file descriptors on every open/close.
+priv layer RvPosixRenames(stats: Shared<Mutex<RvFdStats>>): Renames needs { std.sys.Fs } {
+    fn swap(a: str, b: str) fails { std.sys.IoError } {
+        let tmp = "$a.rvswap"
+        std.sys.Fs.rename(a, tmp)?
+        std.sys.Fs.rename(b, a)?
+        std.sys.Fs.rename(tmp, b)?
+    }
+    fn place(from: str, to: str) fails { std.sys.IoError } {
+        if (try std.sys.Fs.stat(to)).is_ok() { fail std.sys.io(.Exists, to) }
+        std.sys.Fs.rename(from, to)?
+    }
+    fn over(from: str, to: str) fails { std.sys.IoError } { std.sys.Fs.rename(from, to)? }
+    fn open(place: str, how: i32) -> std.os.Fd fails { std.sys.IoError } {
+        let mode: std.sys.OpenHow = if (how & std.os.O_CREAT) != 0 && (how & std.os.O_EXCL) != 0 { .ReadWriteCreateNew }
+            else if (how & std.os.O_APPEND) != 0 { .Append }
+            else if (how & std.os.O_RDWR) != 0 { .ReadWrite }
+            else { .ReadNonBlock }
+        let fd = std.sys.Fs.open(place, mode)?
+        stats.with_mutex { mut s =>
+            s.open += 1
+            s.total_opens += 1
+            if s.open > s.peak { s.peak = s.open }
+        }
+        fd
+    }
+    fn look(place: str) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat(place)? }
+    fn spelled(place: str) -> str { place.clone() }
+    fn unlink(place: str) fails { std.sys.IoError } { std.sys.Fs.remove(place)? }
+    fn remove_folder(place: str) fails { std.sys.IoError } { std.sys.Fs.remove(place)? }
+    fn make_folder(place: str) fails { std.sys.IoError } { std.sys.Fs.create_dir_mode(place, 0o755)? }
+    fn send(file: std.os.Fd) fails { std.sys.IoError } { std.sys.Fs.sync(file, .Ordered)? }
+}
+
+/// Wraps std.sys.Fs.close to decrement our live fd counter whenever any opened fd is closed.
+priv layer RvTrackClose(stats: Shared<Mutex<RvFdStats>>): std.sys.Fs needs { std.sys.Fs } {
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let res = try std.sys.Fs.close(move fd)
+        stats.with_mutex { mut s => if s.open > 0 { s.open -= 1 } }
+        res?
+    }
+    ..
+}
+
+@timeout(ms: 120000)
+test "writing, moving and reading 5000 real files through Volume and gather never holds 5000 open handles" {
+    let stats = Shared.new_mutex(RvFdStats {})
+    defer Shared.release_mutex(move stats)
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("rv5k")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = std.sys.Fs.resolve(temp.path())?
+        provide { RvTrackClose(stats), Trash.Missing } {
+            provide { RvPosixRenames(stats) } {
+                provide { Volume, Journal("$dir/plans") } {
+                    model.contract.Files.enter(dir)?
+                    let draft = "$dir/.draft-5k"
+                    let draft_plan = model.contract.Files.remember("draft")?
+                    assert model.contract.Files.claim(draft_plan)?
+                    model.contract.Files.make_folder(draft)?
+                    model.contract.Files.gather(draft_plan, draft)
+
+                    let count: u64 = 5000
+                    for i in 0..count {
+                        model.contract.Files.create("$draft/$i.api", "http 1\nname: N$i\n")?
+                    }
+                    model.contract.Files.secure(draft_plan)?
+
+                    let paths: Vec<str> = ["$dir/out-$i.api" for i in 0..count]
+                    let main_plan = model.contract.Files.remember("main")?
+                    assert model.contract.Files.claim(main_plan)?
+                    model.contract.Files.follow(main_plan, [], paths)?
+                    for i in 0..count {
+                        model.contract.Files.move_to("$draft/$i.api", paths[i])?
+                        let _ = model.contract.Files.done(paths[i])
+                    }
+                    model.contract.Files.secure(draft_plan)?
+                    model.contract.Files.dissolve(draft)?
+                    model.contract.Files.forget(draft_plan)?
+                    model.contract.Files.release(draft_plan)
+                    model.contract.Files.forget(main_plan)?
+                    model.contract.Files.release(main_plan)
+
+                    let listed = model.contract.Files.list(dir)?
+                    assert listed.len() >= 5000
+                    assert std.text.from_utf8_lossy(model.contract.Files.read(paths[0])?) == "http 1\nname: N0\n"
+                    assert std.text.from_utf8_lossy(model.contract.Files.read(paths[4999])?) == "http 1\nname: N4999\n"
+                }
+            }
+        }
+    }
+    let final = stats.with_mutex { mut s => (s.open, s.peak, s.total_opens) }
+    assert final.2 >= 5000
+    assert final.1 < 32
+    assert final.0 == 0
+}
+
+/// Forces equal modified timestamps on list() (as happens on filesystems with coarse mtime or same-tick writes).
+priv layer RvSameMtime: model.contract.Files needs { model.contract.Files } {
+    fn list(path: str) -> Vec<model.contract.FileInfo> fails { model.contract.FileError } {
+        let items = model.contract.Files.list(path)?
+        for item in mut items { item.modified = 1000 }
+        items
+    }
+    ..
+}
+
+// Defect BULK-10 (root cause in journal.blood:20): equal-mtime tie-break sorts ascending instead of descending,
+// returning the older .Draft plan before the newer main plan!
+test "defect: Journal.unfinished returns newer plans before older plans even when mtime is equal" {
+    provide { model.contract.Files.Fake } {
+        provide { RvSameMtime } {
+            provide { Journal("/plans") } {
+                let first = model.contract.Files.remember("older-draft-plan")?
+                let second = model.contract.Files.remember("newer-main-plan")?
+                let plans = model.contract.Files.unfinished()?
+                assert plans.len() == 2
+                assert plans[0].0 == second && plans[1].0 == first
+            }
+        }
+    }
+}
