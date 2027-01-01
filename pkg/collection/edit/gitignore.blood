@@ -1,0 +1,174 @@
+// Checks whether `.gitignore` rules cover a `.env` file.
+namespace collection.edit
+
+/// Whether `.gitignore` (or `.git/info/exclude`) covers `folder/name`.
+pub fn is_gitignored(folder: str, name: str, workspace: str = "") -> bool needs { model.contract.Files } {
+    let chain = ignore_chain(folder, workspace)
+    let ignored = false
+    for (base, rule_file) in chain {
+        let .Ok(bytes) = try model.contract.Files.read(rule_file) else { continue }
+        let .Ok(text) = try std.bytes.to_str(bytes) else { continue }
+        let rel = relative_to(base, "$folder/$name")
+        if gitignore_matches(text, rel) is .Some(answer) { ignored = answer }
+    }
+    ignored
+}
+
+/// Evaluates one `.gitignore` file against `rel_path` (slash-separated, relative to that file's directory).
+/// Returns `.None` when no rule in `rules` matches.
+pub fn gitignore_matches(rules: str, rel_path: str) -> Option<bool> {
+    let base = last_part(rel_path)
+    let result: Option<bool> = .None
+    for raw in rules.split("\n") {
+        let line = trim_rule(raw)
+        if line.is_empty() || line.starts_with("#") { continue }
+        let negate = false
+        if line.starts_with("!") {
+            negate = true
+            line = line[1..].clone()
+        }
+        if line.starts_with("\\#") || line.starts_with("\\!") { line = line[1..].clone() }
+        // Directory-only patterns never match a regular `.env` file.
+        if line.is_empty() || line.ends_with("/") { continue }
+        let anchored = line.starts_with("/") || line.contains("/")
+        if line.starts_with("/") { line = line[1..].clone() }
+        let matched = if anchored { glob_match(line, rel_path) } else { glob_match(line, base) }
+        if matched { result = .Some(!negate) }
+    }
+    result
+}
+
+/// Directories from the repository root (or workspace root) down to `folder`, with their ignore files.
+priv fn ignore_chain(folder: str, workspace: str) -> Vec<(str, str)> needs { model.contract.Files } {
+    let dirs = ancestor_chain(folder, workspace)
+    let out: Vec<(str, str)> = []
+    if !dirs.is_empty() {
+        let root = dirs[0]
+        if (try model.contract.Files.info("$root/.git")) is .Ok(.Some(info)) && info.kind is .Folder {
+            out.push((root.clone(), "$root/.git/info/exclude"))
+        }
+    }
+    for d in dirs { out.push((d.clone(), "$d/.gitignore")) }
+    out
+}
+
+priv fn ancestor_chain(folder: str, workspace: str) -> Vec<str> needs { model.contract.Files } {
+    let up: Vec<str> = []
+    let cur = folder.clone()
+    let found_git = false
+    for _ in 0..32 {
+        if cur.is_empty() { break }
+        up.push(cur.clone())
+        if (try model.contract.Files.info("$cur/.git")) is .Ok(.Some(_)) { found_git = true; break }
+        let parent = std.path.parent(cur) ?? ""
+        if parent.is_empty() || parent == cur { break }
+        cur = parent
+    }
+    if !found_git {
+        up = [folder.clone()]
+        if !workspace.is_empty() && workspace != folder && folder.starts_with("$workspace/") {
+            up.push(workspace.clone())
+        }
+    }
+    up.reverse()
+    up
+}
+
+priv fn relative_to(base: str, full: str) -> str {
+    if full.starts_with("$base/") { full[base.len() + 1..].clone() } else { last_part(full) }
+}
+
+/// Strips trailing `\r` and unescaped trailing spaces.
+priv fn trim_rule(raw: str) -> str {
+    let end = raw.len()
+    if end > 0 && raw.byte(end - 1) == '\r' { end -= 1 }
+    while end > 0 && raw.byte(end - 1) == ' ' {
+        if end >= 2 && raw.byte(end - 2) == '\\' { break }
+        end -= 1
+    }
+    raw[..end].clone()
+}
+
+/// Standard gitignore glob match supporting `*`, `?`, `[abc]`, and `**`.
+priv fn glob_match(pattern: str, text: str) -> bool { match_at(pattern, 0, text, 0, 0) }
+
+priv fn match_at(pat: str, pi: u64, txt: str, ti: u64, depth: u64) -> bool {
+    if depth > 64 { return false }
+    let p = pi
+    let t = ti
+    while p < pat.len() {
+        let c = pat.byte(p)
+        if c == '*' {
+            if p + 1 < pat.len() && pat.byte(p + 1) == '*' {
+                let next_p = p + 2
+                if next_p < pat.len() && pat.byte(next_p) == '/' {
+                    next_p += 1
+                    // `**/` matches zero or more path segments.
+                    if match_at(pat, next_p, txt, t, depth + 1) { return true }
+                    let k = t
+                    while k < txt.len() {
+                        if txt.byte(k) == '/' && match_at(pat, next_p, txt, k + 1, depth + 1) { return true }
+                        k += 1
+                    }
+                    return false
+                }
+                for k in t..txt.len() + 1 { if match_at(pat, next_p, txt, k, depth + 1) { return true } }
+                return false
+            }
+            // Single `*` matches anything except `/`.
+            let next_p = p + 1
+            let k = t
+            loop {
+                if match_at(pat, next_p, txt, k, depth + 1) { return true }
+                if k >= txt.len() || txt.byte(k) == '/' { return false }
+                k += 1
+            }
+        }
+        if t >= txt.len() { return false }
+        if c == '?' {
+            if txt.byte(t) == '/' { return false }
+            p += 1
+            t += 1
+            continue
+        }
+        if c == '[' {
+            let .Some((ok, after)) = match_class(pat, p, txt.byte(t)) else {
+                if txt.byte(t) != '[' { return false }
+                p += 1
+                t += 1
+                continue
+            }
+            if !ok || txt.byte(t) == '/' { return false }
+            p = after
+            t += 1
+            continue
+        }
+        if c == '\\' && p + 1 < pat.len() { p += 1 }
+        if pat.byte(p) != txt.byte(t) { return false }
+        p += 1
+        t += 1
+    }
+    t == txt.len()
+}
+
+priv fn match_class(pat: str, start: u64, ch: u8) -> Option<(bool, u64)> {
+    let i = start + 1
+    if i >= pat.len() { return .None }
+    let negate = pat.byte(i) == '!' || pat.byte(i) == '^'
+    if negate { i += 1 }
+    let matched = false
+    let first = true
+    while i < pat.len() {
+        let c = pat.byte(i)
+        if c == ']' && !first { return .Some((if negate { !matched } else { matched }, i + 1)) }
+        first = false
+        if i + 2 < pat.len() && pat.byte(i + 1) == '-' && pat.byte(i + 2) != ']' {
+            if ch >= c && ch <= pat.byte(i + 2) { matched = true }
+            i += 3
+        } else {
+            if ch == c { matched = true }
+            i += 1
+        }
+    }
+    .None
+}
