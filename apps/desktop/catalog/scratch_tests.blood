@@ -1,0 +1,121 @@
+namespace desktop.catalog
+
+priv const SCRATCH: str = "/app/scratch"
+
+test "scratch keep stores secrets in Keychain only, recalls them as unsaved, and drop removes everything without Trash" {
+    provide { model.contract.Files.Fake, model.contract.Secrets.Fake, std.tasks.PoolTasks, Catalog.Disk("/cache") } {
+        model.contract.Files.make_folder(SCRATCH)?
+        let ids = model.Ids.new()
+        let id = ids.next()
+        let req = collection.format.blank_request(.Http)
+        req.name = "ลองยิง"
+        req.url = "http://localhost:3000/ping"
+        req.auth = model.Auth { mode: .Bearer, bearer: model.Sensitive.from_text("made-up-secret") }
+        req.script.lua = "function pre_request() end\n"
+        req.examples.push(model.Example { name: "ok", url: "http://localhost:3000/ping", response: .{ status: 200, body: "{}" } })
+        let kept = Catalog.scratch(.Keep { home: SCRATCH, name: "100-1", id, edits: 1, request: req.clone(), was_api: "", was_lua: "" })
+        assert kept is .Kept { problem, .. } && problem.is_empty()
+        let file = model.contract.FilesControl.text_of("$SCRATCH/100-1/request.api") ?? ""
+        assert file.contains("@secret ") && !file.contains("made-up-secret")
+        assert model.contract.FilesControl.text_of("$SCRATCH/100-1/request.lua") == .Some("function pre_request() end\n")
+        assert model.contract.Secrets.keys("$SCRATCH/100-1")?.len() == 1
+        // Recall restores request, script, example, and secret as Unsaved.
+        let recalled = Catalog.scratch(.Recall { home: SCRATCH, ids: model.Ids.new() })
+        let .Recalled { items, problem, .. } = move recalled else { assert false; return }
+        assert problem.is_empty() && items.len() == 1 && items[0].name == "100-1"
+        assert items[0].request.url == "http://localhost:3000/ping" && items[0].request.script.lua == "function pre_request() end\n"
+        assert items[0].request.examples.len() == 1
+        assert items[0].request.auth.bearer is .Unsaved(secret) && secret.open() == "made-up-secret"
+        // Drop removes files, folder, and Keychain without using Trash.
+        let dropped = Catalog.scratch(.Drop { home: SCRATCH, name: "100-1" })
+        assert dropped is .Dropped { problem: dp, .. } && dp.is_empty()
+        assert model.contract.FilesControl.text_of("$SCRATCH/100-1/request.api").is_none()
+        assert model.contract.FilesControl.text_of("$SCRATCH/100-1/request.lua").is_none()
+        assert model.contract.Files.info("$SCRATCH/100-1")?.is_none()
+        assert model.contract.Secrets.keys("$SCRATCH/100-1")?.is_empty()
+        assert model.contract.FilesControl.trashed().is_empty()
+    }
+}
+
+test "Keychain refusal leaves scratch file intact on recall and retries cleanup on next start after drop" {
+    provide { model.contract.Files.Fake, model.contract.Secrets.Fake, std.tasks.PoolTasks, Catalog.Disk("/cache") } {
+        model.contract.Files.make_folder(SCRATCH)?
+        let ids = model.Ids.new()
+        let id = ids.next()
+        let req = collection.format.blank_request(.Http)
+        req.name = "ลับ"
+        req.url = "http://localhost/secret"
+        req.auth = model.Auth { mode: .Bearer, bearer: model.Sensitive.from_text("made-up-token") }
+        let _ = Catalog.scratch(.Keep { home: SCRATCH, name: "200-1", id, edits: 1, request: req, was_api: "", was_lua: "" })
+        // Locked Keychain on recall leaves the file on disk and reports a problem.
+        model.contract.SecretsControl.fail_next(.Locked)
+        let first = Catalog.scratch(.Recall { home: SCRATCH, ids: model.Ids.new() })
+        assert first is .Recalled { items, problem, .. } && items.is_empty() && problem.contains("ล็อก")
+        assert model.contract.FilesControl.text_of("$SCRATCH/200-1/request.api").is_some()
+        // Next start succeeds once unlocked.
+        let second = Catalog.scratch(.Recall { home: SCRATCH, ids: model.Ids.new() })
+        assert second is .Recalled { items, problem, .. } && problem.is_empty() && items.len() == 1
+        // Locked Keychain on drop removes request files, leaves folder, and next Recall finishes forgetting Keychain.
+        model.contract.SecretsControl.fail_next(.Locked)
+        let dropped = Catalog.scratch(.Drop { home: SCRATCH, name: "200-1" })
+        assert dropped is .Dropped { problem, .. } && problem.contains("ล็อก")
+        assert model.contract.FilesControl.text_of("$SCRATCH/200-1/request.api").is_none()
+        assert model.contract.Files.info("$SCRATCH/200-1")?.is_some()
+        let cleanup = Catalog.scratch(.Recall { home: SCRATCH, ids: model.Ids.new() })
+        assert cleanup is .Recalled { items, problem, .. } && items.is_empty() && problem.is_empty()
+        assert model.contract.Files.info("$SCRATCH/200-1")?.is_none()
+        assert model.contract.Secrets.keys("$SCRATCH/200-1")?.is_empty()
+    }
+}
+
+test "moving a scratch request writes script, examples and secrets to target collection and drops scratch copy only on success" {
+    provide { model.contract.Files.Fake, model.contract.Secrets.Fake, std.tasks.PoolTasks, Catalog.Disk("/cache") } {
+        model.contract.Files.make_folder(SCRATCH)?
+        model.contract.FilesControl.put("/shop/collection.api", "collection 1\nname: Shop\n")
+        model.contract.FilesControl.put("/shop/orders/folder.api", "folder 1\nname: Orders\n")
+        let ids = model.Ids.new()
+        let id = ids.next()
+        let req = collection.format.blank_request(.Http)
+        req.name = "ร่าง"
+        req.url = "http://localhost/orders"
+        req.auth = model.Auth { mode: .Bearer, bearer: model.Sensitive.from_text("made-up-order-key") }
+        req.script.lua = "function tests() end\n"
+        req.examples.push(model.Example { name: "sample", url: "http://localhost/orders", response: .{ status: 201, body: "{\"ok\":true}" } })
+        let _ = Catalog.scratch(.Keep { home: SCRATCH, name: "300-1", id, edits: 1, request: req.clone(), was_api: "", was_lua: "" })
+        // Failure to write into missing folder keeps scratch intact.
+        let bad = Catalog.scratch(.Move {
+            id, scratch_home: SCRATCH, scratch_name: "300-1", target_collection: "/shop", target_folder: "missing"
+            name: "สร้างออเดอร์", request: req.clone(), create_collection: false, ids: model.Ids.new()
+        })
+        assert bad is .Moved { problem, .. } && !problem.is_empty()
+        assert model.contract.FilesControl.text_of("$SCRATCH/300-1/request.api").is_some()
+        // Moving into existing subfolder succeeds and drops scratch copy and Keychain entries.
+        let ok = Catalog.scratch(.Move {
+            id, scratch_home: SCRATCH, scratch_name: "300-1", target_collection: "/shop", target_folder: "orders"
+            name: "สร้างออเดอร์", request: req, create_collection: false, ids: model.Ids.new()
+        })
+        let .Moved { path, problem, cleanup_problem, .. } = move ok else { assert false; return }
+        assert problem.is_empty() && cleanup_problem.is_empty() && path == "orders/สร้างออเดอร์.api"
+        let written = model.contract.FilesControl.text_of("/shop/orders/สร้างออเดอร์.api") ?? ""
+        assert written.contains("name: สร้างออเดอร์") && written.contains("name: sample") && !written.contains("made-up-order-key")
+        assert model.contract.FilesControl.text_of("/shop/orders/สร้างออเดอร์.lua") == .Some("function tests() end\n")
+        assert model.contract.Secrets.keys("/shop")?.len() == 1
+        assert model.contract.Files.info("$SCRATCH/300-1")?.is_none()
+        assert model.contract.Secrets.keys("$SCRATCH/300-1")?.is_empty()
+    }
+}
+
+test "sample creates a valid collection in the chosen folder with a changeable localhost host" {
+    provide { model.contract.Files.Fake, model.contract.Secrets.Fake, std.tasks.PoolTasks, Catalog.Disk("/cache") } {
+        model.contract.Files.make_folder("/try")?
+        let done = Catalog.scratch(.Sample { into: "/try", ids: model.Ids.new() })
+        let .Sampled { folder, problem } = move done else { assert false; return }
+        assert problem.is_empty() && folder.starts_with("/try/")
+        let .Ok(col) = Catalog.load(folder, .Open, model.Ids.new()) else { assert false; return }
+        assert col.info.collection.name == "ตัวอย่าง API" && col.notes.is_empty()
+        assert col.info.shelves[0].list.len() == 1 && col.info.shelves[0].list[0].name == "เครื่องนี้"
+        assert col.info.shelves[0].list[0].variables.any({ v => v.name == "host" && v.value.contains("localhost") })
+        assert col.items.count({ item => item.kind is .Request(_) }) == 3
+        assert col.items.all({ item => item.problem.is_none() })
+    }
+}

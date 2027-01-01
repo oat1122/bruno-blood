@@ -1,0 +1,153 @@
+// Persistent transient storage for scratch requests and the first-run sample collection.
+namespace desktop.catalog
+
+priv fn scratch_work(move task: desktop.scratch.Task) -> desktop.scratch.Done
+    needs { model.contract.Files, model.contract.Secrets, std.tasks.Tasks } {
+    match move task {
+        .Recall { home, ids } => recall_scratches(home, mut ids)
+        .Keep { home, name, id, edits, request, was_api, was_lua } => keep_scratch(home, name, id, edits, move request, was_api, was_lua)
+        .Drop { home, name } => drop_scratch(home, name)
+        .Folders { folder, ids } => list_folders(folder, mut ids)
+        .Move { id, scratch_home, scratch_name, target_collection, target_folder, name, request, create_collection, ids } =>
+            move_scratch(id, scratch_home, scratch_name, target_collection, target_folder, name, move request, create_collection, mut ids)
+        .Sample { into, ids } => create_sample(into, mut ids)
+    }
+}
+
+priv fn parse_order(name: str) -> (u64, u64) {
+    let .Ok(dash) = try name.find("-") else { return (0, 0) }
+    let a = std.num.parse_u64(name[..dash]) ?? 0
+    let b = std.num.parse_u64(name[dash + 1..]) ?? 0
+    (a, b)
+}
+
+priv fn sort_scratch_names(mut names: Vec<str>) {
+    // Insertion sort keeps small folder lists deterministic without extra deps.
+    for i in 1..names.len() {
+        let j = i
+        while j > 0 {
+            let (a0, a1) = parse_order(names[j - 1])
+            let (b0, b1) = parse_order(names[j])
+            let swap = if a0 != b0 { a0 > b0 } else if a1 != b1 { a1 > b1 } else { names[j - 1] > names[j] }
+            if !swap { break }
+            names.swap(j - 1, j)
+            j -= 1
+        }
+    }
+}
+
+priv fn recall_scratches(home: str, mut ids: model.Ids) -> desktop.scratch.Done
+    needs { model.contract.Files, model.contract.Secrets } {
+    if home.is_empty() || !there(home) { return .Recalled { items: [], notes: [], problem: "" } }
+    let entries = try { model.contract.Files.list(home)? } catch { e => return .Recalled { items: [], notes: [], problem: why(e) } }
+    let folders = [e.name.clone() for e in entries if e.kind is .Folder]
+    sort_scratch_names(mut folders)
+    let items: Vec<desktop.scratch.RecalledItem> = []
+    let notes: Vec<desktop.notice.Note> = []
+    let problem = ""
+    for name in folders {
+        let dir = "$home/$name"
+        let api_path = "$dir/request.api"
+        if !there(api_path) {
+            // Leftover folder from a dropped scratch whose Keychain cleanup previously failed.
+            if (try store.secret.forget_folder(dir)) is .Ok(_) {
+                let _ = remove_file_if("$dir/request.lua")
+                let _ = try model.contract.Files.dissolve(dir)
+            }
+            continue
+        }
+        let reading = match try collection.open.load(api_path, mut ids) {
+            .Ok(r) => move r
+            .Err(p) => { notes.push(.{ place: name.clone(), text: "อ่าน request ชั่วคราวไม่ได้: ${broken(p)}" }); continue }
+        }
+        if !reading.can_save() || !(reading.document is .Request(_)) {
+            notes.push(.{ place: name.clone(), text: "อ่าน request ชั่วคราวไม่ได้" })
+            continue
+        }
+        let doc = move reading.document
+        let stored = collection.format.stored_in(doc)
+        let found: Vec<collection.format.NewSecret> = []
+        let blocked = ""
+        for key_name in stored {
+            match try model.contract.Secrets.get(.{ folder: dir.clone(), name: key_name.clone() }) {
+                .Ok(.Some(secret)) => found.push(.{ name: key_name.clone(), value: move secret })
+                .Ok(.None) => {}
+                .Err(e) => { blocked = refused(e); break }
+            }
+        }
+        if !blocked.is_empty() {
+            if problem.is_empty() { problem = "กู้ request ที่ยังไม่บันทึกบางรายการไม่ได้ เพราะ$blocked จะลองใหม่เมื่อเปิดแอปครั้งหน้า" }
+            notes.push(.{ place: name.clone(), text: "เปิดไม่ได้ เพราะ$blocked จะลองใหม่เมื่อเปิดแอปครั้งหน้า" })
+            continue
+        }
+        let api = doc.source().to_owned()
+        collection.format.give_back(mut doc, found)
+        let .Request(req) = move doc else { continue }
+        let lua = req.script.lua_source.clone()
+        items.push(.{ name: name.clone(), request: move req, api, lua })
+    }
+    .Recalled { items, notes, problem }
+}
+
+priv fn keep_scratch(home: str, name: str, id: model.Id, edits: u64, move request: model.Request, was_api: str, was_lua: str) -> desktop.scratch.Done
+    needs { model.contract.Files, model.contract.Secrets, std.tasks.Tasks } {
+    if home.is_empty() { return .Kept { id, name: name.clone(), edits, api: was_api.clone(), lua: was_lua.clone(), problem: "" } }
+    let dir = "$home/$name"
+    if !there(dir) {
+        if (try model.contract.Files.make_folder(dir)) is .Err(e) {
+            return .Kept { id, name: name.clone(), edits, api: was_api.clone(), lua: was_lua.clone(), problem: why(e) }
+        }
+    }
+    let disk_api = on_disk("$dir/request.api") ?? ""
+    let disk_lua = on_disk("$dir/request.lua") ?? ""
+    let lua = request.script.lua.clone()
+    let doc: collection.format.Document = .Request(move request)
+    collection.format.detach(mut doc)
+    let others: Vec<collection.edit.Replacement> = []
+    if lua != disk_lua { others.push(.{ path: "$dir/request.lua", was: disk_lua.clone(), text: lua.clone() }) }
+    if collection.format.has_unnamed(doc) {
+        let kept = keep_file(dir, "request.api", doc, disk_api, others)
+        if !kept.problem.is_empty() { return .Kept { id, name: name.clone(), edits, api: disk_api, lua: disk_lua, problem: kept.problem } }
+        let active = collection.format.secrets_in(kept.api)
+        if (try model.contract.Secrets.keys(dir)) is .Ok(keys) {
+            for k in keys { if !active.contains(k.name) { let _ = try model.contract.Secrets.remove(k) } }
+        }
+        return .Kept { id, name: name.clone(), edits, api: kept.api, lua, problem: "" }
+    }
+    let api = try { collection.format.write(doc)? } catch { e => return .Kept { id, name: name.clone(), edits, api: disk_api, lua: disk_lua, problem: reason(.Document(e)) } }
+    let files: Vec<collection.edit.Replacement> = []
+    if api != disk_api { files.push(.{ path: "$dir/request.api", was: disk_api.clone(), text: api.clone() }) }
+    files.append_move(move others)
+    if !files.is_empty() {
+        let (_, problem) = write_then(files) { => true }
+        if !problem.is_empty() { return .Kept { id, name: name.clone(), edits, api: disk_api, lua: disk_lua, problem } }
+    }
+    if !collection.format.secrets_in(disk_api).is_empty() { let _ = try store.secret.forget_folder(dir) }
+    .Kept { id, name: name.clone(), edits, api, lua, problem: "" }
+}
+
+priv fn remove_file_if(path: str) -> Result<(), model.contract.FileError> needs { model.contract.Files } {
+    let bytes = match try model.contract.Files.read(path) {
+        .Ok(b) => b.clone()
+        .Err(e) if e.kind is .NotFound => return .Ok(())
+        .Err(e) => return .Err(e.clone())
+    }
+    match try model.contract.Files.remove(path, bytes) {
+        .Ok(_) => .Ok(())
+        .Err(e) if e.kind is .NotFound => .Ok(())
+        .Err(e) => .Err(e.clone())
+    }
+}
+
+priv fn drop_scratch(home: str, name: str) -> desktop.scratch.Done needs { model.contract.Files, model.contract.Secrets } {
+    if home.is_empty() || name.is_empty() { return .Dropped { name: name.clone(), problem: "" } }
+    let dir = "$home/$name"
+    for file in ["$dir/request.api", "$dir/request.lua"] {
+        if remove_file_if(file) is .Err(e) { return .Dropped { name: name.clone(), problem: why(e) } }
+    }
+    if (try store.secret.forget_folder(dir)) is .Err(e) {
+        return .Dropped { name: name.clone(), problem: "ลบรหัสของ request ชั่วคราวจากพวงกุญแจไม่ได้ เพราะ${refused(e)} จะลองใหม่เมื่อเปิดแอปครั้งหน้า" }
+    }
+    if there(dir) { let _ = try model.contract.Files.dissolve(dir) }
+    .Dropped { name: name.clone(), problem: "" }
+}

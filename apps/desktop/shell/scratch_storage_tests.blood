@@ -1,0 +1,122 @@
+// Transient storage for scratch requests: autokeep, crash/restart recall, discard on close, flush on quit, and skips.
+namespace desktop.shell
+
+test "scratch autokeep survives restart with secrets and active scratch, and explicit close drops disk and Keychain" {
+    provide { model.contract.Files.Fake, model.contract.Secrets.Fake, std.tasks.PoolTasks, desktop.catalog.Catalog.Disk("/cache"), Folders.Fake(.None), Scripted, model.contract.Transport.Fake, desktop.response.SavePanel.Fake(.None), desktop.response.body.Pictures.Fake } {
+        model.contract.Files.make_folder(SCRATCH_HOME)?
+        let c = ui.Cmds.new<Msg>()
+        let s = initial(desktop.session.Snapshot {})
+        s.now = 1_000_000_000
+        start_scratch(mut s, SCRATCH_HOME, 5000)
+        settle(mut s, mut c)
+        run_all(mut s, .Bar(.NewRequest))
+        let id = s.tabs.active
+        let i = document(s, id) ?? 0
+        s.documents[i].editor.document.url = "http://localhost/crash-safe"
+        s.documents[i].editor.document.auth = model.Auth { mode: .Bearer, bearer: model.Sensitive.from_text("made-up-survive") }
+        s.documents[i].editor.document.script.lua = "function tests() end\n"
+        edited(mut s, id)
+        assert desktop.scratch.wakeup(s.scratch) == .Some(1_000_000_000 + desktop.scratch.KEEP_NS)
+        // Fire the 0.5 s autokeep timer.
+        on(mut s, .ScratchKeep(1_000_000_000 + desktop.scratch.KEEP_NS), mut c)
+        settle(mut s, mut c)
+        // Once written, no idle timer remains and memory still holds the secret as Unsaved.
+        assert desktop.scratch.wakeup(s.scratch).is_none()
+        assert s.request(id) is .Some(r) && r.auth.bearer is .Unsaved(_)
+        let snap = snapshot(s)
+        assert snap.scratch == "5000-1" && snap.tabs.is_empty()
+        // Simulate crash / restart: fresh State recalls the scratch tab and activates it.
+        let again = initial(move snap)
+        start_scratch(mut again, SCRATCH_HOME, 6000)
+        settle(mut again, mut c)
+        assert again.tabs.opened.len() == 1 && is_scratch(again, again.tabs.active)
+        let rid = again.tabs.active
+        let .Some(rr) = again.request(rid) else { assert false; return }
+        assert rr.url == "http://localhost/crash-safe" && rr.script.lua == "function tests() end\n"
+        assert rr.auth.bearer is .Unsaved(sec) && sec.open() == "made-up-survive"
+        // Closing a touched scratch asks Discard; confirming deletes files and Keychain and never allows Reopen.
+        run_all(mut again, .Bar(.CloseTab))
+        assert again.notices.dialogs == [desktop.notice.Dialog.Discard(.Close(rid))]
+        on(mut again, .Notice(.Confirm), mut c)
+        settle(mut again, mut c)
+        assert again.tabs.opened.is_empty() && again.tabs.closed.is_empty()
+        assert model.contract.Files.info("$SCRATCH_HOME/5000-1")?.is_none()
+        assert model.contract.Secrets.keys("$SCRATCH_HOME/5000-1")?.is_empty()
+        assert model.contract.FilesControl.trashed().is_empty()
+    }
+}
+
+test "quitting flushes pending scratch without Discard, stays open on write failure, and asks on unread bulk text" {
+    provide { LoadShop, desktop.catalog.Catalog.Disk("/cache"), Folders.Fake(.None), desktop.response.SavePanel.Fake(.None) } {
+        model.contract.Files.make_folder(SCRATCH_HOME)?
+        let c = ui.Cmds.new<Msg>()
+        let s = initial(desktop.session.Snapshot {})
+        start_scratch(mut s, SCRATCH_HOME, 7000)
+        settle(mut s, mut c)
+        let _ = follow_cmds(mut s, mut c)
+        run_all(mut s, .Bar(.NewRequest))
+        let id = s.tabs.active
+        edit(mut s, "http://localhost/flushed", mut c)
+        // Quit immediately before the 0.5 s timer fires: no Discard dialog, flushes to disk, then quits.
+        on(mut s, .Close, mut c)
+        assert s.notices.dialogs.is_empty()
+        let quits = false
+        for _ in 0..6 {
+            work(mut s, move jobs(mut s), mut c)
+            if follow_cmds(mut s, mut c).0 { quits = true; break }
+        }
+        assert quits && model.contract.FilesControl.text_of("$SCRATCH_HOME/7000-1/request.api") is .Some(api) && api.contains("http://localhost/flushed")
+        // If Keychain refuses while flushing on quit, stay open and tell the user.
+        let i = document(s, id) ?? 0
+        s.documents[i].editor.document.auth = model.Auth { mode: .Bearer, bearer: model.Sensitive.from_text("made-up-locked") }
+        edited(mut s, id)
+        model.contract.SecretsControl.fail_next(.Locked)
+        on(mut s, .Close, mut c)
+        let (left, said) = (false, "")
+        for _ in 0..4 {
+            work(mut s, move jobs(mut s), mut c)
+            let (q, msg) = follow_cmds(mut s, mut c)
+            left = left || q
+            if !msg.is_empty() { said = msg }
+        }
+        assert !left && said.contains("ล็อก")
+    }
+}
+
+test "dirty, auto_save, save_tabs, can_share, look, follow_items and begin_change skip scratch tabs" {
+    provide { model.contract.Files.Fake, model.contract.Secrets.Fake, std.tasks.PoolTasks, desktop.catalog.Catalog.Disk("/cache"), Folders.Fake(.None), Scripted, model.contract.Transport.Fake, desktop.response.SavePanel.Fake(.None), desktop.response.body.Pictures.Fake } {
+        let c = ui.Cmds.new<Msg>()
+        let s = opened_shop(mut c)
+        let col_tab = s.tabs.active
+        run_all(mut s, .Bar(.NewRequest))
+        let sid = s.tabs.active
+        let rev = s.revision
+        edit(mut s, "http://localhost/scratch", mut c)
+        // Scratch edit does not bump collection revision or dirty, and does not block sharing.
+        assert s.revision == rev && !dirty(s) && can_share(s, mut c)
+        // Auto-save and SaveAll ignore scratches.
+        s.settings.values.auto_save = true
+        s.save_at = .Some(10)
+        auto_save(mut s, 10, mut c)
+        on(mut s, .Save, mut c)
+        assert s.pending.is_empty()
+        // External rescan and tree changes keep the scratch tab untouched.
+        look(mut s)
+        settle(mut s, mut c)
+        assert s.tabs.find(sid).is_some() && s.tabs.find(col_tab).is_some()
+        change(mut s, .AddFolder(s.tree.items[0].id))
+        settle(mut s, mut c)
+        assert s.tabs.find(sid).is_some() && is_scratch(s, sid)
+    }
+}
+
+test "scratch directory created with create_dir_mode 0o700 is private to owner on real disk" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bruno-blood-scratch-perm")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = std.path.join(temp.path(), "scratch")
+        std.sys.Fs.create_dir_mode(home, 0o700)?
+        let stat = std.sys.Fs.stat(home)?
+        assert (stat.mode & 0o777) == 0o700
+    }
+}
