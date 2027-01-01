@@ -15,10 +15,6 @@ priv fn candidate(run: Run, s: State, index: u64) -> Attempt needs { Steps } {
     Attempt { at, job: move job, needs: move needs, reason: move reason, scripted }
 }
 
-priv fn separate(a: Attempt, s: Summary) -> bool {
-    !s.serial.is_none() || !a.needs.together || a.needs.access.opaque || a.needs.timed || s.alone.contains(a.at.request)
-}
-
 priv fn prepare(mut a: Attempt, run: Run, mut s: State) needs { Steps } {
     if !a.needs.prompt.is_empty() && !a.needs.access.opaque {
         a.reason = "Missing prompt ${a.needs.prompt}"
@@ -42,51 +38,15 @@ priv fn prepare(mut a: Attempt, run: Run, mut s: State) needs { Steps } {
     }
 }
 
-priv fn blocked(mut s: State, run: Run, a: Attempt) -> bool needs { Reports } {
-    let i = a.at.index
-    if s.slots[i].gate is .New {
-        for name in a.needs.access.writes {
-            let key = s.writers.ensure_str(name, [])
-            let rows = s.writers.values_view()[key]
-            if rows.is_empty() || rows[rows.len() - 1] != i { s.writers.push_at(key, i) }
-        }
-    }
-    if i == s.index { return false }
-    if a.needs.unknown || a.needs.access.writes.any({ name => a.needs.access.reads.contains(name) }) {
-        waiting(a.at, .Barrier, i - 1)
-        s.waiters += 1
-        s.slots[i].gate = .Variable(i - 1)
-        return true
-    }
-    for name in a.needs.access.reads {
-        let .Some(writes) = s.writers.get_view(name) else { continue }
-        let end = std.slice.partition_point(writes.view_of()) { j => j < i }
-        if end == 0 || writes[end - 1] < s.index { continue }
-        let j = writes[end - 1]
-        Reports.emit(.Waiting { at: a.at, why: .Variable(run.suite.entries[j].request.id), variable: name.clone(), waits_for: .Some(j) })
-        s.waiters += 1
-        s.slots[i].gate = .Variable(j)
-        return true
-    }
-    false
-}
+/// So many surprises (see `Host.rotations`), and a host gets one request at a time.
+priv const ENOUGH: u64 = 8
 
 priv fn full(host: Host, limit: u64, first: bool) -> bool {
     if host.changes > 0 && !first { return true }
-    if host.rotations >= 2 { return host.active > 0 || (host.pending > 0 && !first) }
-    if host.session && !first && host.pending >= (if host.rotations == 1 { 4u64 } else { 16u64 }) { return true }
+    if host.rotations >= ENOUGH { return host.active > 0 || (host.pending > 0 && !first) }
+    let most = if host.rotations == 0 { 16u64 } else if host.rotations == 1 { 4 } else { 2 }
+    if host.session && !first && host.pending >= most { return true }
     host.active >= limit
-}
-
-priv fn barrier(mut s: State, run: Run, index: u64) needs { Reports } {
-    if s.barrier.is_some() { return }
-    s.barrier = .Some(index)
-    if s.index < index { waiting(place(run, s.round, index), .Barrier, index - 1) }
-    if s.summary.serial.is_some() { return }
-    for i in index + 1..s.slots.len() {
-        if run.stop.requested() { break }
-        waiting(place(run, s.round, i), .Barrier, index)
-    }
 }
 
 // When all remaining URLs have the same literal host, filling a slot needs just one plan.
@@ -113,7 +73,15 @@ priv fn saturated(run: Run, mut s: State, capacity: u64) -> bool needs { Reports
     true
 }
 
-priv fn choose(run: Run, mut s: State) -> Option<Attempt> needs { Steps, Reports, request.send.Sends } {
+priv fn open_gate(mut s: State, i: u64) {
+    s.waiters -= 1
+    s.slots[i].gate = .Open
+}
+
+/// Whether one that goes alone may go. Those behind it can be on their way, when it was free to go beside others before.
+priv fn in_turn(s: State, i: u64) -> bool { i == s.index && s.live.is_empty() }
+
+priv fn choose(run: Run, mut s: State) -> Option<Attempt> needs { Steps, Reports, request.send.Sends, request.cookie.Cookies } {
     let limit = if s.barrier is .Some(b) { b + 1 } else { s.slots.len() }
     let capacity = std.num.clamp(run.options.per_host, 1u32, 16u32).to_u64()
     if saturated(run, mut s, capacity) { return .None }
@@ -125,22 +93,23 @@ priv fn choose(run: Run, mut s: State) -> Option<Attempt> needs { Steps, Reports
         if gate is .Host(h) && full(s.hosts.values_view()[h], capacity, i == s.index) { continue }
         if gate is .Lookup {
             if s.awaiting >= LOOKUPS { continue }
-            s.waiters -= 1
+            open_gate(mut s, i)
         }
         if gate is .Key(k) {
             if !s.cache.any({ item => item.key == s.queries[k] }) { continue }
-            s.waiters -= 1
+            open_gate(mut s, i)
         }
         if gate is .Variable(j) {
             if j >= s.index { continue }
-            s.waiters -= 1
+            open_gate(mut s, i)
         }
         let a = candidate(run, s, i)
         if !a.reason.is_empty() { return .Some(move a) }
-        let solo = separate(a, s.summary)
+        let cause = separate(a, s)
+        let solo = !(cause.why is .Nothing)
         if solo {
-            barrier(mut s, run, i)
-            if i != s.index { break }
+            barrier(mut s, run, i, cause)
+            if !in_turn(s, i) { break }
         }
         if blocked(mut s, run, a) { continue }
         if !a.needs.access.opaque && !a.needs.lacking.is_empty() && a.needs.prompt.is_empty() {
@@ -155,9 +124,17 @@ priv fn choose(run: Run, mut s: State) -> Option<Attempt> needs { Steps, Reports
             s.slots[i].gate = .Host(a.host)
             continue
         }
-        if s.summary.serial.is_none() {
-            if a.needs.timed { s.summary.serial = .Some(.ResponseTime) }
-            else if a.needs.access.opaque { s.summary.serial = .Some(.OpaqueStep) }
+        take_along(mut a, s.bare)
+        if !solo {
+            if doubtful(run, a) {
+                solo = true
+                barrier(mut s, run, i, .{ why: .Cookie, by: i })
+                if !in_turn(s, i) { break }
+            } else if s.barrier == .Some(i) { s.barrier = .None }
+        }
+        if s.summary.serial.is_none() && cause.why is .Clock | .Script {
+            s.summary.serial = .Some(if cause.why is .Clock { Reason.ResponseTime } else { .OpaqueStep })
+            s.culprit = i
         }
         a.deferred = !solo
         prepare(mut a, run, mut s)

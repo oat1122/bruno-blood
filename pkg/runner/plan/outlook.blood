@@ -1,0 +1,190 @@
+// What each request of a run waits for, told before the run and for all of them in one go. It names no wait that the run does
+// not make. What only shows on the way is missing: cookies, secrets, and names that come out of an answer or of a script.
+namespace runner.plan
+
+/// What is known of a run besides its requests.
+pub struct Terms {
+    /// Why everything goes one by one from the start, when it does.
+    all: Why = .Nothing
+    /// Those that passed only alone the last time.
+    alone: Vec<model.Id> = []
+    /// Variables from outside of the collection.
+    layers: Vec<model.contract.VarLayer> = []
+}
+
+/// What the requests of one folder have in common.
+priv struct Group {
+    parents: Vec<u64> = []
+    label: model.Parallel = .Auto
+    /// The scripts of the collection and the folders.
+    access: Access = Access { checks_only: true }
+    pauses: bool = false
+    captures: Vec<model.Variable> = []
+    /// Those with a template.
+    headers: Vec<model.Pair> = []
+    /// What the sign-in uses, and whether it is OAuth 2.0.
+    signs: Vec<str> = []
+    token: bool = false
+}
+
+/// The last request so far that goes alone.
+@derive(Copy)
+priv struct Solo {
+    last: Option<u64> = .None
+    why: Why = .Nothing
+    /// Everything after it goes one by one.
+    lasting: bool = false
+}
+
+priv fn ancestor(suite: Suite, parents: Vec<u64>, k: u64) -> view model.Folder from { suite } {
+    let above = suite.context.folders.len()
+    if k < above { return suite.context.folders[k] }
+    suite.folders[parents[k - above]]
+}
+
+/// A job with nothing but the scripts of the collection and the folders.
+priv fn scripts_above(suite: Suite, parents: Vec<u64>) -> request.send.Job {
+    let job = request.send.Job { request: model.Request {} }
+    job.context.collection.defaults.script = suite.context.collection.defaults.script.clone()
+    for k in 0..suite.context.folders.len() + parents.len() {
+        let folder = model.Folder {}
+        folder.defaults.script = ancestor(suite, parents, k).defaults.script.clone()
+        job.context.folders.push(move folder)
+    }
+    job
+}
+
+/// The names in the fields of a sign-in.
+priv fn signs_with(auth: model.Auth) -> Vec<str> {
+    if auth.mode is .None | .Inherit | .Oauth2 { return [] }
+    let scope = request.vars.Scope {}
+    auth_fields(mut scope, auth)
+    [u.name.clone() for u in scope.uses]
+}
+
+priv fn group_of(suite: Suite, parents: Vec<u64>, touches: |request.send.Job| -> Access) -> Group {
+    let out = Group { parents: parents.clone() }
+    let c = suite.context.collection.defaults
+    let above = scripts_above(suite, parents)
+    if !c.script.lua.is_empty() || above.context.folders.any({ f => !f.defaults.script.lua.is_empty() }) { out.access = touches(above) }
+    out.pauses = !out.access.checks_only && pauses(above)
+    let headers = c.headers.clone()
+    let auth = c.auth.clone()
+    merge(mut out.captures, c.post_vars)
+    for k in 0..suite.context.folders.len() + parents.len() {
+        let f = ancestor(suite, parents, k)
+        out.label = f.parallel.within(out.label)
+        headers.append_cloned(f.defaults.headers)
+        merge(mut out.captures, f.defaults.post_vars)
+        if f.defaults.auth.mode != .Inherit { auth = f.defaults.auth.clone() }
+    }
+    for k in 0..headers.len() {
+        let h = headers[k]
+        if !h.enabled || !(h.name.contains("{{") || h.value.contains("{{")) { continue }
+        out.headers.push(.{ name: h.name.clone(), value: if outdone(headers, k + 1, h.name) { "" } else { h.value.clone() } })
+    }
+    out.token = auth.mode is .Oauth2
+    out.signs = signs_with(auth)
+    out
+}
+
+priv fn walk_through(suite: Suite, terms: Terms) -> Walk {
+    let w = Walk { writers: names_to<u64>(), nested: names_to<bool>(), inside: names_to<Vec<str>>() }
+    let ctx = suite.context
+    note_nested(mut w, ctx.collection.defaults.pre_vars)
+    note_nested(mut w, ctx.environment.variables)
+    for f in ctx.folders { note_nested(mut w, f.defaults.pre_vars) }
+    for f in suite.folders { note_nested(mut w, f.defaults.pre_vars) }
+    for e in suite.entries { note_nested(mut w, e.request.pre_vars) }
+    for layer in terms.layers { note_nested(mut w, layer.variables) }
+    if !ctx.collection.config.certificates.is_empty() {
+        let scope = request.vars.Scope {}
+        certificates(mut scope, ctx.collection.config.certificates)
+        w.certified = [u.name.clone() for u in scope.uses]
+    }
+    w
+}
+
+/// For each request what it waits for. `touches` tells what the scripts of a request do.
+pub fn outlook(suite: Suite, terms: Terms, touches: |request.send.Job| -> Access) -> Vec<Hold> {
+    let out: Vec<Hold> = []
+    let w = walk_through(suite, terms)
+    let (group, known, solo) = (Group {}, false, Solo {})
+    let probe = request.send.Job { request: model.Request {} }
+    for i in 0..suite.entries.len() {
+        let e = suite.entries[i]
+        // Those are not sent, and the run says why.
+        if !e.problem.is_empty() || e.request.kind is .Grpc | .WebSocket { out.push(Hold {}); continue }
+        if !(terms.all is .Nothing) { out.push(behind(i, terms.all, i)); continue }
+        if solo.lasting && solo.last is .Some(k) { out.push(behind(i, solo.why, k)); continue }
+        if !known || e.parents != group.parents {
+            group = group_of(suite, e.parents, touches)
+            w.inside.clear()
+            known = true
+        }
+        let mine = Access { checks_only: true }
+        if !e.request.script.lua.is_empty() {
+            probe.request.script = e.request.script.clone()
+            mine = touches(probe)
+        }
+        let own = look_at(mut w, .{ request: e.request, parents: e.parents, suite, outside: terms.layers }, group, mine)
+        if own is .Nothing && terms.alone.contains(e.request.id) { own = .Flaky }
+        out.push(conclude(mut w, i, own, mut solo))
+    }
+    out
+}
+
+priv fn behind(i: u64, why: Why, by: u64) -> Hold { if i == 0 { Hold {} } else { Hold { after: .Some(i - 1), why, by } } }
+
+/// Notes what a request uses and sets. Gives why it goes alone, if it does.
+priv fn look_at(mut w: Walk, s: Sight, group: Group, mine: Access) -> Why {
+    let r = s.request
+    w.hold = Hold {}
+    w.both = ""
+    w.needs.timed = group.access.timed || mine.timed
+    w.needs.unknown = false
+    let captured: Vec<model.Variable> = []
+    if !group.captures.is_empty() || !r.post_vars.is_empty() {
+        captured = group.captures.clone()
+        merge(mut captured, r.post_vars)
+    }
+    w.own = [v.name.clone() for v in captured if !v.local]
+    let opaque = group.access.opaque || mine.opaque || w.own.any({ name => name.contains("{{") })
+    for name in group.access.writes { w.own.push(name.clone()) }
+    for name in mine.writes { w.own.push(name.clone()) }
+    if !w.writers.is_empty() || !w.own.is_empty() {
+        fields(mut w, s)
+        for h in group.headers { header(mut w, s, h, 0) }
+        if r.auth.mode is .Inherit { for name in group.signs { named(mut w, s, name) } }
+        else { for name in signs_with(r.auth) { named(mut w, s, name) } }
+        let certified = w.certified.clone()
+        for name in certified { named(mut w, s, name) }
+        for name in group.access.reads { named(mut w, s, name) }
+        for name in mine.reads { named(mut w, s, name) }
+    }
+    expressions(mut w, s, captured)
+    if w.needs.timed { return .Clock }
+    if opaque { return .Script }
+    let token = if r.auth.mode is .Inherit { group.token } else { r.auth.mode is .Oauth2 }
+    let label = r.parallel.within(group.label)
+    by_itself(label, r.method, token, group.pauses || (!mine.checks_only && takes_time(r.script.lua)))
+}
+
+/// What request `i` waits for in the end, and what it means for those behind it.
+priv fn conclude(mut w: Walk, i: u64, own: Why, mut solo: Solo) -> Hold {
+    if i > 0 {
+        if !(own is .Nothing) { offer(mut w, i - 1, own, i, "") }
+        if solo.last is .Some(k) { offer(mut w, k, solo.why, k, "") }
+        let both = w.both.clone()
+        if !both.is_empty() { offer(mut w, i - 1, .Both, i, both) }
+        if w.needs.unknown { offer(mut w, i - 1, .Unclear, i, "") }
+    }
+    if !(own is .Nothing) {
+        solo = Solo { last: .Some(i), why: own, lasting: own is .Script | .Clock }
+    }
+    for name in std.mem.take(mut w.own) {
+        let at = w.writers.ensure_str(name, i)
+        w.writers.with_value_mut(at) { mut last => last = i }
+    }
+    std.mem.replace(mut w.hold, Hold {})
+}

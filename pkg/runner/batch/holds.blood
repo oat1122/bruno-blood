@@ -1,0 +1,81 @@
+// What keeps a request from going out beside others, and why.
+namespace runner.batch
+
+/// One that goes alone tells so many of those behind it. The others have more to wait for than this one.
+priv const TOLD: u64 = 96
+
+priv fn why_of(r: Reason) -> runner.plan.Why {
+    match r { .Bail => .Bail, .ResponseTime => .Clock, .OpaqueStep => .Script, .Serial => .Serial, .Delay => .Delay }
+}
+
+/// Why everything goes one by one. `Nothing` when it does not.
+priv fn lasting(s: State, i: u64) -> Cause {
+    let .Some(r) = s.summary.serial else { return .{ why: .Nothing, by: i } }
+    .{ why: why_of(r), by: if r is .ResponseTime | .OpaqueStep { s.culprit } else { i } }
+}
+
+/// Why a request goes alone. `Nothing` when it does not.
+priv fn separate(a: Attempt, s: State) -> Cause {
+    let i = a.at.index
+    if s.summary.serial.is_some() { return lasting(s, i) }
+    let own = a.needs.alone()
+    if own is .Nothing && s.summary.alone.contains(a.at.request) { own = .Flaky }
+    .{ why: own, by: i }
+}
+
+/// One that goes alone waits for all before it, and all behind it wait for it.
+priv fn barrier(mut s: State, run: Run, index: u64, cause: Cause) needs { Reports } {
+    if s.barrier is .Some(b) && b <= index { return }
+    s.barrier = .Some(index)
+    if s.index < index { held(place(run, s.round, index), .Barrier, index - 1, cause) }
+    if s.summary.serial.is_some() { return }
+    // After these two everything goes one by one, and nobody has another reason any more.
+    let last = if cause.why is .Script | .Clock { s.slots.len() } else { std.num.min(index + 1 + TOLD, s.slots.len()) }
+    for i in index + 1..last {
+        if run.stop.requested() { break }
+        held(place(run, s.round, i), .Barrier, index, cause)
+    }
+}
+
+/// Whether a request before it can still change a variable that it uses.
+priv fn blocked(mut s: State, run: Run, a: Attempt) -> bool needs { Reports } {
+    let i = a.at.index
+    let access = a.needs.access
+    if s.slots[i].gate is .New {
+        for name in access.writes {
+            let key = s.writers.ensure_str(name, [])
+            let rows = s.writers.values_view()[key]
+            if rows.is_empty() || rows[rows.len() - 1] != i { s.writers.push_at(key, i) }
+        }
+    }
+    if i == s.index { return false }
+    let both = a.needs.both()
+    if a.needs.unknown || !both.is_empty() {
+        let because = if both.is_empty() { runner.plan.Why.Unclear } else { runner.plan.Why.Both }
+        held(a.at, .Barrier, i - 1, .{ why: because, by: i, variable: move both })
+        s.waiters += 1
+        s.slots[i].gate = .Variable(i - 1)
+        return true
+    }
+    for name in access.reads {
+        let .Some(writes) = s.writers.get_view(name) else { continue }
+        let end = std.slice.partition_point(writes.view_of()) { j => j < i }
+        if end == 0 || writes[end - 1] < s.index { continue }
+        let j = writes[end - 1]
+        let why = Wait.Variable(run.suite.entries[j].request.id)
+        Reports.emit(.Waiting { at: a.at, why, variable: name.clone(), waits_for: .Some(j), because: .Variable, by: j })
+        s.waiters += 1
+        s.slots[i].gate = .Variable(j)
+        return true
+    }
+    false
+}
+
+/// What each request of a run will wait for, in its order, as far as that can be told before the run. What it finds out on
+/// its way comes with `Event.Waiting`.
+pub fn outlook(suite: runner.plan.Suite, options: Options) -> Vec<runner.plan.Hold> needs { Steps } {
+    let terms = runner.plan.Terms { alone: options.alone.clone(), layers: options.layers.clone() }
+    if reason(options) is .Some(r) { terms.all = why_of(r) }
+    if options.rows.get_view(0) is .Some(values) { terms.layers.push(.{ level: .Runtime, variables: values.to_owned() }) }
+    runner.plan.outlook(suite, terms) { job => Steps.access(job) }
+}

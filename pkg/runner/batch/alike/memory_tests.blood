@@ -1,0 +1,157 @@
+// What a server on localhost remembers from one request to the next, and what it answers.
+namespace runner.batch.alike
+
+/// What becomes of the cookie `sid` that a login gave.
+@derive(Copy, Eq, Show)
+priv enum Habit {
+    Keeps
+    /// Each answer sends the same one again.
+    Repeats
+    /// Each answer gives the next one, and the old ones stay good.
+    Rolls
+    /// Each answer gives the next one, and an old one ends the session.
+    Strict
+}
+
+priv struct Memory {
+    habit: Habit = .Keeps
+    /// Each request as one line, in the order in which they came.
+    heard: Vec<str> = []
+    counter: u64 = 0
+    /// The token that `/turn` takes next. A wrong one ends it for good.
+    token: str = "first"
+    /// The sessions that are good.
+    good: Vec<str> = []
+    /// The numbers of the last tokens that `/token` gave, and of those that are good. An old one ends them.
+    given: u64 = 0
+    grant: u64 = 0
+    things: Vec<(str, str)> = []
+    jobs: Vec<(str, u64)> = []
+    /// How many requests wait for their answer.
+    open: u64 = 0
+}
+
+priv struct Ask { method: str, path: str, query: str, cookie: str, line: str, body: str }
+
+priv fn digest(text: str) -> str { std.enc.hex_str(std.crypto.sha1(text))[..8].clone() }
+
+/// The request without what a client says of itself.
+priv fn ask_of(text: str) -> Ask {
+    let parts = text.split("\r\n\r\n")
+    let rows = parts[0].split("\r\n")
+    let first = rows[0].split(" ")
+    let target = first[1].clone()
+    let cut = std.bytes.find_byte(target, 0, target.len(), '?')
+    let cookie = ""
+    let line = "${first[0]} $target"
+    for i in 1..rows.len() {
+        let low = std.text.lower(rows[i])
+        if low.starts_with("cookie:") { cookie = rows[i][7..].trim().clone() }
+        if low.starts_with("cookie:") || low.starts_with("x-") || low.starts_with("authorization:") { line.push(" | ${rows[i]}") }
+    }
+    if !parts[1].is_empty() { line.push(" | ${parts[1]}") }
+    let query = if cut < target.len() { target[cut + 1..].clone() } else { "" }
+    Ask { method: first[0].clone(), path: target[..cut].clone(), query, cookie, line, body: parts[1].clone() }
+}
+
+priv fn reads(method: str) -> bool { method == "GET" || method == "HEAD" || method == "OPTIONS" }
+
+priv fn cookie_of(header: str, name: str) -> str {
+    for pair in header.split("; ") { if pair.starts_with("$name=") { return pair[name.len() + 1..].clone() } }
+    ""
+}
+
+priv fn thing_of(m: Memory, name: str) -> str {
+    for (key, value) in m.things { if key == name { return value.clone() } }
+    "none"
+}
+
+/// What the session does with this request: whether it is good, and the cookie that the answer sets.
+priv fn session(mut m: Memory, sid: str) -> (bool, str) {
+    if sid.is_empty() { return (false, "") }
+    let alive = m.good.contains(sid)
+    // An old one shows that somebody else has the session.
+    if !alive { if m.habit is .Strict { m.good = [] }; return (false, "") }
+    let next = match m.habit { .Keeps => return (true, ""), .Repeats => sid.clone(), _ => digest(sid) }
+    if m.habit is .Strict { m.good = [next.clone()] } else if !m.good.contains(next) { m.good.push(next.clone()) }
+    (true, "Set-Cookie: sid=$next; Path=/\r\n")
+}
+
+/// The answer of a sign-in with OAuth 2.0, whose tokens are used up at once.
+priv fn next_tokens(mut m: Memory, body: str) -> str {
+    let fields = body.split("&")
+    if fields.contains("grant_type=client_credentials") || (m.grant > 0 && fields.contains("refresh_token=renew-${m.grant}")) {
+        m.given += 1
+        m.grant = m.given
+        return "\"access_token\":\"access-${m.grant}\",\"refresh_token\":\"renew-${m.grant}\",\"token_type\":\"bearer\",\"expires_in\":0,"
+    }
+    m.grant = 0
+    ""
+}
+
+/// `/login?u=a` begins a session and `/me` wants one, `/count` counts what writes, `/thing/a` keeps a body, `/turn?t=` gives
+/// the next token, `/job/a` takes 25 ms, `/busy/1` wants to be alone, `/set/a?v=1` sets a cookie, `/token` signs in for
+/// `/mine`, and all say what arrived.
+priv fn answer(mut m: Memory, ask: Ask, at: u64) -> str {
+    m.heard.push(ask.line.clone())
+    let sid = cookie_of(ask.cookie, "sid")
+    let (alive, cookie) = session(mut m, sid)
+    let parts = ask.path.split("/")
+    let kind: str = parts[1].clone()
+    let name = if parts.len() > 2 { parts[2].clone() } else { "" }
+    let status = 200u64
+    let state = ""
+    if kind == "login" {
+        let fresh = digest("login ${ask.query}")
+        if m.habit is .Strict { m.good = [fresh.clone()] } else { m.good.push(fresh.clone()) }
+        cookie = "Set-Cookie: sid=$fresh; Path=/\r\n"
+    }
+    if kind == "logout" { m.good.retain { s => s != sid }; cookie = "Set-Cookie: sid=; Max-Age=0; Path=/\r\n" }
+    if kind == "me" && !alive { status = 401 }
+    if kind == "count" { if !reads(ask.method) { m.counter += 1 }; state = "${m.counter}" }
+    if kind == "thing" {
+        if !reads(ask.method) { m.things.retain { t => t.0 != name } }
+        if ask.method == "PUT" || ask.method == "POST" { m.things.push((name.clone(), digest(ask.body))) }
+        state = thing_of(m, name)
+    }
+    if kind == "turn" {
+        let right = !m.token.is_empty() && ask.query == "t=${m.token}"
+        if !right { status = 403 }
+        m.token = if right { digest(m.token) } else { "" }
+        state = m.token.clone()
+    }
+    if kind == "job" {
+        if !reads(ask.method) { m.jobs.push((name.clone(), at)) }
+        state = "running"
+        for (key, began) in m.jobs { if key == name && at - began > 25_000_000 { state = "done" } }
+    }
+    if kind == "busy" && m.open > 1 { status = 503 }
+    let tokens = if kind == "token" { next_tokens(mut m, ask.body) } else { "" }
+    if kind == "token" && tokens.is_empty() { status = 400 }
+    if kind == "mine" && !ask.line.split(" | ").any({ part => m.grant > 0 && part.ends_with(" Bearer access-${m.grant}") }) { status = 401 }
+    if kind == "set" { cookie.push("Set-Cookie: $name=${digest(ask.query)}; Path=${if name == "deep" { "/echo" } else { "/" }}\r\n") }
+    if kind == "drop" { cookie.push("Set-Cookie: $name=; Max-Age=0; Path=/\r\n") }
+    let seal = digest("${ask.line} $status $state $alive")
+    let body = "{$tokens\"path\":\"${ask.path}\",\"value\":\"$seal\",\"state\":\"$state\",\"list\":[{\"id\":7}]}"
+    "HTTP/1.1 $status Done\r\nContent-Type: application/json\r\nX-Seal: s$seal\r\n${cookie}Content-Length: ${body.len()}\r\n\r\n${if ask.method == "HEAD" { "" } else { body }}"
+}
+
+test "the server remembers logins, tokens, things and jobs" {
+    let m = Memory { habit: .Strict }
+    let one = answer(mut m, ask_of("POST /login?u=a HTTP/1.1\r\nHost: x\r\n\r\n"), 0)
+    let sid = digest("login u=a")
+    assert one.contains("Set-Cookie: sid=$sid; Path=/\r\n")
+    let two = answer(mut m, ask_of("GET /me HTTP/1.1\r\nCookie: a=b; sid=$sid\r\nX-A: 1\r\n\r\n"), 0)
+    assert two.starts_with("HTTP/1.1 200") && two.contains("sid=${digest(sid)};")
+    assert m.heard[1] == "GET /me | Cookie: a=b; sid=$sid | X-A: 1"
+    // The old one again: whoever has the new one is out as well.
+    assert answer(mut m, ask_of("GET /me HTTP/1.1\r\nCookie: sid=$sid\r\n\r\n"), 0).starts_with("HTTP/1.1 401")
+    assert answer(mut m, ask_of("GET /me HTTP/1.1\r\nCookie: sid=${digest(sid)}\r\n\r\n"), 0).starts_with("HTTP/1.1 401")
+    assert answer(mut m, ask_of("GET /turn?t=first HTTP/1.1\r\n\r\n"), 0).contains("\"state\":\"${digest("first")}\"")
+    assert answer(mut m, ask_of("GET /turn?t=first HTTP/1.1\r\n\r\n"), 0).starts_with("HTTP/1.1 403")
+    let _ = answer(mut m, ask_of("PUT /thing/a HTTP/1.1\r\n\r\nnew"), 0)
+    assert answer(mut m, ask_of("GET /thing/a HTTP/1.1\r\n\r\n"), 0).contains("\"state\":\"${digest("new")}\"")
+    let _ = answer(mut m, ask_of("POST /job/a HTTP/1.1\r\n\r\n"), 5)
+    assert answer(mut m, ask_of("GET /job/a HTTP/1.1\r\n\r\n"), 6).contains("running")
+    assert answer(mut m, ask_of("GET /job/a HTTP/1.1\r\n\r\n"), 26_000_005).contains("done")
+}
