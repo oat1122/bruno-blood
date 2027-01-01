@@ -2,7 +2,7 @@
 set -eu
 root=$PWD
 base=$root/pkg/runner/batch
-src=/Volumes/SSD1TB/caches/blood-src/v0.0.26/pkg
+src=$(tools/where.sh blood)/pkg
 mkdir -p "$base/.blood"
 stage=$(mktemp -d "$base/.blood/offline.XXXXXX")
 trap 'rm -rf "$stage"' EXIT

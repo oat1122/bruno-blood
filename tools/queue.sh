@@ -1,7 +1,8 @@
 #!/bin/sh
 # compile <คำสั่ง>: ใช้ช่องใดช่องหนึ่งจากสองช่อง และหลีกทางให้โปรแกรมอื่น · alone <คำสั่ง>: ถือทั้งสองช่อง ใช้ตอนวัดความเร็ว
 # QUEUE_WAIT = วินาทีที่ยอมรอ · ออกด้วย 75 = คิวไม่ว่าง ยังไม่ได้รันอะไร ไม่ใช่เทสต์ไม่ผ่าน
-dir=/Volumes/SSD1TB/caches/blood
+dir=$("$(dirname "$0")/where.sh" cache)
+mkdir -p "$dir"
 one=$dir/bruno-blood.lock
 two=$dir/bruno-blood-2.lock
 wait=${QUEUE_WAIT:-3600}
