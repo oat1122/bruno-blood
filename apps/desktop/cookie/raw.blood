@@ -1,0 +1,221 @@
+// Raw Set-Cookie line parser and formatter for the Cookie Manager dialog.
+namespace desktop.cookie
+
+priv const MONTHS: [str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+
+/// Parsed fields of a pasted `Set-Cookie` header line.
+@derive(Eq, Show)
+pub struct ParsedRaw {
+    name: str
+    value: str
+    domain: str
+    path: str
+    until: str
+    expires: Option<i64>
+    secure: bool
+    http_only: bool
+    below: bool
+    same_site: request.cookie.SameSite
+}
+
+/// Parses a pasted `Set-Cookie` line (with or without leading `Set-Cookie:`), validating name, value, domain, path and expiry.
+pub fn parse_set_cookie(line: str, fallback_domain: str, offset: i64, now: i64) -> Result<ParsedRaw, str> {
+    let text = line.trim().clone()
+    if text.is_empty() { return .Err("วางบรรทัด Set-Cookie ก่อน เช่น session=abc; Domain=api.example.com; Path=/; Secure") }
+    if has_control(text) { return .Err("บรรทัด Set-Cookie มีอักขระควบคุมหรือขึ้นบรรทัดใหม่ไม่ได้") }
+    if std.text.ascii_lower_str(text).starts_with("set-cookie:") { text = text[11..].trim().clone() }
+    let semi = std.bytes.find_byte(text, 0, text.len(), 59)
+    let first = text[..semi].trim()
+    let eq = std.bytes.find_byte(first, 0, first.len(), 61)
+    if eq == 0 || eq == first.len() { return .Err("ส่วนแรกต้องเป็น ชื่อ=ค่า เช่น session=abc") }
+    let name = first[..eq].trim().clone()
+    let value = first[eq + 1..].trim().clone()
+    if name.is_empty() || odd(name, "=;, \"") { return .Err("ชื่อมี = ; , เครื่องหมายคำพูด หรือช่องว่างไม่ได้") }
+    if odd(value, ";") { return .Err("ค่ามี ; หรือขึ้นบรรทัดใหม่ไม่ได้") }
+
+    let domain = ""
+    let below = false
+    let path = "/"
+    let expires: Option<i64> = .None
+    let max_age: Option<i64> = .None
+    let secure = false
+    let http_only = false
+    let same_site: request.cookie.SameSite = .Unset
+
+    let at = semi + 1
+    while at < text.len() {
+        let stop = std.bytes.find_byte(text, at, text.len(), 59)
+        let part = text[at..stop].trim()
+        at = stop + 1
+        if part.is_empty() { continue }
+        let mid = std.bytes.find_byte(part, 0, part.len(), 61)
+        let key = std.text.ascii_lower_str(part[..mid].trim())
+        let val = if mid < part.len() { part[mid + 1..].trim().clone() } else { "" }
+        match key {
+            "domain" => {
+                let d = val.lower()
+                if d.starts_with(".") { d = d[1..].clone() }
+                if !d.is_empty() { domain = d; below = true }
+            }
+            "path" => if !val.is_empty() { path = val }
+            "expires" => {
+                let .Some(ms) = parse_expiry(val, offset) else { return .Err("อ่านวันหมดอายุใน Expires ไม่ได้") }
+                expires = .Some(ms)
+            }
+            "max-age" => {
+                let .Some(sec) = parse_signed_i64(val) else { return .Err("Max-Age ต้องเป็นจำนวนเต็ม (วินาที)") }
+                max_age = .Some(sec)
+            }
+            "secure" => secure = true
+            "httponly" => http_only = true
+            "samesite" => same_site = match std.text.ascii_lower_str(val) {
+                "strict" => .Strict, "lax" => .Lax, "none" => .None, _ => .Unset
+            }
+            _ => {}
+        }
+    }
+
+    if domain.is_empty() {
+        let fb = fallback_domain.trim().lower()
+        if fb.starts_with(".") { fb = fb[1..].clone() }
+        domain = fb
+    }
+    let colons = domain.count(":")
+    if domain.is_empty() || odd(domain, "/;,@ ?#") || colons == 1 {
+        return .Err("ต้องระบุ Domain= ในบรรทัด Set-Cookie เช่น Domain=api.example.com")
+    }
+    if below && !domain.contains(".") && colons == 0 && domain != "localhost" {
+        return .Err("$domain กว้างเกินไป ใช้ domain เต็มเช่น api.example.com")
+    }
+    if !path.starts_with("/") || odd(path, ";") { return .Err("Path ต้องขึ้นต้นด้วย / และมี ; ไม่ได้") }
+
+    if max_age is .Some(sec) {
+        if sec <= 0 { return .Err("Max-Age ต้องมากกว่า 0 (cookie ที่หมดอายุแล้วจะไม่ถูกเก็บ)") }
+        expires = .Some(now.saturating_add(sec.saturating_mul(1000)))
+    }
+    let until = ""
+    if expires is .Some(ms) {
+        if ms <= now { return .Err("วันหมดอายุต้องยังมาไม่ถึง") }
+        until = written(ms, offset)
+    }
+    .Ok(ParsedRaw { name, value, domain, path, until, expires, secure, http_only, below, same_site })
+}
+
+/// Formats current form fields back into a `Set-Cookie` string when switching into raw mode.
+pub fn format_set_cookie(f: Form) -> str {
+    let name = f.name.value.trim()
+    if name.is_empty() { return "" }
+    let parts: Vec<str> = ["$name=${f.value.value.trim()}"]
+    let domain = f.domain.value.trim()
+    if !domain.is_empty() { parts.push("Domain=$domain") }
+    let path = f.path.value.trim()
+    if !path.is_empty() { parts.push("Path=$path") }
+    let until = f.until.value.trim()
+    if !until.is_empty() { parts.push("Expires=$until") }
+    if f.secure { parts.push("Secure") }
+    if f.http_only { parts.push("HttpOnly") }
+    match f.same_site {
+        .Strict => parts.push("SameSite=Strict")
+        .Lax => parts.push("SameSite=Lax")
+        .None => parts.push("SameSite=None")
+        .Unset => {}
+    }
+    std.text.join(parts, "; ")
+}
+
+priv fn has_control(text: str) -> bool {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if (b < 32 && b != 9) || b == 127 { return true }
+    }
+    false
+}
+
+priv fn parse_signed_i64(text: str) -> Option<i64> {
+    if text.is_empty() { return .None }
+    let neg = text.starts_with("-")
+    let body = if neg { text[1..] } else { text }
+    if body.is_empty() { return .None }
+    for i in 0..body.len() {
+        let b = body.byte(i)
+        if b < 48 || b > 57 { return .None }
+    }
+    let n = (try std.num.parse_i64(body)).ok() ?? std.i64.MAX
+    .Some(if neg { -n } else { n })
+}
+
+/// Parses RFC 6265 / RFC 1123 / ISO-8601 UTC dates, falling back to local `YYYY-MM-DD HH:MM`.
+priv fn parse_expiry(text: str, offset: i64) -> Option<i64> {
+    if parse_iso_utc(text) is .Some(ms) { return .Some(ms) }
+    if parse_rfc_date(text) is .Some(ms) { return .Some(ms) }
+    moment(text, offset)
+}
+
+priv fn parse_iso_utc(text: str) -> Option<i64> {
+    let t = text.trim()
+    if t.len() < 19 || t.byte(4) != '-' || t.byte(7) != '-' || (t.byte(10) != 'T' && t.byte(10) != 't') || t.byte(13) != ':' || t.byte(16) != ':' { return .None }
+    for idx in [0u64, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18] {
+        if !std.text.is_ascii_digit(t.byte(idx)) { return .None }
+    }
+    let year = (try std.num.parse_u64(t[0..4])).ok()?
+    let month = std.time.Month.check((try std.num.parse_u64(t[5..7])).ok()?.to_u8())?
+    let day = std.time.Day.check((try std.num.parse_u64(t[8..10])).ok()?.to_u8())?
+    let hour = (try std.num.parse_u64(t[11..13])).ok()?
+    let min = (try std.num.parse_u64(t[14..16])).ok()?
+    let sec = (try std.num.parse_u64(t[17..19])).ok()?
+    if hour > 23 || min > 59 || sec > 59 { return .None }
+    let date = (try std.time.date(year.to_i32(), month, day)).ok()?
+    .Some((std.time.days_from_civil(date) * 86400 + (hour * 3600 + min * 60 + sec).to_i64()) * 1000)
+}
+
+priv fn parse_rfc_date(text: str) -> Option<i64> {
+    let (time, day, month, year): (Option<(u64, u64, u64)>, Option<u64>, Option<u64>, Option<u64>) = (.None, .None, .None, .None)
+    let at: u64 = 0
+    while at < text.len() {
+        let end = at
+        while end < text.len() && !date_gap(text.byte(end)) { end += 1 }
+        let tok = text[at..end]
+        at = end + 1
+        if tok.is_empty() { continue }
+        if time.is_none() && parse_hms(tok) is .Some(hms) { time = .Some(hms); continue }
+        if day.is_none() && parse_digits(tok, 1, 2) is .Some(d) { day = .Some(d); continue }
+        if month.is_none() && parse_month(tok) is .Some(m) { month = .Some(m); continue }
+        if year.is_none() && parse_digits(tok, 2, 4) is .Some(y) { year = .Some(y) }
+    }
+    let (h, m, s) = time?
+    let y = year?
+    if y >= 70 && y <= 99 { y += 1900 } else if y <= 69 { y += 2000 }
+    if y < 1601 || h > 23 || m > 59 || s > 59 { return .None }
+    let date = (try std.time.date(y.to_i32(), std.time.Month.check(month?.to_u8())?, std.time.Day.check(day?.to_u8())?)).ok()?
+    .Some((std.time.days_from_civil(date) * 86400 + (h * 3600 + m * 60 + s).to_i64()) * 1000)
+}
+
+priv fn date_gap(b: u8) -> bool { b == 9 || (b >= 32 && b <= 47) || (b >= 59 && b <= 64) || (b >= 91 && b <= 96) || (b >= 123 && b <= 126) }
+
+priv fn parse_digits(tok: str, low: u64, high: u64) -> Option<u64> {
+    let n: u64 = 0
+    while n < tok.len() && std.text.is_ascii_digit(tok.byte(n)) { n += 1 }
+    if n < low || n > high { return .None }
+    (try std.num.parse_u64(tok[..n])).ok()
+}
+
+priv fn parse_hms(tok: str) -> Option<(u64, u64, u64)> {
+    let c1 = std.bytes.find_byte(tok, 0, tok.len(), 58)
+    if c1 >= tok.len() { return .None }
+    let c2 = std.bytes.find_byte(tok, c1 + 1, tok.len(), 58)
+    if c2 >= tok.len() { return .None }
+    let h = if c1 <= 2 { (try std.num.parse_u64(tok[..c1])).ok()? } else { return .None }
+    let m = if c2 - c1 - 1 <= 2 { (try std.num.parse_u64(tok[c1 + 1..c2])).ok()? } else { return .None }
+    .Some((h, m, parse_digits(tok[c2 + 1..], 1, 2)?))
+}
+
+priv fn parse_month(tok: str) -> Option<u64> {
+    if tok.len() < 3 { return .None }
+    for i in 0u64..3 {
+        let b = tok.byte(i)
+        if !((b >= 65 && b <= 90) || (b >= 97 && b <= 122)) { return .None }
+    }
+    let head = std.text.ascii_lower_str(tok[..3].clone())
+    for i in 0u64..12 { if MONTHS[i] == head { return .Some(i + 1) } }
+    .None
+}

@@ -1,0 +1,133 @@
+// Background reader for login-shell environment variables with strict timeout and output bounds.
+namespace desktop.session
+
+pub const DEFAULT_SHELL_ENV_TIMEOUT_NS: u64 = 5_000_000_000
+priv const MAX_SHELL_ENV_BYTES: u64 = 2_097_152
+priv const BEGIN_MARK: str = "__BRUNO_BLOOD_ENV_BEGIN__"
+priv const END_MARK: str = "__BRUNO_BLOOD_ENV_END__"
+
+/// Reads variables added by the user's login shell startup files once, bounded by `timeout_ns`.
+/// Always aborts the subprocess if it exceeds the deadline or output limit so startup is never held up.
+pub fn load_login_shell_env(shell: str, timeout_ns: u64) -> Result<Vec<(str, str)>, str> needs { std.sys.Process, std.sys.Clock } {
+    let program = resolve_shell(shell)
+    if program.is_empty() { return .Err("ไม่พบโปรแกรม shell") }
+    let cmd = std.sys.command(program.clone())
+    let flag = shell_flag(program)
+    cmd.args = [flag, "printf '$BEGIN_MARK'; env -0; printf '$END_MARK'"]
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch { e => return .Err("เปิด shell ไม่ได้: $e") }
+    child.close_stdin()
+    let raw = match move drain_bounded(mut child, timeout_ns) {
+        .Ok(bytes) => move bytes
+        .Err(why) => { child.abort(); return .Err(move why) }
+    }
+    let exited = try child.wait_within(200_000_000)
+    if exited is .Ok(.Some(_)) { let _ = try child.wait() } else { child.abort() }
+    let .Some(vars) = parse_marked_env(raw.view_of()) else { return .Err("อ่านตัวแปรจาก login shell ไม่ได้") }
+    .Ok(move vars)
+}
+
+/// Parses NUL-delimited `KEY=VALUE` entries strictly between `BEGIN_MARK` and `END_MARK`,
+/// ignoring any MOTD, greeting or ANSI noise printed by startup scripts.
+pub fn parse_marked_env(raw: [u8]) -> Option<Vec<(str, str)>> {
+    let start = std.bytes.find(raw, 0, raw.len(), BEGIN_MARK)
+    if start >= raw.len() { return .None }
+    let body_start = start + BEGIN_MARK.len()
+    let body_end = std.bytes.find(raw, body_start, raw.len(), END_MARK)
+    if body_end >= raw.len() { return .None }
+    let out: Vec<(str, str)> = []
+    let at = body_start
+    while at < body_end {
+        let stop = std.bytes.find_byte(raw, at, body_end, 0u8)
+        if stop > at {
+            let entry = raw[at..stop]
+            let eq = std.bytes.find_byte(entry, 0, entry.len(), 61u8)
+            if eq > 0 && eq < entry.len() {
+                if (try std.bytes.to_str(entry[..eq])) is .Ok(key) && (try std.bytes.to_str(entry[eq + 1..])) is .Ok(val) {
+                    if !key.is_empty() { out.push((key.clone(), val.clone())) }
+                }
+            }
+        }
+        at = stop + 1
+    }
+    .Some(move out)
+}
+
+/// Merges login-shell variables into inherited process variables:
+/// `PATH` prepends login-shell entries ahead of inherited `PATH`; other inherited keys take precedence.
+pub fn merge_env(inherited: Vec<(str, str)>, login_shell: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let inherited_path = ""
+    let known = Set.new<str>()
+    for (k, v) in inherited {
+        if k == "PATH" { inherited_path = v.clone(); continue }
+        let _ = known.insert(k.clone())
+        out.push((k.clone(), v.clone()))
+    }
+    let shell_path = ""
+    for (k, v) in login_shell {
+        if k == "PATH" { shell_path = v.clone(); continue }
+        if !known.contains(k) {
+            let _ = known.insert(k.clone())
+            out.push((k.clone(), v.clone()))
+        }
+    }
+    let combined_path = if !shell_path.is_empty() && !inherited_path.is_empty() {
+        if shell_path == inherited_path || shell_path.contains(inherited_path) { shell_path } else { "$shell_path:$inherited_path" }
+    } else if !shell_path.is_empty() { shell_path } else { inherited_path }
+    if !combined_path.is_empty() { out.push(("PATH", combined_path)) }
+    out
+}
+
+priv fn resolve_shell(shell: str) -> str {
+    let trimmed = shell.trim()
+    if !trimmed.is_empty() {
+        if !trimmed.starts_with("/") { return "" }
+        for i in 0..trimmed.len() {
+            let b = trimmed.byte(i)
+            if b < 32 || b == 127 { return "" }
+        }
+        return trimmed.clone()
+    }
+    if std.os.target() is .MacOs { "/bin/zsh" } else { "/bin/sh" }
+}
+
+priv fn shell_flag(program: str) -> str {
+    let leaf = std.path.file_name(program) ?? ""
+    if leaf == "zsh" || leaf == "bash" { "-ilc" } else { "-lc" }
+}
+
+priv fn drain_bounded(mut child: std.sys.IoChild, timeout_ns: u64) -> Result<std.bytes.Bytes, str> {
+    let out = std.bytes.Bytes.with_capacity(4096)
+    let scratch = std.bytes.Bytes.with_capacity(4096)
+    let err_buf = std.bytes.Bytes.with_capacity(256)
+    let started = std.perf.now_ns()
+    let reading_out = true
+    let reading_err = true
+    while reading_out || reading_err {
+        let elapsed = std.perf.now_ns() - started
+        if elapsed >= timeout_ns { return .Err("หมดเวลาอ่านตัวแปรจาก login shell") }
+        let slice = std.num.min(20_000_000u64, timeout_ns - elapsed)
+        if reading_out {
+            scratch.clear()
+            match try child.read_stdout_within(mut scratch, slice) {
+                .Ok(0) => reading_out = false
+                .Ok(_) => {
+                    if out.len() + scratch.len() > MAX_SHELL_ENV_BYTES { return .Err("ตัวแปรจาก login shell ใหญ่เกินกำหนด") }
+                    out.push_bytes(scratch.view_of())
+                }
+                .Err(e) if e.kind is .TimedOut => {}
+                .Err(_) => reading_out = false
+            }
+        }
+        if reading_err {
+            err_buf.clear()
+            match try child.read_stderr_within(mut err_buf, if reading_out { 0 } else { slice }) {
+                .Ok(0) => reading_err = false
+                .Ok(_) => {}
+                .Err(e) if e.kind is .TimedOut => {}
+                .Err(_) => reading_err = false
+            }
+        }
+    }
+    .Ok(move out)
+}
