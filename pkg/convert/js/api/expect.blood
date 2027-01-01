@@ -2,17 +2,26 @@
 namespace convert.js.api
 
 priv fn expecting(q: convert.js.lua.Query, ask: Ask) -> Option<convert.js.lua.Decision> {
-    if root(ask.key) != "expect" { return .None }
-    if ask.key == "expect" { return .Some(.Lua { text: "expect", kind: .Function }) }
-    if ask.key.starts_with("expect.") { return by_table(ask, FAIL) }
+    let is_should = ask.key.starts_with("?.should")
+    if is_should {
+        if !chai_setup(q.program).should { return .Some(.Pass) }
+    } else {
+        if root(ask.key) != "expect" { return .None }
+        if ask.key == "expect" { return .Some(.Lua { text: "expect", kind: .Function }) }
+        if ask.key.starts_with("expect.") { return by_table(ask, FAIL) }
+    }
     if ask.form == .Before {
         let last = q.path[q.path.len - 1]
-        let returns: convert.js.lua.Returns = if last is "satisfy" | "satisfies" { .Condition } else if q.calls.is_empty() { .Failure } else { .Value }
+        let returns: convert.js.lua.Returns = if last is "satisfy" | "satisfies" { .Condition } else if !is_should && q.calls.is_empty() { .Failure } else { .Value }
         return .Some(checked(q, returns))
     }
+    if q.calls.is_empty() { return .Some(.Pass) }
     let said = words(q, q.calls[0].end)
     let args = q.calls[0].args
     if !claims(said) { return .Some(too_short(said)) }
+    if is_should && args.len() > 0 && is_async(q, args[0].id) {
+        return .Some(refused("assertion", "an async function fails later, when nobody looks any more. Call it in the test with await, and check what comes back."))
+    }
     if args.len() > 0 && response_in(args[0]) is .Some(r) && about(q, r, said) is .Some(d) {
         if args.len() == 1 { return .Some(d) }
         return .Some(refused("assertion", "expect: a response is checked part by part here, so say the message in the name of the test."))
@@ -23,19 +32,34 @@ priv fn expecting(q: convert.js.lua.Query, ask: Ask) -> Option<convert.js.lua.De
         given[0].lua = valued(args[0])
         optional = false
     }
+    let claim_list = claims_of(said)
+    let guard = is_should && !given.is_empty()
+        && (given[0].kind is .Unknown | .Json | .Null | .Undefined | .Optional | .Maybe)
+        && !fails_for_both(q.program, claim_list)
+    let whole = convert.js.lua.call_text("expect", given)
+    if is_should {
+        if guard { whole.push(".to.exist().And") }
+        else if !said.is_empty() && said[0].name != "to" { whole.push(".to") }
+    }
     let subject = Subject {
         id: if given.is_empty() { .None } else { .Some(given[0].id) }
         lua: if given.is_empty() { "nil" } else { given[0].lua.clone() }
-        whole: convert.js.lua.call_text("expect", given)
+        whole
         message: if given.len() > 1 { given[1].lua.clone() } else { "" }
         optional
         by_postman: ask.origin == .Postman
         kind: if given.is_empty() { .Undefined } else { given[0].kind }
         is_error: !given.is_empty() && is_error(given[0])
+        guarded: guard
     }
     let text = chain(q, subject, said) catch { e => return .Some(refused(e.kind, e.reason)) }
     if given.is_empty() { return .Some(.Lua { text, kind: .Object }) }
-    let (sure, like_js) = judged(q.program, given[0], claims_of(said))
+    if is_should {
+        let with_exist: Vec<Claim> = [Claim { word: "exist" }]
+        with_exist.append_move(move claim_list)
+        claim_list = move with_exist
+    }
+    let (sure, like_js) = judged(q.program, given[0], claim_list)
     .Some(.Checked { text, sure, like_js })
 }
 
@@ -70,14 +94,18 @@ priv fn too_short(said: Vec<Word>) -> convert.js.lua.Decision {
 priv const FAIL: [(str, str, convert.js.lua.Kind); 1] = [("expect.fail()", "=", .Unknown)]
 
 /// Arguments as they are, functions with what is known about the use of their result.
-priv fn checked(q: convert.js.lua.Query, returns: convert.js.lua.Returns) -> convert.js.lua.Decision {
+priv fn checked(q: convert.js.lua.Query, returns: convert.js.lua.Returns, rest: convert.js.lua.Returns = .Value) -> convert.js.lua.Decision {
     let ids = given(q) ?? { return .Pass }
     if !ids.any({ id => is_function(q, id) }) { return .Pass }
     if ids.any({ id => is_async(q, id) }) {
         return refused("assertion", "an async function fails later, when nobody looks any more. Call it in the test with await, and check what comes back.")
     }
     let args: Vec<convert.js.lua.Part> = []
-    for id in ids { args.push(if is_function(q, id) { .Function { id, roots: [], returns } } else { .Value { id } }) }
+    for i in 0..ids.len() {
+        let id = ids[i]
+        let r = if i == 0 { returns } else { rest }
+        args.push(if is_function(q, id) { .Function { id, roots: [], returns: r } } else { .Value { id } })
+    }
     .Arrange { args }
 }
 
@@ -91,6 +119,7 @@ priv struct Subject {
     by_postman: bool = false
     kind: convert.js.lua.Kind = .Unknown
     is_error: bool = false
+    guarded: bool = false
 }
 
 /// Whether it is the error that a command gives to a function. It is a table here.
@@ -99,22 +128,13 @@ priv fn is_error(a: convert.js.lua.Argument) -> bool { a.path.len() == 1 && a.pa
 priv fn chain(q: convert.js.lua.Query, subject: Subject, said: Vec<Word>) -> str fails { Refusal } {
     let text = subject.whole.clone()
     let negated = false
-    let simple = true
+    let simple = !subject.guarded
     for i in 0..said.len() {
         let w = said[i]
         let alone = simple && i + 1 == said.len()
-        if w.name is "instanceof" | "instanceOf" && w.args is .Some(args) {
-            if class_kind(args) is .Some(name) {
-                let given = args.clone()
-                given[0].lua = "\"$name\""
-                text.push(convert.js.lua.call_text(if text.ends_with(".an") || text.ends_with(".a") { "" } else { ".an" }, given))
-                simple = false
-                continue
-            }
-            if alone && args.len() > 0 && !subject.is_error { return truth_of("js.instance(${subject.lua}, ${args[0].lua})", negated, said_by(args, subject)?) }
-            fail unlike(w.name, "Look for a field that only such a value has.")
-        }
         let (lua, does) = meaning(w.name) ?? { fail unlike(w.name, word_hint(w.name)) }
+        if lua == "containSubset" && !chai_setup(q.program).subset { fail unlike(w.name, word_hint(w.name)) }
+        if lua == "instanceOf" && subject.is_error { fail unlike(w.name, "Look for a field that only such a value has.") }
         if subject.by_postman && lua is "json" | "jsonBody" | "startWith" | "endWith" {
             fail unlike(w.name, "Postman fails at it, because it knows the word for a response only or not at all.")
         }
