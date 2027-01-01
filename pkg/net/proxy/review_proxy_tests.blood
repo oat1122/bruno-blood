@@ -1,0 +1,84 @@
+namespace net.proxy
+
+// Defect: Server.parse parses via "http://$rest", stripping explicit :80 and substituting 443/1080.
+test "review: Server.parse preserves explicit port 80 for https, socks4 and socks5" {
+    std.test.assert_eq("https:80", Server.parse("https://proxy.test:80")?.port, 80u16)
+    std.test.assert_eq("socks4:80", Server.parse("socks4://proxy.test:80")?.port, 80u16)
+    std.test.assert_eq("socks5:80", Server.parse("socks5://proxy.test:80")?.port, 80u16)
+    std.test.assert_eq("http:443", Server.parse("http://proxy.test:443")?.port, 443u16)
+}
+
+// Defect: Server.parse silently accepts port 0 and empty trailing colon.
+test "review: Server.parse rejects port 0 and empty trailing colon" {
+    for bad in ["http://proxy.test:0", "proxy.test:0", "https://proxy.test:0", "socks5://proxy.test:0", "[::1]:0", "http://proxy.test:", "proxy.test:", "[::1]:"] {
+        assert (try Server.parse(bad)) is .Err(_)
+    }
+}
+
+// Defect: Server.parse echoes raw scheme prefix containing password when '://' appears after credentials.
+test "review: Server.parse never leaks a password in refusal text" {
+    for bad in ["user:made-up-secret@http://proxy.test:8080", "http:made-up-secret://proxy.test:8080"] {
+        match try Server.parse(bad) {
+            .Ok(_) => assert false
+            .Err(e) => assert !e.detail.contains("made-up-secret")
+        }
+    }
+}
+
+// Defect: opening() accepts empty target host or port 0.
+test "review: opening rejects empty host or port 0" {
+    for scheme in ["http", "socks4", "socks5"] {
+        let s = Server.parse("$scheme://proxy.test:1080")?
+        assert (try opening(s, "", 443)) is .Err(_)
+        assert (try opening(s, "api.test", 0)) is .Err(_)
+    }
+}
+
+// Defect: bypass in_range fails on bracketed IPv6 CIDR and is_here misses uncompressed IPv6 loopback.
+test "review: bypass matches bracketed IPv6 CIDR and uncompressed IPv6 loopback" {
+    assert bypassed("[fe80::]/10", "[fe80::1]", 443)
+    assert is_here("0:0:0:0:0:0:0:1")
+    assert is_here("[0:0:0:0:0:0:0:1]")
+}
+
+test "review: CONNECT IPv6, 200 then EOF, half answer, 407, SOCKS4a/SOCKS5 name resolution, and bypass rules" {
+    let p = Server.parse("http://ann:made-up-pw@proxy.test:3128")?
+    // CONNECT with IPv6 (bracketed or bare).
+    for host in ["[2001:db8::1]", "2001:db8::1"] {
+        let o = opening(p, host.clone(), 8443)?
+        let text = std.text.from_utf8_lossy(o.parts[0])
+        assert text.starts_with("CONNECT [2001:db8::1]:8443 HTTP/1.1\r\nHost: [2001:db8::1]:8443\r\n")
+        assert text.contains("Proxy-Authorization: Basic ")
+    }
+
+    // 200 then nothing opens cleanly at exact header end; half answer + EOF explains mid-answer close.
+    let o2 = opening(p, "api.test", 443)?
+    let ok_only = bytes("HTTP/1.1 200 Connection established\r\n\r\n")
+    assert talk(o2.shake, ok_only, [ok_only.len()]).end == .Open(ok_only.len())
+    let half = bytes("HTTP/1.1 200 Connection established\r\n")
+    let t_half = talk(o2.shake, half, [half.len()])
+    assert t_half.end == .More && reason(p, t_half.shake, half, true).contains("middle of its answer")
+
+    // 407 refusal never includes password from Server.login.
+    let auth_fail = bytes("HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 4\r\n\r\ndeny")
+    let t_407 = talk(o2.shake, auth_fail, [auth_fail.len()])
+    assert t_407.end == .Refused
+    let msg_407 = reason(p, t_407.shake, auth_fail, false)
+    assert msg_407.contains("did not accept") && !msg_407.contains("made-up-pw")
+
+    // SOCKS4a and SOCKS5 transmit unresolved domain names to the proxy.
+    let s4 = opening(Server.parse("socks4a://proxy.test:1080")?, "not-a-real-host.invalid", 443)?
+    assert s4.parts[0][4] == 0 && s4.parts[0][5] == 0 && s4.parts[0][6] == 0 && s4.parts[0][7] == 1
+    assert std.text.from_utf8_lossy(s4.parts[0]).contains("not-a-real-host.invalid")
+    let s5 = opening(Server.parse("socks5h://proxy.test:1080")?, "not-a-real-host.invalid", 443)?
+    assert s5.parts[1][3] == 3 && s5.parts[1][4] == 23
+    assert std.text.from_utf8_lossy(s5.parts[1]).contains("not-a-real-host.invalid")
+
+    // Bypass list: *.example.com, .example.com, port, CIDR, localhost.
+    let list = "*.example.com, .corp.test, exact.test:8080, 10.0.0.0/8, fe80::/10, localhost"
+    assert bypassed(list, "a.example.com", 443) && !bypassed(list, "example.com", 443) && !bypassed(list, "badexample.com", 443)
+    assert bypassed(list, "a.corp.test", 80) && !bypassed(list, "corp.test", 80)
+    assert bypassed(list, "exact.test", 8080) && !bypassed(list, "exact.test", 80)
+    assert bypassed(list, "10.20.30.40", 443) && !bypassed(list, "11.0.0.1", 443)
+    assert bypassed(list, "[fe80::1]", 443) && bypassed(list, "localhost", 80)
+}
