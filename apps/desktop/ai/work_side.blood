@@ -1,0 +1,86 @@
+namespace desktop.ai
+
+priv fn key(job: desktop.settings.KeyJob) -> bool needs { model.contract.Secrets } fails { ai.provider.Failure } {
+    match job.action {
+        .Check => ai.provider.has_key(job.provider)?
+        .Keep(secret) => { ai.provider.keep_key(job.provider, secret.open().to_owned())?; true }
+        .Forget => { ai.provider.forget_key(job.provider)?; false }
+    }
+}
+
+priv fn run_probe(job: desktop.settings.ProbeJob) -> ai.provider.ProbeOutcome needs { ai.provider.Assistant } {
+    match job.action {
+        .CheckModels => ai.provider.check_models(job.provider)
+        .SendTiny(model) => ai.provider.send_probe(job.provider, model)
+    }
+}
+
+priv fn side(move job: Work, post: |move News| -> ()) -> Option<Work>
+    needs { ai.provider.Assistant, model.contract.Secrets, ChatStore, CopilotHub } {
+    match move job {
+        .Key(k) => {
+            post(match try key(k) {
+                .Ok(kept) => News.Key { turn: k.turn, kept: .Some(kept), refused: "" }
+                // An older key may still be there.
+                .Err(f) if f.kind is .KeyRefused => News.Key { turn: k.turn, kept: (try ai.provider.has_key(k.provider)).ok(), refused: f.detail.clone() }
+                .Err(_) => News.Key { turn: k.turn, kept: .None, refused: "" }
+            })
+            .None
+        }
+        .Probe(job) => { post(.Probe { turn: job.turn, profile_id: job.profile_id.clone(), outcome: run_probe(job) }); .None }
+        .Copilot { job, route } => { post(.Copilot { turn: job.turn, outcome: CopilotHub.run(job, route) }); .None }
+        .LoadTalks { folder, path } => { let list = ChatStore.list(folder.clone(), path.clone()); post(.Talks { folder, path, list }); .None }
+        .SaveTalk(talk) => {
+            if (try ChatStore.save(talk)) is .Err(_) { post(.TalkError("บันทึกประวัติบทสนทนาในโฟลเดอร์ของแอปไม่ได้")) }
+            .None
+        }
+        .RemoveTalk { id, folder, path } => {
+            if (try ChatStore.remove(id)) is .Err(_) { post(.TalkError("ลบบทสนทนาที่บันทึกไว้ไม่ได้")) }
+            let list = ChatStore.list(folder.clone(), path.clone())
+            post(.Talks { folder, path, list })
+            .None
+        }
+        other => .Some(move other)
+    }
+}
+
+priv enum Wait { Approved(ai.provider.AskId), SendCopilot { serial: u64, route: model.contract.WireOptions }, Ended, Deferred(Work) }
+
+priv fn wait_read(queue: std.sync.Channel<Work>, post: |move News| -> ()) -> Wait
+    needs { ai.provider.Assistant, model.contract.Secrets, ChatStore, CopilotHub } {
+    while (try queue.recv()) is .Ok(job) {
+        let .Some(other) = move side(move job, post) else { continue }
+        return match move other {
+            .Read(id) => .Approved(id)
+            .SendCopilot { serial, route } => .SendCopilot { serial, route }
+            .Stop => .Ended
+            next => .Deferred(move next)
+        }
+    }
+    .Ended
+}
+
+priv enum ApprovedRun { Go(ai.provider.AskId), Ended, Deferred(Work) }
+
+priv fn await_send(
+    session: Session, mut q: ai.provider.Question, copilot: Option<ai.copilot.CatalogModel>, post: |move News| -> ()
+) -> ApprovedRun needs { ai.provider.Assistant, model.contract.Secrets, ChatStore, CopilotHub } {
+    match move wait_read(session.queue, post) {
+        .Approved(id) => .Go(id)
+        .SendCopilot { serial, route } => {
+            if serial != session.serial { return .Ended }
+            if copilot is .Some(cat) {
+                let fresh = CopilotHub.provider(cat, route) catch { e => {
+                    post(.Answer { serial, event: .Problem(e.explain_thai()) })
+                    return .Ended
+                } }
+                q.provider = move fresh
+            }
+            let id = ai.provider.Assistant.ask(q.clone())
+            post(.Answer { serial, event: .Started(id) })
+            .Go(id)
+        }
+        .Ended => .Ended
+        .Deferred(next) => .Deferred(move next)
+    }
+}
