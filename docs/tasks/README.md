@@ -24,7 +24,7 @@
 | 13 | [grpcscript](grpcscript.md) | สคริปต์ของ gRPC (X15) | กำลังเขียน |
 | 14 | [libscripted](libscripted.md) | ตัวแปลง JavaScript ใช้ไลบรารีที่มีแล้ว | เสร็จ · Gemini เขียน Claude ตรวจ |
 | 15 | [wire](wire.md) | เทียบไบต์ที่ส่งออกกับ Bruno (B11) | เสร็จ · Gemini เขียน Claude ตรวจ |
-| 16 | [copilot](copilot.md) | GitHub Copilot (X17) · ต้องให้ user ลงทะเบียน OAuth app ก่อนจึงใช้จริงได้ | กำลังเขียน |
+| 16 | [copilot](copilot.md) | GitHub Copilot (X17) · ใช้ผ่าน GitHub CLI ได้แล้ว ปุ่มเข้าสู่ระบบด้วย GitHub รอ user ลงทะเบียน OAuth app | เสร็จ · Gemini เขียน Claude ตรวจ |
 | 17 | [docsync](docsync.md) | เทียบเอกสารกับโค้ดจริงหลังรวมใบอื่นครบ | รอใบอื่น |
 
 ## งานตรวจ
