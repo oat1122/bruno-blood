@@ -1,0 +1,127 @@
+namespace ai.copilot
+
+priv fn run_models(r: Rig, s: Session, anew: bool) -> Result<Vec<CatalogModel>, Error> needs { model.contract.Secrets, std.sys.Clock } {
+    provide { request.send.Exchanges(r.hub), ShiftClock(r.offset_s) } { try models(s, anew) }
+}
+
+priv fn run_account(r: Rig, s: Session) -> Result<Account, Error> needs { model.contract.Secrets, std.sys.Clock } {
+    provide { request.send.Exchanges(r.hub), ShiftClock(r.offset_s) } { try account(s) }
+}
+
+test "normalize_catalog extracts formats, tools, reasoning, limits, deduplicates variants, and masks tokens" {
+    let payload = std.text.join([
+        r#"{"data":["#
+        // Excluded: embedding model, non-streaming chat, disabled policy
+        r#"{"id":"embed-1","name":"Embed","capabilities":{"type":"embeddings","supports":{"streaming":true}}},"#
+        r#"{"id":"no-stream","name":"NoStream","capabilities":{"type":"chat","supports":{"streaming":false}},"policy":{"state":"enabled"}},"#
+        r#"{"id":"off-pol","name":"Disabled","capabilities":{"type":"chat","supports":{"streaming":true}},"policy":{"state":"disabled"}},"#
+        // Responses-only + tools + reasoning + limits + multiplier
+        r#"{"id":"alpha-resp","name":"Alpha Resp","is_chat_default":false,"model_picker_enabled":true,"policy":{"state":"enabled"},"#
+        r#""supported_endpoints":["/responses","ws:/responses"],"billing":{"multiplier":3},"#
+        r#""capabilities":{"type":"chat","supports":{"streaming":true,"tool_calls":true,"reasoning_effort":["low","high"]},"limits":{"max_prompt_tokens":128000,"max_output_tokens":16384}}},"#
+        // Both chat and responses -> picks Responses per Bruno
+        r#"{"id":"both-model","name":"Both API","model_picker_enabled":true,"supported_endpoints":["/chat/completions","/responses"],"#
+        r#""capabilities":{"type":"chat","supports":{"streaming":true,"tool_calls":true,"thinking":true},"limits":{"max_context_window_tokens":64000,"max_output_tokens":8192}}},"#
+        // Duplicate display name: default wins over longer/non-default variant, and appears first!
+        r#"{"id":"dup-long-variant","name":"ชุดภาษาไทย ✨","model_picker_enabled":true,"capabilities":{"type":"chat","supports":{"streaming":true}}},"#
+        r#"{"id":"dup-default","name":"ชุดภาษาไทย ✨","is_chat_default":true,"model_picker_enabled":true,"supported_endpoints":["/chat/completions"],"#
+        r#""capabilities":{"type":"chat","supports":{"streaming":true,"tool_calls":false,"max_thinking_budget":4096},"limits":{"max_output_tokens":4096}},"billing":{"multiplier":0}},"#
+        // Legacy without supported_endpoints + echoed token in name
+        "{\"id\":\"legacy-1\",\"name\":\"Legacy $SHORT_TOKEN\",\"model_picker_enabled\":true,\"capabilities\":{\"type\":\"chat\",\"supports\":{\"streaming\":true}}}"
+        r#"]}"#
+    ], "")
+    let veil: Option<request.send.Veil> = .Some(request.send.Veil.new([model.Secret.new(SHORT_TOKEN.clone())]))
+    let list = normalize_catalog(std.bytes.of_str(payload), veil)?
+    assert list.len() == 4
+    // Default model comes first
+    assert list[0].id == "dup-default" && list[0].name == "ชุดภาษาไทย ✨" && list[0].is_default
+    assert list[0].format == .ChatCompletions && list[0].supports_chat && !list[0].supports_responses
+    assert !list[0].supports_tools && list[0].reasoning && list[0].max_output == 4096 && list[0].multiplier == 0.0
+    // Responses-only
+    assert list[1].id == "alpha-resp" && list[1].format == .Responses && !list[1].supports_chat && list[1].supports_responses
+    assert list[1].supports_tools && list[1].reasoning && list[1].max_input == 128000 && list[1].max_output == 16384 && list[1].multiplier == 3.0
+    // Both endpoints -> Responses
+    assert list[2].id == "both-model" && list[2].format == .Responses && list[2].supports_chat && list[2].supports_responses
+    assert list[2].max_input == 64000 && list[2].max_output == 8192
+    // Legacy without supported_endpoints -> ChatCompletions, token masked
+    assert list[3].id == "legacy-1" && list[3].name == "Legacy <hidden>" && list[3].format == .ChatCompletions && list[3].supports_chat && !list[3].supports_responses
+    assert_no_tokens("catalog", "$list")
+}
+
+test "models fetches over Copilot API with honest headers, separates tokens by host, caches, and retries once on 401" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let exp = std.sys.Clock.wall().ns / 1_000_000_000 + 1800
+        let sample_models = r#"{"data":[{"id":"m-chat","name":"Chat Model","model_picker_enabled":true,"supported_endpoints":["/chat/completions"],"capabilities":{"type":"chat","supports":{"streaming":true,"tool_calls":true},"limits":{"max_output_tokens":4096}}}]}"#
+        let first_list: Vec<CatalogModel> = []
+        let cached_list: Vec<CatalogModel> = []
+        let refreshed_list: Vec<CatalogModel> = []
+        let acc_out: Option<Account> = .None
+        let heard = stage([], [
+            // 1. /user
+            http_json("200 OK", "{\"login\":\"octo\",\"name\":\"คุณอ็อกโต้ $GH_TOKEN\",\"avatar_url\":\"https://avatars.githubusercontent.com/u/1\"}")
+            // 2. initial short token exchange + graphql fallback
+            token_reply(SHORT_TOKEN, exp, 1500)
+            http_json("500 Server Error", "{}")
+            // 3. forced renewal after early 401 from /models + graphql
+            token_reply(SHORT_TOKEN_2, exp + 600, 1500)
+            http_json("500 Server Error", "{}")
+        ], [
+            // First /models call succeeds
+            http_json("200 OK", sample_models.clone())
+            // anew=true call gets early 401 -> forces renewal -> retries with SHORT_TOKEN_2 and succeeds!
+            http_json("401 Unauthorized", r#"{"message":"token revoked"}"#)
+            http_json("200 OK", sample_models.clone())
+        ]) { r =>
+            let .Ok(ep) = (try rig_endpoints(r)) else { return }
+            let s = Session.new(ep)
+            defer s.release()
+            if (try seed_github(s)).is_err() { return }
+            acc_out = run_account(r, s).ok()
+            if run_models(r, s, false) is .Ok(a) { first_list = move a }
+            if run_models(r, s, false) is .Ok(b) { cached_list = move b }
+            if run_models(r, s, true) is .Ok(c) { refreshed_list = move c }
+        }?
+        let .Some(acc) = acc_out else { assert false; return }
+        assert acc.login == "octo" && acc.name == "คุณอ็อกโต้ <hidden>"
+        assert_no_tokens("account", "$acc")
+        assert first_list.len() == 1 && cached_list == first_list && refreshed_list == first_list
+        assert heard.web.is_empty() && heard.copilot.len() == 3
+        // GitHub API ONLY saw GH_TOKEN, never short tokens
+        for req in heard.api {
+            assert req.contains("Authorization: Bearer $GH_TOKEN\r\n")
+            assert !req.contains(SHORT_TOKEN) && !req.contains(SHORT_TOKEN_2)
+        }
+        // Copilot API ONLY saw short tokens, never GH_TOKEN, and got honest bruno-blood headers
+        assert heard.copilot[0].contains("Authorization: Bearer $SHORT_TOKEN\r\n")
+        assert heard.copilot[2].contains("Authorization: Bearer $SHORT_TOKEN_2\r\n")
+        for req in heard.copilot {
+            assert !req.contains(GH_TOKEN)
+            assert req.contains("Editor-Version: bruno-blood/0.1.0\r\n")
+            assert req.contains("User-Agent: bruno-blood/0.1.0\r\n")
+            assert req.contains("X-GitHub-Api-Version: 2025-10-01\r\n")
+            assert !req.contains("Bruno/") && !req.contains("vscode")
+        }
+    }
+}
+
+test "models reports NoSubscription, OrgForbids, Quota, and SignedOut errors cleanly" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let cases: Vec<(str, str, ErrorKind)> = [
+            ("403 Forbidden", r#"{"message":"No Copilot subscription","error_details":{"notification_id":"no_copilot_access"}}"#, .NoSubscription)
+            ("403 Forbidden", r#"{"error":{"code":"org_policy_blocked","message":"Disabled by org"}}"#, .OrgForbids)
+            ("402 Payment Required", r#"{"error":{"message":"Quota exceeded"}}"#, .Quota)
+            ("401 Unauthorized", r#"{"message":"Bad credentials"}"#, .SignedOut)
+        ]
+        for (status, body, expected) in cases {
+            let err_out: Option<Error> = .None
+            let _ = stage([], [http_json(status, body)], []) { r =>
+                let .Ok(ep) = (try rig_endpoints(r)) else { return }
+                let s = Session.new(ep)
+                defer s.release()
+                if (try seed_github(s)).is_err() { return }
+                err_out = run_models(r, s, true).err()
+            }?
+            if !(err_out is .Some(e) && e.kind == expected) { std.test.fail_msg("$status: got $err_out, want $expected") }
+        }
+    }
+}

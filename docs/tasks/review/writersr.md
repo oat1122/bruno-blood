@@ -1,0 +1,8 @@
+# Review: code for other languages, reports and tidy bodies (W11, D13, U20)
+
+Claude wrote all of it. Code: `pkg/convert/code/`, `pkg/runner/report/`, and the part that formats and checks JSON, XML and GraphQL bodies (find it from `docs/progress.md` row U20). Rows W11, D13, U20.
+
+1. **Code for 39 clients**: whatever a person puts into a URL, a name, a value, a file name or a body must stay data in the code that comes out: quotes of each kind, backslash, `$`, backtick, `${}`, `%`, `#{}`, `<?`, `"""`, newline, NUL, an emoji, 1 MB. Build a small reader per family of quoting and prove that the text comes back byte for byte. A secret is never written out without the person knowing.
+2. Each body mode, each auth mode, a repeated query name, a file that does not exist, no URL at all. Compare with the original (`$BRUNO/packages/bruno-app/src/utils/codegenerator`) where both have the client.
+3. **Reports**: JSON, JUnit and HTML of a run with zero requests, with an error before the first request, with 5,000 rows, cut off half way (the file is complete or is not there). XML and HTML escaping of every field that a server or a script can fill, control characters that XML forbids, `]]>`. Secrets masked in every spelling (Base64, percent, JSON). Names and numbers that other tools read: compare with `$BRUNO/packages/bruno-cli/src/reporters`.
+4. **Tidy**: numbers keep their digits (`1.0`, `1e400`, `12345678901234567890`), names that occur twice stay, comments and `{{name}}` stay where they are, text that is not valid is left alone and the place of the mistake is right (line and column with Thai text before it), depth 100,000 does not end the app.

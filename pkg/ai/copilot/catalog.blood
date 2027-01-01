@@ -1,0 +1,149 @@
+namespace ai.copilot
+
+/// One usable Copilot model returned by the account's `/models` endpoint, with its capabilities.
+@derive(Eq, Show)
+pub struct CatalogModel {
+    id: str
+    name: str
+    /// Format to use when calling this model (`.Responses` whenever `/responses` is listed, else `.ChatCompletions`).
+    format: ai.provider.Format
+    /// Whether `/chat/completions` is supported (true for legacy models without `supported_endpoints`).
+    supports_chat: bool = true
+    /// Whether `/responses` is supported.
+    supports_responses: bool = false
+    /// Whether the model accepts tool calls (`capabilities.supports.tool_calls`).
+    supports_tools: bool = false
+    /// Whether the model supports thinking / reasoning.
+    reasoning: bool = false
+    /// Maximum prompt / input tokens (0 when not reported).
+    max_input: u64 = 0
+    /// Maximum output tokens (0 when not reported).
+    max_output: u64 = 0
+    /// Copilot billing multiplier (default 1.0).
+    multiplier: f64 = 1.0
+    /// Whether GitHub marks this model as the chat default.
+    is_default: bool = false
+}
+
+/// Converts a Copilot `CatalogModel` into the common `ai.provider.Model` shape.
+pub fn CatalogModel.to_provider_model(m: CatalogModel) -> ai.provider.Model {
+    ai.provider.Model { id: m.id.clone(), name: m.name.clone(), max_input: m.max_input, max_output: m.max_output }
+}
+
+priv struct RawModel {
+    model: CatalogModel
+    picker_enabled: bool
+    policy_enabled: bool
+}
+
+/// Parses and normalizes Copilot's `/models` JSON payload, keeping only usable streaming chat models
+/// and choosing one variant per display name (matching Bruno's `normalizeModelCatalog`).
+pub fn normalize_catalog(body: [u8], veil: Option<request.send.Veil> = .None) -> Vec<CatalogModel> fails { Error } {
+    let c = std.json.Cursor.new(body)
+    let is_obj = try { c.kind()? is .Object } catch { std.json.Bad { .. } => false }
+    if !is_obj { fail Error { kind: .Broken, detail: "Copilot models response is not a JSON object." } }
+    let data = try { c.opt_field("data")? } catch { std.json.Bad { .. } => .None }
+    let .Some(arr) = data else { fail Error { kind: .Broken, detail: "Copilot models response is missing data." } }
+    let is_arr = try { arr.kind()? is .Array } catch { std.json.Bad { .. } => false }
+    if !is_arr { fail Error { kind: .Broken, detail: "Copilot models data is not an array." } }
+
+    let chat: Vec<RawModel> = []
+    while (try { arr.next_elem()? } catch { std.json.Bad { .. } => .None }) is .Some(item) {
+        if parse_raw_model(item, veil.clone()) is .Some(raw) { chat.push(move raw) }
+    }
+    let offered: Vec<RawModel> = [m.clone() for m in chat if m.policy_enabled || m.picker_enabled]
+    let pool = if offered.is_empty() { move chat } else { move offered }
+    let unique = one_variant_per_name(pool)
+
+    let out: Vec<CatalogModel> = []
+    for m in unique { if m.model.is_default { out.push(m.model.clone()) } }
+    for m in unique { if !m.model.is_default { out.push(m.model.clone()) } }
+    out
+}
+
+priv fn parse_raw_model(m: std.json.Cursor, veil: Option<request.send.Veil>) -> Option<RawModel> {
+    let id = json_str(m, "id")
+    if id.is_empty() { return .None }
+    let .Some(caps) = json_object(m, "capabilities") else { return .None }
+    if json_str(caps, "type") != "chat" { return .None }
+    let supports = json_object(caps, "supports")
+    if supports is .Some(s) && !json_bool(s, "streaming", true) { return .None }
+
+    let policy_enabled = false
+    if json_object(m, "policy") is .Some(pol) {
+        if json_str(pol, "state") != "enabled" { return .None }
+        policy_enabled = true
+    }
+
+    let picker_enabled = json_bool(m, "model_picker_enabled", false)
+    let is_default = json_bool(m, "is_chat_default", false)
+    let raw_name = json_str(m, "name")
+    let name = if raw_name.is_empty() { id.clone() } else { move raw_name }
+
+    let (supports_chat, supports_responses, format) = parse_endpoints(m)
+    let supports_tools = if supports is .Some(s) { json_bool(s, "tool_calls", false) } else { false }
+    let reasoning = if supports is .Some(s) { parse_reasoning(s) } else { false }
+    let (max_input, max_output) = if json_object(caps, "limits") is .Some(lim) {
+        let inp = json_u64(lim, "max_prompt_tokens")
+        let effective_in = if inp > 0 { inp } else { json_u64(lim, "max_context_window_tokens") }
+        (effective_in, json_u64(lim, "max_output_tokens"))
+    } else {
+        (0u64, 0u64)
+    }
+    let multiplier = if json_object(m, "billing") is .Some(b) { json_f64(b, "multiplier", 1.0) } else { 1.0 }
+
+    .Some(RawModel {
+        model: CatalogModel {
+            id: mask_text(veil.clone(), id), name: mask_text(veil, name), format
+            supports_chat, supports_responses, supports_tools, reasoning
+            max_input, max_output, multiplier, is_default
+        }
+        picker_enabled, policy_enabled
+    })
+}
+
+priv fn parse_endpoints(m: std.json.Cursor) -> (bool, bool, ai.provider.Format) {
+    let found = try { m.opt_field("supported_endpoints")? } catch { std.json.Bad { .. } => .None }
+    let .Some(arr) = found else { return (true, false, .ChatCompletions) }
+    let is_arr = try { arr.kind()? is .Array } catch { std.json.Bad { .. } => false }
+    if !is_arr { return (true, false, .ChatCompletions) }
+    let chat = false
+    let responses = false
+    while (try { arr.next_elem()? } catch { std.json.Bad { .. } => .None }) is .Some(ep) {
+        let text = try { ep.as_str()? } catch { std.json.Bad { .. } => "" }
+        if text == "/chat/completions" { chat = true }
+        if text == "/responses" { responses = true }
+    }
+    let format: ai.provider.Format = if responses { .Responses } else { .ChatCompletions }
+    (chat, responses, format)
+}
+
+priv fn parse_reasoning(s: std.json.Cursor) -> bool {
+    if json_bool(s, "thinking", false) || json_bool(s, "adaptive_thinking", false) { return true }
+    if json_f64(s, "max_thinking_budget", -1.0) >= 0.0 { return true }
+    let effort = try { s.opt_field("reasoning_effort")? } catch { std.json.Bad { .. } => .None }
+    if effort is .Some(found) {
+        let arr = found
+        let is_arr = try { arr.kind()? is .Array } catch { std.json.Bad { .. } => false }
+        if is_arr && (try { arr.next_elem()? } catch { std.json.Bad { .. } => .None }).is_some() { return true }
+    }
+    false
+}
+
+priv fn one_variant_per_name(list: Vec<RawModel>) -> Vec<RawModel> {
+    let out: Vec<RawModel> = []
+    for candidate in list {
+        if out.find_index({ cur => cur.model.name == candidate.model.name }) is .Some(i) {
+            if prefers(candidate, out[i]) { out[i] = candidate.clone() }
+        } else {
+            out.push(candidate.clone())
+        }
+    }
+    out
+}
+
+priv fn prefers(candidate: RawModel, current: RawModel) -> bool {
+    if candidate.model.is_default != current.model.is_default { return candidate.model.is_default }
+    if candidate.picker_enabled != current.picker_enabled { return candidate.picker_enabled }
+    candidate.model.id.len() < current.model.id.len()
+}

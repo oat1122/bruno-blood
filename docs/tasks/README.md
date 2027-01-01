@@ -23,7 +23,7 @@
 | 12 | [helper](helper.md) | ผู้ช่วย AI หลายผู้ให้บริการ | เสร็จ · Gemini เขียน Claude ตรวจ |
 | 13 | [grpcscript](grpcscript.md) | สคริปต์ของ gRPC (X15) | กำลังเขียน |
 | 14 | [libscripted](libscripted.md) | ตัวแปลง JavaScript ใช้ไลบรารีที่มีแล้ว | เสร็จ · Gemini เขียน Claude ตรวจ |
-| 15 | [wire](wire.md) | เทียบไบต์ที่ส่งออกกับ Bruno (B11) | กำลังเขียน |
+| 15 | [wire](wire.md) | เทียบไบต์ที่ส่งออกกับ Bruno (B11) | เสร็จ · Gemini เขียน Claude ตรวจ |
 | 16 | [copilot](copilot.md) | GitHub Copilot (X17) · ต้องให้ user ลงทะเบียน OAuth app ก่อนจึงใช้จริงได้ | กำลังเขียน |
 | 17 | [docsync](docsync.md) | เทียบเอกสารกับโค้ดจริงหลังรวมใบอื่นครบ | รอใบอื่น |
 
@@ -34,15 +34,19 @@
 | ใบตรวจ | เรื่อง | ผล |
 |---|---|---|
 | [aisafer](review/aisafer.md) | AI: สิ่งที่ออกจากเครื่อง และการซ่อนค่าลับ | Claude ตรวจแล้ว ใช้ได้ |
-| [git4r](review/git4r.md) | Git | ยังไม่ตรวจ |
+| [git4r](review/git4r.md) | Git | Gemini ตรวจแล้ว · พบ 10 ข้อ (รหัสผ่านในที่อยู่แบบอีเมล 3, โปรแกรมที่รันโดยไม่ถาม 3, ชื่อพิเศษ 3, ไฟล์ index 1) แก้ครบแล้ว |
 | [ntlmr](review/ntlmr.md) | NTLM | Claude ตรวจแล้ว ใช้ได้ · ผูกบัญชีกับ connection ด้วย hash จึงไม่ใช้ข้ามบัญชี |
 | [h2r2](review/h2r2.md) | HTTP/2 | ยังไม่ตรวจ |
 | [foundr](review/foundr.md) | สคริปต์กับ Bruno ให้ผลตรงกัน (D18) | Claude ตรวจแล้ว ใช้ได้ |
 | [workspacer](review/workspacer.md) | workspace | ยังไม่ตรวจ |
 | [importr](review/importr.md) · [postmanr](review/postmanr.md) · [cliimportr](review/cliimportr.md) | นำเข้าและส่งออก | Claude ตรวจแล้ว ใช้ได้ ทั้งสามใบ (รวมตัวเขียน OpenAPI และ Postman) |
-| [pagesr3](review/pagesr3.md) · [specr](review/specr.md) · [varcardr](review/varcardr.md) · [aipager](review/aipager.md) | หน้า gRPC, terminal, OpenAPI, การ์ดตัวแปร, ผู้ช่วย AI | ยังไม่ตรวจ |
+| [pagesr3](review/pagesr3.md) | หน้า gRPC, terminal | Claude ตรวจแล้ว ใช้ได้ |
+| [specr](review/specr.md) · [varcardr](review/varcardr.md) | หน้า OpenAPI, การ์ดตัวแปร | ยังไม่ตรวจ |
+| [aipager](review/aipager.md) | หน้าผู้ช่วย AI | Claude ตรวจแล้ว · พบงานที่ค้างคิวหายระหว่างรอผู้ใช้ยืนยัน แก้แล้ว |
 | [smallr](review/smallr.md) | การแก้เล็ก ๆ 3 จุด | ยังไม่ตรวจ |
-| ไม่มีใบ: [after](notes/after.md), [viewer](notes/viewer.md), [netgaps](notes/netgaps.md) | รันพร้อมกันแบบรู้ว่าใครรอใคร, หน้าผลลัพธ์, ช่องว่างของเครือข่าย | ยังไม่ตรวจ |
+| [signr](review/signr.md) · [writersr](review/writersr.md) · [oldimportr](review/oldimportr.md) · [panelsr](review/panelsr.md) | ส่วนเก่าที่ Claude เขียนและยังไม่มีโมเดลอื่นตรวจ: การเซ็นและ proxy · โค้ดตัวอย่าง รายงาน และการจัดรูป · นำเข้า WSDL กับ Insomnia และการเขียนหลายไฟล์ · Devtools เอกสาร mock ตัวแปร | ยังไม่ตรวจ |
+| [secrets](review/secrets.md) · [hunt](review/hunt.md) | ทั้งแอป: ค่าลับและสิ่งที่มาจากข้างนอก · ล่าบั๊กตามคู่มือ | ยังไม่ตรวจ |
+| ไม่มีใบ: [after](notes/after.md), [viewer](notes/viewer.md), [netgaps](notes/netgaps.md) | รันพร้อมกันแบบรู้ว่าใครรอใคร, หน้าผลลัพธ์, ช่องว่างของเครือข่าย | Claude ตรวจแล้ว ใช้ได้ |
 
 ## branch อื่นที่เก็บไว้อ่าน
 

@@ -1,0 +1,198 @@
+namespace ai.copilot
+
+priv fn run_ensure(r: Rig, s: Session, force: bool = false) -> Result<ShortToken, Error>
+    needs { model.contract.Secrets, std.sys.Clock } {
+    provide { request.send.Exchanges(r.hub), ShiftClock(r.offset_s) } { try ensure_short_token(s, .{}, force) }
+}
+
+priv fn run_sign_out(r: Rig, s: Session) -> Result<(), Error> needs { model.contract.Secrets } {
+    provide { request.send.Exchanges(r.hub) } { try sign_out(s) }
+}
+
+priv fn seed_github(s: Session) needs { model.contract.Secrets } fails { Error } {
+    store_github_token(s, GH_TOKEN.clone(), .DeviceFlow)?
+}
+
+test "short token is kept in Keychain, reused while fresh, and renewed before expires_at" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let base_s = std.sys.Clock.wall().ns / 1_000_000_000
+        let first_exp = base_s + 1800
+        let second_exp = base_s + 3600
+        let ep_slot: Option<model.contract.SecretKey> = .None
+        let tok1 = ""
+        let tok2 = ""
+        let tok3 = ""
+        let heard = stage([], [
+            token_reply(SHORT_TOKEN, first_exp, 1500)
+            http_json("200 OK", "{\"data\":{\"viewer\":{\"copilotEndpoints\":{\"api\":null}}}}")
+            token_reply(SHORT_TOKEN_2, second_exp, 1500)
+            http_json("200 OK", "{\"data\":{\"viewer\":{\"copilotEndpoints\":{\"api\":null}}}}")
+        ], []) { r =>
+            let .Ok(ep) = (try rig_endpoints(r)) else { return }
+            ep_slot = .Some(session_slot(ep))
+            let s = Session.new(ep)
+            defer s.release()
+            if (try seed_github(s)).is_err() { return }
+            // First fetch exchanges GitHub token for short token (expires in 1800s, refresh_in 1500s).
+            if run_ensure(r, s) is .Ok(a) { tok1 = a.token.open().to_owned() }
+            // Advance 1000s (still before refresh_in=1500s): reused from Keychain with zero HTTP calls.
+            shift_wall(r.offset_s, 1000)
+            if run_ensure(r, s) is .Ok(b) { tok2 = b.token.open().to_owned() }
+            // Advance 1600s (still BEFORE expires_at=1800s, but past refresh_at=1500s!): renews proactively!
+            shift_wall(r.offset_s, 1600)
+            if run_ensure(r, s) is .Ok(c) { tok3 = c.token.open().to_owned() }
+        }?
+        assert tok1 == SHORT_TOKEN && tok2 == SHORT_TOKEN && tok3 == SHORT_TOKEN_2
+        assert heard.web.is_empty() && heard.copilot.is_empty()
+        // Exactly 2 token exchanges + 2 GraphQL endpoint lookups (not 3).
+        assert heard.api.len() == 4
+        assert heard.api[0].starts_with("GET /copilot_internal/v2/token HTTP/1.1\r\n")
+        assert heard.api[0].contains("Authorization: Bearer $GH_TOKEN\r\n")
+        assert heard.api[0].contains("Editor-Version: bruno-blood/0.1.0\r\n")
+        assert heard.api[0].contains("X-GitHub-Api-Version: 2025-10-01\r\n")
+        assert !heard.api[0].contains(SHORT_TOKEN)
+        let .Some(slot) = ep_slot else { assert false; return }
+        let kept = model.contract.Secrets.get(slot)?
+        assert kept is .Some(v) && v.open().contains(SHORT_TOKEN_2)
+    }
+}
+
+priv fn renew_many(r: Rig, s: Session, count: u64) -> Vec<Result<str, Error>>
+    needs { model.contract.Secrets, std.sys.Clock, std.tasks.Tasks } {
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<Result<str, Error>, std.tasks.NoError>>()
+        for _ in 0..count {
+            tasks.push(fork {
+                match run_ensure(r, s) {
+                    .Ok(st) => Result<str, Error>.Ok(st.token.open().to_owned())
+                    .Err(e) => Result<str, Error>.Err(e)
+                }
+            })
+        }
+        let out: Vec<Result<str, Error>> = []
+        tasks.drain_with { move t => out.push(t.join_ok()) }
+        out
+    }
+}
+
+test "concurrent renewal triggers only one token request at a time and shares both success and failure" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let exp = std.sys.Clock.wall().ns / 1_000_000_000 + 1800
+        let results: Vec<Result<str, Error>> = []
+        let heard = stage([], [
+            [.Pause(80), .Say("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"token\":\"$SHORT_TOKEN\",\"expires_at\":$exp,\"refresh_in\":1500,\"endpoints\":{\"api\":\"http://127.0.0.1:19999\"}}")]
+        ], []) { r =>
+            let .Ok(ep) = (try rig_endpoints(r)) else { return }
+            let s = Session.new(ep)
+            defer s.release()
+            if (try seed_github(s)).is_err() { return }
+            results = renew_many(r, s, 6)
+        }?
+        assert heard.api.len() == 1 && results.len() == 6
+        for res in results { assert res == .Ok(SHORT_TOKEN.clone()) }
+
+        // Failure is also coalesced to a single request.
+        let fail_results: Vec<Result<str, Error>> = []
+        let fail_heard = stage([], [
+            [.Pause(60), .Say("HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"error\":{\"code\":\"org_policy_blocked\",\"message\":\"Org forbids $GH_TOKEN\"}}")]
+        ], []) { r =>
+            let .Ok(ep) = (try rig_endpoints(r)) else { return }
+            let s = Session.new(ep)
+            defer s.release()
+            if (try seed_github(s)).is_err() { return }
+            fail_results = renew_many(r, s, 4)
+        }?
+        assert fail_heard.api.len() == 1 && fail_results.len() == 4
+        for res in fail_results {
+            assert res is .Err(Error { kind: .OrgForbids, .. })
+            assert_no_tokens("coalesced error", "$res")
+        }
+    }
+}
+
+test "untrusted discovered endpoints are rejected in both token response and GraphQL" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let exp = std.sys.Clock.wall().ns / 1_000_000_000 + 1800
+        let err1: Option<Error> = .None
+        let _ = stage([], [token_reply(SHORT_TOKEN, exp, 1500, "https://evil.example.com")], []) { r =>
+            let .Ok(ep) = (try rig_endpoints(r)) else { return }
+            let s = Session.new(ep)
+            defer s.release()
+            if (try seed_github(s)).is_err() { return }
+            err1 = run_ensure(r, s).err()
+        }?
+        assert err1 is .Some(Error { kind: .UntrustedHost, .. })
+
+        let err2: Option<Error> = .None
+        let _ = stage([], [
+            token_reply(SHORT_TOKEN, exp, 1500)
+            http_json("200 OK", r#"{"data":{"viewer":{"copilotEndpoints":{"api":"https://api.githubcopilot.com.evil.test"}}}}"#)
+        ], []) { r =>
+            let .Ok(ep) = (try rig_endpoints(r)) else { return }
+            let s = Session.new(ep)
+            defer s.release()
+            if (try seed_github(s)).is_err() { return }
+            err2 = run_ensure(r, s).err()
+        }?
+        assert err2 is .Some(Error { kind: .UntrustedHost, .. })
+    }
+}
+
+priv fn sign_out_mid_renewal(r: Rig, s: Session) -> Result<ShortToken, Error>
+    needs { model.contract.Secrets, std.sys.Clock, std.tasks.Tasks } {
+    scope {
+        let leader = fork { run_ensure(r, s) }
+        nap(40)
+        let _ = run_sign_out(r, s)
+        leader.join_ok()
+    }
+}
+
+test "sign_out forgets both Keychain tokens and blocks stale in-flight renewal from writing back" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let exp = std.sys.Clock.wall().ns / 1_000_000_000 + 1800
+        let before_both = false
+        let after_both_gone = false
+        let signed_out_status = false
+        let gh_present = true
+        let short_present = true
+        let race_res: Result<ShortToken, Error> = .Err(.{ kind: .Broken })
+        let _ = stage([], [
+            token_reply(SHORT_TOKEN, exp, 1500, "http://127.0.0.1:19999")
+            [.Pause(120), .Say("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"token\":\"$SHORT_TOKEN_2\",\"expires_at\":$exp,\"refresh_in\":1500,\"endpoints\":{\"api\":\"http://127.0.0.1:19999\"}}")]
+        ], []) { r =>
+            let .Ok(ep) = (try rig_endpoints(r)) else { return }
+            let s = Session.new(ep.clone())
+            defer s.release()
+            if (try seed_github(s)).is_err() { return }
+            let _ = run_ensure(r, s)
+            let b1 = (try model.contract.Secrets.get(github_slot(ep))) is .Ok(.Some(_))
+            let b2 = (try model.contract.Secrets.get(session_slot(ep))) is .Ok(.Some(_))
+            before_both = b1 && b2
+            let _ = run_sign_out(r, s)
+            let a1 = (try model.contract.Secrets.get(github_slot(ep))) == .Ok(.None)
+            let a2 = (try model.contract.Secrets.get(session_slot(ep))) == .Ok(.None)
+            after_both_gone = a1 && a2
+            signed_out_status = s.status() == .{ state: .SignedOut }
+
+            // Re-seed and sign out while a renewal HTTP call is in flight.
+            if (try seed_github(s)).is_err() { return }
+            race_res = sign_out_mid_renewal(r, s)
+            gh_present = (try model.contract.Secrets.get(github_slot(ep))) is .Ok(.Some(_))
+            short_present = (try model.contract.Secrets.get(session_slot(ep))) is .Ok(.Some(_))
+        }?
+        assert before_both && after_both_gone && signed_out_status
+        assert race_res is .Err(Error { kind: .Cancelled, .. }) || race_res is .Err(Error { kind: .SignedOut, .. })
+        assert !gh_present && !short_present
+    }
+}
+
+test "locked Keychain is reported cleanly" {
+    provide { std.sys.Host, model.contract.Secrets.Fake, model.contract.Transport.Fake } {
+        let ep = Endpoints.local("http://127.0.0.1:1001", "http://127.0.0.1:1002", "http://127.0.0.1:1003")?
+        let s = Session.new(ep)
+        defer s.release()
+        model.contract.SecretsControl.fail_next(.Locked)
+        assert (try is_signed_in(s)) is .Err(Error { kind: .Keychain, .. })
+    }
+}

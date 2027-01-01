@@ -1,0 +1,175 @@
+namespace ai.copilot
+
+priv const DEVICE_GRANT_TYPE: str = "urn:ietf:params:oauth:grant-type:device_code"
+priv const SLOW_DOWN_INCREMENT_S: u64 = 5
+priv const DEFAULT_POLL_INTERVAL_S: u64 = 5
+priv const CANCEL_SLICE_NS: i64 = 10_000_000
+
+/// Starts GitHub's OAuth device flow. Fails with `NotConfigured` when `OAUTH_CLIENT_ID` is empty.
+priv fn begin_device_flow(s: Session, route: model.contract.WireOptions) -> DevicePrompt
+    needs { model.contract.Transport, std.sys.Clock } fails { Error } {
+    if s.endpoints.client_id.is_empty() {
+        let err = Error { kind: .NotConfigured, detail: "GitHub Copilot OAuth client id is not set up yet." }
+        record_error(s, err)
+        fail err
+    }
+    cancel(s)
+    s.board.with { mut b => b.last_error = .None }
+
+    let url = allowed_github_web(s.endpoints, "${s.endpoints.github_web}/login/device/code")?
+    let form = form_encode([("client_id", s.endpoints.client_id.clone()), ("scope", OAUTH_SCOPE.clone())])
+    let req = device_form_request(s.endpoints, url, form, route)
+    let reply = send_wire(s, .None, move req, .None) catch { e => { record_error(s, e); fail e } }
+    let c = std.json.Cursor.new(reply.body)
+    let is_obj = try { c.kind()? is .Object } catch { std.json.Bad { .. } => false }
+    let device_code = if is_obj { json_str(c, "device_code") } else { "" }
+    if reply.status != 200 || device_code.is_empty() {
+        let err = device_start_error(reply, is_obj, c)
+        record_error(s, err)
+        fail err
+    }
+
+    let user_code = json_str(c, "user_code")
+    let raw_uri = json_str(c, "verification_uri")
+    let expires_in = json_u64(c, "expires_in")
+    let interval = json_u64(c, "interval")
+    if user_code.is_empty() || raw_uri.is_empty() || expires_in == 0 {
+        let err = Error { kind: .Broken, detail: "GitHub device code response is incomplete." }
+        record_error(s, err)
+        fail err
+    }
+    let verification_uri = allowed_verification_uri(s.endpoints, raw_uri) catch { e => { record_error(s, e); fail e } }
+    let effective_interval = if interval == 0 { DEFAULT_POLL_INTERVAL_S } else { interval }
+    let started_ns = std.sys.Clock.now()
+
+    let attempt = s.board.with { mut b =>
+        b.next_attempt += 1
+        let id = b.next_attempt
+        b.pending = .Some(PendingSignIn {
+            attempt: id, device_code: model.Secret.new(move device_code)
+            user_code: user_code.clone(), verification_uri: verification_uri.clone()
+            started_ns, expires_in, interval: effective_interval
+        })
+        id
+    }
+    DevicePrompt { attempt, user_code, verification_uri, expires_in, interval: effective_interval }
+}
+
+/// Polls GitHub's device token endpoint until success, `expired_token`, `access_denied`, deadline, or `cancel`.
+priv fn poll_device_flow(s: Session, prompt: DevicePrompt, route: model.contract.WireOptions)
+    needs { model.contract.Transport, model.contract.Secrets, std.sys.Clock } fails { Error } {
+    let info: Option<(model.Secret, u64, u64, u64)> = s.board.with { b =>
+        if b.pending is .Some(p) && p.attempt == prompt.attempt {
+            Option<(model.Secret, u64, u64, u64)>.Some((p.device_code.clone(), p.started_ns, p.expires_in, p.interval))
+        } else {
+            Option<(model.Secret, u64, u64, u64)>.None
+        }
+    }
+    let .Some((device_code, started_ns, expires_in, interval_start)) = move info else {
+        fail Error { kind: .Cancelled }
+    }
+    let result = try { poll_loop(s, prompt.attempt, device_code, started_ns, expires_in, interval_start, route)? }
+    clear_pending(s, prompt.attempt)
+    if result is .Err(err) {
+        if !(err.kind is .Cancelled) { record_error(s, err) }
+        fail err
+    }
+}
+
+priv fn poll_loop(
+    s: Session, attempt: u64, device_code: model.Secret, started_ns: u64, expires_in: u64,
+    interval_start: u64, route: model.contract.WireOptions
+) needs { model.contract.Transport, model.contract.Secrets, std.sys.Clock } fails { Error } {
+    let url = allowed_github_web(s.endpoints, "${s.endpoints.github_web}/login/oauth/access_token")?
+    let unit_ns = s.endpoints.poll_unit_ms.saturating_mul(1_000_000)
+    let deadline_ns = started_ns.saturating_add(expires_in.saturating_mul(unit_ns))
+    let interval_s = if interval_start == 0 { DEFAULT_POLL_INTERVAL_S } else { interval_start }
+    let base_veil: Option<request.send.Veil> = .Some(request.send.Veil.new([device_code.clone()]))
+
+    while std.sys.Clock.now() < deadline_ns {
+        sleep_or_cancel(s, attempt, interval_s.saturating_mul(unit_ns), deadline_ns)?
+        if std.sys.Clock.now() >= deadline_ns { break }
+        let form = form_encode([
+            ("client_id", s.endpoints.client_id.clone())
+            ("device_code", device_code.open().to_owned())
+            ("grant_type", DEVICE_GRANT_TYPE.clone())
+        ])
+        let req = device_form_request(s.endpoints, url.clone(), form, route)
+        let reply = match try send_wire(s, .Some(attempt), move req, base_veil.clone()) {
+            .Ok(r) => move r
+            .Err(err) => {
+                if err.kind is .Cancelled || is_stopped(s, .Some(attempt)) { fail Error { kind: .Cancelled } }
+                continue
+            }
+        }
+        if reply.status >= 500 { continue }
+        if reply.status >= 300 && reply.status < 400 {
+            fail Error { kind: .UntrustedHost, detail: "Device token endpoint redirected.", status: reply.status }
+        }
+        let c = std.json.Cursor.new(reply.body)
+        let is_obj = try { c.kind()? is .Object } catch { std.json.Bad { .. } => false }
+        if !is_obj { fail Error { kind: .Broken, detail: "GitHub token response cannot be parsed.", status: reply.status } }
+
+        let token = json_str(c, "access_token")
+        if !token.is_empty() {
+            if is_stopped(s, .Some(attempt)) { fail Error { kind: .Cancelled } }
+            store_github_token(s, move token, .DeviceFlow)?
+            return
+        }
+        let code = json_str(c, "error")
+        if code == "authorization_pending" { continue }
+        if code == "slow_down" {
+            let asked = json_u64(c, "interval")
+            interval_s = if asked > 0 { asked } else { interval_s + SLOW_DOWN_INCREMENT_S }
+            continue
+        }
+        if code == "expired_token" { fail Error { kind: .Expired, detail: "The sign-in code expired." } }
+        if code == "access_denied" { fail Error { kind: .Denied, detail: "Sign-in was cancelled on GitHub." } }
+        let desc = json_str(c, "error_description")
+        let detail = mask_text(base_veil.clone(), if desc.is_empty() { code } else { desc })
+        fail Error { kind: .Rejected, detail, status: reply.status }
+    }
+    fail Error { kind: .Expired, detail: "The sign-in code expired." }
+}
+
+priv fn sleep_or_cancel(s: Session, attempt: u64, wait_ns: u64, deadline_ns: u64)
+    needs { std.sys.Clock } fails { Error } {
+    let target = std.num.min(std.sys.Clock.now().saturating_add(wait_ns), deadline_ns)
+    while std.sys.Clock.now() < target {
+        if is_stopped(s, .Some(attempt)) { fail Error { kind: .Cancelled } }
+        let rem = target - std.sys.Clock.now()
+        let step = std.num.min(rem, CANCEL_SLICE_NS.to_u64()).to_i64()
+        std.sys.Clock.sleep(std.time.Duration { ns: step })
+    }
+    if is_stopped(s, .Some(attempt)) { fail Error { kind: .Cancelled } }
+}
+
+priv fn device_form_request(
+    e: Endpoints, url: str, form: str, route: model.contract.WireOptions
+) -> model.contract.WireRequest {
+    model.contract.WireRequest {
+        method: .Post, url: url.clone()
+        headers: [
+            .{ name: "User-Agent", value: USER_AGENT.clone() }
+            .{ name: "Accept", value: "application/json" }
+            .{ name: "Content-Type", value: "application/x-www-form-urlencoded" }
+        ]
+        body: .Whole(.Bytes(std.bytes.of_str(form)))
+        options: safe_options(route, e.local_only, REQUEST_TIMEOUT_MS)
+    }
+}
+
+priv fn device_start_error(reply: WireReply, is_obj: bool, c: std.json.Cursor) -> Error {
+    if reply.status >= 300 && reply.status < 400 {
+        return Error { kind: .UntrustedHost, detail: "Device flow start redirected.", status: reply.status }
+    }
+    let desc = if is_obj { json_str(c, "error_description") } else { "" }
+    let code = if is_obj { json_str(c, "error") } else { "" }
+    let detail = if !desc.is_empty() { move desc } else { move code }
+    let kind: ErrorKind = if reply.status >= 500 { .Server } else if reply.status == 200 { .Broken } else { .Rejected }
+    Error { kind, detail, status: reply.status }
+}
+
+priv fn clear_pending(s: Session, attempt: u64) {
+    s.board.with { mut b => if b.pending is .Some(p) && p.attempt == attempt { b.pending = .None } }
+}

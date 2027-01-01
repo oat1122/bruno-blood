@@ -108,6 +108,18 @@ end
 | ไม่เท่ากับ | `~=` |
 | คำที่ชนกับภาษา | ขึ้นต้นตัวใหญ่ เช่น `to.be.True()`, `to.Not.equal(1)` |
 
+**ไลบรารีที่มีมาให้** เรียกด้วย `require` ไม่ต้องติดตั้งอะไร
+
+```lua
+local hash = require("hash")
+function pre_request()
+  req.setHeader("X-Sign", hash.hmac_sha256(req.getUrl(), bru.getEnvVar("sign_key")))
+end
+```
+
+มี `hash` `aes` `base64` `hex` `random` `uuid` `jwt` `xml` `date` `path` `query` `lodash` และ `schema` ไฟล์ `.lua` อื่นใน collection ก็เรียกได้
+สคริปต์ที่นำเข้าจาก Bruno หรือ Postman เปลี่ยนมาใช้ชุดนี้ให้เอง ทุกฟังก์ชันพร้อมตัวอย่างอยู่ใน [LIBRARIES.md](../pkg/convert/js/api/LIBRARIES.md)
+
 **เชื่อถือ collection**: สคริปต์อ่านค่าลับ ส่ง request เอง หรือใช้ cookie ไม่ได้ จนกว่าจะเปิดสวิตช์ในหน้าตั้งค่า collection
 อ่านสคริปต์ก่อนเปิดทุกครั้ง โดยเฉพาะ collection ที่ได้มาจากคนอื่น
 

@@ -1,0 +1,132 @@
+namespace ai.copilot
+
+/// Provider identifier and display label.
+pub const PROVIDER_ID: str = "github-copilot"
+pub const PROVIDER_NAME: str = "GitHub Copilot"
+
+/// OAuth client id for bruno-blood's own GitHub App. Intentionally empty until registered;
+/// while empty, device-flow sign-in fails with `ErrorKind.NotConfigured` without contacting GitHub.
+pub const OAUTH_CLIENT_ID: str = ""
+
+/// Minimal OAuth scope requested during device-flow sign-in.
+pub const OAUTH_SCOPE: str = "read:user"
+
+/// Honest editor identity headers sent by bruno-blood.
+pub const EDITOR_VERSION: str = "bruno-blood/0.1.0"
+pub const USER_AGENT: str = "bruno-blood/0.1.0"
+pub const API_VERSION: str = "2025-10-01"
+pub const OPENAI_INTENT: str = "conversation-panel"
+pub const INTERACTION_TYPE: str = "conversation-panel"
+
+/// Starts GitHub device-flow sign-in and returns the code and URL for the window to open.
+pub fn begin(s: Session, route: model.contract.WireOptions = .{}) -> DevicePrompt
+    needs { model.contract.Transport, std.sys.Clock } fails { Error } {
+    begin_device_flow(s, route)?
+}
+
+/// Polls GitHub until the person finishes sign-in, denies, expires, or `cancel` is called.
+pub fn poll(s: Session, prompt: DevicePrompt, route: model.contract.WireOptions = .{})
+    needs { model.contract.Transport, model.contract.Secrets, std.sys.Clock } fails { Error } {
+    poll_device_flow(s, prompt, route)?
+}
+
+/// Cancels any pending device-flow sign-in immediately.
+pub fn cancel(s: Session) needs { model.contract.Transport } {
+    let wires = s.board.with { mut b =>
+        b.pending = .None
+        let out: Vec<model.contract.SendId> = []
+        let kept: Vec<(Option<u64>, model.contract.SendId)> = []
+        for entry in b.wires {
+            if entry.0.is_some() { out.push(entry.1) } else { kept.push(entry) }
+        }
+        b.wires = move kept
+        out
+    }
+    for w in wires { model.contract.Transport.cancel(w) }
+}
+
+/// Reads a GitHub token from the GitHub CLI (`gh`) ONLY when the person explicitly triggers it,
+/// and stores it in the Keychain. Never called automatically.
+pub fn from_github_cli(s: Session, program: CliProgram = CliProgram.system())
+    needs { std.sys.Process, std.sys.Fs, model.contract.Secrets, model.contract.Transport } fails { Error } {
+    sign_in_with_cli(s, program)?
+}
+
+/// Forgets both the GitHub token and the short-lived Copilot token from the Keychain and clears session state.
+pub fn sign_out(s: Session) needs { model.contract.Secrets, model.contract.Transport } fails { Error } {
+    let wires = s.board.with { mut b =>
+        b.auth_epoch += 1
+        b.pending = .None
+        b.signed_in = false
+        b.account = .None
+        b.models = .None
+        b.last_error = .None
+        let out = [entry.1 for entry in b.wires]
+        b.wires = []
+        out
+    }
+    for w in wires { model.contract.Transport.cancel(w) }
+    forget_tokens(s)?
+}
+
+/// Checks whether a GitHub token is present in the Keychain (run on a worker thread, never on the UI thread).
+pub fn is_signed_in(s: Session) -> bool needs { model.contract.Secrets } fails { Error } {
+    let present = read_github_token(s.endpoints)?.is_some()
+    s.board.with { mut b => b.signed_in = present }
+    present
+}
+
+/// Loads the GitHub account profile for the signed-in token.
+pub fn account(s: Session, route: model.contract.WireOptions = .{}) -> Account
+    needs { model.contract.Transport, model.contract.Secrets, std.sys.Clock } fails { Error } {
+    fetch_account(s, route)?
+}
+
+/// Loads the Copilot model catalog for the account (renews the short Copilot token if needed).
+pub fn models(s: Session, anew: bool, route: model.contract.WireOptions = .{}) -> Vec<CatalogModel>
+    needs { model.contract.Transport, model.contract.Secrets, std.sys.Clock } fails { Error } {
+    fetch_models(s, anew, route)?
+}
+
+/// Ensures the short Copilot token is valid (renewing before expiry with single-flight locking) and
+/// builds an `ai.provider.Provider` for `model` with honest bruno-blood headers.
+pub fn provider(s: Session, model: CatalogModel, route: model.contract.WireOptions = .{}) -> ai.provider.Provider
+    needs { model.contract.Transport, model.contract.Secrets, std.sys.Clock } fails { Error } {
+    let short = ensure_short_token(s, route, false)?
+    let p = try {
+        ai.provider.copilot(
+            short.endpoint, model.format, session_slot(s.endpoints), github_slot(s.endpoints), inference_headers()
+        )?
+    } catch { f => fail classify_provider_failure(f) }
+    p
+}
+
+/// Clamps a requested `max_output` to the model's reported limit when both are non-zero.
+pub fn max_output_for(model: CatalogModel, requested: u64) -> u64 {
+    if requested > 0 && model.max_output > 0 { std.num.min(requested, model.max_output) } else { requested }
+}
+
+/// Builds a validated `ai.provider.Question` for a Copilot `CatalogModel`, enforcing tool capability and max output.
+pub fn question(
+    s: Session, model: CatalogModel, system: ai.redact.Cleared, turns: Vec<ai.provider.Turn>,
+    tools: Vec<ai.provider.Tool> = [], max_output: u64 = 0, route: model.contract.WireOptions = .{}
+) -> ai.provider.Question needs { model.contract.Transport, model.contract.Secrets, std.sys.Clock } fails { Error } {
+    if !tools.is_empty() && !model.supports_tools {
+        fail Error { kind: .Rejected, detail: "Model ${model.id} does not support tools." }
+    }
+    let p = provider(s, model, route)?
+    ai.provider.Question {
+        provider: move p, model: model.id.clone(), system: system.clone()
+        turns: turns.clone(), tools: tools.clone(), max_output: max_output_for(model, max_output)
+    }
+}
+
+/// Prepares and starts a Copilot call through `ai.provider.Assistant`.
+pub fn ask(
+    s: Session, model: CatalogModel, system: ai.redact.Cleared, turns: Vec<ai.provider.Turn>,
+    tools: Vec<ai.provider.Tool> = [], max_output: u64 = 0, route: model.contract.WireOptions = .{}
+) -> ai.provider.AskId
+    needs { ai.provider.Assistant, model.contract.Transport, model.contract.Secrets, std.sys.Clock } fails { Error } {
+    let q = question(s, model, system, turns, tools, max_output, route)?
+    ai.provider.Assistant.ask(move q)
+}
