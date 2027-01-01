@@ -5,10 +5,41 @@ priv const SEARCH: f32 = 48.0
 /// Height of the title above the sidebar.
 priv const TITLE: f32 = 40.0
 
-@derive(Copy)
-priv struct Drag { id: model.Id, y: f32, over: model.Id = model.Id.none() }
+priv struct Drag {
+    id: model.Id
+    ids: Vec<model.Id> = []
+    y: f32
+    over: model.Id = model.Id.none()
+    placement: Placement = .Center
+}
 
-/// Items in preorder, with a separate projection for filtering and folding.
+/// Another collection in the open workspace, mounted lazily when unfolded.
+pub struct Member {
+    id: model.Id
+    folder: str
+    name: str
+    there: bool = true
+    remote: str = ""
+    is_active: bool = false
+    loaded: bool = false
+    loading: bool = false
+    items: Vec<model.Item> = []
+}
+
+/// A saved response example shown under its request in the tree.
+@derive(Eq, Show)
+pub struct ExampleRow {
+    id: model.Id
+    parent: model.Id
+    index: u64
+    name: str
+}
+
+/// Resolves an example row back to its request and example index.
+@derive(Copy, Eq, Show)
+pub struct ExampleRef { request: model.Id, index: u64 }
+
+/// Items in preorder, with a separate projection for filtering, folding, multi-root members and examples.
 pub struct State {
     items: Vec<model.Item> = []
     positions: Map<model.Id, u64> = Map.new()
@@ -16,8 +47,17 @@ pub struct State {
     depths: Map<model.Id, u64> = Map.new()
     folded: Set<model.Id> = Set.new()
     current: model.Id = model.Id.none()
+    selected: Set<model.Id> = Set.new()
+    anchor: model.Id = model.Id.none()
+    active_folder: str = ""
+    members: Vec<Member> = []
+    examples: Map<model.Id, Vec<ExampleRow>> = Map.new()
     search: ui.TextField = ui.TextField {}
     offset: f32 = 0.0
+    priv member_pos: Map<model.Id, [u64; 2]> = Map.new()
+    priv example_lookup: Map<model.Id, ExampleRef> = Map.new()
+    priv roots: Map<model.Id, model.Id> = Map.new()
+    priv row_index: Map<model.Id, u64> = Map.new()
     priv drag: Option<Drag> = .None
     priv reflow: bool = false
 }
@@ -38,7 +78,9 @@ pub fn replace(mut s: State, move items: Vec<model.Item>) {
 
 /// Unfolds what the item is in.
 pub fn show(mut s: State, id: model.Id) {
-    let parent = if s.item(id) is .Some(item) { item.parent } else { model.Id.none() }
+    let parent = if s.example_ref(id) is .Some(ex) { ex.request }
+        else if s.item(id) is .Some(item) { item.parent }
+        else { model.Id.none() }
     while parent.exists() {
         let _ = s.folded.remove(parent)
         parent = if s.item(parent) is .Some(item) { item.parent } else { model.Id.none() }
@@ -49,44 +91,88 @@ pub fn show(mut s: State, id: model.Id) {
 /// Shows the item among the rows and marks it, a folder with what is in it. `height` is that of the drawing.
 pub fn reveal(mut s: State, id: model.Id, height: f32) {
     s.current = id
+    s.selected.clear()
+    let _ = s.selected.insert(id)
+    s.anchor = id
     s.reflow = false
     let _ = s.folded.remove(id)
     show(mut s, id)
-    let .Some(i) = s.rows.find_index({ row => row == id }) else { return }
+    let .Some(i) = s.row_index.lookup(id) else { return }
     let (y, room) = (i.to_f32() * PITCH, std.num.max(PITCH, height - SEARCH))
     let from = offset(s, room)
     // One that can be seen stays where it is, another one comes to the middle.
     if y < from || y + PITCH > from + room { s.offset = std.num.clamp(y - (room - PITCH) / 2.0, 0.0, limit(s, room)) }
 }
 
-/// Resolve a current or late reference without retaining a row index.
+/// Resolve a current or late reference across the active collection and mounted workspace members.
 pub fn State.item(s: State, id: model.Id) -> Option<view model.Item> from { s } {
-    let .Some(i) = s.positions.lookup(id) else { return .None }
-    s.items.get_view(i)
+    if s.positions.lookup(id) is .Some(i) { return s.items.get_view(i) }
+    if s.member_pos.lookup(id) is .Some(at) && at[0] < s.members.len() {
+        return s.members[at[0]].items.get_view(at[1])
+    }
+    .None
+}
+
+/// Resolve an example row by id.
+pub fn State.example(s: State, id: model.Id) -> Option<view ExampleRow> from { s } {
+    let .Some(r) = s.example_lookup.lookup(id) else { return .None }
+    let .Some(list) = s.examples.get_view(r.request) else { return .None }
+    list.get_view(r.index)
+}
+
+pub fn State.example_ref(s: State, id: model.Id) -> Option<ExampleRef> { s.example_lookup.lookup(id) }
+
+pub fn State.has_examples(s: State, id: model.Id) -> bool {
+    if s.examples.get_view(id) is .Some(list) { !list.is_empty() } else { false }
+}
+
+pub fn State.root_of(s: State, id: model.Id) -> model.Id { s.roots.get(id) ?? model.Id.none() }
+
+pub fn State.is_root(s: State, id: model.Id) -> bool {
+    if s.item(id) is .Some(item) { item.path.is_empty() && !item.parent.exists() } else { false }
+}
+
+pub fn State.folder_of(s: State, id: model.Id) -> str {
+    let root = s.root_of(id)
+    for m in s.members { if m.id == root { return m.folder.clone() } }
+    s.active_folder.clone()
+}
+
+pub fn State.is_active_item(s: State, id: model.Id) -> bool {
+    if s.positions.lookup(id).is_some() { return true }
+    if s.example_lookup.lookup(id) is .Some(r) { return s.positions.lookup(r.request).is_some() }
+    false
 }
 
 /// Rebuild the projection after a batch of changes.
 pub fn refresh(mut s: State) {
     s.positions = Map.new()
+    s.member_pos = Map.new()
     s.depths = Map.new()
+    s.roots = Map.new()
+    s.row_index = Map.new()
     s.rows.clear()
-    let hidden = Set.new<model.Id>()
     let filter = s.search.value.trim().lower()
-    for i in 0..s.items.len() {
-        let item = s.items[i]
-        let id = item.id
-        let parent = item.parent
-        let depth = if parent.exists() { (s.depths.get(parent) ?? 0) + 1 } else { 0u64 }
-        s.depths.insert(id, depth)
-        s.positions.insert(id, i)
-        if !filter.is_empty() {
-            if item.name.lower().contains(filter) || item.method.text().lower().contains(filter) || item.path.lower().contains(filter) {
-                s.rows.push(id)
+    let active = std.mem.take(mut s.items)
+    let members = std.mem.take(mut s.members)
+    let examples = std.mem.take(mut s.examples)
+    if members.is_empty() {
+        let root = if active.is_empty() { model.Id.none() } else { active[0].id }
+        walk_items(mut s, active, .None, root, filter, examples)
+    } else {
+        for mi in 0..members.len() {
+            if members[mi].is_active {
+                let root = if active.is_empty() { members[mi].id } else { active[0].id }
+                walk_items(mut s, active, .None, root, filter, examples)
+            } else {
+                walk_items(mut s, members[mi].items, .Some(mi), members[mi].id, filter, examples)
             }
-        } else if hidden.contains(parent) || s.folded.contains(parent) {
-            let _ = hidden.insert(id)
-        } else { s.rows.push(id) }
+        }
     }
+    s.items = move active
+    s.members = move members
+    s.examples = move examples
+    prune_selected(mut s)
 }
 
 priv fn limit(s: State, height: f32) -> f32 {

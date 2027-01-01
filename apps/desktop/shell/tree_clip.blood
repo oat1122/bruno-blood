@@ -1,0 +1,194 @@
+// Tree clipboard (Copy/Paste across folders and collections), bulk actions, workspace save and tree example actions.
+namespace desktop.shell
+
+/// One item held on the tree clipboard.
+pub struct TreeClip {
+    folder: str
+    path: str
+    name: str
+    kind: model.ItemKind
+}
+
+/// What to do with an example once its parent request file finishes reading.
+@derive(Copy, Eq)
+pub enum ExampleAction { Open, Code, Duplicate, Delete }
+
+pub struct PendingExample {
+    request: model.Id
+    index: u64
+    action: ExampleAction
+    rename_to: str = ""
+}
+
+/// Target item/example to open after switching to another workspace member collection.
+pub struct SwitchOpen {
+    folder: str
+    path: str
+    example: Option<u64> = .None
+    code: bool = false
+}
+
+priv fn full_item_path(s: State, id: model.Id) -> str {
+    let target = if s.tree.example_ref(id) is .Some(ex) { ex.request } else { id }
+    let .Some(item) = s.tree.item(target) else { return "" }
+    let folder = s.tree.folder_of(target)
+    if item.path.is_empty() { folder } else { "$folder/${item.path}" }
+}
+
+priv fn copy_items(mut s: State, ids: Vec<model.Id>, mut c: ui.Cmds<Msg>) {
+    let clips: Vec<TreeClip> = []
+    for id in ids {
+        if s.tree.is_root(id) || s.tree.example_ref(id).is_some() { continue }
+        let .Some(item) = s.tree.item(id) else { continue }
+        let folder = s.tree.folder_of(id)
+        if folder.is_empty() || item.path.is_empty() { continue }
+        clips.push(TreeClip { folder, path: item.path.clone(), name: item.name.clone(), kind: item.kind })
+    }
+    if clips.is_empty() { return }
+    let label = if clips.len() == 1 { "คัดลอก ${clips[0].name} แล้ว" } else { "คัดลอก ${clips.len()} รายการแล้ว" }
+    s.clipboard = move clips
+    c.send(.Notice(.Show(.Success(label))))
+}
+
+priv fn copy_selected(mut s: State, mut c: ui.Cmds<Msg>) {
+    copy_items(mut s, desktop.sidebar.effective_selection(s.tree), mut c)
+}
+
+priv fn paste_at(mut s: State, raw_target: model.Id, mut c: ui.Cmds<Msg>) {
+    if s.clipboard.is_empty() || is_opening(s, mut c) { return }
+    let target = if s.tree.example_ref(raw_target) is .Some(ex) { ex.request }
+        else if raw_target.exists() && s.tree.item(raw_target).is_some() { raw_target }
+        else { s.workspace.collection.id }
+    if !target.exists() { return }
+    let sources = ["${clip.folder}/${clip.path}" for clip in s.clipboard]
+    change_in(mut s, target, .Paste { sources, dest_id: target })
+}
+
+priv fn has_dirty_in(s: State, ids: Vec<model.Id>) -> bool {
+    for id in ids {
+        if !s.tree.is_active_item(id) { continue }
+        let going = within(s, id)
+        if s.tabs.opened.any({ tab => going.contains(tab.id) && is_touched(s, tab.id) }) { return true }
+    }
+    false
+}
+
+priv fn ask_delete_selected(mut s: State, mut c: ui.Cmds<Msg>) {
+    if is_opening(s, mut c) { return }
+    let picked = desktop.sidebar.effective_selection(s.tree)
+    if picked.len() == 1 && s.tree.example_ref(picked[0]) is .Some(ex) {
+        trigger_example(mut s, ex.request, ex.index, .Delete, "", mut c)
+        return
+    }
+    let deletable = [id for id in picked if !s.tree.is_root(id) && s.tree.example_ref(id).is_none() && s.tree.item(id).is_some()]
+    if deletable.is_empty() { return }
+    if deletable.len() == 1 {
+        dialog(mut s, .Trash(deletable[0]), mut c)
+        return
+    }
+    let dirty_flag = has_dirty_in(s, deletable)
+    s.pending_trash = deletable.clone()
+    scoped(mut c, notice_msg) { mut child => desktop.notice.ask_trash_many(mut s.notices, deletable.len(), dirty_flag, s.focus, mut child) }
+}
+
+priv fn execute_delete_many(mut s: State, mut c: ui.Cmds<Msg>) {
+    if is_opening(s, mut c) { return }
+    let all = std.mem.take(mut s.pending_trash)
+    if all.is_empty() { return }
+    // Group by owning collection root so each collection executes one atomic DeleteMany.
+    let roots: Vec<model.Id> = []
+    for id in all {
+        let r = s.tree.root_of(id)
+        if r.exists() && !roots.contains(r) { roots.push(r) }
+    }
+    for r in roots {
+        let group = [id for id in all if s.tree.root_of(id) == r]
+        change_in(mut s, r, .DeleteMany(group))
+    }
+}
+
+priv fn bulk_remove_roots(mut s: State, mut c: ui.Cmds<Msg>) {
+    if is_opening(s, mut c) { return }
+    let picked = desktop.sidebar.effective_selection(s.tree)
+    for id in picked {
+        if !s.tree.is_root(id) { continue }
+        let folder = s.tree.folder_of(id)
+        if !folder.is_empty() && s.workspace.members.any({ m => m.folder == folder }) {
+            write(mut s, .Join { folder, home: s.sync_home.clone(), what: .Strike })
+        }
+    }
+}
+
+priv fn sync_tree_members(mut s: State) {
+    desktop.sidebar.set_members(mut s.tree, s.workspace.folder, s.workspace.collection.id, s.workspace.members, mut s.ids)
+}
+
+priv fn sync_request_examples(mut s: State, id: model.Id) {
+    let .Some(i) = document(s, id) else { return }
+    if s.documents[i].page.is_some() || !(s.documents[i].editor.text_file is .None) { return }
+    desktop.sidebar.set_request_examples(mut s.tree, id, desktop.request.http.example_names(s.documents[i].editor), mut s.ids)
+}
+
+/// Saves every dirty tab plus dirty environments/specs in the open workspace.
+priv fn save_workspace(mut s: State, mut c: ui.Cmds<Msg>) {
+    save_all(mut s, mut c)
+    if s.environments.is_dirty() { c.send(.Environment(.Save)) }
+    if desktop.openapi.spec.is_dirty(s.spec) { c.send(.Spec(.Save)) }
+}
+
+/// Runs an action on a saved example row in the sidebar (opening the request first if needed).
+priv fn trigger_example(mut s: State, req_id: model.Id, index: u64, action: ExampleAction, rename_to: str, mut c: ui.Cmds<Msg>) {
+    if !s.tree.is_active_item(req_id) {
+        let .Some(item) = s.tree.item(req_id) else { return }
+        let folder = s.tree.folder_of(req_id)
+        if folder.is_empty() || folder == s.workspace.folder || is_opening(s, mut c) { return }
+        s.switch_open = .Some(SwitchOpen { folder: folder.clone(), path: item.path.clone(), example: .Some(index), code: action is .Code })
+        s.heading = folder
+        c.send(.Workspace(.Go))
+        return
+    }
+    open_tab(mut s, req_id)
+    if document(s, req_id).is_none() {
+        s.pending_example = .Some(PendingExample { request: req_id, index, action, rename_to: rename_to.clone() })
+        return
+    }
+    run_example_action(mut s, req_id, index, action, rename_to, mut c)
+}
+
+priv fn apply_pending_example(mut s: State, id: model.Id, mut c: ui.Cmds<Msg>) {
+    let .Some(p) = s.pending_example.clone() else { return }
+    if p.request != id { return }
+    s.pending_example = .None
+    run_example_action(mut s, p.request, p.index, p.action, p.rename_to, mut c)
+}
+
+priv fn run_example_action(mut s: State, req_id: model.Id, index: u64, action: ExampleAction, rename_to: str, mut c: ui.Cmds<Msg>) {
+    let .Some(i) = document(s, req_id) else { return }
+    if index >= s.documents[i].editor.document.examples.len() { return }
+    let ex_id = s.documents[i].editor.document.examples[index].id
+    match action {
+        .Open => desktop.request.http.select_example(mut s.documents[i].editor, index)
+        .Code => open_example_code(mut s, req_id, index, mut c)
+        .Duplicate => {
+            desktop.request.http.select_example(mut s.documents[i].editor, index)
+            let _ = scoped(mut c, |move m: desktop.request.http.Msg| -> Msg { .Http { id: req_id, msg: m } }) {
+                mut child => desktop.request.http.on(mut s.documents[i].editor, .Sample(.Double(http_scope().child("request"), ex_id)), mut child)
+            }
+            edited(mut s, req_id)
+            sync_request_examples(mut s, req_id)
+        }
+        .Delete => {
+            let _ = scoped(mut c, |move m: desktop.request.http.Msg| -> Msg { .Http { id: req_id, msg: m } }) {
+                mut child => desktop.request.http.on(mut s.documents[i].editor, .Sample(.Drop(ex_id)), mut child)
+            }
+            edited(mut s, req_id)
+            sync_request_examples(mut s, req_id)
+        }
+    }
+    if !rename_to.is_empty() && index < s.documents[i].editor.document.examples.len() {
+        s.documents[i].editor.document.examples[index].name = rename_to.clone()
+        desktop.request.http.select_example(mut s.documents[i].editor, index)
+        edited(mut s, req_id)
+        sync_request_examples(mut s, req_id)
+    }
+}

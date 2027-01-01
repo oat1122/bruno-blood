@@ -1,0 +1,268 @@
+// End-to-end tests for docs/tasks/tree.md: clipboard copy/paste, multi-select bulk actions, cross-collection drag,
+// multi-root lazy mount, row menus (Ignore, Info, Reveal, New App, Clone collection), separate rename, shortcuts and example code.
+namespace desktop.shell
+
+/// Captures paths passed to `Folders.reveal` and serves a fixed choice for `Folders.into`.
+priv service RevealSpy {
+    fn record(path: str)
+    fn paths() -> Vec<str>
+}
+
+priv layer RevealSpy.Memory: RevealSpy {
+    let seen: Shared<Mutex<Vec<str>>> = Shared.new_mutex(Vec.new<str>())
+    fn record(path: str) { seen.with_mutex { mut list => list.push(path.clone()) } }
+    fn paths() -> Vec<str> { seen.with_mutex { mut list => list.clone() } }
+}
+
+priv layer SpyFolders(move choice: Option<str>): Folders needs { RevealSpy } {
+    fn choose(_action: desktop.workspace.Msg) -> Option<str> { choice.clone() }
+    fn into(_message: str) -> Option<str> { choice.clone() }
+    fn file(_message: str) -> Option<str> { choice.clone() }
+    fn reveal(path: str) { RevealSpy.record(path) }
+}
+
+priv fn drain_cmds(mut s: State, mut c: ui.Cmds<Msg>) {
+    while c.pop() is .Some(cmd) {
+        if cmd is .Send { msg } { on(mut s, move msg, mut c) }
+    }
+}
+
+priv fn tree_work(mut c: ui.Cmds<Msg>) -> State
+    needs { model.contract.FilesControl, Folders, desktop.response.SavePanel, desktop.response.body.Pictures, model.contract.Files, desktop.catalog.Catalog, request.send.Sends, std.r#test.Asserts } {
+    let req_ex = "http 1\nname: Menu\nseq: 1\nmethod: GET\nurl: http://localhost/menu\nauth: bearer\n\n[auth.bearer]\n@secret menu token\ntoken:\n\n[example]\nname: Cafe Closed\nmethod: POST\nurl: http://localhost/menu/closed\n\n[example.response]\nstatus: 404 Not Found\nformat: text\n```\nclosed\n```\n"
+    lay_file("/work/workspace.api", "workspace 1\nname: Work\n\n[collection]\nname: Shop\npath: shop\n\n[collection]\nname: Kitchen\npath: kitchen\n")
+    lay_file("/work/shop/collection.api", "collection 1\nname: Shop\n")
+    lay_file("/work/shop/.env", "SECRET=never-copy\n")
+    lay_file("/work/shop/menu.api", req_ex)
+    lay_file("/work/shop/menu.lua", "function tests() end\n")
+    lay_file("/work/shop/two.api", text("two", 2))
+    lay_file("/work/shop/box/folder.api", "folder 1\nname: Box\nseq: 1\n")
+    lay_file("/work/shop/box/in.api", text("inside", 1))
+    lay_file("/work/kitchen/collection.api", "collection 1\nname: Kitchen\n")
+    lay_file("/work/kitchen/soup.api", text("soup", 1))
+    let s = initial(desktop.session.Snapshot { folder: "/work/shop", tabs: ["two.api"], active: "two.api" })
+    settle(mut s, mut c)
+    s
+}
+
+test "multi-root lazy expansion, cross-collection copy/paste and cross-collection drag work atomically (04:58, 04:61, 04:63, 06:50)" {
+    provide { model.contract.Files.Fake, model.contract.Secrets.Fake, std.tasks.PoolTasks, desktop.catalog.Catalog.Disk("/cache"), Folders.Fake(.None), Scripted, model.contract.Transport.Fake, desktop.response.SavePanel.Fake(.None), desktop.response.body.Pictures.Fake } {
+        let c = ui.Cmds.new<Msg>()
+        let s = tree_work(mut c)
+        // Kitchen stands beside Shop as a folded, unloaded root.
+        assert s.tree.members.len() == 2 && !s.tree.members[1].loaded
+        let kitchen = s.tree.members[1].id
+        assert s.tree.folded.contains(kitchen) && s.tree.rows.contains(kitchen)
+        // Unfolding Kitchen lazily loads it side by side with Shop.
+        on(mut s, .Tree(.Activate(kitchen)), mut c)
+        settle(mut s, mut c)
+        assert s.tree.members[1].loaded && !s.tree.folded.contains(kitchen)
+        assert s.tree.members[1].items.any({ it => it.name == "soup" })
+        // Copy Menu (with script, example and secret) via Cmd-C on sidebar, paste into Kitchen via Cmd-V.
+        let menu_id = s.tree.items.find({ it => it.path == "menu.api" }).get()?.id
+        s.tree.current = menu_id
+        s.tree.selected.clear()
+        let _ = s.tree.selected.insert(menu_id)
+        on(mut s, .Tree(.Copy), mut c)
+        assert s.clipboard.len() == 1
+        s.tree.current = kitchen
+        on(mut s, .Tree(.Paste), mut c)
+        settle(mut s, mut c)
+        let pasted = model.contract.FilesControl.text_of("/work/kitchen/Menu.api") ?? ""
+        assert pasted.contains("name: Menu") && pasted.contains("Cafe Closed") && !pasted.contains("@secret")
+        assert model.contract.FilesControl.text_of("/work/kitchen/Menu.lua") == .Some("function tests() end\n")
+        // Second paste into Kitchen numbers the taken name.
+        on(mut s, .Tree(.Paste), mut c)
+        settle(mut s, mut c)
+        assert (model.contract.FilesControl.text_of("/work/kitchen/Menu 2.api") ?? "").contains("name: Menu 2")
+        // Cross-collection drag moves Menu from Shop to Kitchen, stripping its secret, and refuses when unsaved edits exist.
+        let two_id = s.tree.items.find({ it => it.path == "two.api" }).get()?.id
+        edit(mut s, "http://localhost/unsaved", mut c)
+        on(mut s, .Tree(.Down { id: two_id, y: 50.0 }), mut c)
+        on(mut s, .Tree(.Hover { id: kitchen, y: 200.0, placement: .Center }), mut c)
+        on(mut s, .Tree(.Up { id: kitchen, placement: .Center }), mut c)
+        assert trouble(mut c).contains("บันทึก") && model.contract.FilesControl.text_of("/work/shop/two.api").is_some()
+        // Moving clean Menu across collections succeeds atomically and updates both collections in the tree.
+        on(mut s, .Tree(.Down { id: menu_id, y: 50.0 }), mut c)
+        on(mut s, .Tree(.Hover { id: kitchen, y: 200.0, placement: .Center }), mut c)
+        on(mut s, .Tree(.Up { id: kitchen, placement: .Center }), mut c)
+        settle(mut s, mut c)
+        assert model.contract.FilesControl.text_of("/work/shop/menu.api").is_none()
+        assert model.contract.FilesControl.text_of("/work/shop/menu.lua").is_none()
+        assert model.contract.FilesControl.text_of("/work/kitchen/menu-2.api") is .Some(moved) && !moved.contains("@secret")
+        assert model.contract.FilesControl.text_of("/work/kitchen/menu-2.lua") == .Some("function tests() end\n")
+        assert !s.tree.items.any({ it => it.path == "menu.api" })
+    }
+}
+
+test "row context menus support Reveal in Finder, Info, Ignore, New App and Clone whole collection (04:62, 06:70, EX:05)" {
+    provide { RevealSpy.Memory, model.contract.Files.Fake, model.contract.Secrets.Fake, std.tasks.PoolTasks, desktop.catalog.Catalog.Disk("/cache"), SpyFolders(.Some("/dest")), Scripted, model.contract.Transport.Fake, desktop.response.SavePanel.Fake(.None), desktop.response.body.Pictures.Fake } {
+        model.contract.Files.make_folder("/dest")?
+        let c = ui.Cmds.new<Msg>()
+        let s = tree_work(mut c)
+        let root_id = s.workspace.collection.id
+        let box_id = s.tree.items.find({ it => it.path == "box" }).get()?.id
+        let menu_id = s.tree.items.find({ it => it.path == "menu.api" }).get()?.id
+        // Reveal in Finder records exact path.
+        show_menu(mut s, .Row(menu_id), .Mouse(.{ x: 10.0, y: 10.0 }), mut c)
+        menu_action(mut s, .Pick(23), mut c)
+        settle(mut s, mut c)
+        assert RevealSpy.paths() == ["/work/shop/menu.api"]
+        // Info dialog loads path, size, modified and request count.
+        show_menu(mut s, .Row(root_id), .Mouse(.{ x: 10.0, y: 10.0 }), mut c)
+        menu_action(mut s, .Pick(24), mut c)
+        settle(mut s, mut c)
+        assert s.tree_info.open && !s.tree_info.loading && s.tree_info.path == "/work/shop" && s.tree_info.requests == 3 && s.tree_info.size > 0
+        on(mut s, .TreeInfo(.Close), mut c)
+        assert !s.tree_info.open
+        // New App creates an App file and opens it.
+        show_menu(mut s, .Row(root_id), .Mouse(.{ x: 10.0, y: 10.0 }), mut c)
+        menu_action(mut s, .Pick(20), mut c)
+        settle(mut s, mut c)
+        assert s.tree.items.any({ it => it.kind is .App })
+        on(mut s, .Notice(.Back), mut c)
+        // Ignore folder writes `ignore: box` to collection.api and hides box from tree without deleting files.
+        show_menu(mut s, .Row(box_id), .Mouse(.{ x: 10.0, y: 10.0 }), mut c)
+        menu_action(mut s, .Pick(25), mut c)
+        assert s.notices.dialogs.len() == 1 && s.notices.dialogs[0] == .Ignore(box_id)
+        on(mut s, .Notice(.Confirm), mut c)
+        settle(mut s, mut c)
+        assert (model.contract.FilesControl.text_of("/work/shop/collection.api") ?? "").contains("ignore: box")
+        assert !s.tree.items.any({ it => it.path == "box" })
+        assert model.contract.FilesControl.text_of("/work/shop/box/in.api").is_some()
+        // Clone whole collection from root menu copies to /dest without secrets or .env.
+        show_menu(mut s, .Row(root_id), .Mouse(.{ x: 10.0, y: 10.0 }), mut c)
+        menu_action(mut s, .Pick(26), mut c)
+        assert s.tree_clone.open
+        on(mut s, .TreeClone(.Browse), mut c)
+        settle(mut s, mut c)
+        assert s.tree_clone.into == "/dest"
+        on(mut s, .TreeClone(.Confirm), mut c)
+        settle(mut s, mut c)
+        assert !s.tree_clone.open
+        assert (model.contract.FilesControl.text_of("/dest/Shop copy/collection.api") ?? "").contains("name: Shop copy")
+        assert (model.contract.FilesControl.text_of("/dest/Shop copy/menu.api") ?? "").contains("Cafe Closed")
+        assert !(model.contract.FilesControl.text_of("/dest/Shop copy/menu.api") ?? "").contains("@secret")
+        assert model.contract.FilesControl.text_of("/dest/Shop copy/.env").is_none()
+    }
+}
+
+test "separate display name and filename rename, bulk delete with count, and shortcuts work (EX:07, 04:60, 04:87)" {
+    provide { model.contract.Files.Fake, model.contract.Secrets.Fake, std.tasks.PoolTasks, desktop.catalog.Catalog.Disk("/cache"), Folders.Fake(.None), Scripted, model.contract.Transport.Fake, desktop.response.SavePanel.Fake(.None), desktop.response.body.Pictures.Fake } {
+        let c = ui.Cmds.new<Msg>()
+        let s = tree_work(mut c)
+        let menu_id = s.tree.items.find({ it => it.path == "menu.api" }).get()?.id
+        let two_id = s.tree.items.find({ it => it.path == "two.api" }).get()?.id
+        // EX:07: Rename display name and filename independently, refusing reserved filename.
+        ask_name(mut s, menu_id, mut c)
+        assert s.notices.name.value == "Menu" && s.notices.file.value == "menu"
+        s.notices.file.set("collection")
+        s.notices.file_edited = true
+        on(mut s, .Notice(.Confirm), mut c)
+        assert s.notices.dialogs.len() == 1
+        s.notices.name.set("รายการเมนู")
+        s.notices.file.set("daily-menu")
+        on(mut s, .Notice(.Confirm), mut c)
+        settle(mut s, mut c)
+        assert s.notices.dialogs.is_empty()
+        assert model.contract.FilesControl.text_of("/work/shop/daily-menu.api") is .Some(renamed) && renamed.contains("name: รายการเมนู")
+        assert model.contract.FilesControl.text_of("/work/shop/menu.api").is_none()
+        // 04:87: Cmd-N creates a new request when a collection is open; SaveWorkspace saves dirty tabs + environments.
+        let before_count = s.tree.items.len()
+        on(mut s, .Bar(.New), mut c)
+        settle(mut s, mut c)
+        assert s.tree.items.len() == before_count + 1
+        on(mut s, .Notice(.Back), mut c)
+        edit(mut s, "http://localhost/saved-ws", mut c)
+        on(mut s, .Bar(.SaveWorkspace), mut c)
+        drain_cmds(mut s, mut c)
+        settle(mut s, mut c)
+        assert !dirty(s)
+        // 04:60: Bulk delete asks once with count and trashes all selected items.
+        s.tree.selected.clear()
+        let _ = s.tree.selected.insert(menu_id)
+        let _ = s.tree.selected.insert(two_id)
+        on(mut s, .Tree(.DeleteSelected), mut c)
+        assert s.notices.dialogs.len() == 1 && s.notices.dialogs[0] == .TrashMany(2)
+        on(mut s, .Notice(.Confirm), mut c)
+        settle(mut s, mut c)
+        assert model.contract.FilesControl.text_of("/work/shop/daily-menu.api").is_none()
+        assert model.contract.FilesControl.text_of("/work/shop/two.api").is_none()
+    }
+}
+
+test "saved examples appear under their request in the tree and generate code from menu and top bar (05:86, 04:58)" {
+    provide { model.contract.Files.Fake, model.contract.Secrets.Fake, std.tasks.PoolTasks, desktop.catalog.Catalog.Disk("/cache"), Folders.Fake(.None), Scripted, model.contract.Transport.Fake, desktop.response.SavePanel.Fake(.None), desktop.response.body.Pictures.Fake } {
+        let c = ui.Cmds.new<Msg>()
+        let s = tree_work(mut c)
+        let menu_id = s.tree.items.find({ it => it.path == "menu.api" }).get()?.id
+        assert s.tree.has_examples(menu_id) && s.tree.folded.contains(menu_id)
+        // Unfold examples under Menu.
+        show_menu(mut s, .Row(menu_id), .Mouse(.{ x: 10.0, y: 10.0 }), mut c)
+        menu_action(mut s, .Pick(27), mut c)
+        assert !s.tree.folded.contains(menu_id)
+        let ex_row = s.tree.rows.find({ id => s.tree.example_ref(id) is .Some(r) && r.request == menu_id }).get()?
+        // Example context menu has Generate Code (id 12) which generates code from the example's POST /menu/closed URL.
+        show_menu(mut s, .Row(ex_row), .Mouse(.{ x: 10.0, y: 10.0 }), mut c)
+        menu_action(mut s, .Pick(12), mut c)
+        settle(mut s, mut c)
+        assert s.code.open && s.code.text.contains("POST") && s.code.text.contains("/menu/closed")
+        assert !s.code.text.contains("/menu\"")
+        on(mut s, .Code(.Close), mut c)
+        assert !s.code.open
+        // Top bar Code button in request/http Examples section generates code for that example as well.
+        on(mut s, .Http { id: menu_id, msg: .Select(.Examples) }, mut c)
+        on(mut s, .Http { id: menu_id, msg: .Sample(.Code) }, mut c)
+        settle(mut s, mut c)
+        assert s.code.open && s.code.text.contains("POST") && s.code.text.contains("/menu/closed")
+    }
+}
+
+priv fn check_dialog_fits(mut s: State, light: bool, panel_root: ui.Id) needs { ui.WindowHost, widget.editor.core.rows.Shape, std.r#test.Asserts } {
+    s.settings.values.look = if light { .Light } else { .Dark }
+    let sh = ui.Window.headless(if light { .Light } else { .Dark })
+    let scene = ui.Scene.open<Msg>(512, 1280.0, 800.0)
+    defer scene.close()
+    scene.prefer(.Instant)
+    scene.invalidate()
+    let _ = scene.step_host_with(s, mut sh, draw)
+    for canvas in scene.slab.v.decl.canvases { assert canvas.dropped == 0 }
+    let panel = widget.overlay.panel_id(panel_root)
+    let box = scene.rect_of(panel) ?? ui.Rect.zero()
+    let acts = scene.rect_of(panel.child("body").child("actions")) ?? ui.Rect.zero()
+    assert box.w > 0.0 && box.h > 0.0 && acts.w > 0.0 && acts.h > 0.0
+    assert acts.y + acts.h <= box.y + box.h
+}
+
+test "new tree dialogs and multi-root sidebar lay out cleanly in dark and light themes" {
+    provide { ui.WindowHost, widget.editor.core.rows.Shape.Grid(8.0), model.contract.Files.Fake, model.contract.Secrets.Fake, std.tasks.PoolTasks, desktop.catalog.Catalog.Disk("/cache"), Folders.Fake(.None), Scripted, model.contract.Transport.Fake, desktop.response.SavePanel.Fake(.None), desktop.response.body.Pictures.Fake } {
+        let c = ui.Cmds.new<Msg>()
+        let s = tree_work(mut c)
+        let root_id = s.workspace.collection.id
+        let menu_id = s.tree.items.find({ it => it.path == "menu.api" }).get()?.id
+        let box_id = s.tree.items.find({ it => it.path == "box" }).get()?.id
+        let kitchen = s.tree.members[1].id
+        on(mut s, .Tree(.Activate(kitchen)), mut c)
+        settle(mut s, mut c)
+        let _ = s.tree.folded.remove(menu_id)
+        desktop.sidebar.refresh(mut s.tree)
+        for light in [false, true] {
+            ask_name(mut s, menu_id, mut c)
+            check_dialog_fits(mut s, light, ui.key("root").child("notices").child("rename"))
+            on(mut s, .Notice(.Back), mut c)
+            open_tree_info(mut s, root_id, mut c)
+            settle(mut s, mut c)
+            check_dialog_fits(mut s, light, ui.key("root").child("tree-info"))
+            on(mut s, .TreeInfo(.Close), mut c)
+            open_tree_clone(mut s, root_id, mut c)
+            check_dialog_fits(mut s, light, ui.key("root").child("tree-clone"))
+            on(mut s, .TreeClone(.Close), mut c)
+            desktop.notice.ask_ignore(mut s.notices, box_id, "Box", false, s.focus, mut ui.Cmds.new())
+            check_dialog_fits(mut s, light, ui.key("root").child("notices").child("ignore"))
+            on(mut s, .Notice(.Back), mut c)
+            desktop.notice.ask_trash_many(mut s.notices, 3, true, s.focus, mut ui.Cmds.new())
+            check_dialog_fits(mut s, light, ui.key("root").child("notices").child("trash"))
+            on(mut s, .Notice(.Back), mut c)
+        }
+    }
+}

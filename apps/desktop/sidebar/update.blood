@@ -1,65 +1,134 @@
 namespace desktop.sidebar
 
 /// Folder edges reorder whole subtrees. The center accepts children.
-@derive(Copy)
+@derive(Copy, Eq)
 pub enum Placement { Before, Center, After }
 
 /// Pointer targets have already been resolved against the current viewport.
 pub enum Msg {
     Search(ui.FieldChange)
     Scroll { dy: f32, height: f32 }
-    Down { id: model.Id, y: f32 }
-    Hover { id: model.Id, y: f32 }
+    Down { id: model.Id, y: f32, x: f32 = 100.0, mods: ui.Mods = ui.Mods {} }
+    Hover { id: model.Id, y: f32, placement: Placement = .Center }
     Up { id: model.Id, placement: Placement }
     Cancel
-    Navigate { key: ui.KeyIn, height: f32 }
+    Navigate { key: ui.KeyIn, height: f32, shift: bool = false }
     Activate(model.Id)
     Menu { id: model.Id, point: ui.canvas.Pt }
     /// The menu of the current row, from the keyboard.
     Keys(f32)
+    ToggleSelect
+    SelectAll
+    ClearSelect
+    Copy
+    Paste
+    DeleteSelected
 }
 
 /// Effects owned by the enclosing window.
-@derive(Copy)
-pub enum Action { None, Open(model.Id), Menu { id: model.Id, point: ui.canvas.Pt }, Moved(model.Id) }
+pub enum Action {
+    None
+    Open(model.Id)
+    OpenExample { request: model.Id, index: u64 }
+    Mount { id: model.Id, folder: str }
+    MountMany(Vec<(model.Id, str)>)
+    FetchMember(str)
+    Menu { id: model.Id, point: ui.canvas.Pt }
+    BulkMenu { point: ui.canvas.Pt }
+    Moved(model.Id)
+    Move(MovePlan)
+    Copy
+    Paste
+    Delete
+}
 
 priv fn activate(mut s: State, id: model.Id) -> Action {
+    if s.example_ref(id) is .Some(ex) {
+        select_only(mut s, id)
+        return .OpenExample { request: ex.request, index: ex.index }
+    }
     let .Some(item) = s.item(id) else { return .None }
     let open = !(item.kind is .Folder) || item.problem.is_some()
-    s.current = id
+    select_only(mut s, id)
     if open { return .Open(id) }
+    if s.missing_member(id) is .Some(remote) { return .FetchMember(remote) }
+    if s.folded.contains(id) && s.needs_mount(id) is .Some(folder) {
+        mark_loading(mut s, id)
+        s.reflow = true
+        refresh(mut s)
+        return .Mount { id, folder }
+    }
     if !s.folded.remove(id) { let _ = s.folded.insert(id) }
     s.reflow = true
     refresh(mut s)
     .None
 }
 
-priv fn navigate(mut s: State, key: ui.KeyIn, height: f32) -> Action {
+priv fn toggle_examples(mut s: State, id: model.Id) {
+    if !s.has_examples(id) { return }
+    if !s.folded.remove(id) { let _ = s.folded.insert(id) }
+    s.reflow = true
+    refresh(mut s)
+}
+
+priv fn navigate(mut s: State, key: ui.KeyIn, height: f32, shift: bool) -> Action {
     if s.rows.is_empty() { return .None }
     let current = s.current
-    let pos = s.rows.find_index { id => id == current }
+    let pos = s.row_index.lookup(current)
     let i = pos ?? 0
     match key {
         .Enter => return activate(mut s, s.rows[i])
         .Right | .Left => {
-            let .Some(item) = s.item(current) else { return .None }
-            if item.kind is .Folder && (key is .Left) != s.folded.contains(current) { return activate(mut s, current) }
-            if key is .Left && item.parent.exists() {
-                let parent = item.parent
-                i = s.rows.find_index { id => id == parent } ?? i
-            } else if key is .Right && item.kind is .Folder && i+1 < s.rows.len() {
-                if s.item(s.rows[i+1]) is .Some(child) && child.parent == current { i += 1 }
+            if s.selected.len() > 1 {
+                let ids = all_selected(s)
+                let mounts = set_folded_many(mut s, ids, key is .Left)
+                if !mounts.is_empty() { return .MountMany(move mounts) }
+                return .None
+            }
+            if s.example_ref(current) is .Some(ex) {
+                if key is .Left { i = s.row_index.lookup(ex.request) ?? i }
+                else { return .None }
+            } else {
+                let .Some(item) = s.item(current) else { return .None }
+                let expandable = item.kind is .Folder || s.has_examples(current)
+                if expandable && (key is .Left) != s.folded.contains(current) {
+                    if item.kind is .Folder { return activate(mut s, current) }
+                    toggle_examples(mut s, current)
+                    return .None
+                }
+                if key is .Left && item.parent.exists() {
+                    let parent = item.parent
+                    i = s.row_index.lookup(parent) ?? i
+                } else if key is .Right && expandable && i + 1 < s.rows.len() {
+                    let next = s.rows[i + 1]
+                    let is_child = if s.example_ref(next) is .Some(ex) { ex.request == current }
+                        else if s.item(next) is .Some(child) { child.parent == current } else { false }
+                    if is_child { i += 1 }
+                }
             }
         }
         .Up => { if i > 0 { i -= 1 } }
         .Down => { if pos.is_some() && i + 1 < s.rows.len() { i += 1 } }
         _ => return .None
     }
-    s.current = s.rows[i]
+    let next_id = s.rows[i]
+    if shift && (key is .Up | .Down) {
+        if !s.anchor.exists() { s.anchor = current }
+        range_pick(mut s, next_id, false)
+    } else {
+        select_only(mut s, next_id)
+    }
     let y = i.to_f32() * PITCH
     let off = offset(s, height)
     s.offset = std.num.min(y, std.num.max(off, y + PITCH - height))
     .None
+}
+
+priv fn hit_chevron(s: State, id: model.Id, x: f32) -> bool {
+    if !s.has_examples(id) { return false }
+    let depth = s.depths.get(id) ?? 0
+    let indent = 12.0f32 + std.num.min(7u64, depth).to_f32() * 16.0
+    x < indent + 14.0
 }
 
 /// Apply an edit or captured gesture and return any cross-screen action.
@@ -75,31 +144,50 @@ pub fn on(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) -> Action {
             s.offset = std.num.clamp(offset(s, height) + dy, 0.0, limit(s, height))
             s.reflow = false
         }
-        .Down { id, y } => {
-            s.drag = .Some(Drag { id, y })
+        .Down { id, y, x, mods } => {
             c.focus(root().child("rows"))
+            if !id.exists() { clear_selection(mut s); s.drag = .None; return .None }
+            if mods.shift { range_pick(mut s, id, mods.cmd); s.drag = .None; return .None }
+            if mods.cmd { toggle_pick(mut s, id); s.drag = .None; return .None }
+            if hit_chevron(s, id, x) { toggle_examples(mut s, id); s.drag = .None; return .None }
+            let ids: Vec<model.Id> = if s.selected.len() > 1 && s.selected.contains(id) { effective_selection(s) } else { [id] }
+            s.drag = .Some(Drag { id, ids, y })
         }
-        .Hover { id, y } => {
-            if s.drag is .Some(d) && (d.over.exists() || std.f32.abs(y-d.y) > 3.0) {
-                s.drag = .Some(Drag { over: id, ..d })
+        .Hover { id, y, placement } => {
+            if s.drag is .Some(d) && (d.over.exists() || std.f32.abs(y - d.y) > 3.0) {
+                s.drag = .Some(Drag { over: id, placement, ..d.clone() })
             }
         }
         .Up { id, placement } => {
-            let .Some(d) = s.drag else { return .None }
-            s.drag = .None
+            let .Some(d) = std.mem.take(mut s.drag) else { return .None }
             if id == d.id && !d.over.exists() { return activate(mut s, id) }
-            if relocate(mut s, d, id, placement) { return .Moved(d.id) }
+            if plan_drop(mut s, d, id, placement) is .Some(plan) {
+                if !plan.cross && plan.ids.len() == 1 && s.is_active_item(plan.ids[0]) { return .Moved(plan.ids[0]) }
+                return .Move(move plan)
+            }
         }
         .Cancel => s.drag = .None
         .Activate(id) => return activate(mut s, id)
-        .Navigate { key, height } => { c.focus(root().child("rows")); return navigate(mut s, key, height) }
+        .Navigate { key, height, shift } => { c.focus(root().child("rows")); return navigate(mut s, key, height, shift) }
         .Keys(height) => {
             let current = s.current
-            let .Some(i) = s.rows.find_index({ id => id == current }) else { return .None }
+            let .Some(i) = s.row_index.lookup(current) else { return .None }
             let y = TITLE + SEARCH + (i + 1).to_f32() * PITCH - offset(s, height)
-            return .Menu { id: current, point: ui.canvas.Pt.new(28.0, y) }
+            let point = ui.canvas.Pt.new(28.0, y)
+            if s.selected.len() > 1 && s.selected.contains(current) { return .BulkMenu { point } }
+            return .Menu { id: current, point }
         }
-        .Menu { id, point } => { s.drag = .None; return .Menu { id, point } }
+        .Menu { id, point } => {
+            s.drag = .None
+            if s.selected.len() > 1 && s.selected.contains(id) { return .BulkMenu { point } }
+            return .Menu { id, point }
+        }
+        .ToggleSelect => if s.current.exists() { let cur = s.current; toggle_pick(mut s, cur) }
+        .SelectAll => select_all(mut s)
+        .ClearSelect => if s.current.exists() { let cur = s.current; select_only(mut s, cur) } else { clear_selection(mut s) }
+        .Copy => return .Copy
+        .Paste => return .Paste
+        .DeleteSelected => return .Delete
     }
     .None
 }
