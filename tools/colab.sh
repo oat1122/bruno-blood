@@ -13,7 +13,7 @@ cd "$root" || exit 1
 # Colab รับ ssh ได้ทีละสาย
 on() { lockf -s -k "$line" colab ssh -s "$vm" -- "$1" </dev/null; }
 say() { echo "colab: $*" >&2; }
-alive() { colab status -s "$vm" 2>&1 | grep -q "$vm.*Hardware\|IDLE\|BUSY"; }
+alive() { for _ in 1 2 3; do colab status -s "$vm" 2>&1 | grep -q "Hardware:" && return; sleep 3; done; return 1; }
 
 up() {
     alive || colab new -s "$vm" --high-mem >&2 || { say "เปิดเครื่องไม่ได้ ดู colab sessions"; exit 75; }
@@ -29,7 +29,7 @@ send() {
 }
 
 run() {
-    alive || up
+    alive || { say "ยังไม่มีเครื่อง $vm เปิดด้วย tools/colab.sh up"; exit 75; }
     send
     id=$(date +%H%M%S)-$$
     args=""
@@ -43,6 +43,8 @@ run() {
     done
     on "cat /content/log/$id.txt" >"$out/$id.txt"
     /usr/bin/grep -nE '^error|^refused |fail cases|timeout cases|listed=|^ok: |panicked' "$out/$id.txt" | cut -c1-600 | tail -60
+    mac=$(/usr/bin/grep -cE '^refused .*(os = "macos"|undefined symbol: (nw_|k?Sec|kCF|CF))' "$out/$id.txt")
+    [ "$mac" = 0 ] || say "$mac เทสต์ต้องรันบน Mac ด้วย tools/blood.sh test"
     say "ออกด้วย $code · ผลเต็ม build/colab/$id.txt"
     exit "$code"
 }

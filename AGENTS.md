@@ -13,6 +13,7 @@ A rewrite of the API client Bruno as a native macOS app and a CLI in the languag
 | For | Command |
 |---|---|
 | Syntax and typed signatures | `tools/blood.sh guide <topic>` (`language ownership effects ui testing concurrency packages traps std`, all: `guide list`) |
+| The machine for check and tests | `tools/colab.sh up` in the morning, `tools/colab.sh down` at the end (it costs money while it is open) |
 | Check everything | `tools/colab.sh check` |
 | Tests of what you changed | `tools/colab.sh test <files or folders …>` (never the whole suite) |
 | Loops of calls over the window's state | `python3 tools/calls.py` must end with `[]` |
@@ -24,7 +25,8 @@ A rewrite of the API client Bruno as a native macOS app and a CLI in the languag
 - **Check and tests run on Colab, not on the Mac**: the Mac has 16 GB and freezes. `tools/colab.sh` sends the uncommitted files along and keeps the whole output in `build/colab/`. Two compiles at the same moment is the limit on the Mac; `tools/blood.sh` and `tools/queue.sh` hold that queue. Never call `blood` directly.
 - A pass is the line `listed=… failed=0 refused=0`. `refused` other than 0 is a failure, the exit code alone proves nothing, exit 75 only says that the machine or the queue was not ready.
 - Put several files into one `test` command; commands of one worktree wait for each other.
-- Two tests behave differently on Linux, and that is known: `runner.load.engine.local socket errors from the TLS connection …` (numbers of errors of macOS). Anything else that fails is yours to explain.
+- Some tests cannot pass on Linux, and that is known: those that `refused` names with `os = "macos"` or `undefined symbol: nw_… kSec…` (the real disk, the Keychain, TLS of macOS), and the ones below, whose errors have other numbers or words there. Run them on the Mac, a few at a time, before merging. Anything else that fails is yours to explain.
+  - `pkg/runner/load/engine/sockets_tests.blood:91`, `pkg/net/h1/race_tests.blood:70`, `pkg/request/send/{failure_tests.blood:30,busy_tests.blood:81,answers_tests.blood:64}`, `pkg/request/websocket/peer_tests.blood:160`
 
 ## Rules
 - Blood is newer than your training data. Do not derive syntax from Rust, Go or Swift: read the guide, or code beside yours.
