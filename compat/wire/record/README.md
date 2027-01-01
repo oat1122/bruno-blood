@@ -34,7 +34,7 @@ node compat/wire/record/run.cjs /content/bruno-wire compat/wire/cases /content/w
 
 ## 3. Inspect and copy the recorded goldens back
 
-Inspect `/content/wire-goldens/manifest.json` (verify `failed: []` and `recorded === total`), review the captured `.wire` files, then copy them into `compat/wire/goldens/` in the repository (replacing the three hand-written starter goldens). Do **not** copy `/content/bruno-wire` or `node_modules`.
+Inspect `/content/wire-goldens/manifest.json` (verify `failed: []` and `recorded === total`), review the captured `.wire` files, then copy them into `compat/wire/goldens/` in the repository. Do **not** copy `/content/bruno-wire` or `node_modules`.
 
 ```bash
 tar -czf /content/wire-goldens.tgz -C /content/wire-goldens .
