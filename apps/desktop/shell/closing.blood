@@ -1,0 +1,192 @@
+// Save-before-close and save-before-quit orchestration across tabs, scratches, environments, specs, cookies, and mocks.
+namespace desktop.shell
+
+priv struct Closing {
+    intent: desktop.notice.Intent
+    close_tabs: Vec<model.Id> = []
+    /// Collection/settings/app/script tabs currently saving: `(id, edits_at_start, name)`.
+    wait_tabs: Vec<(model.Id, u64, str)> = []
+    scratch_queue: Vec<model.Id> = []
+    scratch_active: Option<model.Id> = .None
+    wait_env: bool = false
+    wait_spec: bool = false
+    wait_cookie: bool = false
+    wait_mock: bool = false
+    failures: Vec<str> = []
+}
+
+priv fn begin_closing(mut s: State, intent: desktop.notice.Intent, targets: Vec<desktop.notice.DraftTarget>, mut c: ui.Cmds<Msg>) {
+    let close_tabs: Vec<model.Id> = match intent {
+        .Close(id) => [id]
+        .CloseSet => std.mem.take(mut s.notices.targets)
+        .CloseAll => [tab.id for tab in s.tabs.opened]
+        _ => []
+    }
+    let batch = Closing { intent, close_tabs }
+    let env_ids: Vec<model.Id> = []
+    let env_del = false
+    let want_spec = false
+    let want_cookie = false
+    let want_mock = false
+    for target in targets {
+        match target {
+            .Tab(id) => {
+                let name = if s.tabs.find(id) is .Some(at) { s.tabs.opened[at].name.clone() } else { "request" }
+                if unapplied(s, id) { batch.failures.push("$name: $UNREAD"); continue }
+                let problem = save(mut s, id)
+                if !problem.is_empty() { batch.failures.push("$name: $problem") }
+                else if document(s, id) is .Some(i) { batch.wait_tabs.push((id, s.documents[i].edits, name)) }
+            }
+            .Scratch(id) => {
+                let name = if s.tabs.find(id) is .Some(at) { s.tabs.opened[at].name.clone() } else { "request ใหม่" }
+                if unapplied(s, id) { batch.failures.push("$name: $UNREAD") }
+                else { batch.scratch_queue.push(id) }
+            }
+            .Environment(id) => env_ids.push(id)
+            .EnvironmentDeleted(_) => env_del = true
+            .Spec => want_spec = true
+            .Cookie => want_cookie = true
+            .Mock(_) => want_mock = true
+        }
+    }
+    if !env_ids.is_empty() || env_del {
+        s.env_quiet = false
+        match desktop.environment.save_selected(mut s.environments, env_ids, env_del) {
+            .Err(problem) => batch.failures.push("Environment: $problem")
+            .Ok(edits) if !edits.is_empty() => {
+                batch.wait_env = true
+                if is_writing(s) { s.wishes.push(.Environments { which: s.paged, edits }) }
+                else { write_environments(mut s, s.paged, edits) }
+            }
+            .Ok(_) => {}
+        }
+    }
+    if want_spec && desktop.openapi.spec.is_dirty(s.spec) {
+        let _ = scoped(mut c, spec_msg) { mut child => desktop.openapi.spec.on(mut s.spec, .Save, mut child) }
+        if desktop.openapi.spec.is_saving(s.spec) { batch.wait_spec = true }
+        else if desktop.openapi.spec.is_dirty(s.spec) {
+            let why = desktop.openapi.spec.problem(s.spec)
+            batch.failures.push("คำอธิบาย API: ${if why.is_empty() { "บันทึกไม่ได้" } else { why }}")
+        }
+    }
+    if want_cookie && s.cookies.open && desktop.cookie.is_changed(s.cookies) {
+        let before = s.keeping
+        cookies_event(mut s, .Save, mut c)
+        if s.keeping > before { batch.wait_cookie = true }
+        else if desktop.cookie.is_changed(s.cookies) { batch.failures.push("Cookie: ข้อมูลไม่ครบหรือผิดรูปแบบ") }
+    }
+    if want_mock && desktop.mock.is_stuck(s.mocks) {
+        let before = s.writing
+        desktop.mock.keep_all(mut s.mocks)
+        mock_tasks(mut s)
+        if s.writing > before { batch.wait_mock = true }
+        else { batch.failures.push("Mock server: บันทึกไม่ได้ ตรวจข้อผิดพลาดในหน้า Mock ก่อน") }
+    }
+    s.closing = .Some(move batch)
+    advance_closing(mut s, mut c)
+}
+
+priv fn closing_busy(b: Closing) -> bool {
+    !b.wait_tabs.is_empty() || b.wait_env || b.wait_spec || b.wait_cookie || b.wait_mock || b.scratch_active.is_some()
+}
+
+priv fn advance_closing(mut s: State, mut c: ui.Cmds<Msg>) {
+    let .Some(batch) = std.mem.take(mut s.closing) else { return }
+    if closing_busy(batch) { s.closing = .Some(move batch); return }
+    if !batch.failures.is_empty() {
+        let summary = std.text.join(batch.failures, " · ")
+        if batch.intent is .Close(_) | .CloseSet | .CloseAll {
+            for id in batch.close_tabs { if !is_touched(s, id) { shut(mut s, id) } }
+        }
+        c.send(.Notice(.Show(.Error("บันทึกไม่สำเร็จ: $summary"))))
+        return
+    }
+    while !batch.scratch_queue.is_empty() {
+        let sid = batch.scratch_queue.remove(0) catch { std.NotFound {} => break }
+        if is_scratch(s, sid) && s.tabs.find(sid).is_some() {
+            batch.scratch_active = .Some(sid)
+            s.closing = .Some(move batch)
+            begin_save_scratch(mut s, sid, mut c)
+            return
+        }
+    }
+    let intent = batch.intent
+    if intent is .CloseSet {
+        for id in batch.close_tabs { shut(mut s, id) }
+        return
+    }
+    if intent is .Quit | .Choose(_) { give_up(mut s) }
+    if intent is .Quit {
+        desktop.openapi.spec.give_up(mut s.spec)
+        if s.environments.is_dirty() || s.wishes.any({ wish => wish is .Environments { .. } }) { leave_environments(mut s, mut c) }
+    }
+    execute(mut s, intent, mut c)
+}
+
+priv fn closing_tab_saved(mut s: State, id: model.Id, edits: u64, problem: str, mut c: ui.Cmds<Msg>) -> bool {
+    let .Some(batch) = std.mem.take(mut s.closing) else { return false }
+    let .Some(at) = batch.wait_tabs.find_index({ w => w.0 == id }) else { s.closing = .Some(move batch); return false }
+    if edits < batch.wait_tabs[at].1 || (waits_to_save(s, id) && !problem.is_empty()) {
+        s.closing = .Some(move batch)
+        return true
+    }
+    let (_, _, name) = batch.wait_tabs.remove(at) catch { std.NotFound {} => { s.closing = .Some(move batch); return false } }
+    if !problem.is_empty() { batch.failures.push("$name: $problem") }
+    else if document(s, id) is .Some(i) && s.documents[i].edits != edits { batch.failures.push("$name: มีการแก้ไขใหม่ระหว่างบันทึก") }
+    s.closing = .Some(move batch)
+    advance_closing(mut s, mut c)
+    true
+}
+
+priv fn closing_env_saved(mut s: State, problem: str, mut c: ui.Cmds<Msg>) -> bool {
+    let .Some(batch) = std.mem.take(mut s.closing) else { return false }
+    if !batch.wait_env { s.closing = .Some(move batch); return false }
+    batch.wait_env = false
+    if !problem.is_empty() { batch.failures.push("Environment: $problem") }
+    s.closing = .Some(move batch)
+    advance_closing(mut s, mut c)
+    true
+}
+
+priv fn closing_spec_saved(mut s: State, mut c: ui.Cmds<Msg>) {
+    let .Some(batch) = std.mem.take(mut s.closing) else { return }
+    if !batch.wait_spec || desktop.openapi.spec.is_saving(s.spec) { s.closing = .Some(move batch); return }
+    batch.wait_spec = false
+    if desktop.openapi.spec.is_dirty(s.spec) {
+        let why = desktop.openapi.spec.problem(s.spec)
+        batch.failures.push("คำอธิบาย API: ${if why.is_empty() { "บันทึกไม่สำเร็จ" } else { why }}")
+    }
+    s.closing = .Some(move batch)
+    advance_closing(mut s, mut c)
+}
+
+priv fn closing_cookie_saved(mut s: State, trouble: desktop.cookie.Trouble, mut c: ui.Cmds<Msg>) {
+    let .Some(batch) = std.mem.take(mut s.closing) else { return }
+    if !batch.wait_cookie || s.keeping != 0 { s.closing = .Some(move batch); return }
+    batch.wait_cookie = false
+    if !(trouble is .None) { batch.failures.push("Cookie: ${desktop.cookie.unkept(trouble)}") }
+    s.closing = .Some(move batch)
+    advance_closing(mut s, mut c)
+}
+
+priv fn closing_mock_saved(mut s: State, mut c: ui.Cmds<Msg>) {
+    let .Some(batch) = std.mem.take(mut s.closing) else { return }
+    if !batch.wait_mock || s.writing != 0 { s.closing = .Some(move batch); return }
+    batch.wait_mock = false
+    if desktop.mock.is_stuck(s.mocks) { batch.failures.push("Mock server: บันทึกไม่สำเร็จ") }
+    s.closing = .Some(move batch)
+    advance_closing(mut s, mut c)
+}
+
+priv fn closing_scratch_saved(mut s: State, id: model.Id, mut c: ui.Cmds<Msg>) {
+    let .Some(batch) = std.mem.take(mut s.closing) else { return }
+    if batch.scratch_active != .Some(id) { s.closing = .Some(move batch); return }
+    batch.scratch_active = .None
+    s.closing = .Some(move batch)
+    advance_closing(mut s, mut c)
+}
+
+priv fn closing_scratch_cancelled(mut s: State) {
+    let active = s.closing is .Some(batch) && batch.scratch_active.is_some()
+    if active { s.closing = .None }
+}

@@ -5,7 +5,9 @@ priv fn execute(mut s: State, intent: desktop.notice.Intent, mut c: ui.Cmds<Msg>
         .Quit => leave(mut s, mut c)
         .Environments => leave_environments(mut s, mut c)
         .Close(id) => shut(mut s, id)
+        .CloseSet => for id in std.mem.take(mut s.notices.targets) { shut(mut s, id) }
         .CloseAll => for id in [tab.id for tab in s.tabs.opened] { shut(mut s, id) }
+        .Revert(id) => revert_tab(mut s, id)
         .Delete(id) => if !is_opening(s, mut c) { change(mut s, .Delete(id)) }
         .Rename(id) => {
             let name = s.notices.name.value.trim().clone()
@@ -27,12 +29,7 @@ priv fn ask_name(mut s: State, id: model.Id, mut c: ui.Cmds<Msg>) {
 }
 
 priv fn guard_close(mut s: State, intent: desktop.notice.Intent, mut c: ui.Cmds<Msg>) {
-    let ask = if intent is .Close(id) { is_touched(s, id) }
-        else if intent is .CloseAll { s.tabs.opened.any({ tab => is_touched(s, tab.id) }) }
-        else if intent is .Environments { s.environments.is_dirty() }
-        else if intent is .Choose(_) { dirty(s) || unread(s).any({ id => !is_scratch(s, id) }) }
-        else { dirty(s) || !unread(s).is_empty() || intent is .Quit && (desktop.mock.is_stuck(s.mocks) || s.cookies.open && desktop.cookie.is_changed(s.cookies) || desktop.openapi.spec.is_dirty(s.spec)) }
-    if ask { dialog(mut s, .Discard(intent), mut c) } else { execute(mut s, intent, mut c) }
+    guard_close_tabs(mut s, intent, [], mut c)
 }
 
 priv fn tree_action(mut s: State, move m: desktop.sidebar.Msg, mut c: ui.Cmds<Msg>) {
@@ -46,15 +43,18 @@ priv fn tree_action(mut s: State, move m: desktop.sidebar.Msg, mut c: ui.Cmds<Ms
         }
         .Moved(id) => { s.revision += 1; change(mut s, .Arrange(id)) }
         .Menu { id, point } => show_menu(mut s, .Row(id), .Mouse(point), mut c)
-        .Open(id) => open_item(mut s, id, mut c)
+        .Open(id) => open_tree_item(mut s, id, s.settings.values.preview_tabs, mut c)
+        .Pin(id) => open_tree_item(mut s, id, false, mut c)
     }
 }
 
-/// Opens the tab of an item, or says why its file cannot be read.
-priv fn open_item(mut s: State, id: model.Id, mut c: ui.Cmds<Msg>) {
+/// Opens the tab of an item permanently, or says why its file cannot be read.
+priv fn open_item(mut s: State, id: model.Id, mut c: ui.Cmds<Msg>) { open_tree_item(mut s, id, false, mut c) }
+
+priv fn open_tree_item(mut s: State, id: model.Id, preview: bool, mut c: ui.Cmds<Msg>) {
     if s.tree.item(id) is .Some(item) && item.problem is .Some(p) {
         c.send(.Notice(.Show(.Error("${item.name} · ${p.kind} · ${p.line}"))))
-    } else { open_tab(mut s, id) }
+    } else { open_tab_as(mut s, id, preview) }
 }
 
 priv fn http(mut s: State, id: model.Id, move msg: desktop.request.http.Msg, mut c: ui.Cmds<Msg>) {
@@ -62,6 +62,7 @@ priv fn http(mut s: State, id: model.Id, move msg: desktop.request.http.Msg, mut
     if msg is .Rpc(_) { if move msg is .Rpc(m) { rpc_event(mut s, id, move m, mut c) }; return }
     if s.documents[i].editor.rpc.is_empty() && takes_paste(mut s, i, msg) { return }
     if msg is .Graph(_) { if move msg is .Graph(m) { schema_event(mut s, id, move m, mut c) }; return }
+    if msg is .Grid(.Text(_)) | .Code(_) { desktop.tabs.promote(mut s.tabs, id) }
     let action = scoped(mut c, |move m: desktop.request.http.Msg| -> Msg { .Http { id, msg: m } }) {
         mut child => desktop.request.http.on(mut s.documents[i].editor, move msg, mut child)
     }
@@ -140,10 +141,11 @@ priv fn handle(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) {
         .Workspace(action) => guard_close(mut s, .Choose(action), mut c)
         .Tree(m) => tree_action(mut s, move m, mut c)
         .Tabs(.More) => show_menu(mut s, .Tabs, .Under(ui.Rect.new(s.session.width.to_f32() - 220.0, 40.0, 208.0, 36.0)), mut c)
+        .Tabs(.Menu { id, point }) => show_menu(mut s, .Tab(id), .Mouse(point), mut c)
         .Tabs(m) => {
             let closed = scoped(mut c, tabs_msg) { mut child => desktop.tabs.on(mut s.tabs, m, mut child) }
             if closed is .Some(id) { guard_close(mut s, .Close(id), mut c) }
-            else if m is .Select(_) | .Drop(_) | .Step(_) { s.tree.current = s.tabs.active }
+            else if m is .Select(_) | .Pin(_) | .Drop(_) | .Step(_) { s.tree.current = s.tabs.active }
         }
         .Defaults { id, msg: event } => {
             if after_removal(s, id, event) is .Some(next) { c.focus(next) }
@@ -202,12 +204,19 @@ priv fn handle(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) {
         .AutoSave(due) => auto_save(mut s, due, mut c)
         .Notice(m) => {
             overhear_notice(mut s, m)
-            let action = scoped(mut c, notice_msg) { mut child => desktop.notice.on(mut s.notices, move m, mut child) }
-            if action is .Some(intent) {
-                if intent is .Quit | .Choose(_) { give_up(mut s) }
-                if intent is .Quit { desktop.openapi.spec.give_up(mut s.spec) }
-                if intent is .Quit && s.wishes.any({ wish => wish is .Environments { .. } }) { leave_environments(mut s, mut c) }
-                execute(mut s, intent, mut c)
+            let decision = scoped(mut c, notice_msg) { mut child => desktop.notice.on(mut s.notices, move m, mut child) }
+            match move decision {
+                .None => {}
+                .Some(.Jump(tab_id)) => {
+                    if s.tabs.find(tab_id).is_some() { s.tabs.active = tab_id; s.tree.current = tab_id }
+                }
+                .Some(.Save { intent, targets }) => begin_closing(mut s, intent, targets, mut c)
+                .Some(.Discard(intent)) => {
+                    if intent is .Quit | .Choose(_) { give_up(mut s) }
+                    if intent is .Quit { desktop.openapi.spec.give_up(mut s.spec) }
+                    if intent is .Quit && s.wishes.any({ wish => wish is .Environments { .. } }) { leave_environments(mut s, mut c) }
+                    execute(mut s, intent, mut c)
+                }
             }
         }
         .Popup { owner, anchor } => show_menu(mut s, owner, anchor, mut c)
@@ -227,14 +236,16 @@ priv fn handle(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) {
         .Send(id) => {
             if is_opening(s, mut c) { return }
             let .Some(i) = s.tabs.find(id) else { return }
+            s.tabs.opened[i].preview = false
             if rpc_at(s, id) is .Some(index) { rpc_send(mut s, id, index, mut c); return }
             if s.tabs.opened[i].run != 0 { hang_up(mut s, id) } else { set_off(mut s, id, .Send, mut c) }
         }
-        .Try(id) => try_out(mut s, id, mut c)
+        .Try(id) => { desktop.tabs.promote(mut s.tabs, id); try_out(mut s, id, mut c) }
         .Complete(box) => finish(mut s, box.take(), mut c)
         .Ready => s.ready = true
         .Tick => {}
     }
+    if active != s.tabs.active { desktop.request.focus(mut s.frame, s.tabs.active) }
     if active != s.tabs.active || s.assistant.open { follow_ai(mut s) }
 }
 

@@ -19,6 +19,7 @@ priv fn setting(mut s: State, move msg: desktop.settings.Msg, mut c: ui.Cmds<Msg
     let was = s.settings.values.auto_save
     if msg is .Record(.Some(command)) { c.focus(desktop.settings.key_button(command)) }
     let closed = desktop.settings.on(mut s.settings, move msg)
+    if !s.settings.values.preview_tabs { desktop.tabs.promote_all(mut s.tabs) }
     if !s.settings.values.auto_save { stop_saving(mut s) } else if !was { save_later(mut s) }
     if !closed { return }
     if desktop.settings.take_login(mut s.settings) is .Some(login) { s.pending.push(.KeepLogin(move login)) }
@@ -42,15 +43,58 @@ priv fn change_zoom(mut s: State, larger: Option<bool>) {
     if !s.settings.open { remember(mut s) }
 }
 
-/// Starts the wait before edits save themselves, again with every edit.
+priv fn auto_delay_ns(s: State) -> u64 { s.settings.values.auto_save_ms * 1_000_000 }
+
+/// Earliest pending autosave deadline across all dirty documents and open environments.
+priv fn next_auto_save(s: State) -> Option<u64> {
+    if !s.settings.values.auto_save { return .None }
+    let best = desktop.environment.earliest_save(s.environments)
+    for tab in s.tabs.opened {
+        if !tab.dirty || is_scratch(s, tab.id) { continue }
+        let .Some(i) = document(s, tab.id) else { continue }
+        let doc = s.documents[i]
+        if doc.saving || doc.outside.is_some() || doc.given_up == .Some(doc.edits) { continue }
+        let .Some(t) = doc.save_at else { continue }
+        best = match best { .Some(prev) => .Some(std.num.min(prev, t)), .None => .Some(t) }
+    }
+    best
+}
+
+priv fn sync_auto_save(mut s: State) { s.save_at = next_auto_save(s) }
+
+/// Restarts the autosave deadline for one edited document without delaying any other open thing.
+priv fn save_doc_later(mut s: State, id: model.Id) {
+    if !s.settings.values.auto_save || is_scratch(s, id) { return }
+    if document(s, id) is .Some(i) {
+        if s.documents[i].held && s.documents[i].quiet { s.documents[i].held = false; s.documents[i].quiet = false }
+        s.documents[i].save_at = .Some(s.now + auto_delay_ns(s))
+    }
+    sync_auto_save(mut s)
+}
+
+/// Schedules independent deadlines for every dirty document and environment that lacks one.
 priv fn save_later(mut s: State) {
-    if s.settings.values.auto_save && dirty(s) { s.save_at = .Some(s.now + s.settings.values.auto_save_ms * 1_000_000) }
+    if !s.settings.values.auto_save { return }
+    let delay = auto_delay_ns(s)
+    for tab in s.tabs.opened {
+        if !tab.dirty || is_scratch(s, tab.id) { continue }
+        let .Some(i) = document(s, tab.id) else { continue }
+        if s.documents[i].save_at.is_none() && s.documents[i].outside.is_none() && s.documents[i].given_up != .Some(s.documents[i].edits) {
+            s.documents[i].save_at = .Some(s.now + delay)
+        }
+    }
+    desktop.environment.schedule_all_autosave(mut s.environments, s.now, delay)
+    sync_auto_save(mut s)
 }
 
 /// Forgets the saves that nobody asked for, also those that wait for the tree.
 priv fn stop_saving(mut s: State) {
     s.save_at = .None
-    for doc in mut s.documents { if doc.held && doc.quiet { doc.held = false; doc.quiet = false } }
+    for doc in mut s.documents {
+        doc.save_at = .None
+        if doc.held && doc.quiet { doc.held = false; doc.quiet = false }
+    }
+    desktop.environment.clear_autosave(mut s.environments)
 }
 
 /// Whether edits may save themselves now. A question on screen may be about these very edits, and when another folder is
@@ -59,14 +103,15 @@ priv fn may_save(s: State) -> bool {
     s.notices.dialogs.is_empty() && s.asking.is_none() && s.loading == 0 && s.workspace.choosing.is_none() && s.exchange.phase is .Idle && s.runner.phase is .Idle
 }
 
-/// Saves what was edited, without a word when it goes well. What another program changed too waits for the person.
-/// `due` is the moment that has come: an edit in the same turn sets a later one.
+/// Saves only the documents and environments whose own deadline `<= due`, silently on success.
 priv fn auto_save(mut s: State, due: u64, mut c: ui.Cmds<Msg>) {
-    if s.save_at != .Some(due) || !may_save(s) { return }
-    s.save_at = .None
+    if !s.settings.values.auto_save || !may_save(s) { return }
+    if s.save_at is .Some(earliest) && due < earliest { return }
     for tab in [tab.id for tab in s.tabs.opened if tab.dirty && !is_scratch(s, tab.id)] {
         let .Some(i) = document(s, tab) else { continue }
-        // The save under way, or the one that the person asked for, sets the clock again when it is done.
+        let .Some(at_due) = s.documents[i].save_at else { continue }
+        if at_due > due { continue }
+        s.documents[i].save_at = .None
         if s.documents[i].saving || waits_to_save(s, tab) || s.documents[i].outside.is_some() || s.documents[i].given_up == .Some(s.documents[i].edits) { continue }
         s.documents[i].quiet = true
         if s.changing || !s.wishes.is_empty() { s.documents[i].held = true; continue }
@@ -74,6 +119,16 @@ priv fn auto_save(mut s: State, due: u64, mut c: ui.Cmds<Msg>) {
         let problem = write_out(mut s, move draft)
         if !problem.is_empty() { c.send(.Notice(.Show(.Error(problem)))) }
     }
+    if desktop.environment.earliest_save(s.environments) is .Some(env_due) && env_due <= due {
+        let (edits, errors) = desktop.environment.save_due(mut s.environments, due)
+        for problem in errors { c.send(.Notice(.Show(.Error(problem.clone())))) }
+        if !edits.is_empty() {
+            s.env_quiet = true
+            if is_writing(s) { s.wishes.push(.Environments { which: s.paged, edits }) }
+            else { write_environments(mut s, s.paged, edits) }
+        }
+    }
+    sync_auto_save(mut s)
 }
 
 /// Whether the host should ask macOS how it looks. True once after each change of the window.
