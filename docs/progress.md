@@ -90,7 +90,7 @@ C1 กับ C2 ใช้ผู้เขียนคนเดียวแล้�
 | U24 แผงตัวแปร และ `.env` ในหน้าต่าง | รอตรวจ | ผู้ประสานงาน (C) | X | feat/variables | 24a5713 | 0 | ใช้กฎเดียวกับตอนส่ง · ค่าลับไม่เข้าหน้าต่างจนกว่าจะกดแสดง · ภาพ `docs/design/screens/variables*.png` |
 | U18 proxy ในหน้าตั้งค่า | รอตรวจ | ผู้ประสานงาน (C) | X | feat/variables | 24a5713 | 0 | ตาม macOS, ไม่ใช้, กำหนดเอง, PAC · รหัสอยู่ใน Keychain |
 | D16 รันสคริปต์ตอนกดส่ง และแท็บ Tests ของ response | รอตรวจ | ผู้ประสานงาน (C) | X | feat/app | 50796d8, b20ef53 | 0 | ผล 5,000 รายการไม่ทำให้เฟรมใดเกิน 7.5 ms · สคริปต์อ่านค่าลับไม่ได้จนกว่าจะเชื่อถือ collection |
-| W4 นำเข้า Insomnia | รอตรวจ | C opus high | X | feat/insomnia | ff3fa4a | 0 | v4 และ v5 · gRPC กับ WebSocket ยังนำเข้าไม่ได้ |
+| W4 นำเข้า Insomnia | เสร็จ · Gemini ตรวจและแก้แล้ว Claude อ่านซ้ำ | C opus high | X | feat/insomnia | ff3fa4a | 0 | v4 และ v5 · gRPC กับ WebSocket ยังนำเข้าไม่ได้ |
 | B21 WebSocket | ตรวจแล้ว แก้แล้ว (ไม่มีรอบตรวจซ้ำ) | X astra high | C opus high | feat/websocket | d1750fd | 2 | เทสต์ 87/87 |
 | V11 หน้า WebSocket | แก้แล้ว รอตรวจซ้ำ | ผู้ประสานงาน (C) | X astra high | fix/socket2 | 99f2ad4 | 3 | ที่อยู่ที่แสดงมาจากคำขอจริงและปิดค่าลับแล้ว |
 | V12 คำตอบแบบ event | แก้แล้ว รอตรวจซ้ำ | ผู้ประสานงาน (C) | X astra high | fix/socket2 | 99f2ad4 | 3 | 200,000 event 8.4 ms |
@@ -100,7 +100,7 @@ C1 กับ C2 ใช้ผู้เขียนคนเดียวแล้�
 | V13 ตัวอย่างคำตอบ | แก้แล้ว รอตรวจซ้ำ | ผู้ประสานงาน (C) | X | feat/examples | 602c813, 294ee7c, e2de06f | 2 | แท็บ Examples เก็บจากคำตอบ แก้ และลองส่ง · ค่าลับและ cookie เป็น `<hidden>` · ภาพ `docs/design/screens/request-examples-*.png` |
 | X7 หน้า Git และ clone | เสร็จ · Gemini ตรวจรอบสี่แล้ว แก้ครบ 10 ข้อ | ผู้ประสานงาน (C) แล้ว C opus high | X astra high | fix/git4 | fcfa720, 546b5ad | 4 | แก้ครบ 20 ข้อและเพิ่มอีก 3 · เทสต์กับ Git จริงในโฟลเดอร์ชั่วคราว |
 | B19 อ่าน `.proto` และ descriptor | เสร็จ · Claude ตรวจแล้ว | X astra high | C | feat/proto | 554a484 | 0 | เทสต์ 22/22 · อ่าน 11 ไฟล์ 113 µs · อ่านโค้ดครบทุกไฟล์ที่ไม่ใช่เทสต์ |
-| W8 นำเข้าไฟล์เดียวของ Bruno (OpenCollection, JSON) และ environment หลายตัว | รอตรวจ | ผู้ประสานงาน (C) | X | feat/bundle | 9d1d49c | 0 | ไฟล์ของต้นแบบ 11 ไฟล์อ่านได้ครบ |
+| W8 นำเข้าไฟล์เดียวของ Bruno (OpenCollection, JSON) และ environment หลายตัว | เสร็จ · Gemini ตรวจและแก้แล้ว Claude อ่านซ้ำ | ผู้ประสานงาน (C) | X | feat/bundle | 9d1d49c | 0 | ไฟล์ของต้นแบบ 11 ไฟล์อ่านได้ครบ |
 | A6 workspace + U19 ส่วนที่เหลือ | รอตรวจ | ผู้ประสานงาน (C) | X | feat/workspace | – | 0 | environment ที่ใช้ร่วมกันและที่สืบทอด ในแอปและ CLI · เมนูสลับ collection · นำเข้า workspace ของ Bruno ทั้งก้อน |
 | X4 mock server | เสร็จ · Claude ตรวจแล้ว | X astra high | C | feat/mock | dc2e114 | 0 | เทสต์ 29/29 ครอบ 93 จาก 112 กรณีของต้นแบบ · 275,000 ครั้ง/วิ ที่ 50 การเชื่อมต่อ |
 | X5 หน้า mock server | รอตรวจ | ผู้ประสานงาน (C) | X | feat/mockpage | f9ddd43 | 0 | เทสต์ 34/34 · ภาพ `docs/design/screens/mock-*.png` |
@@ -120,8 +120,8 @@ C1 กับ C2 ใช้ผู้เขียนคนเดียวแล้�
 | W10 + X14 นำเข้าหลายไฟล์, แชร์, หน้าเริ่มต้น | เสร็จ · Claude ตรวจแล้ว | X astra high | C | feat/share | `74b0723b` | 0 | เลือกหลายไฟล์ โฟลเดอร์ ZIP หรือ URL แล้วตรวจทีละแถวก่อนนำเข้า · แชร์เป็น ZIP ที่ตัดค่าลับออก, Postman หรือ OpenAPI · หน้าเริ่มต้นบอกโฟลเดอร์ที่หาไม่พบ · ตรวจพบ 1 ข้อ: ที่อยู่ที่มี `@` ใน path ถูกล้างตอนแชร์ แก้แล้ว |
 | X9 Devtools | รอตรวจ | C opus high | X | feat/devtools | `ec33047b`, `a1f16bbd` | 0 | แผงล่างแผงเดียว: Console, Network, Performance, Terminal (⌥⌘I) · 10,000 บรรทัดใน 1 วินาที รอบช้าสุด 0.13 ms ตอนว่าง 0 เฟรม · ปิดค่าลับตั้งแต่รับข้อมูล |
 | D9 + D5 ไลบรารีของสคริปต์ (hash, AES, JWT, XML, `require` ฯลฯ) และ JSON Schema | เสร็จ · Claude ตรวจแล้ว | X astra high | C | feat/libs | `c0cdfe9d` | 0 | ครบตาม `LIBRARIES.md` · สคริปต์ที่ไม่ใช้ไลบรารีเร็วเท่าเดิม 3.8 µs · `jwt.verify` 6 µs · schema 200 ช่อง × 1,000 รายการ 212 ms · เทสต์ของ JSON Schema เขียนเอง 236 เคส เพราะไม่มีชุดทางการในเครื่อง |
-| เขียนไฟล์จำนวนมาก | รอตรวจ | C opus max | X | feat/bulk | `b9fd9e11` | 0 | นำเข้า 5,000 request 88 → 0.74 วินาที · ซิงก์ครั้งแรก 48 → 1.6 วินาที · ทนไฟดับกลางทางเท่าเดิม |
-| W6 นำเข้า WSDL 1.1 | รอตรวจ | C opus high | X | feat/wsdl | `d6c2af70` | 0 | รายการทดสอบของต้นแบบครบ 25 ผลลัพธ์ตรงทุกตัวอักษร · 5,000 operation 45 ms · ยังไม่รองรับ WSDL 2.0, `xsd:redefine` และ port แบบ HTTP ธรรมดา (บอกเหตุผล) |
+| เขียนไฟล์จำนวนมาก | เสร็จ · Gemini ตรวจและแก้แล้ว Claude อ่านซ้ำ | C opus max | X | feat/bulk | `b9fd9e11` | 0 | นำเข้า 5,000 request 88 → 0.74 วินาที · ซิงก์ครั้งแรก 48 → 1.6 วินาที · ทนไฟดับกลางทางเท่าเดิม |
+| W6 นำเข้า WSDL 1.1 | เสร็จ · Gemini ตรวจและแก้แล้ว Claude อ่านซ้ำ | C opus high | X | feat/wsdl | `d6c2af70` | 0 | รายการทดสอบของต้นแบบครบ 25 ผลลัพธ์ตรงทุกตัวอักษร · 5,000 operation 45 ms · ยังไม่รองรับ WSDL 2.0, `xsd:redefine` และ port แบบ HTTP ธรรมดา (บอกเหตุผล) |
 | U21 การ์ดบอกค่าของตัวแปร | รอตรวจ | C opus high | X | feat/varcard | `7480795a` | 0 | วางเมาส์ที่ `{{ชื่อ}}` 300 ms หรือ ⇧⌘I: ค่า ระดับ ที่มา แก้ได้ในการ์ด ค่าลับต้องกดดู · ยังไม่ได้ลองด้วยเมาส์จริง · ใบตรวจ `varcardr` |
 | W12 คำสั่ง `import` กับ `docs` ของ CLI | เสร็จ · Claude ตรวจแล้ว | C opus high | X | feat/cli-import | `330e77d8` | 0 | นำเข้า 8 ชนิดจากไฟล์ โฟลเดอร์ ZIP หรือเว็บ · หน้าเอกสาร 5,000 request 0.16–0.18 วินาที ~55 MB · ดูก่อน: `--force` กับค่าลับเดิมใน Keychain, การซ่อนรหัสดูจากชื่อ |
 | X10 ค้นหาข้อความใน request และหา collection ในเครื่อง | เสร็จ · Claude ตรวจแล้ว | X astra high | C | feat/lookup | `eb5b3495` | 0 | ⌘K ค้นใน 5,000 request ผลแรก 0.6 ms ครบ 39 ms · 20,000 request ครบ 251 ms · หา collection จากโฟลเดอร์ที่เลือกเท่านั้น |
