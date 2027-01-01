@@ -1,0 +1,135 @@
+namespace request.auth.sign
+
+priv layer RevClock(ns: i64): std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { .{ ns } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+priv layer RevBrokenKey: model.contract.Keys {
+    fn sign(_pem: str, _hash: model.contract.KeyHash, _data: [u8]) -> Vec<u8> fails { model.contract.KeyError } {
+        fail model.contract.KeyError { detail: "The private key is damaged." }
+    }
+}
+
+// Defect: aws.blood panics at time[..8] on non-ASCII X-Amz-Date and accepts non-ISO dates.
+test "review: AWS v4 rejects non-ASCII and malformed X-Amz-Date without trapping" {
+    let at = "20150830T123600Z"
+    for bad in ["กขค", "2026-01-01", "12345678", "20150830X123600Z"] {
+        let w = ask(.Get, "https://example.amazonaws.com/", [("X-Amz-Date", bad.clone())], "")
+        std.test.assert_eq("bad date $bad", written(key_of_suite(), w, "", at), "Header")
+    }
+}
+
+// Defect: aws.blood traps out-of-bounds in host_of on non-special schemes and oauth1 signs "null".
+test "review: AWS v4 and OAuth 1.0 reject non-special URL schemes cleanly" {
+    let w = ask(.Get, "foo://s3.amazonaws.com/a", [], "")
+    std.test.assert_eq("aws non-special", written(key_of_storage(), w, "", "20150830T123600Z"), "Address")
+    assert made(bird(), w, "") is .Err(.Address)
+}
+
+// Defect: oauth1.blood does not exclude oauth_signature from query or form when place is Header.
+test "review: OAuth 1.0 excludes oauth_signature from base string in Header placement" {
+    let clean = ask(.Post, "https://api.twitter.com/1.1/statuses/update.json?include_entities=true",
+        [("Content-Type", "application/x-www-form-urlencoded")], "status=hi")
+    let dirty_q = ask(.Post, "https://api.twitter.com/1.1/statuses/update.json?include_entities=true&oauth_signature=stale",
+        [("Content-Type", "application/x-www-form-urlencoded")], "status=hi")
+    let dirty_b = ask(.Post, "https://api.twitter.com/1.1/statuses/update.json?include_entities=true",
+        [("Content-Type", "application/x-www-form-urlencoded")], "status=hi&oauth_signature=stale")
+    let .Ok(a) = made(bird(), clean, "") else { assert false; return }
+    let .Ok(b) = made(bird(), dirty_q, "") else { assert false; return }
+    let .Ok(c) = made(bird(), dirty_b, "") else { assert false; return }
+    std.test.assert_eq("query oauth_signature ignored", value_of(b.headers, "authorization") ?? "", value_of(a.headers, "authorization") ?? "")
+    std.test.assert_eq("body oauth_signature ignored", value_of(c.headers, "authorization") ?? "", value_of(a.headers, "authorization") ?? "")
+}
+
+// Defect: oauth1.blood produces a negative oauth_timestamp when the system clock is before 1970.
+test "review: OAuth 1.0 clamps negative wall clock timestamp to zero" {
+    let o = Oauth1 { timestamp: "", ..bird() }
+    let w = ask(.Get, "https://example.com/r", [], "")
+    let got = provide { std.sys.Random.Fixed, RevClock(-5_000_000_000), model.contract.Keys.None } {
+        oauth1(o, Subject { request: w, headers: w.headers, hash: "" })?
+    }
+    let auth = value_of(got.headers, "authorization") ?? ""
+    assert auth.contains("oauth_timestamp=\"0\"") && !auth.contains("oauth_timestamp=\"-")
+}
+
+test "review: AWS v4 canonicalizes empty/duplicate/encoded query, spaced headers, ports, S3 vs others, and wrong clock" {
+    let at = "20150830T123600Z"
+    // Duplicate parameter names sorted by encoded value, and empty values with or without '=' match.
+    let q1 = ask(.Get, "https://example.amazonaws.com/?a=&b&k=2&k=1&enc=hello%20world", [], "")
+    let q2 = ask(.Get, "https://example.amazonaws.com/?enc=hello%20world&k=1&b=&a=&k=2", [], "")
+    std.test.assert_eq("query order and empty values", written(key_of_suite(), q1, "", at), written(key_of_suite(), q2, "", at))
+
+    // Header with leading, trailing, multiple spaces and tabs collapses identically to single space; duplicates join with comma.
+    let h1 = ask(.Get, "https://example.amazonaws.com/", [("X-Space", "   one   \t  two  "), ("X-Dup", " a "), ("x-dup", "  b  ")], "")
+    let h2 = ask(.Get, "https://example.amazonaws.com/", [("x-space", "one two"), ("X-Dup", "a,b")], "")
+    std.test.assert_eq("header whitespace and duplicates", written(key_of_suite(), h1, "", at), written(key_of_suite(), h2, "", at))
+
+    // Non-default port is included in signed Host, default port is omitted.
+    let p_default = ask(.Get, "https://example.amazonaws.com:443/", [], "")
+    let p_plain = ask(.Get, "https://example.amazonaws.com/", [], "")
+    let p_custom = ask(.Get, "https://example.amazonaws.com:8443/", [], "")
+    std.test.assert_eq("default port stripped", written(key_of_suite(), p_default, "", at), written(key_of_suite(), p_plain, "", at))
+    assert written(key_of_suite(), p_custom, "", at) != written(key_of_suite(), p_plain, "", at)
+    let p_custom_host = ask(.Get, "https://example.amazonaws.com:8443/", [("Host", "example.amazonaws.com:8443")], "")
+    std.test.assert_eq("port in host matches explicit Host", written(key_of_suite(), p_custom, "", at), written(key_of_suite(), p_custom_host, "", at))
+
+    // S3 vs non-S3: S3 adds X-Amz-Content-Sha256 and encodes %2F once; non-S3 omits header and encodes %2F twice.
+    let s3_w = ask(.Get, "https://examplebucket.s3.amazonaws.com/a%2Fb", [], "")
+    let s3_signed = aws(key_of_storage(), Subject { request: s3_w, headers: s3_w.headers, hash: std.crypto.sha256("") }, at)?
+    assert value_of(s3_signed.headers, "x-amz-content-sha256").is_some()
+    let api_w = ask(.Get, "https://example.amazonaws.com/a%2Fb", [], "")
+    let api_signed = aws(key_of_suite(), Subject { request: api_w, headers: api_w.headers, hash: std.crypto.sha256("") }, at)?
+    assert value_of(api_signed.headers, "x-amz-content-sha256").is_none()
+    std.test.assert_eq("non-S3 double encodes %2F", path("/a%2Fb", false), "/a%252Fb")
+    std.test.assert_eq("S3 single encodes %2F", path("/a%2Fb", true), "/a%2Fb")
+
+    // Wrong system clock is reflected in X-Amz-Date unless overridden by explicit X-Amz-Date header.
+    let far_future: i64 = 4_070_908_800_000_000_000
+    let w_clock = ask(.Get, "https://example.amazonaws.com/", [], "")
+    let signed_future = provide { std.sys.Random.Fixed, RevClock(far_future), model.contract.Keys.None } {
+        Signer.Aws(key_of_suite()).sign(.{ request: w_clock, headers: w_clock.headers, hash: std.crypto.sha256("") })?
+    }
+    assert value_of(signed_future.headers, "x-amz-date") == .Some("20990101T000000Z")
+    let w_override = ask(.Get, "https://example.amazonaws.com/", [("X-Amz-Date", at.clone())], "")
+    let signed_override = provide { std.sys.Random.Fixed, RevClock(far_future), model.contract.Keys.None } {
+        Signer.Aws(key_of_suite()).sign(.{ request: w_override, headers: w_override.headers, hash: std.crypto.sha256("") })?
+    }
+    assert value_of(signed_override.headers, "x-amz-date") == .Some(at)
+}
+
+test "review: OAuth 1.0 covers all signature methods, body hash in header and query, and broken RSA key" {
+    let w = ask(.Post, "https://example.com/res?b=2&a=1", [("Content-Type", "application/json")], "{\"ok\":true}")
+    let sigs: Vec<str> = []
+    for method in [model.Oauth1Method.HmacSha1, .HmacSha256, .HmacSha512, .Plaintext] {
+        let o = Oauth1 { method, realm: "shop\\1 \"ok\"", with_hash: true, ..bird() }
+        let s = Signer.Oauth1(o.clone())
+        let m = Meter.new(s.hash(w.headers))
+        m.add("{\"ok\":true}")
+        let hash = m.finish()
+        let .Ok(got) = made(o, w, hash) else { assert false; return }
+        let auth = value_of(got.headers, "authorization") ?? ""
+        assert auth.starts_with("OAuth realm=\"shop\\\\1 \\\"ok\\\"\", ") && auth.contains("oauth_body_hash=")
+        sigs.push(auth)
+    }
+    // Distinct HMAC algorithms produce distinct signatures.
+    assert sigs[0] != sigs[1] && sigs[1] != sigs[2]
+
+    // Query placement also carries oauth_body_hash when enabled on non-form body.
+    let q_o = Oauth1 { place: .Query, with_hash: true, ..bird() }
+    let q_m = Meter.new(Signer.Oauth1(q_o.clone()).hash(w.headers))
+    q_m.add("{\"ok\":true}")
+    let .Ok(q_got) = made(q_o, w, q_m.finish()) else { assert false; return }
+    assert (q_got.url ?? "").contains("oauth_body_hash=")
+
+    // Broken RSA private key propagates Key error without leaking key text.
+    for method in [model.Oauth1Method.RsaSha1, .RsaSha256, .RsaSha512] {
+        let bad = Oauth1 { method, key: model.Secret.new("made-up-broken-pem"), ..bird() }
+        let res = provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, RevBrokenKey } {
+            try oauth1(bad, Subject { request: w, headers: w.headers, hash: "" })
+        }
+        assert res is .Err(.Key(msg)) && msg.contains("damaged") && !msg.contains("made-up-broken-pem")
+    }
+}
