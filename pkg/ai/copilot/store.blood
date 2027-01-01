@@ -22,21 +22,70 @@ priv fn keychain_err(e: model.contract.SecretError) -> Error {
     Error { kind: .Keychain, detail: e.detail.clone() }
 }
 
+priv enum WriteTarget {
+    GitHub(AuthSource)
+    Short
+}
+
+priv fn write_interrupted(b: Board, epoch: u64, attempt: Option<u64>) -> Option<ErrorKind> {
+    if b.auth_epoch != epoch { return .Some(.SignedOut) }
+    if attempt is .Some(id) && !(b.pending is .Some(p) && p.attempt == id) { return .Some(.Cancelled) }
+    .None
+}
+
+/// Writes a token to Keychain guarded by `auth_epoch` (and optional device-flow `attempt`).
+/// If `sign_out` or `cancel` happened before or during `Secrets.put`, removes the written slot
+/// without marking the session signed in.
+priv fn commit_secret(
+    s: Session, slot: model.contract.SecretKey, move value: model.Secret,
+    epoch: u64, attempt: Option<u64>, target: WriteTarget
+) needs { model.contract.Secrets } fails { Error } {
+    if (s.board.with { b => write_interrupted(b, epoch, attempt) }) is .Some(kind) {
+        fail Error { kind }
+    }
+    if target is .GitHub(_) {
+        let _ = try model.contract.Secrets.remove(session_slot(s.endpoints))
+    }
+    try { model.contract.Secrets.put(slot.clone(), move value)? } catch { e => fail keychain_err(e) }
+    let rollback: Option<(ErrorKind, bool)> = s.board.with { mut b =>
+        if write_interrupted(b, epoch, attempt) is .Some(kind) {
+            let clean = !b.signed_in || b.auth_epoch == epoch
+            return Option<(ErrorKind, bool)>.Some((kind, clean))
+        }
+        match target {
+            .GitHub(source) => {
+                b.auth_epoch += 1
+                b.pending = .None
+                b.signed_in = true
+                b.source = source
+                b.account = .None
+                b.models = .None
+                b.last_error = .None
+            }
+            .Short => {
+                b.signed_in = true
+            }
+        }
+        Option<(ErrorKind, bool)>.None
+    }
+    if rollback is .Some((kind, clean)) {
+        if clean { let _ = try model.contract.Secrets.remove(slot) }
+        fail Error { kind }
+    }
+}
+
 /// Stores a newly acquired GitHub token in the Keychain and clears any older short Copilot token.
-priv fn store_github_token(s: Session, move raw: str, source: AuthSource)
+priv fn store_github_token(s: Session, move raw: str, source: AuthSource, epoch: u64, attempt: Option<u64>)
     needs { model.contract.Secrets } fails { Error } {
     let trimmed = raw.trim().clone()
     if !valid_token(trimmed) { fail Error { kind: .Rejected, detail: "Invalid GitHub token format." } }
-    try { model.contract.Secrets.put(github_slot(s.endpoints), model.Secret.new(move trimmed))? } catch { e => fail keychain_err(e) }
-    let _ = try model.contract.Secrets.remove(session_slot(s.endpoints))
-    s.board.with { mut b =>
-        b.auth_epoch += 1
-        b.signed_in = true
-        b.source = source
-        b.account = .None
-        b.models = .None
-        b.last_error = .None
-    }
+    commit_secret(s, github_slot(s.endpoints), model.Secret.new(move trimmed), epoch, attempt, .GitHub(source))?
+}
+
+/// Stores a renewed short Copilot token in the Keychain only if the session epoch did not move.
+priv fn store_short_token(s: Session, st: ShortToken, epoch: u64)
+    needs { model.contract.Secrets } fails { Error } {
+    commit_secret(s, session_slot(s.endpoints), pack_short_token(st), epoch, .None, .Short)?
 }
 
 /// Removes BOTH the GitHub token and the short Copilot token from the Keychain.
@@ -79,6 +128,14 @@ priv fn read_short_token(e: Endpoints) -> Option<ShortToken> needs { model.contr
     let found = try { model.contract.Secrets.get(session_slot(e))? } catch { err => fail keychain_err(err) }
     let .Some(raw) = move found else { return .None }
     unpack_short_token(e, raw)
+}
+
+/// Reads any currently stored GitHub and Copilot short tokens for redaction on a worker thread.
+pub fn secrets(s: Session) -> Vec<model.Secret> needs { model.contract.Secrets } {
+    let out: Vec<model.Secret> = []
+    if (try read_github_token(s.endpoints)) is .Ok(.Some(gh)) && !gh.is_empty() { out.push(gh) }
+    if (try read_short_token(s.endpoints)) is .Ok(.Some(st)) && !st.token.is_empty() { out.push(st.token) }
+    out
 }
 
 priv fn veil_for(gh: Option<model.Secret>, short: Option<model.Secret>) -> Option<request.send.Veil> {

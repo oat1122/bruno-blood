@@ -1,0 +1,255 @@
+namespace desktop.ai
+
+priv const COP_CATALOG_JSON: str = r#"{"data":[
+  {"id":"cop-tools","name":"Cop Tools","model_picker_enabled":true,"is_chat_default":true,"supported_endpoints":["/responses"],"capabilities":{"type":"chat","supports":{"streaming":true,"tool_calls":true},"limits":{"max_prompt_tokens":128000,"max_output_tokens":16384}}},
+  {"id":"cop-plain","name":"Cop Plain","model_picker_enabled":true,"supported_endpoints":["/chat/completions"],"capabilities":{"type":"chat","supports":{"streaming":true,"tool_calls":false},"limits":{"max_prompt_tokens":32000,"max_output_tokens":4096}}}
+]}"#
+
+priv fn run_copilot_step(
+    r: CopRig, session: ai.copilot.Session, cli: ai.copilot.CliProgram, polls: std.sync.Channel<PollRequest>,
+    mut s: State, mut settings: desktop.settings.State, on_news: |mut State, mut desktop.settings.State| -> bool
+) needs { model.contract.Secrets, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Random, desktop.catalog.Catalog, ChatStore } {
+    provide { request.send.Exchanges(r.hub), CopClock(r.offset_s), ai.provider.Assistant.Live(r.desk) } {
+        provide { CopilotHub.Live(session, cli, polls) } {
+            let q = std.sync.Channel.new<Work>(0)
+            defer q.release()
+            dispatch_settings(mut s, mut settings, q)
+            if q.len() == 0 { return }
+            work_with_copilot(q) { move news =>
+                receive(mut s, move news, mut settings)
+                let keep_going = on_news(mut s, mut settings)
+                dispatch_settings(mut s, mut settings, q)
+                if !keep_going { q.close() }
+            }
+        }
+    }
+}
+
+priv fn cop_input_with_gh() -> ai.redact.Input {
+    let inp = example_input()
+    inp.request.docs = "Ticket secret-77 gh=$COP_GH_TOKEN short=$COP_SHORT_1"
+    inp
+}
+
+test "GitHub Copilot end-to-end via gh CLI: catalog, tool filter, preview, redaction, mid-review renewal, tools/apply, completion, sign-out" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, desktop.catalog.Catalog.Fake, ChatStore.Fake } {
+        let tmp = std.r#test.TempDir.with_prefix("desktop-copilot-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let gh_script = cop_write_gh(tmp.path(), "printf '%s\\n' '$COP_GH_TOKEN'")?
+        let base_s = std.sys.Clock.wall().ns / 1_000_000_000
+        let preview_chat = ""
+        let picker_text = ""
+        let final_applied = false
+        let ghost_out = ""
+        let sign_out_clean = false
+        let cop_origin = ""
+
+        let tool_sse = "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"fc_1\",\"call_id\":\"c1\",\"type\":\"function_call\",\"name\":\"read_content\",\"arguments\":\"{\\\"type\\\":\\\"docs\\\"}\"}}\n\ndata: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"id\":\"fc_2\",\"call_id\":\"c2\",\"type\":\"function_call\",\"name\":\"write_content\",\"arguments\":\"{\\\"type\\\":\\\"docs\\\",\\\"content\\\":\\\"Updated via Copilot\\\"}\"}}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n"
+        let comp_sse = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"return 42\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+
+        let heard = cop_stage(
+            [
+                cop_json("200 OK", r#"{"login":"thai-dev","name":"สมชาย"}"#)
+                cop_token_reply(COP_SHORT_1, base_s + 1800, 1500)
+                cop_gql_null()
+                cop_token_reply(COP_SHORT_2, base_s + 5400, 1500)
+                cop_gql_null()
+            ],
+            [
+                cop_json("200 OK", COP_CATALOG_JSON)
+                cop_sse(tool_sse)
+                cop_sse(comp_sse)
+            ]
+        ) { r =>
+            let .Ok(ep) = (try ai.copilot.Endpoints.local(
+                "http://127.0.0.1:${r.api_port}", "http://127.0.0.1:${r.api_port}", "http://127.0.0.1:${r.copilot_port}"
+            )) else { return }
+            cop_origin = "http://127.0.0.1:${r.copilot_port}"
+            let session = ai.copilot.Session.new(ep.clone())
+            defer session.release()
+            let cli = ai.copilot.CliProgram.at(gh_script)
+            let polls = std.sync.Channel.new<PollRequest>(4)
+            defer polls.release()
+
+            // 1. Add Copilot profile in Settings and sign in explicitly via gh CLI.
+            let settings = desktop.settings.initial(.{ proxy: .Direct, assistant: .{ on: true, completion: true } })
+            desktop.settings.begin(mut settings)
+            let _ = desktop.settings.on(mut settings, .Section(.Assistant))
+            let _ = desktop.settings.on(mut settings, .Assistant(.AddCopilot))
+            let _ = desktop.settings.key_jobs(mut settings)
+            let _ = desktop.settings.copilot_jobs(mut settings)
+            let _ = desktop.settings.on(mut settings, .Assistant(.CopilotFromCli))
+            let s = initial()
+            run_copilot_step(r, session, cli, polls, mut s, mut settings) { _, _ => false }
+
+            // Point chat to tool-capable model and completion to non-tool model.
+            let _ = desktop.settings.on(mut settings, .Assistant(.UseChat { provider: desktop.settings.COPILOT_PROFILE_ID.clone(), model: "cop-tools" }))
+            let _ = desktop.settings.on(mut settings, .Assistant(.UseComplete { provider: desktop.settings.COPILOT_PROFILE_ID.clone(), model: "cop-plain" }))
+            visit(mut s, .Some(page("a.api")), settings.values.assistant)
+            s.open = true
+
+            // 2. Model picker shows tool-capable Copilot model and hides non-tool model.
+            s.model_picker = true
+            let sh = ui.FakeShell {}
+            let scene = ui.Scene.open<Msg>(1024, 480.0, 640.0)
+            defer scene.close()
+            scene.prefer(.Instant)
+            let _ = scene.step_with(s, mut sh, ui.OutlineText {}) { st, mut v => draw(st, mut v, widget.theme.blood(), .Docs, 1280.0) }
+            picker_text = std.text.from_utf8_lossy(scene.slab.v.decl.bytes)
+            s.model_picker = false
+
+            // 3. Chat with tools + apply; expire short token WHILE reviewing so worker renews before send!
+            s.threads[s.at].draft.set("แก้ docs โดยห้ามหลุด $COP_GH_TOKEN $COP_SHORT_1")
+            prepare(mut s, .{ input: cop_input_with_gh() })
+            let renewed = false
+            run_copilot_step(r, session, cli, polls, mut s, mut settings) { mut st, _ =>
+                if st.phase is .Review(_) {
+                    preview_chat = st.paper.text()
+                    // Expire the short token BEFORE approving; renewal must happen on the worker thread!
+                    if !renewed { cop_shift(r.offset_s, 1700); renewed = true }
+                    let _ = press(mut st, .Send)
+                    true
+                } else { st.phase is .Preparing | .Renewing | .Reading(_) }
+            }
+            if s.phase is .Diff(_) {
+                if move press(mut s, .Accept) is .Apply(edit) {
+                    let ed = desktop.request.http.initial(cop_input_with_gh().request.clone(), model.Ids.new())
+                    final_applied = apply(mut ed, edit) && ed.document.docs == "Updated via Copilot"
+                }
+            }
+
+            // 4. Completion works with the non-tool model.
+            let _ = press(mut s, .Mode(.Complete))
+            prepare(mut s, .{ input: cop_input_with_gh(), cursor: .Some(.{ before: "local v = " }) })
+            run_copilot_step(r, session, cli, polls, mut s, mut settings) { mut st, _ =>
+                if st.phase is .Review(_) {
+                    let _ = press(mut st, .Send)
+                    true
+                } else { st.phase is .Preparing | .Renewing | .Reading(_) }
+            }
+            ghost_out = s.ghost.clone()
+
+            // 5. Removing Copilot profile asks first, then forgets BOTH Keychain tokens.
+            let _ = desktop.settings.on(mut settings, .Assistant(.RemoveProfile(desktop.settings.COPILOT_PROFILE_ID.clone())))
+            let _ = desktop.settings.on(mut settings, .Assistant(.ConfirmRemoveProfile(desktop.settings.COPILOT_PROFILE_ID.clone())))
+            let _ = desktop.settings.key_jobs(mut settings)
+            run_copilot_step(r, session, cli, polls, mut s, mut settings) { _, _ => false }
+            let gh_gone = (try model.contract.Secrets.get(ai.copilot.github_slot(ep))) == .Ok(.None)
+            let sh_gone = (try model.contract.Secrets.get(ai.copilot.session_slot(ep))) == .Ok(.None)
+            sign_out_clean = gh_gone && sh_gone
+        }?
+
+        // Verify model picker filtered out non-tool model.
+        assert picker_text.contains("GitHub Copilot") && picker_text.contains("cop-tools") && !picker_text.contains("cop-plain")
+        // Verify preview named GitHub Copilot and its host, and hid ALL secrets including GitHub & Copilot tokens.
+        assert preview_chat.contains("GitHub Copilot") && preview_chat.contains(cop_origin)
+        cop_no_secrets(preview_chat)
+        // Verify short token was renewed before sending (2nd token exchange happened, Copilot call used COP_SHORT_2!).
+        assert heard.api.len() == 5 && heard.copilot.len() == 3
+        assert heard.copilot[1].contains("Authorization: Bearer $COP_SHORT_2\r\n")
+        assert !heard.copilot[1].contains(COP_GH_TOKEN)
+        assert final_applied && ghost_out == "return 42" && sign_out_clean
+    }
+}
+
+priv service VisitedUrls { fn all() -> Vec<str> }
+
+priv layer VisitSpy: request.send.Sends, desktop.shell.Folders, VisitedUrls {
+    let seen: Shared<Mutex<Vec<str>>> = Shared.new_mutex([])
+    fn send(move _job: request.send.Job) -> model.contract.SendId { model.contract.SendId.from_number(1) }
+    fn next(_id: model.contract.SendId) -> Option<model.contract.SendEvent> { .None }
+    fn timeline(_id: model.contract.SendId) -> model.contract.Timeline { model.contract.Timeline {} }
+    fn cancel(_id: model.contract.SendId) {}
+    fn answer(_id: model.contract.SendId, _address: str) {}
+    fn choose(_action: desktop.workspace.Msg) -> Option<str> { .None }
+    fn into(_message: str) -> Option<str> { .None }
+    fn file(_message: str) -> Option<str> { .None }
+    fn visit(address: str) { seen.with_mutex { mut list => list.push(address.clone()) } }
+    fn all() -> Vec<str> { seen.with_mutex { list => list.clone() } }
+}
+
+test "GitHub Copilot errors surface via explain_thai, stop cancels cleanly, and browser hook uses Folders.visit" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, desktop.catalog.Catalog.Fake, ChatStore.Fake } {
+        let tmp = std.r#test.TempDir.with_prefix("desktop-copilot-err-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let gh_script = cop_write_gh(tmp.path(), "printf '%s\\n' '$COP_GH_TOKEN'")?
+        let base_s = std.sys.Clock.wall().ns / 1_000_000_000
+        let err_note = ""
+        let stop_idle = false
+
+        let _ = cop_stage(
+            [
+                cop_json("200 OK", r#"{"login":"alice"}"#)
+                cop_token_reply(COP_SHORT_1, base_s + 1800, 1500)
+                cop_gql_null()
+            ],
+            [
+                cop_json("200 OK", COP_CATALOG_JSON)
+                cop_json("403 Forbidden", r#"{"error":{"code":"org_policy_blocked","message":"Copilot is disabled by organization policy"}}"#)
+                [.Say("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"part1\"}\n\n"), .Pause(200), .Say("data: {\"type\":\"response.output_text.delta\",\"delta\":\"part2\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n")]
+            ]
+        ) { r =>
+            let .Ok(ep) = (try ai.copilot.Endpoints.local(
+                "http://127.0.0.1:${r.api_port}", "http://127.0.0.1:${r.api_port}", "http://127.0.0.1:${r.copilot_port}"
+            )) else { return }
+            let session = ai.copilot.Session.new(ep.clone())
+            defer session.release()
+            let cli = ai.copilot.CliProgram.at(gh_script)
+            let polls = std.sync.Channel.new<PollRequest>(4)
+            defer polls.release()
+
+            let settings = desktop.settings.initial(.{ proxy: .Direct, assistant: .{ on: true } })
+            desktop.settings.begin(mut settings)
+            let _ = desktop.settings.on(mut settings, .Section(.Assistant))
+            let _ = desktop.settings.on(mut settings, .Assistant(.AddCopilot))
+            let _ = desktop.settings.key_jobs(mut settings)
+            let _ = desktop.settings.copilot_jobs(mut settings)
+            let _ = desktop.settings.on(mut settings, .Assistant(.CopilotFromCli))
+            let s = initial()
+            run_copilot_step(r, session, cli, polls, mut s, mut settings) { _, _ => false }
+            let _ = desktop.settings.on(mut settings, .Assistant(.UseChat { provider: desktop.settings.COPILOT_PROFILE_ID.clone(), model: "cop-tools" }))
+            visit(mut s, .Some(page("a.api")), settings.values.assistant)
+            s.open = true
+
+            // 1. OrgForbids error from Copilot surfaces via explain_thai().
+            s.threads[s.at].draft.set("hello")
+            prepare(mut s, .{ input: example_input() })
+            run_copilot_step(r, session, cli, polls, mut s, mut settings) { mut st, _ =>
+                if st.phase is .Review(_) { let _ = press(mut st, .Send); true }
+                else { st.phase is .Preparing | .Renewing | .Reading(_) }
+            }
+            err_note = s.note.clone()
+
+            // 2. Stop cancels a streaming Copilot call cleanly.
+            s.threads[s.at].draft.set("stream then stop")
+            prepare(mut s, .{ input: example_input() })
+            run_copilot_step(r, session, cli, polls, mut s, mut settings) { mut st, _ =>
+                if st.phase is .Review(_) { let _ = press(mut st, .Send); true }
+                else if st.phase is .Reading(_) && !st.stream.is_empty() {
+                    let _ = press(mut st, .Stop)
+                    false
+                } else { st.phase is .Preparing | .Renewing | .Reading(_) }
+            }
+            stop_idle = s.phase is .Idle && s.display.is_empty()
+        }?
+        let want_org = (ai.copilot.Error { kind: .OrgForbids }).explain_thai()
+        assert err_note == want_org && stop_idle
+    }
+
+    // 3. Browser open button in Copilot waiting card routes through desktop.shell.Folders.visit (same hook as OAuth 2.0).
+    provide { VisitSpy, desktop.response.SavePanel.Fake(.None) } {
+        let s = desktop.shell.initial(.{})
+        let c = ui.Cmds.new<desktop.shell.Msg>()
+        desktop.shell.on(mut s, .Setting(.Section(.Assistant)), mut c)
+        desktop.shell.on(mut s, .Setting(.Assistant(.Enable)), mut c)
+        desktop.shell.on(mut s, .Setting(.Assistant(.AddCopilot)), mut c)
+        let turn = desktop.settings.copilot_jobs(mut s.settings)[0].turn
+        desktop.settings.copilot_result(mut s.settings, turn, .Waiting(.{
+            attempt: 1, user_code: "OPEN-1234", verification_uri: "https://github.com/login/device"
+            expires_in: 900, interval: 5
+        }))
+        desktop.shell.on(mut s, .Setting(.Assistant(.CopilotOpenBrowser)), mut c)
+        let _ = desktop.shell.jobs(mut s)
+        assert VisitedUrls.all() == ["https://github.com/login/device"]
+    }
+}

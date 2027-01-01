@@ -1,23 +1,14 @@
 namespace desktop.ai
 
-priv fn key(job: desktop.settings.KeyJob) -> bool needs { model.contract.Secrets } fails { ai.provider.Failure } {
-    match job.action {
-        .Check => ai.provider.has_key(job.provider)?
-        .Keep(secret) => { ai.provider.keep_key(job.provider, secret.open().to_owned())?; true }
-        .Forget => { ai.provider.forget_key(job.provider)?; false }
-    }
-}
-
-priv fn run_probe(job: desktop.settings.ProbeJob) -> ai.provider.ProbeOutcome needs { ai.provider.Assistant } {
-    match job.action {
-        .CheckModels => ai.provider.check_models(job.provider)
-        .SendTiny(model) => ai.provider.send_probe(job.provider, model)
-    }
+/// Runs on a worker without Copilot (used by tests that do not exercise Copilot).
+pub fn work(queue: std.sync.Channel<Work>, post: |move News| -> ())
+    needs { ai.provider.Assistant, model.contract.Secrets, desktop.catalog.Catalog, ChatStore, std.sys.Clock, std.sys.Random } {
+    provide { CopilotHub.Off } { work_with_copilot(queue, post) }
 }
 
 /// Runs on a worker. Each preview waits for an approved question or a stop.
-pub fn work(queue: std.sync.Channel<Work>, post: |move News| -> ())
-    needs { ai.provider.Assistant, model.contract.Secrets, desktop.catalog.Catalog, ChatStore, std.sys.Clock, std.sys.Random } {
+pub fn work_with_copilot(queue: std.sync.Channel<Work>, post: |move News| -> ())
+    needs { ai.provider.Assistant, model.contract.Secrets, desktop.catalog.Catalog, ChatStore, CopilotHub, std.sys.Clock, std.sys.Random } {
     let cache = ai.tools.Cache.new()
     let ids = std.uuid.Sequence {}
     let pending: Option<Work> = .None
@@ -40,50 +31,11 @@ priv fn stamp(mut ids: std.uuid.Sequence) -> (u64, str) needs { std.sys.Clock, s
     (wall_ms, move talk_id)
 }
 
-priv fn side(move job: Work, post: |move News| -> ()) -> Option<Work>
-    needs { ai.provider.Assistant, model.contract.Secrets, ChatStore } {
-    match move job {
-        .Key(k) => {
-            post(match try key(k) {
-                .Ok(kept) => News.Key { turn: k.turn, kept: .Some(kept), refused: "" }
-                // An older key may still be there.
-                .Err(f) if f.kind is .KeyRefused => News.Key { turn: k.turn, kept: (try ai.provider.has_key(k.provider)).ok(), refused: f.detail.clone() }
-                .Err(_) => News.Key { turn: k.turn, kept: .None, refused: "" }
-            })
-            .None
-        }
-        .Probe(job) => { post(.Probe { turn: job.turn, profile_id: job.profile_id.clone(), outcome: run_probe(job) }); .None }
-        .LoadTalks { folder, path } => { let list = ChatStore.list(folder.clone(), path.clone()); post(.Talks { folder, path, list }); .None }
-        .SaveTalk(talk) => {
-            if (try ChatStore.save(talk)) is .Err(_) { post(.TalkError("บันทึกประวัติบทสนทนาในโฟลเดอร์ของแอปไม่ได้")) }
-            .None
-        }
-        .RemoveTalk { id, folder, path } => {
-            if (try ChatStore.remove(id)) is .Err(_) { post(.TalkError("ลบบทสนทนาที่บันทึกไว้ไม่ได้")) }
-            let list = ChatStore.list(folder.clone(), path.clone())
-            post(.Talks { folder, path, list })
-            .None
-        }
-        other => .Some(move other)
-    }
-}
-
-priv enum Wait { Approved(ai.provider.AskId), Ended, Deferred(Work) }
-
-priv fn wait_read(queue: std.sync.Channel<Work>, post: |move News| -> ()) -> Wait
-    needs { ai.provider.Assistant, model.contract.Secrets, ChatStore } {
-    while (try queue.recv()) is .Ok(job) {
-        let .Some(other) = move side(move job, post) else { continue }
-        return match move other { .Read(id) => .Approved(id), .Stop => .Ended, next => .Deferred(move next) }
-    }
-    .Ended
-}
-
 priv fn handle(move job: Work, queue: std.sync.Channel<Work>, mut cache: ai.tools.Cache, mut ids: std.uuid.Sequence, post: |move News| -> ()) -> Option<Work>
-    needs { ai.provider.Assistant, model.contract.Secrets, desktop.catalog.Catalog, ChatStore, std.sys.Clock, std.sys.Random } {
+    needs { ai.provider.Assistant, model.contract.Secrets, desktop.catalog.Catalog, ChatStore, CopilotHub, std.sys.Clock, std.sys.Random } {
     let .Some(job) = move side(move job, post) else { return .None }
     match move job {
-        .Begin { serial, plan } => {
+        .Begin { serial, plan, route } => {
             let input = plan.take()
             let source = std.mem.replace(mut input.context.input, .{ request: .{}, learned: [], heard: .None })
             input.context.input.request = source.request.clone()
@@ -94,11 +46,14 @@ priv fn handle(move job: Work, queue: std.sync.Channel<Work>, mut cache: ai.tool
             for folder in move folders {
                 source.layers.push(.{ level: .Folder, variables: move folder.defaults.pre_vars })
             }
+            if desktop.settings.has_copilot(input.options.profiles()) {
+                for sec in move CopilotHub.secrets() { source.learned.push(move sec) }
+            }
             let s = ai.redact.Snapshot.new(input.page.folder, move source) catch { model.contract.SecretError { .. } => {
                 post(.Answer { serial, event: .Problem("เปิด Keychain ไม่ได้ ตรวจสิทธิ์แล้วลองใหม่") })
                 return .None
             } }
-            converse(.{ serial, source: s, plan: input, queue }, mut cache, mut ids, post)
+            converse(.{ serial, source: s, plan: input, queue }, route, mut cache, mut ids, post)
         }
         .Reset => { cache = ai.tools.Cache.new(); .None }
         .Read(id) => { ai.provider.Assistant.cancel(id); while ai.provider.Assistant.next(id).is_some() {}; .None }
@@ -109,25 +64,27 @@ priv fn handle(move job: Work, queue: std.sync.Channel<Work>, mut cache: ai.tool
 @derive(Copy)
 priv struct Session { serial: u64, source: view ai.redact.Snapshot, plan: view Plan, queue: view std.sync.Channel<Work> }
 
-priv fn converse(session: Session, mut cache: ai.tools.Cache, mut ids: std.uuid.Sequence, post: |move News| -> ()) -> Option<Work>
-    needs { ai.provider.Assistant, model.contract.Secrets, ChatStore, std.sys.Clock, std.sys.Random } {
+priv fn converse(session: Session, route: model.contract.WireOptions, mut cache: ai.tools.Cache, mut ids: std.uuid.Sequence, post: |move News| -> ()) -> Option<Work>
+    needs { ai.provider.Assistant, model.contract.Secrets, ChatStore, CopilotHub, std.sys.Clock, std.sys.Random } {
     let serial = session.serial
     let plan = session.plan
     let s = session.source
     if !plan.options.on { return .None }
-    let .Some(q) = move question(plan, s) else { post(.Answer { serial, event: .Problem("ตรวจที่อยู่ ชื่อโมเดล และข้อมูลที่ต้องซ่อน") }); return .None }
-    if plan.mode is .Complete { return complete(session, mut cache, move q, post) }
+    let prepared = question(plan, s, route) catch { p => { post(.Answer { serial, event: .Problem(move p.message) }); return .None } }
+    let q = move prepared.question
+    let copilot = move prepared.copilot
+    if plan.mode is .Complete { return complete(session, mut cache, move q, move copilot, post) }
     let v = ai.tools.View.new(s)
     let person = s.chat(plan.words).text().to_owned()
     loop {
         post(.Answer { serial, event: .Preview { text: preview(q), question: q.clone(), person: move person } })
         person = ""
-        let id = match move wait_read(session.queue, post) {
-            .Approved(id) => id
+        let id = match move await_send(session, mut q, copilot.clone(), post) {
+            .Go(id) => id
             .Ended => return .None
             .Deferred(next) => return .Some(move next)
         }
-        let .Some(reply) = move stream(.{ id, source: s }, { => std.perf.now_ns() }, { move event => post(.Answer { serial, event }) }) else { return .None }
+        let .Some(reply) = move stream(.{ id, source: s, is_copilot: copilot.is_some() }, { => std.perf.now_ns() }, { move event => post(.Answer { serial, event }) }) else { return .None }
         let text = s.chat(reply.text()).text().to_owned()
         if !(plan.mode is .Chat) { generate(session, text, post); return .None }
         if reply.calls().is_empty() {
@@ -169,8 +126,8 @@ priv fn generate(session: Session, text: str, post: |move News| -> ()) {
     }
 }
 
-priv fn complete(session: Session, mut cache: ai.tools.Cache, move q: ai.provider.Question, post: |move News| -> ()) -> Option<Work>
-    needs { ai.provider.Assistant, model.contract.Secrets, ChatStore } {
+priv fn complete(session: Session, mut cache: ai.tools.Cache, move q: ai.provider.Question, move copilot: Option<ai.copilot.CatalogModel>, post: |move News| -> ()) -> Option<Work>
+    needs { ai.provider.Assistant, model.contract.Secrets, ChatStore, CopilotHub } {
     let serial = session.serial
     let plan = session.plan
     let .Some(cursor) = plan.context.cursor else { return .None }
@@ -180,14 +137,15 @@ priv fn complete(session: Session, mut cache: ai.tools.Cache, move q: ai.provide
         .Hit(text) => { post(.Answer { serial, event: .Ghost(s.chat(text).text().to_owned()) }); .None }
         .Send { id, prompt } => {
             q.turns.push(.Person(move prompt))
-            post(.Answer { serial, event: .Preview { text: preview(q), question: move q, person: "" } })
+            post(.Answer { serial, event: .Preview { text: preview(q), question: q.clone(), person: "" } })
             let result: Option<str> = .None
             let deferred: Option<Work> = .None
             let approved = false
-            match move wait_read(session.queue, post) {
-                .Approved(ask) => {
+            let is_cop = copilot.is_some()
+            match move await_send(session, mut q, copilot, post) {
+                .Go(ask) => {
                     approved = true
-                    if stream(.{ id: ask, source: s }, { => std.perf.now_ns() }, { move event => post(.Answer { serial, event }) }) is .Some(reply) {
+                    if stream(.{ id: ask, source: s, is_copilot: is_cop }, { => std.perf.now_ns() }, { move event => post(.Answer { serial, event }) }) is .Some(reply) {
                         result = .Some(s.chat(reply.text()).text().to_owned())
                     }
                 }
