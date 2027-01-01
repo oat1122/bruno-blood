@@ -1,0 +1,196 @@
+namespace desktop.scratch
+
+/// Whether `id` belongs to an open scratch request.
+pub fn is_scratch(s: State, id: model.Id) -> bool { s.entries.any { e => e.id == id } }
+
+pub fn find(s: State, id: model.Id) -> Option<u64> { s.entries.find_index { e => e.id == id } }
+
+pub fn find_name(s: State, name: str) -> Option<u64> { s.entries.find_index { e => e.name == name } }
+
+/// Folder name under `home` for `id`, or empty when not a scratch.
+pub fn name_of(s: State, id: model.Id) -> str {
+    if find(s, id) is .Some(i) { s.entries[i].name.clone() } else { "" }
+}
+
+/// Registers a newly created scratch tab and returns its unique storage subfolder name.
+pub fn register(mut s: State, id: model.Id) -> str {
+    s.counter += 1
+    let name = "${s.stamp}-${s.counter}"
+    s.entries.push(Entry { id, name: name.clone() })
+    name
+}
+
+/// Registers a scratch tab recovered from disk on startup.
+pub fn register_recalled(mut s: State, id: model.Id, name: str) {
+    s.entries.push(Entry { id, name: name.clone(), on_disk: true })
+}
+
+/// Schedules an autokeep write 0.5 s after the latest edit.
+pub fn note_edit(mut s: State, id: model.Id, now: u64) {
+    let .Some(i) = find(s, id) else { return }
+    s.entries[i].due = .Some(now + KEEP_NS)
+    s.entries[i].failed = false
+}
+
+/// Earliest pending autokeep deadline, or None while idle.
+pub fn wakeup(s: State) -> Option<u64> {
+    let soonest: Option<u64> = .None
+    for e in s.entries {
+        if e.busy || e.failed { continue }
+        let .Some(t) = e.due else { continue }
+        soonest = match soonest { .Some(cur) => .Some(std.num.min(cur, t)), .None => .Some(t) }
+    }
+    soonest
+}
+
+/// Whether any scratch keep or move write is currently running.
+pub fn is_busy(s: State) -> bool { s.entries.any({ e => e.busy }) || s.dialog.saving }
+
+/// Removes `id` from scratch tracking and closes the Save dialog if it targeted `id`.
+pub fn remove(mut s: State, id: model.Id) -> Option<Entry> {
+    let i = find(s, id)?
+    let removed = s.entries.try_remove(i)?
+    if s.dialog.open && s.dialog.tab == id { s.dialog = Dialog {} }
+    .Some(move removed)
+}
+
+/// The collection root entry shown at the top of the folder list.
+pub fn root_folder() -> FolderChoice { FolderChoice { path: "", label: "รากของ collection", depth: 0 } }
+
+/// Folder choices derived from an already-loaded collection sidebar tree.
+pub fn folders_from_tree(items: Vec<model.Item>) -> Vec<FolderChoice> {
+    let out: Vec<FolderChoice> = [root_folder()]
+    for item in items {
+        if !(item.kind is .Folder) || item.path.is_empty() { continue }
+        let depth = std.bytes.count_byte(item.path, '/') + 1
+        out.push(FolderChoice { path: item.path.clone(), label: item.name.clone(), depth })
+    }
+    out
+}
+
+/// Opens the Save-to-Collection dialog. Returns a collection path if its folders need to be scanned from disk.
+pub fn open_dialog(mut s: State, tab: model.Id, name: str, targets: Vec<Target>, open_folder: str, open_folders: Vec<FolderChoice>) -> Option<str> {
+    let field = ui.TextField { value: name.clone() }
+    field.select_all()
+    s.dialog = Dialog { open: true, tab, name: field, targets: targets.clone() }
+    if s.dialog.targets.is_empty() {
+        s.dialog.folders = [root_folder()]
+        s.dialog.folder_roll = .{ at: .Some(0) }
+        return .None
+    }
+    s.dialog.target_roll = .{ at: .Some(0) }
+    select_target(mut s.dialog, 0, open_folder, open_folders)
+}
+
+/// Adds or selects a collection chosen via the macOS folder picker.
+pub fn picked_collection(mut s: State, folder: str, fresh: bool, open_folder: str, open_folders: Vec<FolderChoice>) -> Option<str> {
+    if !s.dialog.open { return .None }
+    s.dialog.error = ""
+    if s.dialog.targets.find_index({ t => t.folder == folder }) is .Some(i) {
+        s.dialog.targets[i].fresh = fresh
+        s.dialog.target_roll.at = .Some(i)
+        return select_target(mut s.dialog, i, open_folder, open_folders)
+    }
+    let name = std.path.file_name(folder) ?? folder.clone()
+    let target = Target { folder: folder.clone(), name, open: folder == open_folder, fresh }
+    s.dialog.targets.push(move target)
+    let at = s.dialog.targets.len() - 1
+    s.dialog.target_roll.at = .Some(at)
+    select_target(mut s.dialog, at, open_folder, open_folders)
+}
+
+/// Applies scanned folder choices for `folder` if that collection is still selected.
+pub fn receive_folders(mut s: State, folder: str, folders: Vec<FolderChoice>, problem: str) {
+    if !s.dialog.open { return }
+    let .Some(sel) = selected_target(s.dialog) else { return }
+    if sel.folder != folder { return }
+    s.dialog.loading_folders = false
+    if !problem.is_empty() {
+        s.dialog.error = problem.clone()
+        return
+    }
+    s.dialog.folders = if folders.is_empty() { [root_folder()] } else { folders.clone() }
+    s.dialog.folder_roll = .{ at: .Some(0) }
+}
+
+/// Handles dialog interaction without performing any I/O.
+pub fn on(mut s: State, move msg: Msg, open_folder: str, open_folders: Vec<FolderChoice>) -> Action {
+    if !s.dialog.open || s.dialog.saving { return .None }
+    match move msg {
+        .Close => {
+            s.dialog = Dialog {}
+            .Closed
+        }
+        .Name(change) => {
+            let _ = s.dialog.name.apply_change(change)
+            s.dialog.error = ""
+            .None
+        }
+        .PickExisting => {
+            s.dialog.picking = .Some(.Open)
+            .None
+        }
+        .PickNew => {
+            s.dialog.picking = .Some(.New)
+            .None
+        }
+        .TargetTurn { turn, height } => {
+            let prev = s.dialog.target_roll.at
+            if widget.roll.turned(mut s.dialog.target_roll, turn, s.dialog.targets.len(), height) is .Some(row) && prev != .Some(row) {
+                s.dialog.error = ""
+                if select_target(mut s.dialog, row, open_folder, open_folders) is .Some(folder) { return .LoadFolders(folder) }
+            }
+            .None
+        }
+        .FolderTurn { turn, height } => {
+            let _ = widget.roll.turned(mut s.dialog.folder_roll, turn, s.dialog.folders.len(), height)
+            s.dialog.error = ""
+            .None
+        }
+        .Confirm => {
+            let name = s.dialog.name.value.trim().clone()
+            if name.is_empty() { s.dialog.error = "กรุณาใส่ชื่อ request"; return .None }
+            let (target_collection, create_collection) = match selected_target(s.dialog) {
+                .Some(target) => (target.folder.clone(), target.fresh)
+                .None => {
+                    s.dialog.error = "กรุณาเลือกหรือสร้าง collection ก่อน"
+                    return .None
+                }
+            }
+            if s.dialog.loading_folders { s.dialog.error = "กำลังอ่านรายการโฟลเดอร์ ลองอีกครั้ง"; return .None }
+            let folder = selected_folder(s.dialog)
+            s.dialog.saving = true
+            s.dialog.error = ""
+            .Save { tab: s.dialog.tab, name, target_collection, target_folder: folder, create_collection }
+        }
+    }
+}
+
+priv fn select_target(mut d: Dialog, at: u64, open_folder: str, open_folders: Vec<FolderChoice>) -> Option<str> {
+    if at >= d.targets.len() { return .None }
+    let t = d.targets[at]
+    d.folder_roll = .{ at: .Some(0) }
+    if t.fresh {
+        d.folders = [root_folder()]
+        d.loading_folders = false
+        return .None
+    }
+    if t.folder == open_folder && !open_folder.is_empty() {
+        d.folders = if open_folders.is_empty() { [root_folder()] } else { open_folders.clone() }
+        d.loading_folders = false
+        return .None
+    }
+    d.folders = [root_folder()]
+    d.loading_folders = true
+    .Some(t.folder.clone())
+}
+
+priv fn selected_target(d: Dialog) -> Option<view Target> from { d } {
+    let at = d.target_roll.at?
+    if at < d.targets.len() { .Some(d.targets[at]) } else { .None }
+}
+
+priv fn selected_folder(d: Dialog) -> str {
+    let .Some(at) = d.folder_roll.at else { return "" }
+    if at < d.folders.len() { d.folders[at].path.clone() } else { "" }
+}

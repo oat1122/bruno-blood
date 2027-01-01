@@ -6,10 +6,26 @@ priv fn execute(mut s: State, intent: desktop.notice.Intent, mut c: ui.Cmds<Msg>
         .Environments => leave_environments(mut s, mut c)
         .Close(id) => shut(mut s, id)
         .CloseAll => for id in [tab.id for tab in s.tabs.opened] { shut(mut s, id) }
-        .Delete(id) => if !is_opening(s, mut c) { change(mut s, .Delete(id)) }
+        .Delete(id) => if !is_opening(s, mut c) { change_in(mut s, id, .Delete(id)) }
+        .DeleteMany => execute_delete_many(mut s, mut c)
+        .Ignore(id) => if !is_opening(s, mut c) { change_in(mut s, id, .IgnoreFolder(id)) }
         .Rename(id) => {
             let name = s.notices.name.value.trim().clone()
-            if s.tree.item(id) is .Some(item) && item.name != name && !is_opening(s, mut c) { change(mut s, .Rename { id, name }) }
+            let file = if s.notices.file_edited { s.notices.file.value.trim().clone() } else { "" }
+            if s.tree.example_ref(id) is .Some(ex) {
+                if !name.is_empty() { trigger_example(mut s, ex.request, ex.index, .Open, name, mut c) }
+                return
+            }
+            let .Some(item) = s.tree.item(id) else { return }
+            if is_opening(s, mut c) { return }
+            if s.tree.is_root(id) {
+                if item.name != name { change_in(mut s, id, .RenameCollection { name }) }
+                return
+            }
+            let (cur_stem, _) = split_file_stem(item)
+            if item.name != name || (!file.is_empty() && file != cur_stem) {
+                change_in(mut s, id, .Rename { id, name, file })
+            }
         }
         .Choose(.Clone) => open_clone(mut s, mut c)
         .Choose(action) => scoped(mut c, workspace_msg) { mut child => desktop.workspace.on(mut s.workspace, action, mut child) }
@@ -20,16 +36,34 @@ priv fn dialog(mut s: State, d: desktop.notice.Dialog, mut c: ui.Cmds<Msg>) {
     scoped(mut c, notice_msg) { mut child => desktop.notice.push(mut s.notices, d, s.focus, mut child) }
 }
 
+priv fn split_file_stem(item: model.Item) -> (str, str) {
+    let base = std.path.file_name(item.path) ?? item.path.clone()
+    if item.kind is .Folder { return (base, "") }
+    for ext in [".api", ".lua", ".js"] {
+        if base.ends_with(ext) { return (base[..base.len() - ext.len()].clone(), ext.clone()) }
+    }
+    (base, "")
+}
+
 priv fn ask_name(mut s: State, id: model.Id, mut c: ui.Cmds<Msg>) {
+    if s.tree.example(id) is .Some(ex) {
+        let name = ex.name.clone()
+        scoped(mut c, notice_msg) { mut child => desktop.notice.rename(mut s.notices, id, name, s.focus, mut child, "", false, "", true) }
+        return
+    }
     let .Some(item) = s.tree.item(id) else { return }
     let name = item.name.clone()
-    scoped(mut c, notice_msg) { mut child => desktop.notice.rename(mut s.notices, id, name, s.focus, mut child) }
+    let is_root = s.tree.is_root(id)
+    let is_folder = item.kind is .Folder
+    let (stem, ext) = split_file_stem(item)
+    scoped(mut c, notice_msg) { mut child => desktop.notice.rename(mut s.notices, id, name, s.focus, mut child, stem, is_folder, ext, is_root) }
 }
 
 priv fn guard_close(mut s: State, intent: desktop.notice.Intent, mut c: ui.Cmds<Msg>) {
     let ask = if intent is .Close(id) { is_touched(s, id) }
         else if intent is .CloseAll { s.tabs.opened.any({ tab => is_touched(s, tab.id) }) }
         else if intent is .Environments { s.environments.is_dirty() }
+        else if intent is .Choose(_) { dirty(s) || unread(s).any({ id => !is_scratch(s, id) }) }
         else { dirty(s) || !unread(s).is_empty() || intent is .Quit && (desktop.mock.is_stuck(s.mocks) || s.cookies.open && desktop.cookie.is_changed(s.cookies) || desktop.openapi.spec.is_dirty(s.spec)) }
     if ask { dialog(mut s, .Discard(intent), mut c) } else { execute(mut s, intent, mut c) }
 }
@@ -37,20 +71,52 @@ priv fn guard_close(mut s: State, intent: desktop.notice.Intent, mut c: ui.Cmds<
 priv fn tree_action(mut s: State, move m: desktop.sidebar.Msg, mut c: ui.Cmds<Msg>) {
     let before: Option<Vec<model.Item>> = if m is .Up { .. } && (is_changing(s) || s.loading != 0) { .Some(s.tree.items.clone()) } else { .None }
     let action = scoped(mut c, tree_msg) { mut child => desktop.sidebar.on(mut s.tree, move m, mut child) }
-    match action {
+    match move action {
         .None => {}
         .Moved(_) if before.is_some() => {
             desktop.sidebar.replace(mut s.tree, before ?? [])
             if !is_opening(s, mut c) { c.send(.Notice(.Show(.Error("ยังบันทึกการเปลี่ยนก่อนหน้าอยู่ ลากใหม่อีกครั้ง")))) }
         }
-        .Moved(id) => { s.revision += 1; change(mut s, .Arrange(id)) }
+        .Moved(id) => { s.revision += 1; change_in(mut s, id, .Arrange(id)) }
+        .Move(plan) => {
+            if before.is_some() {
+                desktop.sidebar.replace(mut s.tree, before ?? [])
+                if !is_opening(s, mut c) { c.send(.Notice(.Show(.Error("ยังบันทึกการเปลี่ยนก่อนหน้าอยู่ ลากใหม่อีกครั้ง")))) }
+                return
+            }
+            if plan.cross { move_across(mut s, plan, mut c) }
+            else if !plan.ids.is_empty() {
+                s.revision += 1
+                if plan.ids.len() == 1 { change_in(mut s, plan.ids[0], .Arrange(plan.ids[0])) }
+                else { change_in(mut s, plan.ids[0], .ArrangeMany(plan.ids)) }
+            }
+        }
+        .Mount { id, folder } => mount_root(mut s, id, folder)
+        .MountMany(list) => for (id, folder) in list { mount_root(mut s, id, folder) }
+        .FetchMember(remote) => if !remote.is_empty() {
+            if s.workspace.members.find({ mem => mem.remote == remote }) is .Some(mem) { fetch(mut s, mem.clone(), mut c) }
+        } else { c.send(.Notice(.Show(.Error("ไม่พบโฟลเดอร์ของ collection นี้บนเครื่อง")))) }
         .Menu { id, point } => show_menu(mut s, .Row(id), .Mouse(point), mut c)
+        .BulkMenu { point } => show_menu(mut s, .Bulk, .Mouse(point), mut c)
         .Open(id) => open_item(mut s, id, mut c)
+        .OpenExample { request, index } => trigger_example(mut s, request, index, .Open, "", mut c)
+        .Copy => copy_selected(mut s, mut c)
+        .Paste => paste_at(mut s, s.tree.current, mut c)
+        .Delete => ask_delete_selected(mut s, mut c)
     }
 }
 
-/// Opens the tab of an item, or says why its file cannot be read.
+/// Opens the tab of an item, or says why its file cannot be read. Switches collection when opening from another workspace member.
 priv fn open_item(mut s: State, id: model.Id, mut c: ui.Cmds<Msg>) {
+    if !s.tree.is_active_item(id) {
+        let .Some(item) = s.tree.item(id) else { return }
+        let folder = s.tree.folder_of(id)
+        if folder.is_empty() || folder == s.workspace.folder || is_opening(s, mut c) { return }
+        s.switch_open = .Some(SwitchOpen { folder: folder.clone(), path: desktop.catalog.file_path(item) })
+        s.heading = folder
+        c.send(.Workspace(.Go))
+        return
+    }
     if s.tree.item(id) is .Some(item) && item.problem is .Some(p) {
         c.send(.Notice(.Show(.Error("${item.name} · ${p.kind} · ${p.line}"))))
     } else { open_tab(mut s, id) }
@@ -61,13 +127,14 @@ priv fn http(mut s: State, id: model.Id, move msg: desktop.request.http.Msg, mut
     if msg is .Rpc(_) { if move msg is .Rpc(m) { rpc_event(mut s, id, move m, mut c) }; return }
     if s.documents[i].editor.rpc.is_empty() && takes_paste(mut s, i, msg) { return }
     if msg is .Graph(_) { if move msg is .Graph(m) { schema_event(mut s, id, move m, mut c) }; return }
+    let was_sample = msg is .Sample(_)
     let action = scoped(mut c, |move m: desktop.request.http.Msg| -> Msg { .Http { id, msg: m } }) {
         mut child => desktop.request.http.on(mut s.documents[i].editor, move msg, mut child)
     }
     let .Some(at) = s.tabs.find(id) else { return }
     let running = s.tabs.opened[at].run != 0
     match action {
-        .Changed => edited(mut s, id)
+        .Changed => { edited(mut s, id); if was_sample { sync_request_examples(mut s, id) } }
         .Visit(address) if is_clear(s) => s.links.push(move address)
         // A dialog is above the request, and the request may have ended before the click on Cancel.
         .Send if !running && is_clear(s) => c.send(.Send(id))
@@ -75,6 +142,7 @@ priv fn http(mut s: State, id: model.Id, move msg: desktop.request.http.Msg, mut
         .Cancel if running => c.send(.Send(id))
         .Say if is_clear(s) => if rpc_at(s, id) is .Some(index) { rpc_send(mut s, id, index, mut c) } else { say_message(mut s, id, mut c) }
         .Try if !running && is_clear(s) => c.send(.Try(id))
+        .CodeExample(index) if is_clear(s) => open_example_code(mut s, id, index, mut c)
         .Token(aim) if !running && is_clear(s) => set_off(mut s, id, aim, mut c)
         _ => {}
     }
@@ -193,6 +261,8 @@ priv fn handle(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) {
         .Card(m) => card_event(mut s, move m, mut c)
         .Search => open_search(mut s, mut c)
         .Start(m) => start_event(mut s, move m, mut c)
+        .Scratch(m) => scratch_event(mut s, move m, mut c)
+        .ScratchKeep(due) => scratch_keep_due(mut s, due)
         .Exchange(m) => exchange_event(mut s, move m, mut c)
         .Searching(m) => search_event(mut s, move m, mut c)
         .Zoom(larger) => change_zoom(mut s, larger)
@@ -203,10 +273,12 @@ priv fn handle(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) {
             if action is .Some(intent) {
                 if intent is .Quit | .Choose(_) { give_up(mut s) }
                 if intent is .Quit { desktop.openapi.spec.give_up(mut s.spec) }
-                if intent is .Quit && s.wishes.any({ wish => wish is .Environments { .. } }) { leave_environments(mut s, mut c) }
+                if intent is .Quit && s.wishes.any({ wish => wish is .Environments { .. } | .DotEnvs(_) }) { leave_environments(mut s, mut c) }
                 execute(mut s, intent, mut c)
             }
         }
+        .TreeInfo(m) => tree_info_event(mut s, m, mut c)
+        .TreeClone(m) => tree_clone_event(mut s, move m, mut c)
         .Popup { owner, anchor } => show_menu(mut s, owner, anchor, mut c)
         .Menu(m) => menu_action(mut s, move m, mut c)
         .Find => { s.frame.folded = false; c.focus(desktop.sidebar.root().child("find").child("query")) }

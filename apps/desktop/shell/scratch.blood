@@ -1,0 +1,178 @@
+// Scratch (untitled) requests in the window: open without a collection, autokeep, recall, and survive collection loads.
+namespace desktop.shell
+
+/// Configures the private scratch home folder and kicks off startup recall of any unsaved scratches.
+pub fn start_scratch(mut s: State, home: str, stamp: u64) {
+    s.scratch.home = home.clone()
+    s.scratch.stamp = stamp
+    if !home.is_empty() { s.pending.push(.Scratch(.Recall { home: home.clone(), ids: s.ids.split(1000000) })) }
+}
+
+priv fn scratch_msg(move m: desktop.scratch.Msg) -> Msg { .Scratch(move m) }
+
+priv fn is_scratch(s: State, id: model.Id) -> bool { desktop.scratch.is_scratch(s.scratch, id) }
+
+priv fn scratch_writing(s: State) -> bool { desktop.scratch.is_busy(s.scratch) }
+
+priv fn active_scratch(s: State) -> str { desktop.scratch.name_of(s.scratch, s.tabs.active) }
+
+priv fn next_scratch_name(s: State) -> str {
+    let base = "request ใหม่"
+    if !s.tabs.opened.any({ tab => tab.name == base }) { return base }
+    let n = 2u64
+    while s.tabs.opened.any({ tab => tab.name == "$base $n" }) { n += 1 }
+    "$base $n"
+}
+
+/// Opens a new untitled scratch tab of `kind` that can be edited and sent immediately.
+priv fn open_scratch(mut s: State, kind: model.RequestKind, mut c: ui.Cmds<Msg>) {
+    let id = s.ids.next()
+    let name = next_scratch_name(s)
+    let req = collection.format.blank_request(kind)
+    req.id = id
+    req.name = name.clone()
+    if s.workspace.collection.id.exists() {
+        let presets = s.workspace.collection.config.presets
+        if kind == presets.kind && !presets.url.is_empty() { req.url = presets.url.clone() }
+    }
+    let _ = desktop.scratch.register(mut s.scratch, id)
+    let tab = desktop.tabs.Tab { id, kind, name, path: "", method: req.method.clone(), settled: s.ids.next().number() }
+    desktop.tabs.open(mut s.tabs, move tab)
+    attach(mut s, move req, "", "")
+    inherit(mut s, id)
+    c.focus(address_place().child("url").child("value").child("text"))
+}
+
+priv fn scratch_edited(mut s: State, id: model.Id) { desktop.scratch.note_edit(mut s.scratch, id, s.now) }
+
+/// Runs any autokeep whose 0.5 s debounce deadline has arrived.
+priv fn scratch_keep_due(mut s: State, due: u64) {
+    for i in 0..s.scratch.entries.len() {
+        let e = s.scratch.entries[i]
+        if e.busy || e.failed { continue }
+        if e.due is .Some(t) && t <= due { keep_scratch_at(mut s, i) }
+    }
+}
+
+/// Immediately flushes all scratches with pending edits (used before quitting or switching collections).
+priv fn flush_scratches(mut s: State) {
+    for i in 0..s.scratch.entries.len() {
+        if !s.scratch.entries[i].busy && s.scratch.entries[i].due.is_some() { keep_scratch_at(mut s, i) }
+    }
+}
+
+priv fn keep_scratch_at(mut s: State, i: u64) {
+    let id = s.scratch.entries[i].id
+    let name = s.scratch.entries[i].name.clone()
+    s.scratch.entries[i].due = .None
+    s.scratch.entries[i].failed = false
+    let .Some(doc_i) = document(s, id) else { return }
+    if s.scratch.home.is_empty() { return }
+    s.scratch.entries[i].busy = true
+    s.scratch.entries[i].on_disk = true
+    let edits = s.documents[doc_i].edits
+    s.scratch.entries[i].kept = edits
+    let req = s.documents[doc_i].editor.document.clone()
+    let was_api = s.documents[doc_i].api.clone()
+    let was_lua = s.documents[doc_i].lua.clone()
+    s.pending.push(.Scratch(.Keep { home: s.scratch.home.clone(), name, id, edits, request: move req, was_api, was_lua }))
+}
+
+/// Unregisters a scratch tab on explicit close and schedules deletion of its files and Keychain entries.
+priv fn drop_scratch(mut s: State, id: model.Id) -> bool {
+    let .Some(entry) = desktop.scratch.remove(mut s.scratch, id) else { return false }
+    if entry.on_disk && !s.scratch.home.is_empty() {
+        s.pending.push(.Scratch(.Drop { home: s.scratch.home.clone(), name: entry.name }))
+    }
+    true
+}
+
+priv fn scratch_recalled(mut s: State, move items: Vec<desktop.scratch.RecalledItem>, move notes: Vec<desktop.notice.Note>, problem: str, mut c: ui.Cmds<Msg>) {
+    let want = s.session.scratch.clone()
+    let focus_id = model.Id.none()
+    let first_id = model.Id.none()
+    for item in move items {
+        if desktop.scratch.find_name(s.scratch, item.name).is_some() { continue }
+        let id = s.ids.next()
+        let req = model.Request { id, ..move item.request }
+        let name = if req.name.is_empty() { next_scratch_name(s) } else { req.name.clone() }
+        req.name = name.clone()
+        desktop.scratch.register_recalled(mut s.scratch, id, item.name.clone())
+        let tab = desktop.tabs.Tab { id, kind: req.kind, name, path: "", method: req.method.clone(), dirty: true, settled: s.ids.next().number() }
+        let prev = s.tabs.active
+        desktop.tabs.open(mut s.tabs, move tab)
+        if prev.exists() { s.tabs.active = prev }
+        attach(mut s, move req, item.api, item.lua)
+        inherit(mut s, id)
+        if !first_id.exists() { first_id = id }
+        if !want.is_empty() && item.name == want { focus_id = id }
+    }
+    if focus_id.exists() { s.tabs.active = focus_id }
+    else if !s.tabs.active.exists() && first_id.exists() { s.tabs.active = first_id }
+    if !problem.is_empty() { c.send(.Notice(.Show(.Error(problem.clone())))) }
+    else if !notes.is_empty() { show_notes(mut s, move notes, mut c) }
+}
+
+priv fn scratch_kept(mut s: State, id: model.Id, edits: u64, api: str, lua: str, problem: str, mut c: ui.Cmds<Msg>) {
+    let .Some(i) = desktop.scratch.find(s.scratch, id) else { return }
+    s.scratch.entries[i].busy = false
+    if !problem.is_empty() {
+        s.scratch.entries[i].failed = true
+        stay(mut s)
+        c.send(.Notice(.Show(.Error("บันทึก request ชั่วคราวไม่ได้: $problem"))))
+        return
+    }
+    if document(s, id) is .Some(doc_i) {
+        s.documents[doc_i].api = api.clone()
+        s.documents[doc_i].lua = lua.clone()
+    }
+    if s.wishes.any({ w => w is .Leave(_) }) && s.scratch.entries[i].due.is_some() { keep_scratch_at(mut s, i) }
+    else if document(s, id) is .Some(doc_i) && s.documents[doc_i].edits == edits { s.scratch.entries[i].due = .None }
+}
+
+/// Preserves scratch tabs and any newly landed tab across `.Loaded`, keeping their ids and replies intact.
+priv fn keep_across_load(mut s: State, move bundle: Loaded) -> Vec<desktop.notice.Note> {
+    let landing = s.scratch.landing.take()
+    let landed_id = model.Id.none()
+    let landed_path = ""
+    if landing is .Some(land) && land.folder == bundle.data.info.folder {
+        if bundle.tree.items.find_index({ item => item.path == land.path }) is .Some(at) {
+            let old = bundle.tree.items[at].id
+            bundle.tree.items[at].id = land.id
+            for tab_id in mut bundle.data.initial_tabs { if tab_id == old { tab_id = land.id } }
+            for row in mut bundle.data.examples { if row.0 == old { row.0 = land.id } }
+            desktop.sidebar.refresh(mut bundle.tree)
+            landed_id = land.id
+            landed_path = land.path.clone()
+        }
+    }
+    let kept: Vec<model.Id> = []
+    for tab in s.tabs.opened {
+        if is_scratch(s, tab.id) || (landed_id.exists() && tab.id == landed_id) { kept.push(tab.id) }
+        else { desktop.response.forget(mut s.replies, tab.id) }
+    }
+    s.documents.retain { doc => kept.contains(doc.editor.document.id) }
+    let kept_tabs: Vec<desktop.tabs.Tab> = [tab.clone() for tab in s.tabs.opened if kept.contains(tab.id)]
+    s.tabs = desktop.tabs.initial()
+    s.tabs.opened = move kept_tabs
+    if !landed_path.is_empty() {
+        s.session.tabs.retain { p => p != landed_path }
+        bundle.data.initial_tabs.retain { id => id != landed_id }
+    }
+    let notes = std.mem.take(mut bundle.data.notes)
+    let examples = bundle.data.examples.clone()
+    take_tree(mut s, move bundle.tree, move bundle.data.info, examples)
+    restore_tabs(mut s, bundle.data.initial_tabs)
+    if landed_id.exists() {
+        s.tabs.active = landed_id
+        s.tree.current = landed_id
+        desktop.sidebar.show(mut s.tree, landed_id)
+    } else if !s.session.scratch.is_empty() && desktop.scratch.find_name(s.scratch, s.session.scratch) is .Some(si) {
+        s.tabs.active = s.scratch.entries[si].id
+    } else if !s.tabs.active.exists() && !s.tabs.opened.is_empty() {
+        s.tabs.active = s.tabs.opened[s.tabs.opened.len() - 1].id
+    }
+    for id in kept { inherit(mut s, id) }
+    tell_names(mut s)
+    notes
+}

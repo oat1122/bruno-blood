@@ -1,0 +1,122 @@
+// Extended tree operations: multi-select arrange/delete, paste, ignore, app creation, clone collection, lazy mount, cross-collection move and stats.
+namespace desktop.catalog
+
+priv struct ApplyExtra {
+    added: str = ""
+    stripped_secrets: bool = false
+    cloned_path: str = ""
+}
+
+priv fn apply_extra(folder: str, mut items: Vec<model.Item>, change: Change, mut problem: str) -> ApplyExtra
+    needs { model.contract.Files, model.contract.Secrets, std.tasks.Tasks } fails { collection.edit.Error } {
+    let out = ApplyExtra {}
+    match change {
+        .ArrangeMany(ids) => {
+            if ids.is_empty() { return out }
+            let paths: Vec<str> = []
+            let dest_dir = ""
+            for id in ids {
+                let .Some(i) = index_of(items, id) else { continue }
+                let .Some(parent) = index_of(items, items[i].parent) else { continue }
+                if dest_dir.is_empty() { dest_dir = full(folder, items[parent].path) }
+                paths.push(full(folder, items[i].path))
+            }
+            if paths.is_empty() || dest_dir.is_empty() { return out }
+            let (moved, _) = collection.edit.move_many(paths.clone(), dest_dir, false)?
+            for k in 0..std.num.min(paths.len(), moved.len()) {
+                repath(mut items, relative(folder, paths[k]), relative(folder, moved[k]))
+            }
+            for id in ids { let _ = try number(folder, items, id) }
+        }
+        .RenameCollection { name } => collection.edit.rename_collection(folder, name)?
+        .Paste { sources, dest_id } => {
+            let dest_dir = full(folder, home(items, dest_id))
+            let copies = collection.edit.copy_into(sources, dest_dir)?
+            if !copies.is_empty() { out.added = relative(folder, copies[0].path) }
+            out.stripped_secrets = copies.any({ c => !c.secrets.is_empty() })
+        }
+        .DeleteMany(ids) => {
+            let paths: Vec<str> = []
+            for id in ids {
+                if index_of(items, id) is .Some(i) && !items[i].path.is_empty() { paths.push(full(folder, items[i].path)) }
+            }
+            if !paths.is_empty() { collection.edit.delete_many(paths)? }
+        }
+        .IgnoreFolder(id) => {
+            let .Some(i) = index_of(items, id) else { return out }
+            collection.edit.ignore_folder(folder, items[i].path)?
+        }
+        .AddApp(id) => {
+            let document: collection.format.Document = .App(model.AppFile { name: "New app" })
+            out.added = relative(folder, collection.edit.create(full(folder, home(items, id)), mut document)?)
+        }
+        .CloneCollection { into, folder_name, new_name } => {
+            let copy = collection.edit.clone_collection(folder, into, folder_name, new_name)?
+            out.cloned_path = copy.path.clone()
+            out.stripped_secrets = !copy.secrets.is_empty()
+            join(copy.path, new_name)
+        }
+        _ => {}
+    }
+    out
+}
+
+priv fn mount_collection(cache: str, known: Shared<Mutex<Map<str, collection.open.Index>>>, chosen: str, root: model.Id, mut ids: model.Ids) -> Result<Mounted, str>
+    needs { model.contract.Files, std.tasks.Tasks } {
+    let path = real_folder(chosen)
+    let shelf = store.disk.Shelf { folder: cache.clone() }
+    let index = known.with_mutex { mut all => all.remove(path) } ?? collection.open.recall(shelf, path)
+    let tree = try { collection.edit.open(path, mut index, [], mut ids)? } catch { e => return .Err(why(e)) }
+    if tree.read > 0 { let _ = try collection.open.remember(shelf, path, index) }
+    known.with_mutex { mut all => all.insert(path.clone(), index) }
+    let root_item = model.Item { id: root, kind: .Folder, name: tree.name.clone(), path: "", problem: tree.problem.clone() }
+    .Ok(Mounted { items: under_root(root_item, tree.items), examples: tree.examples })
+}
+
+priv fn move_across_collections(
+    known: Shared<Mutex<Map<str, collection.open.Index>>>
+    src_folder: str, src_items: Vec<model.Item>, ids: Vec<model.Id>
+    dest_folder: str, dest_items: Vec<model.Item>, dest_parent: str
+    src_opened: Vec<Opened>, mut next_ids: model.Ids
+) -> MovedAcross needs { model.contract.Files, std.tasks.Tasks } {
+    let out = MovedAcross { source_items: src_items.clone(), dest_items: dest_items.clone() }
+    if src_items.is_empty() || dest_items.is_empty() || ids.is_empty() { return out }
+    let paths: Vec<str> = []
+    for id in ids {
+        if index_of(src_items, id) is .Some(i) && !src_items[i].path.is_empty() {
+            paths.push(full(src_folder, src_items[i].path))
+        }
+    }
+    if paths.is_empty() { return out }
+    let dest_dir = full(dest_folder, dest_parent)
+    let moved = try collection.edit.move_many(paths, dest_dir, true)
+    match moved {
+        .Ok((_, stripped)) => out.stripped_secrets = stripped
+        .Err(e) => { out.problem = reason(e); return out }
+    }
+    let src_idx = known.with_mutex { mut all => all.remove(src_folder) } ?? collection.open.Index.empty()
+    let src_again = rescan(src_folder, src_items[0].clone(), src_items, mut src_idx, mut next_ids)
+    known.with_mutex { mut all => all.insert(src_folder.clone(), src_idx) }
+    out.source_items = src_again.0
+    out.source_examples = src_again.1
+    if !src_again.2.is_empty() { out.problem = src_again.2 }
+    let dest_idx = known.with_mutex { mut all => all.remove(dest_folder) } ?? collection.open.Index.empty()
+    let dest_again = rescan(dest_folder, dest_items[0].clone(), dest_items, mut dest_idx, mut next_ids)
+    known.with_mutex { mut all => all.insert(dest_folder.clone(), dest_idx) }
+    out.dest_items = dest_again.0
+    out.dest_examples = dest_again.1
+    if out.problem.is_empty() && !dest_again.2.is_empty() { out.problem = dest_again.2 }
+    for doc in src_opened {
+        let .Some(i) = index_of(out.source_items, doc.id) else { continue }
+        let path = file_path(out.source_items[i])
+        if on_disk("$src_folder/$path") is .Some(api) { out.opened.push(Opened { id: doc.id, path, api }) }
+    }
+    out
+}
+
+priv fn item_info_of(folder: str, path: str) -> Result<collection.edit.ItemStats, str> needs { model.contract.Files } {
+    match try collection.edit.item_stats(folder, path) {
+        .Ok(stats) => .Ok(stats)
+        .Err(e) => .Err(reason(e))
+    }
+}

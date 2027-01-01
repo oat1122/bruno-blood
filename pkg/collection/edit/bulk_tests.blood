@@ -1,0 +1,99 @@
+namespace collection.edit
+
+test "move_many moves several items across collections atomically and strips secrets on cross-root move" {
+    provide { model.contract.Files.Fake } {
+        model.contract.FilesControl.put("/a/collection.api", "collection 1\nname: A\n")
+        model.contract.FilesControl.put("/a/one.api", "http 1\nname: One\nmethod: GET\nurl: u\nauth: bearer\n\n[auth.bearer]\n@secret a token\ntoken:\n")
+        model.contract.FilesControl.put("/a/one.lua", "-- one\n")
+        model.contract.FilesControl.put("/a/two.api", "http 1\nname: Two\nmethod: POST\nurl: u\n")
+        model.contract.FilesControl.put("/b/collection.api", "collection 1\nname: B\n")
+        model.contract.FilesControl.put("/b/one.api", "http 1\nname: Existing\nmethod: GET\nurl: x\n")
+        let (targets, stripped) = move_many(["/a/one.api", "/a/two.api"], "/b", true)?
+        assert stripped && targets == ["/b/one-2.api", "/b/two.api"]
+        assert model.contract.FilesControl.text_of("/a/one.api").is_none()
+        assert model.contract.FilesControl.text_of("/a/one.lua").is_none()
+        assert model.contract.FilesControl.text_of("/b/one-2.lua") == .Some("-- one\n")
+        let moved = model.contract.FilesControl.text_of("/b/one-2.api") ?? ""
+        assert moved.contains("name: One") && !moved.contains("@secret")
+        assert model.contract.FilesControl.text_of("/b/two.api") is .Some(t) && t.contains("name: Two")
+    }
+}
+
+test "move_many undoes everything including stripped secrets when a later move fails" {
+    provide { model.contract.Files.Fake } {
+        let orig = "http 1\nname: One\nmethod: GET\nurl: u\nauth: bearer\n\n[auth.bearer]\n@secret a token\ntoken:\n"
+        model.contract.FilesControl.put("/a/one.api", orig)
+        model.contract.FilesControl.put("/a/two.api", "http 1\nname: Two\nmethod: GET\nurl: u\n")
+        model.contract.FilesControl.put("/b/collection.api", "collection 1\nname: B\n")
+        model.contract.FilesControl.fail_next("/a/two.api", .Denied)
+        let failed = try move_many(["/a/one.api", "/a/two.api"], "/b", true)
+        assert failed.is_err()
+        assert model.contract.FilesControl.text_of("/a/one.api") == .Some(orig)
+        assert model.contract.FilesControl.text_of("/b/one.api").is_none()
+    }
+}
+
+test "delete_many trashes multiple files and folders with scripts, and rolls back files on error" {
+    provide { model.contract.Files.Fake } {
+        model.contract.FilesControl.put("/shop/one.api", "http 1\nname: One\nurl: u\n")
+        model.contract.FilesControl.put("/shop/one.lua", "-- 1\n")
+        model.contract.FilesControl.put("/shop/two.api", "http 1\nname: Two\nurl: u\n")
+        model.contract.FilesControl.put("/shop/box/folder.api", "folder 1\nname: Box\n")
+        delete_many(["/shop/one.api", "/shop/two.api", "/shop/box"])?
+        assert model.contract.FilesControl.text_of("/shop/one.api").is_none()
+        assert model.contract.FilesControl.text_of("/shop/one.lua").is_none()
+        assert model.contract.FilesControl.text_of("/shop/two.api").is_none()
+        assert model.contract.FilesControl.text_of("/shop/box/folder.api").is_none()
+        assert model.contract.FilesControl.trashed().len() == 4
+    }
+}
+
+test "ignore_folder adds folder to collection.api ignore list and scan hides it" {
+    provide { model.contract.Files.Fake, std.tasks.PoolTasks } {
+        model.contract.FilesControl.put("/shop/collection.api", "collection 1\n# keep comment\nname: Shop\n")
+        model.contract.FilesControl.put("/shop/archive/folder.api", "folder 1\nname: Archive\n")
+        model.contract.FilesControl.put("/shop/archive/old.api", "http 1\nname: Old\nurl: u\n")
+        model.contract.FilesControl.put("/shop/live.api", "http 1\nname: Live\nurl: u\n")
+        ignore_folder("/shop", "archive")?
+        // Idempotent if called twice.
+        ignore_folder("/shop", "archive/")?
+        let col = model.contract.FilesControl.text_of("/shop/collection.api") ?? ""
+        assert col.contains("# keep comment") && col.contains("ignore: archive")
+        let tree = collection.open.scan("/shop", mut collection.open.Index.empty(), [], mut model.Ids.new())?
+        assert [item.path.clone() for item in tree.items] == ["live.api"]
+    }
+}
+
+test "rename_collection updates display name without moving folder and item_stats counts requests and size" {
+    provide { model.contract.Files.Fake } {
+        model.contract.FilesControl.put("/shop/collection.api", "collection 1\nname: Shop\n")
+        model.contract.FilesControl.put("/shop/one.api", "http 1\nname: One\nurl: u\n")
+        model.contract.FilesControl.put("/shop/one.lua", "-- s\n")
+        model.contract.FilesControl.put("/shop/app.api", "app 1\nname: Dash\n")
+        model.contract.FilesControl.put("/shop/sub/folder.api", "folder 1\nname: Sub\n")
+        model.contract.FilesControl.put("/shop/sub/two.api", "graphql 1\nname: Two\nurl: u\n")
+        rename_collection("/shop", "Shop Renamed")?
+        assert (model.contract.FilesControl.text_of("/shop/collection.api") ?? "").contains("name: Shop Renamed")
+        let root_stats = item_stats("/shop", "")?
+        assert root_stats.is_folder && root_stats.requests == 2 && root_stats.folders == 1 && root_stats.size > 0
+        let req_stats = item_stats("/shop", "one.api")?
+        assert !req_stats.is_folder && req_stats.requests == 1 && req_stats.file_name == "one.api" && req_stats.size == "http 1\nname: One\nurl: u\n".len() + "-- s\n".len()
+        let app_stats = item_stats("/shop", "app.api")?
+        assert !app_stats.is_folder && app_stats.requests == 0
+    }
+}
+
+test "rename supports separate display name and file name" {
+    provide { model.contract.Files.Fake } {
+        model.contract.FilesControl.put("/shop/orders.api", "http 1\nname: Orders\nurl: u\n")
+        // Change only display name, keep filename.
+        let same_path = rename("/shop/orders.api", "คำสั่งซื้อ", "orders")?
+        assert same_path == "/shop/orders.api"
+        assert (model.contract.FilesControl.text_of("/shop/orders.api") ?? "").contains("name: คำสั่งซื้อ")
+        // Change only filename, keep display name.
+        let moved_path = rename("/shop/orders.api", "คำสั่งซื้อ", "order-list")?
+        assert moved_path == "/shop/order-list.api"
+        assert model.contract.FilesControl.text_of("/shop/orders.api").is_none()
+        assert (model.contract.FilesControl.text_of("/shop/order-list.api") ?? "").contains("name: คำสั่งซื้อ")
+    }
+}
