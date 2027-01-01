@@ -36,7 +36,7 @@
 | [aisafer](review/aisafer.md) | AI: สิ่งที่ออกจากเครื่อง และการซ่อนค่าลับ | Claude ตรวจแล้ว ใช้ได้ |
 | [git4r](review/git4r.md) | Git | Gemini ตรวจแล้ว · พบ 10 ข้อ (รหัสผ่านในที่อยู่แบบอีเมล 3, โปรแกรมที่รันโดยไม่ถาม 3, ชื่อพิเศษ 3, ไฟล์ index 1) แก้ครบแล้ว |
 | [ntlmr](review/ntlmr.md) | NTLM | Claude ตรวจแล้ว ใช้ได้ · ผูกบัญชีกับ connection ด้วย hash จึงไม่ใช้ข้ามบัญชี |
-| [h2r2](review/h2r2.md) | HTTP/2 | ยังไม่ตรวจ |
+| [h2r2](review/h2r2.md) | HTTP/2 | Gemini ตรวจแล้ว · พบ 11 ข้อ แก้แล้ว 9 (สถานะเกิน 599, `204` ที่ชี้ตารางหัวข้อ, ค่าลับสั้น ๆ ของ OAuth2, log ของรอบที่สอง) · 2 ข้อคงไว้เพราะเป็นกติกาที่จดไว้ใน `pkg/net/h2/README.md` |
 | [foundr](review/foundr.md) | สคริปต์กับ Bruno ให้ผลตรงกัน (D18) | Claude ตรวจแล้ว ใช้ได้ |
 | [workspacer](review/workspacer.md) | workspace | ยังไม่ตรวจ |
 | [importr](review/importr.md) · [postmanr](review/postmanr.md) · [cliimportr](review/cliimportr.md) | นำเข้าและส่งออก | Claude ตรวจแล้ว ใช้ได้ ทั้งสามใบ (รวมตัวเขียน OpenAPI และ Postman) |
