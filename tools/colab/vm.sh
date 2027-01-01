@@ -12,6 +12,13 @@ if ! command -v clang >/dev/null; then
     ln -sf "$(command -v clang-18)" /usr/local/bin/clang
 fi
 command -v rsync >/dev/null || apt-get install -y -q rsync >>/content/log/apt.txt 2>&1
+# ต้นแบบ Bruno กับซอร์สของ Blood ที่เทสต์บางตัวอ่าน
+if [ ! -d /content/bruno/packages ]; then
+    git init -q /content/bruno
+    git -C /content/bruno fetch -q --depth 1 https://github.com/usebruno/bruno.git 820a6da8d5fb4456e1c7e4a547fbc0342f8bfb8f
+    git -C /content/bruno checkout -q FETCH_HEAD
+fi
+[ -d /content/blood-src/pkg ] || git clone -q --depth 1 --branch v$version https://github.com/anomalyco/blood.git /content/blood-src
 cat >/content/job.sh <<'JOB'
 #!/bin/bash
 # job.sh <ชื่อ worktree> <เลขงาน> <คำสั่งของ blood …>
@@ -21,8 +28,9 @@ log=/content/log/$id.txt
 exec 8>/content/in/$name.lock; flock 8
 mkdir -p /content/stage/$name /content/w/$name
 new=$(mktemp -d /content/stage/$name/XXXXXX)
-tar xzf /content/in/$name.tgz -C $new && rsync -rlpc --delete $new/ /content/w/$name/ && rm -rf "$new"
+tar xzf /content/in/$name.tgz -C $new && rsync -rlpc --delete --exclude=/build --exclude=.blood $new/ /content/w/$name/ && rm -rf "$new"
 cd /content/w/$name || exit 1
+mkdir -p build; ln -sfn /content/bruno build/original; ln -sfn /content/blood-src build/blood
 while :; do
     for slot in 1 2 3; do
         flock -n -E 99 /content/slot$slot blood "$@" >$log 2>&1; code=$?
