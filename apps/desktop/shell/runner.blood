@@ -29,11 +29,10 @@ priv fn runner_event(mut s: State, move msg: desktop.runner.Msg, mut c: ui.Cmds<
 
 priv fn list_requests(mut s: State) {
     let run = s.ids.next().number()
-    let items = planned(s)
-    desktop.runner.list(mut s.runner, run, move items)
+    desktop.runner.list_source(mut s.runner, run, runner_source(s))
 }
 
-/// The tree as the runner wants it, without the row of the collection itself.
+/// The tree as the runner wants it, without the row of the collection itself, reflecting open edits to tags and parallel rules.
 priv fn planned(s: State) -> Vec<model.Item> {
     let top = model.Id.none()
     let out = Vec.with_capacity<model.Item>(s.tree.items.len())
@@ -41,26 +40,34 @@ priv fn planned(s: State) -> Vec<model.Item> {
         if item.path.is_empty() { top = item.id; continue }
         let row = item.clone()
         if row.parent == top { row.parent = model.Id.none() }
+        if document(s, row.id) is .Some(di) && s.documents[di].editor.text_file is .None {
+            row.tags = s.documents[di].editor.document.tags.clone()
+            row.parallel = s.documents[di].editor.document.parallel
+        }
         out.push(move row)
     }
     out
+}
+
+priv fn runner_source(s: State) -> desktop.runner.Source {
+    let edits = [doc.editor.document.clone() for doc in s.documents if doc.page.is_none() && doc.editor.text_file is .None]
+    let chosen = s.settings.values
+    let shared = s.workspace.shelves[SHARED].chosen
+    let request.send.Job { context, layers, workspace, .. } = honest(s, empty_job(s), shared)
+    let suspects = suspects_in(s, context.environment.id, shared)
+    desktop.runner.Source {
+        items: planned(s), context, layers, suspects, workspace, edits: move edits
+        send_cookies: chosen.send_cookies, store_cookies: chosen.store_cookies, trusted: is_trusted(s)
+    }
 }
 
 priv fn start_run(mut s: State) {
     for id in unread(s) {
         if s.runner.sends(id) && s.tree.item(id) is .Some(item) { return desktop.runner.refuse(mut s.runner, "${item.name} · $UNREAD") }
     }
-    let edits = [doc.editor.document.clone() for doc in s.documents if doc.page.is_none() && doc.editor.text_file is .None]
-    let chosen = s.settings.values
-    let shared = s.workspace.shelves[SHARED].chosen
-    let request.send.Job { context, layers, workspace, .. } = honest(s, empty_job(s), shared)
-    let suspects = suspects_in(s, context.environment.id, shared)
-    s.ran_in = context.environment.id
-    s.ran_shared = shared
-    let source = desktop.runner.Source {
-        items: planned(s), context, layers, suspects, workspace, edits: move edits
-        send_cookies: chosen.send_cookies, store_cookies: chosen.store_cookies, trusted: is_trusted(s)
-    }
+    let source = runner_source(s)
+    s.ran_in = source.context.environment.id
+    s.ran_shared = s.workspace.shelves[SHARED].chosen
     let run = s.ids.next().number()
     desktop.runner.prepare(mut s.runner, run, move source)
 }
@@ -74,4 +81,70 @@ priv fn runner_told(mut s: State, move done: desktop.runner.Done, mut c: ui.Cmds
         .Keep(changes) => if take_changes(mut s, s.ran_in, s.ran_shared, run, changes) { c.send(.Notice(.Show(.Error(desktop.response.pane.UNSAVED.clone())))) }
     }
     if s.runner.wants_list() { list_requests(mut s) }
+}
+
+/// All distinct tags in the open collection, preferring unsaved edits of open requests and folders.
+priv fn collect_tags(s: State) -> Vec<str> {
+    let seen = Set.new<str>()
+    let out: Vec<str> = []
+    for item in s.tree.items {
+        let list = if document(s, item.id) is .Some(di) && s.documents[di].editor.text_file is .None {
+            s.documents[di].editor.document.tags.clone()
+        } else { item.tags.clone() }
+        for raw in list {
+            let name = raw.trim()
+            if !name.is_empty() && seen.insert(name.clone()) { out.push(name.clone()) }
+        }
+    }
+    for doc in s.documents {
+        if !(doc.editor.text_file is .None) { continue }
+        for raw in doc.editor.document.tags {
+            let name = raw.trim()
+            if !name.is_empty() && seen.insert(name.clone()) { out.push(name.clone()) }
+        }
+    }
+    out.sort()
+    out
+}
+
+/// `(folder_name, tag)` inherited by `id` from its ancestor folders, nearest folder first.
+priv fn inherited_tags_of(s: State, id: model.Id) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let seen = Set.new<str>()
+    let .Some(item) = s.tree.item(id) else { return out }
+    let parent = item.parent
+    while parent.exists() {
+        let .Some(folder) = s.tree.item(parent) else { break }
+        if !folder.path.is_empty() {
+            let list = if document(s, folder.id) is .Some(di) { s.documents[di].editor.document.tags.clone() } else { folder.tags.clone() }
+            for raw in list {
+                let name = raw.trim()
+                if !name.is_empty() && seen.insert(name.clone()) { out.push((folder.name.clone(), name.clone())) }
+            }
+        }
+        parent = folder.parent
+    }
+    out
+}
+
+/// Refreshes offered collection tags and inherited folder tags for one open request editor.
+priv fn tell_tags_of(mut s: State, id: model.Id) {
+    let .Some(i) = document(s, id) else { return }
+    if s.documents[i].page.is_some() || !(s.documents[i].editor.text_file is .None) { return }
+    let all = collect_tags(s)
+    let inherited = inherited_tags_of(s, id)
+    if s.documents[i].editor.collection_tags != all { s.documents[i].editor.collection_tags = move all }
+    if s.documents[i].editor.inherited_tags != inherited { s.documents[i].editor.inherited_tags = move inherited }
+}
+
+/// Refreshes offered collection tags and inherited folder tags for every open request editor.
+priv fn tell_tags_all(mut s: State) {
+    let all = collect_tags(s)
+    for id in [doc.editor.document.id for doc in s.documents] {
+        let .Some(i) = document(s, id) else { continue }
+        if s.documents[i].page.is_some() || !(s.documents[i].editor.text_file is .None) { continue }
+        let inherited = inherited_tags_of(s, id)
+        if s.documents[i].editor.collection_tags != all { s.documents[i].editor.collection_tags = all.clone() }
+        if s.documents[i].editor.inherited_tags != inherited { s.documents[i].editor.inherited_tags = move inherited }
+    }
 }
