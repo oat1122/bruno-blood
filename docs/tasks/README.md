@@ -34,7 +34,7 @@
 | ใบตรวจ | เรื่อง | ผล |
 |---|---|---|
 | [aisafer](review/aisafer.md) | AI: สิ่งที่ออกจากเครื่อง และการซ่อนค่าลับ | Claude ตรวจแล้ว ใช้ได้ |
-| [git4r](review/git4r.md) | Git | ยังไม่ตรวจ |
+| [git4r](review/git4r.md) | Git | Gemini ตรวจแล้ว · พบ 10 ข้อ (รหัสผ่านในที่อยู่แบบอีเมล 3, โปรแกรมที่รันโดยไม่ถาม 3, ชื่อพิเศษ 3, ไฟล์ index 1) แก้ครบแล้ว |
 | [ntlmr](review/ntlmr.md) | NTLM | Claude ตรวจแล้ว ใช้ได้ · ผูกบัญชีกับ connection ด้วย hash จึงไม่ใช้ข้ามบัญชี |
 | [h2r2](review/h2r2.md) | HTTP/2 | ยังไม่ตรวจ |
 | [foundr](review/foundr.md) | สคริปต์กับ Bruno ให้ผลตรงกัน (D18) | Claude ตรวจแล้ว ใช้ได้ |
