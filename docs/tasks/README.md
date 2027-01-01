@@ -14,16 +14,16 @@
 | 3 | [tree](tree.md) | คัดลอก เลือกหลายแถว และลากข้าม collection | เสร็จ · Gemini เขียน Claude ตรวจ |
 | 4 | [envs](envs.md) | หน้า environment และไฟล์ `.env` | เสร็จ · Gemini เขียน Claude ตรวจ |
 | 5 | [signin](signin.md) | token, auth ที่รับมาจากโฟลเดอร์ และ certificate | เสร็จ · Gemini เขียน Claude ตรวจ |
-| 6 | [closing](closing.md) | ปิดแท็บ บันทึกอัตโนมัติ และเส้นแบ่งหน้าจอ | เขียนแล้ว รอตรวจ |
+| 6 | [closing](closing.md) | ปิดแท็บ บันทึกอัตโนมัติ และเส้นแบ่งหน้าจอ | เสร็จ · Gemini เขียน Claude ตรวจ |
 | 7 | [spaces](spaces.md) | workspace หลายอัน และค้นหาข้าม collection | เสร็จ · Gemini เขียน Claude ตรวจ |
 | 8 | [writing](writing.md) | ช่องแก้โค้ด | เสร็จ · Gemini เขียน Claude ตรวจ |
 | 9 | [runs](runs.md) | หน้ารันทั้งชุดและ tag · แสดงเหตุที่ request ต้องรอด้วย (`runner.batch.outlook`, `Event.Waiting`) | เสร็จ · Gemini เขียน Claude ตรวจ |
-| 10 | [wires](wires.md) | ส่วนที่เหลือของ GraphQL, gRPC และ OpenAPI | กำลังเขียน |
+| 10 | [wires](wires.md) | ส่วนที่เหลือของ GraphQL, gRPC และ OpenAPI | เสร็จ · Gemini เขียน Claude ตรวจ |
 | 11 | [system](system.md) | เมนู การตั้งค่า และการเปิดแอป | กำลังเขียน |
 | 12 | [helper](helper.md) | ผู้ช่วย AI หลายผู้ให้บริการ | กำลังเขียน |
 | 13 | [grpcscript](grpcscript.md) | สคริปต์ของ gRPC (X15) | กำลังเขียน |
 | 14 | [libscripted](libscripted.md) | ตัวแปลง JavaScript ใช้ไลบรารีที่มีแล้ว | กำลังเขียน |
-| 15 | [wire](wire.md) | เทียบไบต์ที่ส่งออกกับ Bruno (B11) | ยังไม่เริ่ม |
+| 15 | [wire](wire.md) | เทียบไบต์ที่ส่งออกกับ Bruno (B11) | กำลังเขียน |
 | 16 | [copilot](copilot.md) | GitHub Copilot (X17) · ต้องให้ user ลงทะเบียน OAuth app ก่อนจึงใช้จริงได้ | ยังไม่เริ่ม |
 
 ## งานตรวจ

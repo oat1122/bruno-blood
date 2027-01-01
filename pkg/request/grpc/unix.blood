@@ -1,0 +1,66 @@
+/// Unix domain socket addressing and dialing for gRPC.
+namespace request.grpc
+
+/// Extracts the filesystem path from `unix:/path`, `unix:///path`, or `unix:rel`.
+/// `unix-abstract:` is rejected because macOS has no abstract Unix socket namespace.
+pub fn unix_path(address: str) -> Option<str> fails { model.contract.Failure } {
+    let text = address.trim()
+    let low = std.text.ascii_lower_str(text)
+    if low.starts_with("unix-abstract:") {
+        if text[14..].trim().is_empty() { fail invalid("The abstract Unix socket name is empty.") }
+        fail invalid("macOS does not support Linux abstract Unix sockets (unix-abstract:). Use a filesystem socket with unix:/path instead.")
+    }
+    if !low.starts_with("unix:") { return .None }
+    let rest = text[5..].clone()
+    let path = if rest.starts_with("///") {
+        rest[2..].clone()
+    } else if rest.starts_with("//") {
+        fail invalid("A unix:// address must have an empty host (use unix:///path or unix:/path).")
+    } else {
+        rest
+    }
+    if path.is_empty() || path == "/" { fail invalid("The Unix socket path is empty.") }
+    if path.len() > std.os.UNIX_PATH_MAX { fail invalid("The Unix socket path is longer than ${std.os.UNIX_PATH_MAX} bytes.") }
+    .Some(path)
+}
+
+priv fn dial_unix(mut h: Hands, worker: Worker, sock: str) -> Route
+    needs { net.r#loop.Transport, std.sys.Net, std.sys.Poll, std.sys.Unix } fails { model.contract.Failure } {
+    let key = net.pool.Key { host: "unix:$sock", port: 0, scheme: .Http }
+    while unpark(worker.hub, key) is .Some(p) {
+        let Parked { remote, rested, .. } = move p
+        if h.line.adopt(move rested, worker.hub.flags[worker.desk]) {
+            tell(worker, .Connected { remote: remote.clone(), reused: true })
+            return Route { key, remote }
+        }
+        if halted(worker) { fail failure(.Cancelled, .Connect, "") }
+    }
+    if halted(worker) { fail failure(.Cancelled, .Connect, "") }
+    let begun = std.perf.now_ns()
+    let fd = match try std.sys.Unix.connect(sock) {
+        .Ok(fd) => move fd
+        .Err(e) => { fail unix_failure(sock, e) }
+    }
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail unix_failure(sock, e)
+    }
+    let parcel = net.r#loop.Parcel { raw: std.os.into_raw(move fd) }
+    if !h.line.carry(parcel) { fail failure(.Closed, .Connect, "The Unix socket connection closed before it could be used.") }
+    let remote = "unix:$sock"
+    let spent = std.perf.now_ns().saturating_sub(begun)
+    tell(worker, .Connected { remote: remote.clone(), reused: false })
+    Route { key, remote, timing: .{ connect: spent } }
+}
+
+priv fn unix_failure(sock: str, e: std.sys.IoError) -> model.contract.Failure {
+    match e.kind {
+        .NotFound => failure(.Refused, .Connect, "No Unix socket was found at $sock.")
+        .Denied => failure(.Refused, .Connect, "Permission denied connecting to Unix socket $sock.")
+        .Invalid => failure(.InvalidRequest, .Connect, "Invalid Unix socket path $sock.")
+        .Other { code } if code == std.os.ECANCELED => failure(.Cancelled, .Connect, "")
+        .Other { code } if code == std.os.ECONNREFUSED => failure(.Refused, .Connect, "Nothing is listening on Unix socket $sock.")
+        .Other { code } if code == std.os.ENAMETOOLONG => failure(.InvalidRequest, .Connect, "The Unix socket path is too long: $sock.")
+        _ => failure(.Refused, .Connect, "Could not connect to Unix socket $sock: $e")
+    }
+}
