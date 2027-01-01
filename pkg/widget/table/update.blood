@@ -3,23 +3,24 @@ namespace widget.table
 priv fn find(s: State, id: u64) -> Option<u64> { s.rows.find_index { row => row.id == id } }
 
 /// Scrolls no more than it takes to have the whole row in sight.
-priv fn reveal(mut s: State, i: u64, height: f32) {
-    let y = i.to_f32()*PITCH
+priv fn reveal(mut s: State, vis: u64, height: f32) {
+    let y = vis.to_f32()*PITCH
     s.offset = std.num.max(y + PITCH - height, std.num.min(y, offset(s, height)))
 }
 
 priv fn navigate(mut s: State, msg: Msg, mut c: ui.Cmds<Msg>) {
     let .Navigate { id, col, key: arrow, root, height, reverse } = msg else { return }
-    let .Some(i) = find(s, id) else { return }
-    let dest = i
+    let order = display_order(s)
+    let .Some(vis) = order.find_index({ idx => s.rows[idx].id == id }) else { return }
+    let dest = vis
     if arrow is .Tab {
-        if reverse && col is .Name && i > 0 { dest -= 1 }
-        if !reverse && col is .Value && i+1 < s.rows.len() { dest += 1 }
-    } else if arrow is .Up && i > 0 { dest -= 1 }
-    else if arrow is .Down | .Enter && i+1 < s.rows.len() { dest += 1 }
+        if reverse && col is .Name && vis > 0 { dest -= 1 }
+        if !reverse && col is .Value && vis+1 < order.len() { dest += 1 }
+    } else if arrow is .Up && vis > 0 { dest -= 1 }
+    else if arrow is .Down | .Enter && vis+1 < order.len() { dest += 1 }
     reveal(mut s, dest, height)
     let target = if arrow is .Tab && s.edits is .Values { "value" } else if arrow is .Tab { if reverse { "delete" } else { "enable" } } else { key(col) }
-    c.focus(root.child("${s.rows[dest].id}").child(target))
+    c.focus(root.child("${s.rows[order[dest]].id}").child(target))
 }
 
 priv fn edit(mut s: State, id: u64, col: Column, change: ui.FieldChange) -> bool {
@@ -32,16 +33,34 @@ priv fn edit(mut s: State, id: u64, col: Column, change: ui.FieldChange) -> bool
         s.naming = false
     }
     let before = s.field.value.clone()
-    if !(s.field.apply_change(change) is .Changed) { return false }
+    if !(widget.input.apply_change(mut s.field, change, false) is .Changed) { return false }
     s.naming = widget.input.is_naming(s.naming, before, change, s.field.value)
-    if col is .Name { s.rows[i].name = s.field.value.clone() } else { s.rows[i].value = s.field.value.clone() }
+    set_cell(mut s.rows[i], col, s.field.value.clone())
     true
 }
 
-/// Apply one event and report a committed row change. The caller handles Kind.
+priv fn drag_target(s: State, y: f32, height: f32) -> u64 {
+    if s.rows.is_empty() { return 0 }
+    let abs_y = offset(s, height) + std.num.max(0.0, y)
+    std.num.min(s.rows.len() - 1, (abs_y / PITCH).to_u64())
+}
+
+priv fn reorder_row(mut s: State, from: u64, to: u64) -> bool {
+    if from == to || from >= s.rows.len() || to >= s.rows.len() { return false }
+    let .Ok(row) = try s.rows.remove(from) else { return false }
+    let _ = try s.rows.insert(to, move row)
+    true
+}
+
+/// Apply one event and report a committed row change. The caller handles Kind and Browse.
 pub fn on(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) -> bool {
-    if s.edits is .Values && msg is .Add | .Delete(_) | .Toggle(_) | .Move { .. } | .Edit { col: .Name, .. } { return false }
+    if s.edits is .Values && msg is .Add | .Delete(_) | .Toggle(_) | .Move { .. } | .Edit { col: .Name, .. } | .DragStart { .. } { return false }
     if !(s.edits is .Text) && msg is .Bulk { return false }
+    if s.expanded.is_some() { return expanded_event(mut s, move msg, mut c) }
+    if msg is .ResizeStart { .. } | .ResizeMove(_) | .ResizeEnd | .ResizeCancel | .ResizeNudge { .. } | .ResizeReset {
+        let _ = resize_event(mut s, msg)
+        return false
+    }
     match move msg {
         .Add => {
             s.rows.push(Row {})
@@ -51,9 +70,11 @@ pub fn on(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) -> bool {
             let .Some(i) = find(s, id) else { return false }
             let _ = s.rows.remove(i) ?? { return false }
             if s.editing == id { s.end_edit() }
+            if s.revealed == .Some(id) { s.revealed = .None }
             if s.rows.is_empty() { c.focus(s.scope.child("tools").child("add")) }
             else {
-                let next = s.rows[std.num.min(i, s.rows.len()-1)].id
+                let order = display_order(s)
+                let next = s.rows[order[std.num.min(i, order.len()-1)]].id
                 c.focus(s.scope.child("rows").child("$next").child("name"))
             }
         }
@@ -61,14 +82,55 @@ pub fn on(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) -> bool {
             let .Some(i) = find(s, id) else { return false }
             s.rows[i].enabled = !s.rows[i].enabled
         }
+        .Kind(_) | .Browse(_) => return false
+        .RemoveFile { id, path } => {
+            let .Some(i) = find(s, id) else { return false }
+            let before = s.rows[i].files.len()
+            s.rows[i].files.retain { p => p != path }
+            s.rows[i].missing.retain { p => p != path }
+            return s.rows[i].files.len() != before
+        }
+        .Reveal(id) => {
+            let .Some(i) = find(s, id) else { return false }
+            if s.rows[i].locked { return false }
+            s.revealed = if s.revealed == .Some(id) { .None } else { .Some(id) }
+            return false
+        }
         .Move { id, down, height } => {
+            if s.is_sorted() { return false }
             let .Some(i) = find(s, id) else { return false }
             if (down && i+1 >= s.rows.len()) || (!down && i == 0) { return false }
             let to = if down { i+1 } else { i-1 }
             s.rows.swap(i, to)
             reveal(mut s, to, height)
         }
-        .Kind(_) => return false
+        .DragStart { id, y } => {
+            if s.is_sorted() || s.edits is .Values { return false }
+            let .Some(i) = find(s, id) else { return false }
+            s.drag = .Some(Drag { id, start_y: y, over: i })
+            return false
+        }
+        .DragMove { y, height } => {
+            if s.drag is .Some(d) {
+                let over = drag_target(s, y, height)
+                let active = d.active || std.f32.abs(y - d.start_y) > 3.0
+                s.drag = .Some(Drag { over, active, ..d })
+            }
+            return false
+        }
+        .DragEnd { y, height } => {
+            let .Some(d) = std.mem.take(mut s.drag) else { return false }
+            if !d.active { return false }
+            let .Some(from) = find(s, d.id) else { return false }
+            let to = drag_target(s, y, height)
+            return reorder_row(mut s, from, to)
+        }
+        .DragCancel => { s.drag = .None; return false }
+        .Sort(col) => { s.sort = next_sort(s.sort, col); s.drag = .None; return false }
+        .ClearSort => { s.sort = Sort {}; return false }
+        .ToggleDescription => { s.describe = !s.describe; return false }
+        .Expand { id, col } => { open_expanded(mut s, id, col, mut c); return false }
+        .Collapse => return false
         .Edit { id, col, change } => return edit(mut s, id, col, change)
         n if n is .Navigate { .. } => { navigate(mut s, n, mut c); return false }
         .Scroll { dy, height } => {

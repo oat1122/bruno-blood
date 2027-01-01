@@ -2,11 +2,29 @@ namespace desktop.request.http
 
 priv fn grid_msg(move m: widget.table.Msg) -> Msg { .Grid(move m) }
 
+/// Stable key for remembering resized column widths and description visibility per table kind.
+pub fn table_key(s: State) -> str {
+    match s.tab {
+        .Params if s.path => "path"
+        .Params => "query"
+        .Headers => "headers"
+        .Examples => "example-headers"
+        .Body if s.document.body.mode is .Form => "body-form"
+        .Body if s.document.body.mode is .Multipart => "body-multipart"
+        .Body if s.document.body.mode is .File => "body-file"
+        .Vars => "vars"
+        .Assert => "assert"
+        .Auth => "auth-extras"
+        _ => "other"
+    }
+}
+
 priv fn project(mut s: widget.table.State, pairs: Vec<model.Pair>, mut ids: model.Ids) {
+    if s.rows.is_empty() { s.rows = Vec.with_capacity(pairs.len()) }
     for pair in pairs {
         let id = if pair.id.exists() { pair.id } else { ids.next() }
         s.rows.push(widget.table.Row {
-            id: id.number(), enabled: pair.enabled, name: pair.name.clone(), value: pair.value.clone()
+            id: id.number(), enabled: pair.enabled, name: pair.name.clone(), value: pair.value.clone(), description: pair.description.clone()
         })
     }
 }
@@ -26,10 +44,26 @@ priv fn follow(mut a: Address, mut grid: widget.table.State, mut before: Opening
     before.typed = a.query.clone()
 }
 
+priv fn sync_rows_in_place(mut rows: Vec<widget.table.Row>, src: [model.Pair]) -> bool {
+    if rows.len() != src.len() { return false }
+    for i in 0..src.len() {
+        if !src[i].id.exists() || rows[i].id != src[i].id.number() { return false }
+    }
+    for i in 0..src.len() {
+        rows[i].enabled = src[i].enabled
+        if rows[i].name != src[i].name { rows[i].name = src[i].name.clone() }
+        if rows[i].value != src[i].value { rows[i].value = src[i].value.clone() }
+        if rows[i].description != src[i].description { rows[i].description = src[i].description.clone() }
+    }
+    true
+}
+
 priv fn sync_params(mut s: State) {
     let source = s.document.source.clone()
-    if s.tab is .Params && !s.grid.bulk { reset_grid(mut s) }
-    else if s.tab is .Params { follow(mut s.url, mut s.grid, mut s.before, source, mut s.ids) }
+    if s.tab is .Params && !s.grid.bulk {
+        let src = if s.path { s.url.path.view_of() } else { s.url.query.view_of() }
+        if sync_rows_in_place(mut s.grid.rows, src) { s.grid.end_edit() } else { reset_grid(mut s) }
+    } else if s.tab is .Params { follow(mut s.url, mut s.grid, mut s.before, source, mut s.ids) }
     for d in mut s.drafts {
         if !(d.sheet is .Query) { continue }
         let before = std.mem.replace(mut d.before, Opening {})
@@ -54,7 +88,11 @@ priv fn credential(name: str) -> bool {
 }
 
 priv fn reset_grid(mut s: State) {
+    let k = table_key(s)
     s.grid = widget.table.State.new()
+    s.grid.known = s.known.clone()
+    if s.widths.get_cloned(k) is .Some(w) { s.grid.widths = w }
+    s.grid.describe = s.describe.contains(k)
     match s.tab {
         .Params if s.path => { project(mut s.grid, s.url.path, mut s.ids); s.grid.edits = .Values }
         .Params => { project(mut s.grid, s.url.query, mut s.ids); s.grid.edits = .Text }
@@ -67,41 +105,101 @@ priv fn reset_grid(mut s: State) {
 }
 
 priv fn pairs(mut all: Vec<model.Pair>, mut grid: widget.table.State, mut before: Opening, source: str, mut ids: model.Ids) {
+    let keep_desc = grid.describe
     recall(mut all, mut grid.rows, mut before, source, mut ids)
     arrange(mut all, mut grid.rows, mut ids, { p => p.id }, { id => model.Pair { id } }) { mut p, row =>
         p.enabled = row.enabled
         if p.name != row.name { p.name = row.name.clone() }
         if p.value != row.value { p.value = row.value.clone() }
+        if keep_desc && p.description != row.description { p.description = row.description.clone() }
     }
 }
 
 priv fn grid_event(mut s: State, move msg: widget.table.Msg, mut c: ui.Cmds<Msg>) -> Action {
     if msg is .Kind(id) { return row_kind(mut s, id, mut c) }
+    if msg is .Browse(id) {
+        if s.tab is .Body && s.document.body.mode is .Multipart { return .Browse(.Multipart(id)) }
+        if s.tab is .Body && s.document.body.mode is .File { return .Browse(.FileBody(id)) }
+        return .None
+    }
     let edited: Option<u64> = match msg { .Edit { id, col: .Value, .. } => .Some(id), _ => .None }
     let selected: Option<u64> = match msg { .Toggle(id) => .Some(id), .Add => .Some(0), _ => .None }
+    let removed_id: Option<u64> = match msg { .RemoveFile { id, .. } => .Some(id), _ => .None }
+    let resized = msg is .ResizeMove(_) | .ResizeEnd | .ResizeCancel | .ResizeNudge { .. } | .ResizeReset
+    let toggled_desc = msg is .ToggleDescription
     let (bulk, apply) = (s.grid.bulk, msg is .Apply)
     if msg is .Cancel { s.before.typed = [] }
+    if msg is .Expand { .. } { s.grid.known = s.known.clone() }
     let child = ui.Cmds.new<widget.table.Msg>()
     let changed = widget.table.on(mut s.grid, move msg, mut child)
     child.drain { move e => c.push(e.map(grid_msg)) }
+    if resized { s.widths.insert(table_key(s), s.grid.widths) }
+    if toggled_desc {
+        let k = table_key(s)
+        if s.grid.describe { let _ = s.describe.insert(k) } else { let _ = s.describe.remove(k) }
+    }
+    if removed_id is .Some(id) && changed {
+        removed_file(mut s, id)
+        return .Changed
+    }
     if s.grid.bulk && !bulk { s.before = opening(s) }
     let action = if changed && !apply { store_grid(mut s, edited, selected) } else { Action.None }
     if !s.grid.bulk { s.before = Opening {} }
     action
 }
 
-priv fn store_query(mut s: State, added: bool) {
+priv fn sync_query_doc(mut dst: Vec<model.Pair>, src: [model.Pair]) -> bool {
+    if dst.len() != src.len() { return false }
+    for i in 0..src.len() { if dst[i].id != src[i].id { return false } }
+    for i in 0..src.len() {
+        dst[i].enabled = src[i].enabled
+        dst[i].bare = src[i].bare && src[i].value.is_empty()
+        if dst[i].name != src[i].name { dst[i].name = src[i].name.clone() }
+        if dst[i].value != src[i].value { dst[i].value = src[i].value.clone() }
+        if dst[i].description != src[i].description { dst[i].description = src[i].description.clone() }
+    }
+    true
+}
+
+priv fn store_query_one(mut s: State, id: u64) -> bool {
+    if s.before.open || s.url.query.len() != s.grid.rows.len() || s.document.query_params.len() != s.url.query.len() { return false }
+    let .Some(i) = s.grid.rows.find_index({ r => r.id == id }) else { return false }
+    if s.url.query[i].id.number() != id || s.document.query_params[i].id.number() != id { return false }
+    let row = s.grid.rows[i]
+    let was_blank = s.url.blank.contains(s.url.query[i].id)
+    let old_row = s.url.query[i].clone()
+    s.url.query[i].enabled = row.enabled
+    if s.url.query[i].name != row.name { s.url.query[i].name = row.name.clone() }
+    if s.url.query[i].value != row.value { s.url.query[i].value = row.value.clone() }
+    if s.grid.describe && s.url.query[i].description != row.description { s.url.query[i].description = row.description.clone() }
+    if !s.url.blank.is_empty() && (!row.name.is_empty() || !row.value.is_empty()) { let _ = s.url.blank.remove(s.url.query[i].id) }
+    if was_blank || !splice_query_one(mut s.url, i, old_row) { write_query(mut s.url) }
+    s.document.query_params[i].enabled = s.url.query[i].enabled
+    s.document.query_params[i].bare = s.url.query[i].bare && s.url.query[i].value.is_empty()
+    if s.document.query_params[i].name != s.url.query[i].name { s.document.query_params[i].name = s.url.query[i].name.clone() }
+    if s.document.query_params[i].value != s.url.query[i].value { s.document.query_params[i].value = s.url.query[i].value.clone() }
+    if s.document.query_params[i].description != s.url.query[i].description { s.document.query_params[i].description = s.url.query[i].description.clone() }
+    s.document.url = s.url.field.value.clone()
+    true
+}
+
+priv fn store_query(mut s: State, added: bool, edited: Option<u64>) {
+    if !added && edited is .Some(id) && store_query_one(mut s, id) { return }
     if s.before.open { s.url.blank = s.before.blank.clone() }
     pairs(mut s.url.query, mut s.grid, mut s.before, s.document.source, mut s.ids)
     if s.before.open { mark_bare(mut s.url.query, s.before) }
     if added { let _ = s.url.blank.insert(s.url.query[s.url.query.len()-1].id) }
     else {
-        let blank = [p.id for p in s.url.query if p.name.is_empty() && p.value.is_empty() && s.url.blank.contains(p.id)]
-        s.url.blank = Set.new()
-        for id in blank { let _ = s.url.blank.insert(id) }
+        if !s.url.blank.is_empty() {
+            let blank = [p.id for p in s.url.query if p.name.is_empty() && p.value.is_empty() && s.url.blank.contains(p.id)]
+            s.url.blank = Set.new()
+            for id in blank { let _ = s.url.blank.insert(id) }
+        }
         write_query(mut s.url)
     }
-    s.document.query_params = query_params(s.url)
+    if s.before.open || !sync_query_doc(mut s.document.query_params, s.url.query.view_of()) {
+        s.document.query_params = query_params(s.url)
+    }
     s.document.url = s.url.field.value.clone()
 }
 
@@ -112,7 +210,7 @@ priv fn store_grid(mut s: State, edited: Option<u64>, selected: Option<u64>) -> 
             pairs(mut s.url.path, mut s.grid, mut s.before, "", mut s.ids)
             s.document.path_params = path_params(s.url)
         }
-        .Params => store_query(mut s, selected == .Some(0))
+        .Params => store_query(mut s, selected == .Some(0), edited)
         .Headers => pairs(mut s.document.headers, mut s.grid, mut s.before, s.document.source, mut s.ids)
         .Examples if sheet(s) is .Answer(_) => pairs(mut s.document.examples[s.sample.at].response.headers, mut s.grid, mut s.before, s.document.source, mut s.ids)
         .Body if s.document.body.mode is .Form => pairs(mut s.document.body.form, mut s.grid, mut s.before, "", mut s.ids)
@@ -127,8 +225,25 @@ priv fn store_grid(mut s: State, edited: Option<u64>, selected: Option<u64>) -> 
 }
 
 priv fn grid(s: State, mut v: ui.View<Msg>, layout: Layout) {
-    let spec = widget.table.Layout { theme: layout.theme.clone(), size: layout.size, names: s.known.view_of() }
-    if s.tab is .Body && s.document.body.mode is .File { spec.name = "File path"; spec.value = "Content type" }
+    let t = layout.theme
+    let warn_h = if has_missing_body_file(s) { 30.0f32 } else { 0.0f32 }
+    if warn_h > 0.0 {
+        v.row("missing_banner", ui.Box { h: .Fixed(26.0), gap: t.sm, align: .Center, pad: ui.Insets.xy(t.sm, 0.0), style: v.style(ui.Style { bg: .Some(t.clot), corners: .Sharp }) }) { mut v =>
+            widget.control.icon(mut v, .Warning, t.sand)
+            v.text("msg", "ไม่พบไฟล์ที่จะส่งบางรายการ กรุณาเลือกไฟล์ใหม่ก่อนส่ง", v.style(ui.Style { font: t.small(), color: .Some(t.bone) }))
+        }
+    }
+    let spec = widget.table.Layout {
+        theme: t.clone(), size: ui.Size.new(layout.size.w, std.num.max(0.0, layout.size.h - warn_h)), names: s.known.view_of()
+        can_describe: !(s.tab is .Auth)
+    }
+    if s.tab is .Body && s.document.body.mode is .File {
+        spec.name = "File path"
+        spec.value = "Content type"
+        spec.file_in_name = true
+        spec.browse_label = "เลือกไฟล์"
+    }
+    if s.tab is .Body && s.document.body.mode is .Multipart { spec.extra = "Content-Type" }
     if s.tab is .Assert { spec.name = "Expression"; spec.value = "Expected" }
     v.scope("grid", grid_msg) { mut child => widget.table.draw(s.grid, mut child, spec) }
 }

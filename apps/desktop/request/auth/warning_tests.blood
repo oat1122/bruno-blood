@@ -1,0 +1,98 @@
+namespace desktop.request.auth
+
+priv struct Harness {
+    s: State
+    a: model.Auth
+    names: Vec<str> = ["plain_tok", "env_secret"]
+    secret_names: Vec<str> = ["env_secret"]
+    quiet: bool = false
+    actions: Vec<Action> = []
+}
+
+priv fn draw_form(h: Harness, mut v: ui.View<Msg>) {
+    v.col("form", ui.Box.fill()) { mut v =>
+        draw(h.s, h.a, mut v, Layout {
+            theme: widget.theme.blood(), width: 640.0
+            names: h.names.view_of(), secret_names: h.secret_names.view_of()
+            has_env: true, quiet_warning: h.quiet, position: widget.input.Position.new()
+        })
+    }
+}
+
+priv fn on_form(mut h: Harness, move m: Msg, move c: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let act = on_action(mut h.s, mut h.a, move m)
+    if !(act is .None) { h.actions.push(move act) }
+    move c
+}
+
+test "literal credential shows quiet warning, inline move prompt validates and replaces with variable" {
+    let h = Harness { s: State.new(), a: model.Auth { mode: .Bearer } }
+    let key = Key { mode: .Bearer, field: .Token }
+    // Typing a literal token triggers the quiet warning and never leaks the secret text.
+    assert on_action(mut h.s, mut h.a, .Edit { key, change: ui.FieldChange { operation: .Commit, selection: .{}, text: "made-up-literal-tok" } }) is .Changed
+    let scene = ui.Scene.open<Msg>(256, 640.0, 220.0)
+    defer scene.close()
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(h, mut sh, ui.OutlineText {}, draw_form)
+    let row = ui.key("form").child("Field.Token")
+    assert scene.rect_of(row.child("warning").child("bar").child("move")).is_some()
+    assert scene.rect_of(row.child("warning").child("bar").child("dismiss")).is_some()
+    let bytes = std.text.from_utf8(scene.slab.v.decl.bytes)?
+    assert bytes.contains("ข้อความธรรมดา") && !bytes.contains("made-up-literal-tok")
+    // Clicking "ย้ายไปตัวแปรลับ" via UI opens the inline name field with suggested name "bearer_token".
+    let move_btn = scene.rect_of(row.child("warning").child("bar").child("move")) ?? ui.Rect.zero()
+    scene.input_with(mut h, .Down { x: move_btn.x + 6.0, y: move_btn.y + 6.0 }, draw_form, on_form)
+    scene.input_with(mut h, .Up { x: move_btn.x + 6.0, y: move_btn.y + 6.0 }, draw_form, on_form)
+    let _ = scene.step_with(h, mut sh, ui.OutlineText {}, draw_form)
+    assert scene.rect_of(row.child("warning").child("bar").child("var_name")).is_some()
+    // Invalid variable name shows Thai error and does not emit MoveSecret.
+    let _ = on_action(mut h.s, mut h.a, .MoveName(ui.FieldChange { operation: .Commit, selection: .{ anchor: 0, caret: 12 }, text: "bad name!" }))
+    assert on_action(mut h.s, mut h.a, .ConfirmMove(key)) is .None
+    assert !h.s.var_error.is_empty()
+    // Valid variable name emits MoveSecret holding the redacted secret value.
+    let _ = on_action(mut h.s, mut h.a, .MoveName(ui.FieldChange { operation: .Commit, selection: .{ anchor: 0, caret: 9 }, text: "api_tok" }))
+    let _ = scene.step_with(h, mut sh, ui.OutlineText {}, draw_form)
+    scene.input_with(mut h, .Focus { id: row.child("warning").child("bar").child("var_name") }, draw_form, on_form)
+    scene.input_with(mut h, .Key { key: .Enter, mods: ui.Mods {} }, draw_form, on_form)
+    assert h.actions.len() == 1 && h.actions[0] == .MoveSecret { name: "api_tok", value: model.Secret.new("made-up-literal-tok"), existing: .None }
+    // Applying the move replaces the field with {{api_tok}} and clears old undo history.
+    assert applied_move(mut h.s, mut h.a, "api_tok")
+    assert h.a.bearer == .Plain("{{api_tok}}")
+    assert !(on_action(mut h.s, mut h.a, .Edit { key, change: ui.FieldChange { operation: .Undo, selection: .{} } }) is .Changed)
+    assert h.a.bearer == .Plain("{{api_tok}}")
+}
+
+test "non-secret variable reference warns, secret and process.env references stay quiet, dismiss silences" {
+    let key = Key { mode: .Bearer, field: .Token }
+    let names = ["plain_tok", "env_secret"]
+    let secrets = ["env_secret"]
+    // Non-secret variable reference triggers NonSecret warning.
+    assert check_warning("{{plain_tok}}", false, names, secrets) is .NonSecret(n) && n == "plain_tok"
+    // Secret variable and process.env stay silent.
+    assert check_warning("{{env_secret}}", false, names, secrets) is .None
+    assert check_warning("{{process.env.API_KEY}}", false, names, secrets) is .None
+    // Mid-typing {{ does not flash a literal warning.
+    assert check_warning("{{pl", true, names, secrets) is .None
+    // Stored Keychain credential stays silent.
+    let locked = Harness { s: State.new(), a: model.Auth { mode: .Bearer, bearer: .Stored("stored-key") } }
+    let scene = ui.Scene.open<Msg>(256, 640.0, 220.0)
+    defer scene.close()
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(locked, mut sh, ui.OutlineText {}, draw_form)
+    assert scene.rect_of(ui.key("form").child("Field.Token").child("warning")).is_none()
+    // Non-secret variable MoveSecret passes existing = Some("plain_tok").
+    let h = Harness { s: State.new(), a: model.Auth { mode: .Bearer, bearer: .Plain("{{plain_tok}}") } }
+    scene.invalidate()
+    let _ = scene.step_with(h, mut sh, ui.OutlineText {}, draw_form)
+    assert scene.rect_of(ui.key("form").child("Field.Token").child("warning").child("bar").child("move")).is_some()
+    let _ = on_action(mut h.s, mut h.a, .StartMove { key, suggested: "plain_tok" })
+    assert on_action(mut h.s, mut h.a, .ConfirmMove(key)) == .MoveSecret {
+        name: "plain_tok", value: model.Secret.new(""), existing: .Some("plain_tok")
+    }
+    // DismissWarning returns DismissWarning action and quiet layout hides the warning.
+    assert on_action(mut h.s, mut h.a, .DismissWarning) == .DismissWarning
+    h.quiet = true
+    scene.invalidate()
+    let _ = scene.step_with(h, mut sh, ui.OutlineText {}, draw_form)
+    assert scene.rect_of(ui.key("form").child("Field.Token").child("warning")).is_none()
+}
