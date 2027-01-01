@@ -10,16 +10,31 @@ if ! command -v clang-18 >/dev/null; then
     apt-get update -q >/content/log/apt.txt 2>&1
     apt-get install -y -q clang-18 lld-18 rsync >>/content/log/apt.txt 2>&1
 fi
-# เทสต์ของหน้าต่างลิงก์กับ framework ของ macOS แม้ไม่ได้เรียก ให้ลิงก์ผ่าน แล้วล้มเฉพาะเทสต์ที่เรียกจริง
+# เทสต์ของหน้าต่างอ้างถึง framework ของ macOS แม้ไม่ได้เรียก: ลิงก์กับ libmac.so ที่ job.sh สร้าง ตัวที่ถูกเรียกจริงจะหยุดพร้อมบอกชื่อ
 mkdir -p /content/cc
 cat >/content/cc/clang.new <<'LINK'
 #!/bin/sh
 case " $* " in
-*" -c "* | *" --version "* | *" -E "* | *" -S "* | *" -### "* | *" -print"*) exec clang-18 "$@" ;;
-*) exec clang-18 "$@" -Wl,--unresolved-symbols=ignore-all -latomic ;;
+*" -c "* | *" --version "* | *" -E "* | *" -S "* | *" -print"*) exec clang-18 "$@" ;;
+*) exec clang-18 "$@" -Wl,--unresolved-symbols=ignore-all -latomic -L/content/cc -lmac -Wl,-rpath,/content/cc ;;
 esac
 LINK
 chmod +x /content/cc/clang.new; mv /content/cc/clang.new /content/cc/clang
+cat >/content/cc/mac.new <<'MAC'
+#!/bin/bash
+# สร้าง libmac.so จากชื่อใน `symbols` ของทุก package.blood ที่ Linux ไม่มี
+d=$(mktemp -d)
+{ find . -name package.blood -not -path './build/*' -exec cat {} + | grep -oE '"[A-Za-z_][A-Za-z0-9_$]*"' | tr -d '"'; printf '%s\n' kevent kqueue __error; } | sort -u >$d/want
+for l in libc libm libgcc_s libatomic; do nm -D --defined-only /lib/x86_64-linux-gnu/$l.so.*[0-9] 2>/dev/null; done | awk '{print $NF}' | sed 's/@.*//' | sort -u >$d/have
+comm -23 $d/want $d/have >$d/names
+if ! cmp -s $d/names /content/cc/names || [ ! -f /content/cc/libmac.so ]; then
+    { echo 'extern int dprintf(int, const char *, ...); extern void abort(void); static void stop(const char *n) { dprintf(2, "macOS only: %s\n", n); abort(); }'
+      sed 's/.*/void &(void) { stop("&"); }/' $d/names; } >$d/mac.c
+    clang-18 -w -fno-builtin -shared -fPIC -o $d/libmac.so $d/mac.c && mv $d/libmac.so /content/cc/libmac.so && mv $d/names /content/cc/names
+fi
+rm -rf $d
+MAC
+chmod +x /content/cc/mac.new; mv /content/cc/mac.new /content/cc/mac
 command -v rsync >/dev/null || apt-get install -y -q rsync >>/content/log/apt.txt 2>&1
 # ต้นแบบ Bruno กับซอร์สของ Blood ที่เทสต์บางตัวอ่าน
 if [ ! -d /content/bruno/packages ]; then
@@ -40,6 +55,7 @@ new=$(mktemp -d /content/stage/$name/XXXXXX)
 tar xzf /content/in/$name.tgz -C $new && rsync -rlpc --delete --exclude=/build --exclude=.blood $new/ /content/w/$name/ && rm -rf "$new"
 cd /content/w/$name || exit 1
 mkdir -p build; ln -sfn /content/bruno build/original; ln -sfn /content/blood-src build/blood
+/content/cc/mac >/content/log/mac.txt 2>&1
 while :; do
     for slot in 1 2 3 4 5; do
         flock -n -E 99 /content/slot$slot blood "$@" >$log 2>&1; code=$?
