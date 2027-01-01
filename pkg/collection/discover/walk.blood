@@ -1,52 +1,139 @@
 namespace collection.discover
 
-/// One explicit selection. Changing current cancels the walk.
-pub struct Scan { folder: str, number: u64, current: view std.sync.Atomic<u64> }
+/// Maximum folder nesting depth below each root folder.
+pub const MAX_DEPTH: u64 = 32
+
+/// One or more search roots. Changing `current` cancels the walk.
+pub struct Scan {
+    folder: str = ""
+    folders: Vec<str> = []
+    home: str = ""
+    number: u64
+    current: view std.sync.Atomic<u64>
+}
 
 /// Reports collections as they are found and returns the number of unreadable locations.
 pub fn walk(scan: Scan, found: |move collection.exchange.source.Pick| -> ()) -> u64 needs { model.contract.Files, std.sys.Fs } {
-    visit(scan, { path =>
-        let .Ok(stat) = try std.sys.Fs.stat(model.contract.Files.real_path(path)) else { return .None }
-        if stat.kind is .Dir { .Some(stat.dev) } else { .None }
+    walk_with(scan, { path =>
+        let .Ok(stat) = try std.sys.Fs.stat(model.contract.Files.real_path(path)) else { return .Unreadable }
+        match stat.kind {
+            .Dir => .Dir(stat.dev)
+            .File => .File
+            _ => .Unreadable
+        }
     }, found)
+}
+
+/// Walks with a caller-supplied `probe` (used on macOS to inspect `st_flags` for `SF_DATALESS` without materializing cloud files).
+pub fn walk_with(scan: Scan, probe: |str| -> EntryState, found: |move collection.exchange.source.Pick| -> ()) -> u64 needs { model.contract.Files } {
+    visit_with(scan, probe, found)
 }
 
 priv fn latest(cell: std.sync.Atomic<u64>) -> u64 { cell.load(.Acquire) }
 
 priv fn stopped(s: Scan) -> bool { latest(s.current) != s.number }
 
+/// Walks with a device-only callback (compatible with tests that only supply device ids).
 priv fn visit(scan: Scan, disk: |str| -> Option<u64>, found: |move collection.exchange.source.Pick| -> ()) -> u64 needs { model.contract.Files } {
-    if stopped(scan) || !scan.folder.starts_with("/") { return 0 }
-    if (try model.contract.Files.enter(scan.folder)) is .Err(_) { return 1 }
-    let .Some(device) = disk(scan.folder) else { return 1 }
-    let pending: Vec<(str, u64)> = [(scan.folder.clone(), 0)]
+    visit_with(scan, { path =>
+        if path.ends_with(".api") || path.ends_with(".json") || path.ends_with(".yml") { return .File }
+        match disk(path) { .Some(dev) => .Dir(dev), .None => .Unreadable }
+    }, found)
+}
+
+priv fn roots_of(scan: Scan) -> Vec<str> {
+    let out: Vec<str> = []
+    if !scan.folder.is_empty() { out.push(scan.folder.clone()) }
+    for f in scan.folders { if !f.is_empty() && !out.contains(f) { out.push(f.clone()) } }
+    out
+}
+
+priv fn visit_with(scan: Scan, probe: |str| -> EntryState, found: |move collection.exchange.source.Pick| -> ()) -> u64 needs { model.contract.Files } {
+    let roots = roots_of(scan)
+    if stopped(scan) || roots.is_empty() { return 0 }
+    let skipped_roots = skip_paths(scan.home)
+    let visited = Set.new<str>()
+    let emitted = Set.new<str>()
+    let skipped = 0u64
+    for root in roots {
+        if stopped(scan) { break }
+        if !root.starts_with("/") { continue }
+        if (try model.contract.Files.enter(root)) is .Err(_) { skipped += 1; continue }
+        let device = match probe(root) {
+            .Dir(dev) => dev
+            .CloudOnly => continue
+            _ => { skipped += 1; continue }
+        }
+        skipped += walk_root(scan, root, device, skipped_roots, mut visited, mut emitted, probe, found)
+    }
+    skipped
+}
+
+priv fn walk_root(
+    scan: Scan, root: str, device: u64, skipped_roots: [str],
+    mut visited: Set<str>, mut emitted: Set<str>, probe: |str| -> EntryState,
+    found: |move collection.exchange.source.Pick| -> ()
+) -> u64 needs { model.contract.Files } {
+    let pending: Vec<(str, u64)> = [(root.clone(), 0)]
     let skipped = 0u64
     while !pending.is_empty() && !stopped(scan) {
         let (path, depth) = pending.pop() catch { std.NotFound {} => break }
-        let .Some(here) = disk(path) else { skipped += 1; continue }
-        if here != device { continue }
-        let .Ok(entries) = try model.contract.Files.list(path) else { skipped += 1; continue }
-        if entries.any({ e => e.kind is .File && marker(e.name) }) {
-            let kind = collection.exchange.source.recognise_folder(path)
-            if kind is .Collection | .Bruno {
-                if !stopped(scan) { found(.{ path, kind }) }
-                continue
-            }
+        let key = model.contract.Files.real_path(path)
+        if visited.contains(key) { continue }
+        if depth > 0 && is_skipped_path(key, skipped_roots) { continue }
+        match probe(path) {
+            .Dir(here) => if here != device { continue }
+            .CloudOnly => continue
+            _ => { skipped += 1; continue }
         }
+        let _ = visited.insert(key.clone())
+        let .Ok(entries) = try model.contract.Files.list(path) else { skipped += 1; continue }
+        if check_manifest(scan, path, key, entries, probe, mut emitted, found) { continue }
+        if depth >= MAX_DEPTH { continue }
         for entry in entries {
             if stopped(scan) { break }
-            if entry.name.starts_with(".") || entry.name == "node_modules" { continue }
-            if entry.kind is .Folder && depth < 6 {
-                pending.push((std.path.join(path, entry.name), depth + 1))
-            } else if entry.kind is .File && entry.name.lower().ends_with(".json") && entry.size <= 134217728 {
+            if entry.kind is .Folder {
+                if is_pruned_name(entry.name) { continue }
+                let child = std.path.join(path, entry.name)
+                if !is_skipped_path(child, skipped_roots) { pending.push((child, depth + 1)) }
+            } else if entry.kind is .File && !entry.name.starts_with(".") && !is_icloud_placeholder_name(entry.name) && entry.name.lower().ends_with(".json") && entry.size <= 134217728 {
                 let file = std.path.join(path, entry.name)
+                if probe(file) is .CloudOnly { continue }
                 let .Ok(bytes) = try model.contract.Files.read(file) else { skipped += 1; continue }
                 let kind = collection.exchange.source.recognise(bytes, entry.name)
-                if !stopped(scan) && kind is .Postman | .PostmanDump { found(.{ path: file, kind }) }
+                if !stopped(scan) && kind is .Postman | .PostmanDump && !emitted.contains(file) {
+                    let _ = emitted.insert(file.clone())
+                    found(.{ path: file, kind })
+                }
             }
         }
     }
     skipped
+}
+
+/// Checks collection marker files without downloading cloud-only placeholders.
+priv fn check_manifest(
+    scan: Scan, path: str, key: str, entries: [model.contract.FileInfo],
+    probe: |str| -> EntryState, mut emitted: Set<str>, found: |move collection.exchange.source.Pick| -> ()
+) -> bool needs { model.contract.Files } {
+    let markers: Vec<str> = [e.name.clone() for e in entries if e.kind is .File && marker(e.name)]
+    if markers.is_empty() { return false }
+    for name in markers {
+        if probe(std.path.join(path, name)) is .CloudOnly { return true }
+    }
+    let kind = collection.exchange.source.recognise_folder(path)
+    if kind is .Collection | .Bruno {
+        if !stopped(scan) && !emitted.contains(key) {
+            let _ = emitted.insert(key.clone())
+            found(.{ path: path.clone(), kind })
+        }
+        return true
+    }
+    false
+}
+
+priv fn is_skipped_path(path: str, skipped_roots: [str]) -> bool {
+    skipped_roots.any({ s => path == s || path.starts_with("$s/") })
 }
 
 priv fn marker(name: str) -> bool {

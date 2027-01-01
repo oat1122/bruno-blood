@@ -1,0 +1,142 @@
+namespace collection.search
+
+/// One collection member of the open workspace to search lazily.
+@derive(Eq, Show)
+pub struct MemberRef {
+    folder: str
+    name: str
+    there: bool = true
+}
+
+/// One matching request or folder found in another collection of the workspace.
+@derive(Eq, Show)
+pub struct MemberHit {
+    folder: str
+    collection_name: str
+    path: str
+    name: str
+    trail: str
+    address: str
+    kind: model.ItemKind
+    method: model.Method
+    rank: u8 = 3
+}
+
+priv struct IndexedItem {
+    path: str
+    name: str
+    trail: str
+    address: str
+    kind: model.ItemKind
+    method: model.Method
+    title_folded: str
+    around_folded: str
+}
+
+priv struct MemberCache {
+    name: str
+    index: collection.open.Index
+    items: Vec<IndexedItem>
+}
+
+/// Lazy in-memory search index across all workspace collections.
+/// Reads zero files until `search_workspace` is called with a non-empty query.
+pub struct WorkspaceIndex {
+    priv members: Map<str, MemberCache> = Map.new()
+    priv loads: u64 = 0
+}
+
+/// Creates an empty index without touching disk.
+pub fn WorkspaceIndex.new() -> WorkspaceIndex { WorkspaceIndex {} }
+
+/// How many member scans have been performed since creation (0 before the first search).
+pub fn WorkspaceIndex.loads(idx: WorkspaceIndex) -> u64 { idx.loads }
+
+/// Drops cached items for one member folder so the next search picks up disk edits.
+pub fn WorkspaceIndex.invalidate(mut idx: WorkspaceIndex, folder: str) {
+    let _ = idx.members.remove(folder)
+}
+
+/// Drops all cached members (e.g. when switching to another workspace).
+pub fn WorkspaceIndex.clear(mut idx: WorkspaceIndex) {
+    idx.members = Map.new()
+}
+
+/// Searches every `member` (skipping `active_folder` and absent members), loading each member's index lazily on first use.
+/// Streams hits in small batches as soon as matches are found so first hits arrive quickly across 50,000+ requests.
+pub fn WorkspaceIndex.search(
+    mut idx: WorkspaceIndex,
+    members: [MemberRef],
+    active_folder: str,
+    raw_query: str,
+    words: [str],
+    number: u64,
+    current: view std.sync.Atomic<u64>,
+    send: |move Vec<MemberHit>| -> ()
+) needs { model.contract.Files, std.tasks.Tasks } {
+    if words.is_empty() || latest(current) != number { return }
+    let wanted = if raw_query.is_ascii() { raw_query.trim().lower() } else { fold([raw_query.trim().clone()])[0].clone() }
+    let batch: Vec<MemberHit> = []
+    for m in members {
+        if latest(current) != number { return }
+        if !m.there || m.folder.is_empty() || m.folder == active_folder { continue }
+        ensure_loaded(mut idx, m)
+        if latest(current) != number { return }
+        let .Some(cache) = idx.members.get_view(m.folder) else { continue }
+        for item in cache.items {
+            if latest(current) != number { return }
+            let named = 0u64
+            let known = 0u64
+            for w in words {
+                if item.title_folded.contains(w) { named += 1; known += 1 }
+                else if item.around_folded.contains(w) { known += 1 }
+            }
+            if known < words.len() { continue }
+            let rank: u8 = if item.title_folded.starts_with(wanted) { 0 }
+                else if named == words.len() { 1 }
+                else if named > 0 { 2 }
+                else { 3 }
+            batch.push(MemberHit {
+                folder: m.folder.clone(), collection_name: cache.name.clone(), path: item.path.clone()
+                name: item.name.clone(), trail: item.trail.clone(), address: item.address.clone()
+                kind: item.kind, method: item.method.clone(), rank
+            })
+            if batch.len() >= 64 {
+                send(std.mem.take(mut batch))
+            }
+        }
+    }
+    if !batch.is_empty() && latest(current) == number { send(move batch) }
+}
+
+priv fn ensure_loaded(mut idx: WorkspaceIndex, m: MemberRef) needs { model.contract.Files, std.tasks.Tasks } {
+    if idx.members.get_view(m.folder).is_some() { return }
+    idx.loads += 1
+    let open_idx = collection.open.Index.empty()
+    let ids = model.Ids.new()
+    let .Ok(tree) = try collection.open.scan(m.folder, mut open_idx, [], mut ids) else {
+        idx.members.insert(m.folder.clone(), MemberCache { name: m.name.clone(), index: move open_idx, items: [] })
+        return
+    }
+    let cname = if m.name.is_empty() { tree.name.clone() } else { m.name.clone() }
+    let cname_folded = fold_fast(cname)
+    let trails: Map<model.Id, str> = Map.new()
+    let items = Vec.with_capacity<IndexedItem>(tree.items.len())
+    for item in tree.items {
+        let inside = trails.lookup(item.parent) ?? ""
+        let trail = if inside.is_empty() { "" } else { inside.clone() }
+        if item.kind is .Folder && !item.path.is_empty() {
+            trails.insert(item.id, if trail.is_empty() { item.name.clone() } else { "$trail / ${item.name}" })
+        }
+        let method_text: str = if item.kind is .Request(_) { item.method.text().to_owned() } else { "" }
+        let around = "$cname_folded\n$trail\n${item.path}\n${item.address}\n$method_text"
+        items.push(IndexedItem {
+            path: item.path.clone(), name: item.name.clone(), trail, address: item.address.clone()
+            kind: item.kind, method: item.method.clone()
+            title_folded: fold_fast(item.name), around_folded: fold_fast(around)
+        })
+    }
+    idx.members.insert(m.folder.clone(), MemberCache { name: cname, index: move open_idx, items })
+}
+
+priv fn fold_fast(s: str) -> str { if s.is_ascii() { s.lower() } else { fold([s.clone()])[0].clone() } }
