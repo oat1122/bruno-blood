@@ -1,0 +1,84 @@
+namespace ai.copilot
+
+/// Loads the GitHub account for the signed-in GitHub token (`GET /user`).
+priv fn fetch_account(s: Session, route: model.contract.WireOptions) -> Account
+    needs { model.contract.Transport, model.contract.Secrets, std.sys.Clock } fails { Error } {
+    let .Some(gh) = read_github_token(s.endpoints)? else { fail Error { kind: .NotSignedIn } }
+    let url = allowed_github_api(s.endpoints, "${s.endpoints.github_api}/user")?
+    let headers: Vec<model.contract.Header> = [
+        .{ name: "User-Agent", value: USER_AGENT.clone() }
+        .{ name: "Authorization", value: "Bearer ${gh.open()}" }
+        .{ name: "Accept", value: "application/vnd.github+json" }
+    ]
+    let req = model.contract.WireRequest {
+        method: .Get, url, headers, body: .Empty
+        options: safe_options(route, s.endpoints.local_only, REQUEST_TIMEOUT_MS)
+    }
+    let veil = veil_for(.Some(gh.clone()), .None)
+    let reply = send_wire(s, .None, move req, veil.clone())?
+    if reply.status != 200 {
+        let err = classify_http(reply.status, reply.head, reply.body, veil)
+        record_error(s, err)
+        fail err
+    }
+    let c = std.json.Cursor.new(reply.body)
+    let is_obj = try { c.kind()? is .Object } catch { std.json.Bad { .. } => false }
+    if !is_obj { fail Error { kind: .Broken, detail: "GitHub account response is not a JSON object." } }
+    let acc = Account {
+        login: mask_text(veil.clone(), json_str(c, "login"))
+        name: mask_text(veil.clone(), json_str(c, "name"))
+        avatar_url: mask_text(veil, json_str(c, "avatar_url"))
+    }
+    s.board.with { mut b =>
+        let changed = b.account is .Some(old) && old.login != acc.login
+        b.account = .Some(acc.clone())
+        if changed { b.models = .None }
+        b.last_error = .None
+    }
+    acc
+}
+
+/// Fetches the Copilot model catalog, renewing the short token if missing, near expiry, or rejected once with 401.
+priv fn fetch_models(s: Session, anew: bool, route: model.contract.WireOptions) -> Vec<CatalogModel>
+    needs { model.contract.Transport, model.contract.Secrets, std.sys.Clock } fails { Error } {
+    if !anew && s.known_models() is .Some(cached) { return cached }
+    let short = ensure_short_token(s, route, false)?
+    let gh = read_github_token(s.endpoints)?
+    let first = try request_models(s, short, gh.clone(), route)
+    let list: Vec<CatalogModel> = match move first {
+        .Ok(models) => move models
+        .Err(err) => {
+            if err.kind is .SignedOut {
+                // A short token can be invalidated early before expires_at; renew once before declaring SignedOut.
+                let renewed = ensure_short_token(s, route, true)?
+                request_models(s, renewed, gh, route) catch { e => { record_error(s, e); fail e } }
+            } else {
+                record_error(s, err)
+                fail err
+            }
+        }
+    }
+    s.board.with { mut b =>
+        b.models = .Some(list.clone())
+        b.last_error = .None
+    }
+    list
+}
+
+priv fn request_models(
+    s: Session, short: ShortToken, gh: Option<model.Secret>, route: model.contract.WireOptions
+) -> Vec<CatalogModel> needs { model.contract.Transport } fails { Error } {
+    let endpoint = allowed_copilot_api(s.endpoints, short.endpoint)?
+    let url = "$endpoint/models"
+    let headers = editor_headers()
+    headers.push(.{ name: "Authorization", value: "Bearer ${short.token.open()}" })
+    headers.push(.{ name: "Accept", value: "application/json" })
+    let req = model.contract.WireRequest {
+        method: .Get, url, headers, body: .Empty
+        options: safe_options(route, s.endpoints.local_only, REQUEST_TIMEOUT_MS)
+    }
+    let veil = veil_for(gh, .Some(short.token.clone()))
+    let reply = send_wire(s, .None, move req, veil.clone())?
+    if reply.status != 200 { fail classify_http(reply.status, reply.head, reply.body, veil) }
+    normalize_catalog(reply.body, veil)?
+}

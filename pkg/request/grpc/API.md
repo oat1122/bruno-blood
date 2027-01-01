@@ -59,7 +59,7 @@ fill(message: model.Message, mut scope: request.vars.Scope) -> str
 | Event | Meaning |
 |---|---|
 | `Started { at }` | a worker took it |
-| `Aimed { address, left_out }` | the address with its method, variables filled in, secrets hidden · names of inherited metadata that gRPC sets itself and that stayed behind |
+| `Aimed { address, left_out, metadata }` | the address with its method, variables filled in, secrets hidden · names of inherited metadata that gRPC sets itself and that stayed behind · veiled metadata sent on the wire |
 | `Connected { remote, reused }` `TlsDone { version, protocol }` | a connection, perhaps one of an earlier call |
 | `Answered { status, metadata }` | the headers of the answer. An answer of headers only has none |
 | `Batch(items)` | `Said` once written, `Heard` as JSON with its bytes on the wire, `Unread` for bytes that do not fit the schema |
@@ -72,7 +72,7 @@ fill(message: model.Message, mut scope: request.vars.Scope) -> str
 
 ## What goes out
 
-- Without a scheme `localhost`, `*.localhost`, `127.0.0.1` and `[::1]` are called without TLS, all others with it. `grpc` and `http`, `grpcs` and `https` are the same. The path of the address goes in front of the method. Unix sockets fail with a reason, because `net.r#loop` cannot connect to them.
+- Without a scheme `localhost`, `*.localhost`, `127.0.0.1` and `[::1]` are called without TLS, all others with it. `grpc` and `http`, `grpcs` and `https` are the same. The path of the address goes in front of the method. `unix:/path`, `unix:///path` and `unix:relative` dial a local Unix domain socket without TLS or proxy (for calls, streaming and reflection). `unix-abstract:` is rejected because macOS has no abstract Unix socket namespace.
 - No deadline is set unless the request has a time limit of its own. The limit of the app counts for calls that are answered once, not for streams. A connection may take 30 seconds.
 - Metadata whose name ends in `-bin` is Base64 in the file. Names that belong to gRPC or HTTP/2 are refused in the request itself and left out when a folder or the collection brings them.
 - Sign-ins: basic, bearer, API key as metadata or in the address, WSSE, OAuth 2.0 with a token that was fetched before, AWS Signature v4 and OAuth 1. AWS signs the only message; a stream of ours needs the metadata `x-amz-content-sha256: UNSIGNED-PAYLOAD`. OAuth 1 signs in the header or the address, not in the body. Digest, NTLM and EdgeGrid are refused with a reason. A sign-in with a gap never goes out.

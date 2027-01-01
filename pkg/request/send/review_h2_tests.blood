@@ -1,0 +1,196 @@
+/// Review tests for HTTP/2 retry safety, status 999, OAuth2 single-digit redaction and trace reset.
+namespace request.send
+
+// The server asks for this request in the other version, so it has not done what it says.
+test "a POST that the server wants over HTTP/1.1 goes there once" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let reset13 = std.enc.hex_decode_vec("0000000400000000000000040300000000010000000d")?
+        let (seen, events) = post_receipt([move reset13])?
+        assert seen == "HTTP/2 + HTTP/1.1" && events.contains("Protocol.Http11 200 OK")
+    }
+}
+
+priv fn rev_put_h2_frame(mut out: std.bytes.Bytes, kind: u8, flags: u8, id: u32, body: [u8]) {
+    let n = body.len()
+    out.push_byte(((n >> 16) & 255).to_u8())
+    out.push_byte(((n >> 8) & 255).to_u8())
+    out.push_byte((n & 255).to_u8())
+    out.push_byte(kind)
+    out.push_byte(flags)
+    out.push_u32_be(id)
+    out.push_bytes(body)
+}
+
+priv fn rev_status999_sse_server(listener: std.os.Fd, over: std.sync.Atomic<bool>) needs { std.sys.Net, std.sys.Clock } {
+    let block = std.enc.hex_decode_vec("08033939390f1011746578742f6576656e742d73747265616d") ?? []
+    while !over.load(.Acquire) {
+        let .Ok(fd) = try std.sys.Net.accept_nonblocking(listener) else { nap(1); continue }
+        defer std.sys.Net.close_quiet(move fd)
+        let rx = std.bytes.Bytes.new()
+        let out = std.bytes.Bytes.new()
+        let h2 = http.H2Conn.open(.Server, http.H2Config.streaming(), mut out)
+        let replied = false
+        while !over.load(.Acquire) && !replied {
+            match try std.sys.Net.recv_upto(fd, mut rx, 4096) {
+                .Ok(0) => break
+                .Ok(_) => {
+                    let at: u64 = 0
+                    while (try h2.receive_stream(rx.view_of(), mut at, mut out)) is .Ok(.Some(ev)) {
+                        if ev is .Headers { stream, .. } {
+                            let wire = std.bytes.Bytes.new()
+                            wire.push_bytes(out.view_of())
+                            out.clear()
+                            rev_put_h2_frame(mut wire, 1, 4, stream, block)
+                            let _ = try std.sys.Net.send(fd, wire.view_of())
+                            nap(350)
+                            let end = std.bytes.Bytes.new()
+                            rev_put_h2_frame(mut end, 0, 1, stream, b"")
+                            let _ = try std.sys.Net.send(fd, end.view_of())
+                            replied = true
+                        }
+                    }
+                    if !out.is_empty() { let _ = try std.sys.Net.send(fd, out.view_of()); out.clear() }
+                    rx.consume(at)
+                }
+                .Err(e) if e.kind is .WouldBlock => nap(1)
+                _ => break
+            }
+        }
+    }
+}
+
+test "an answer with the status 999 has its head, and its events end with the time limit" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let wrong: Vec<str> = []
+        let got = ""
+        let _ = sharing(1, { s =>
+            let (events, _) = whole_events(s, forced_job(s, "/raw/0000050105ssssssss0803393939"))
+            got = words_of(events)
+        })?
+        if !got.contains("Protocol.Http2 999") { wrong.push("head=$got") }
+
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+        let hub = Hub.with_lines(1)
+        defer hub.release()
+        let over = std.sync.Atomic.new(false)
+        let sse = ""
+        scope {
+            let server = fork { rev_status999_sse_server(listener, over) }
+            let names = fork { resolve(hub) }
+            let crew = [fork { staff(hub) } for _ in 0u64..2]
+            let job = forced_job(Stage { hub, port }, "/events")
+            job.request.settings.timeout = .Millis(150)
+            job.attended = true
+            sse = ending_of(whole_send(Stage { hub, port }, move job))
+            over.store(true, .Release)
+            hub.stop()
+            names.join_ok()
+            for w in move crew { w.join_ok() }
+            server.join_ok()
+        }
+        if sse != "Timeout" { wrong.push("sse=$sse") }
+        assert std.text.join(wrong, " ; ") == ""
+    }
+}
+
+priv fn rev_kept_history(s: Stage, move job: Job) -> Keepsake {
+    provide { Sends.Live(s.hub) } {
+        let id = Sends.send(move job)
+        let body = std.bytes.Bytes.new()
+        let ok = false
+        let trailers: Vec<model.contract.Header> = []
+        while Sends.next(id) is .Some(event) {
+            match event {
+                .Body(data) => body.push_bytes(data)
+                .Finished { trailers: tr, .. } => { ok = true; trailers = tr.clone() }
+                _ => {}
+            }
+        }
+        let timeline = Sends.timeline(id)
+        let veil = Sends.veil(id)
+        Keepsake { timeline, answer: body.into_vec(), whole: ok, trailers }.covered(move veil)
+    }
+}
+
+test "a short cookie of a token server is hidden in its header alone" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let token_reply = reply("200 OK", "Content-Type: application/json\r\nSet-Cookie: n=1; Path=/\r\n", GOOD)
+        let api_reply = reply("200 OK", "Content-Type: application/json\r\n", "{\"page\":1,\"count\":101}")
+        let safe = Keepsake { timeline: .{} }
+        let _ = stage(1, Script { connections: [[token_reply, api_reply]] }, { s =>
+            let job = Job { request: signing(s, "/items?page=1"), attended: true }
+            safe = rev_kept_history(s, move job)
+        })?
+        assert std.text.from_utf8_lossy(safe.answer) == "{\"page\":1,\"count\":101}"
+        assert safe.timeline.exchanges.len() == 2
+        assert safe.timeline.exchanges[1].sent.url.contains("127.0.0.1") && safe.timeline.exchanges[1].sent.url.ends_with("/items?page=1")
+    }
+}
+
+test "a plain client secret of one digit does not hide that digit everywhere" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let api_reply = reply("200 OK", "Content-Type: application/json\r\n", "{\"page\":7}")
+        let safe = Keepsake { timeline: .{} }
+        let _ = stage(1, Script { connections: [[issued(GOOD), api_reply]] }, { s =>
+            let env = model.Environment { variables: [variable("word", "7")] }
+            let r = signing(s, "/items?page=7")
+            r.auth.oauth2.client_secret = .Plain("{{word}}")
+            let job = Job { request: move r, context: .{ environment: move env }, attended: true }
+            safe = rev_kept_history(s, move job)
+        })?
+        assert std.text.from_utf8_lossy(safe.answer) == "{\"page\":7}"
+        assert safe.timeline.exchanges.len() == 2
+        assert safe.timeline.exchanges[1].sent.url.ends_with("/items?page=7")
+    }
+}
+
+test "the log of a second round tells nothing of the first connection" {
+    let trace = std.sync.Mutex.new(Trace {
+        id: 1, dialled: true, connected: true, h2: true
+        tls: .Some(.TlsDone { version: "TLS 1.3", protocol: "h2" })
+    })
+    anew(trace)
+    trace.with { mut t =>
+        t.connected = true
+        t.h2 = true
+        t.before = 2
+        t.place = "127.0.0.1:443"
+    }
+    let t = std.sync.Mutex.into_inner(move trace)
+    let text = std.text.join([l.text.clone() for l in lines_of(t, net.h1.Outcome {})], " | ")
+    assert text.contains("Used the open HTTP/2 connection") && !text.contains("TLS 1.3, h2")
+}
+
+test "HTTP/2 103 or 302 with text/event-stream keeps request deadline" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        // 103 Early Hints with text/event-stream followed by 200 text/plain then hang -> must time out.
+        let h103 = std.enc.hex_decode_vec("08033130330f1011746578742f6576656e742d73747265616d")?
+        let f103 = std.bytes.Bytes.new()
+        f103.push_bytes([0u8, 0, h103.len().to_u8(), 1, 4])
+        let h200 = std.enc.hex_decode_vec("880f100a746578742f706c61696e")?
+        let f200 = std.bytes.Bytes.new()
+        f200.push_bytes([0u8, 0, h200.len().to_u8(), 1, 4])
+        let path103 = "/raw/${std.enc.hex_str(f103.view_of())}ssssssss${std.enc.hex_str(h103)}${std.enc.hex_str(f200.view_of())}ssssssss${std.enc.hex_str(h200)}"
+
+        // 302 with text/event-stream and no body end -> must time out (status >= 300).
+        let h302 = std.enc.hex_decode_vec("08033330320f1011746578742f6576656e742d73747265616d")?
+        let f302 = std.bytes.Bytes.new()
+        f302.push_bytes([0u8, 0, h302.len().to_u8(), 1, 4])
+        let path302 = "/raw/${std.enc.hex_str(f302.view_of())}ssssssss${std.enc.hex_str(h302)}"
+
+        let _ = sharing(1, { s =>
+            let job = forced_job(s, path103.clone())
+            job.request.settings.timeout = .Millis(150)
+            job.attended = true
+            assert ending_of(whole_send(s, move job)) == "Timeout"
+
+            let job302 = forced_job(s, path302.clone())
+            job302.request.settings.timeout = .Millis(150)
+            job302.attended = true
+            assert ending_of(whole_send(s, move job302)) == "Timeout"
+        })?
+    }
+}

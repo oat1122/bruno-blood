@@ -1,0 +1,172 @@
+// System integration helpers: window bounds restoration, editor font binding, cache/Bruno settings jobs,
+// login-shell environment merge, single-instance handoff and Open Recent clearing.
+namespace desktop.shell
+
+/// Slot 16 (`ui.FACE_USER`) is reserved for italic preview tabs; slot 17 holds the user's code editor font.
+priv const CODE_FACE: u8 = ui.FACE_USER + 1
+
+/// Applies the user's editor font family on the native window host when it changed.
+priv fn apply_code_font(mut s: State, mut sh: ui.Window) -> bool needs { ui.WindowHost } {
+    let want = s.settings.values.editor_font.trim().clone()
+    if s.bound_code_font == want && s.code_font_rev > 0 { return false }
+    s.bound_code_font = want.clone()
+    if want.is_empty() {
+        s.code_face = ui.FACE_MONO
+        s.settings.font_missing = false
+    } else if sh.font(CODE_FACE, want, 0u8) {
+        s.code_face = CODE_FACE
+        s.settings.font_missing = false
+    } else {
+        s.code_face = ui.FACE_MONO
+        s.settings.font_missing = true
+    }
+    s.code_font_rev += 1
+    sync_editor_fonts(mut s)
+    true
+}
+
+/// Pushes current editor font size, row height and face slot onto every open document editor.
+priv fn sync_editor_fonts(mut s: State) {
+    let pt = s.settings.values.editor_font_size
+    let size = pt.to_f32()
+    let row_h = desktop.settings.editor_row_height(pt)
+    for doc in mut s.documents {
+        desktop.request.http.set_editor_font(mut doc.editor, size, row_h, s.code_face, s.code_font_rev)
+    }
+}
+
+/// Restores saved geometry onto an existing screen once on launch, then tracks live origin and maximized state.
+priv fn track_window_bounds(mut s: State, mut sh: ui.Window) needs { ui.WindowHost } {
+    let display = sh.window_display()
+    if !s.geometry_checked {
+        s.geometry_checked = true
+        if display is .Some(m) {
+            let visible = m.visible_rect()
+            if s.restore_maximized && visible.w >= desktop.session.MIN_WINDOW_W && visible.h >= desktop.session.MIN_WINDOW_H {
+                let _ = sh.set_panel_origin(visible.x, visible.y)
+                sh.set_logical_size(visible.w.to_u32(), visible.h.to_u32())
+                s.session.maximized = true
+                return
+            }
+            if visible.w >= desktop.session.MIN_WINDOW_W && visible.h >= desktop.session.MIN_WINDOW_H {
+                let cur_size = ui.Size.new(s.session.width.to_f32(), s.session.height.to_f32())
+                if cur_size.w > visible.w || cur_size.h > visible.h {
+                    let origin = if sh.panel_origin() is .Some((ox, oy)) { ui.app.Point.new(ox, oy) } else { ui.app.Point.new(visible.x, visible.y) }
+                    let (pt, fit) = desktop.session.clamp_to_visible(origin, cur_size, visible)
+                    let _ = sh.set_panel_origin(pt.x, pt.y)
+                    sh.set_logical_size(fit.w.to_u32(), fit.h.to_u32())
+                    s.session.width = fit.w.to_u32()
+                    s.session.height = fit.h.to_u32()
+                    s.normal_w = fit.w.to_u32()
+                    s.normal_h = fit.h.to_u32()
+                }
+            }
+        }
+    }
+    let .Some((ox, oy)) = sh.panel_origin() else { return }
+    let w = (s.session.width.to_f32() * s.scale.to_f32() / 1000.0)
+    let h = (s.session.height.to_f32() * s.scale.to_f32() / 1000.0)
+    let maxed = if display is .Some(m) {
+        desktop.session.is_maximized_rect(ui.app.Point.new(ox, oy), ui.Size.new(w, h), m.visible_rect())
+    } else { false }
+    s.session.maximized = maxed
+    if !maxed {
+        s.session.x = ox.to_i32()
+        s.session.y = oy.to_i32()
+        s.session.positioned = true
+        s.normal_w = s.session.width
+        s.normal_h = s.session.height
+    }
+}
+
+/// Drains cache scan/clear, Bruno preferences import and layout updates requested on the Settings page.
+priv fn flush_system_settings(mut s: State) {
+    if s.settings.pending_stacked.take() is .Some(stacked) { s.frame.stacked = stacked }
+    let (want_scan, want_clear) = desktop.settings.take_cache_work(mut s.settings)
+    if want_scan { s.pending.push(.ScanCache { index_dir: s.cache_index_dir.clone(), preview_dir: s.cache_preview_dir.clone() }) }
+    if want_clear is .Some(kind) {
+        s.pending.push(.ClearCache { index_dir: s.cache_index_dir.clone(), preview_dir: s.cache_preview_dir.clone(), kind })
+    }
+    let (want_def, want_file) = desktop.settings.take_bruno_work(mut s.settings)
+    if want_def {
+        let path = desktop.settings.default_bruno_path(s.bruno_home)
+        s.pending.push(.ImportBruno { path, current: s.settings.values.clone(), stacked: s.frame.stacked })
+    }
+    if move want_file is .Some(path) {
+        s.pending.push(.ImportBruno { path, current: s.settings.values.clone(), stacked: s.frame.stacked })
+    }
+}
+
+/// Runs native folder/file pickers initiated by the General Settings extras.
+priv fn choose_system_settings_paths(mut s: State) needs { Folders } {
+    if std.mem.take(mut s.settings.picking_dir) {
+        if into_from("เลือกโฟลเดอร์เริ่มต้นสำหรับ collection ใหม่", s.settings.values.default_location) is .Some(dir) {
+            desktop.settings.picked_default_location(mut s.settings, dir)
+        }
+    }
+    if std.mem.take(mut s.settings.picking_bruno) {
+        if Folders.file("เลือกไฟล์ preferences.json ของ Bruno (อ่านอย่างเดียว)") is .Some(path) {
+            desktop.settings.request_bruno_file(mut s.settings, path)
+        }
+    }
+}
+
+/// Rebuilds `s.computer` from inherited process variables and optional background login-shell variables.
+priv fn rebuild_computer(mut s: State) {
+    let pairs = if s.settings.values.load_shell_env && !s.shell_env.is_empty() {
+        desktop.session.merge_env(s.inherited_env.clone(), s.shell_env.clone())
+    } else { s.inherited_env.clone() }
+    s.computer = [model.Variable { name: name.clone(), secret: .Some(.Unsaved(model.Secret.new(value.clone()))) } for (name, value) in pairs]
+}
+
+/// Takes login-shell environment variables loaded in the background without blocking startup.
+pub fn apply_shell_env(mut s: State, move vars: Vec<(str, str)>) {
+    s.shell_env = move vars
+    s.shell_env_loaded = true
+    rebuild_computer(mut s)
+    tell_names(mut s)
+}
+
+/// Brings this window to front and opens whatever a second app launch handed over.
+priv fn apply_handoff(mut s: State, move handoff: desktop.session.Handoff, mut c: ui.Cmds<Msg>) {
+    s.bring_front = true
+    let target = handoff.target.trim().clone()
+    if target.is_empty() || !is_clear(s) { return }
+    let lower = std.text.ascii_lower_str(target)
+    if lower.ends_with(".json") || lower.ends_with(".yaml") || lower.ends_with(".yml") || lower.ends_with(".zip") {
+        give_way(mut s)
+        import_from(mut s, target)
+    } else if s.workspace.collection.id.exists() {
+        go_to(mut s, target, mut c)
+    } else if !is_opening(s, mut c) {
+        start_loading(mut s, target, "", .Open)
+    }
+}
+
+/// Clears the Open Recent list in session state, start screen and macOS menu bar.
+priv fn clear_recent_collections(mut s: State, mut c: ui.Cmds<Msg>) {
+    s.session.clear_recent()
+    s.start.places.clear()
+    s.recent_turn += 1
+    c.send(.Notice(.Show(.Success("ล้างรายการที่เปิดล่าสุดแล้ว"))))
+}
+
+/// Reads and parses Bruno's preferences.json read-only on the file worker.
+priv fn read_bruno_preferences(path: str, current: desktop.settings.Values, stacked: bool) -> Result<desktop.settings.BrunoImport, str> needs { model.contract.Files } {
+    if path.is_empty() { return .Err("ไม่พบโฟลเดอร์ผู้ใช้สำหรับอ่านการตั้งค่าของ Bruno") }
+    let bytes = try { model.contract.Files.read(path)? } catch {
+        e => return .Err(if e.kind is .NotFound { "ไม่พบไฟล์ตั้งค่าของ Bruno ที่ $path" } else { "อ่านไฟล์ตั้งค่าของ Bruno ไม่ได้" })
+    }
+    let text = try { std.text.from_utf8(bytes)? } catch { _ => return .Err("ไฟล์ตั้งค่าของ Bruno ไม่ใช่ข้อความ UTF-8") }
+    desktop.settings.import_bruno(current, stacked, text)
+}
+
+/// True once after a single-instance handoff asks macOS to activate and focus the window.
+pub fn wants_front(mut s: State) -> bool { std.mem.replace(mut s.bring_front, false) }
+
+/// True when the Settings switch is on and the background login-shell reader has not run yet.
+pub fn wants_shell_env(mut s: State) -> bool {
+    if !s.settings.values.load_shell_env || s.shell_env_loaded || s.shell_env_requested { return false }
+    s.shell_env_requested = true
+    true
+}

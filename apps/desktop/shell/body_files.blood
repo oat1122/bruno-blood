@@ -1,0 +1,213 @@
+// Multipart/file-body picking, early missing-file checks, table column widths, and inline auth secret moves.
+namespace desktop.shell
+
+@derive(Copy, Eq)
+priv struct FilePick { id: model.Id, target: desktop.request.http.Browse }
+
+/// Opens the macOS multi-file panel for multipart or file body after the turn of the click.
+priv fn choose_body_files(mut s: State) needs { Folders } {
+    let .Some(pick) = std.mem.take(mut s.browsing_files) else { return }
+    let .Some(i) = document(s, pick.id) else { return }
+    let chosen = Folders.files("เลือกไฟล์ที่จะส่งใน request")
+    if chosen.is_empty() { return }
+    let folder = s.workspace.folder.clone()
+    let rels = [desktop.request.http.relative_within(folder, p) for p in chosen]
+    if desktop.request.http.picked_files(mut s.documents[i].editor, pick.target, rels) {
+        edited(mut s, pick.id)
+        queue_file_check(mut s, pick.id)
+    }
+}
+
+/// Schedules a background existence check for files referenced in File or Multipart body modes.
+priv fn queue_file_check(mut s: State, id: model.Id) {
+    let .Some(i) = document(s, id) else { return }
+    let paths = desktop.request.http.body_file_paths(s.documents[i].editor.document)
+    if paths.is_empty() {
+        desktop.request.http.set_missing_files(mut s.documents[i].editor, Set.new())
+        return
+    }
+    s.pending.push(.CheckFiles { id, folder: s.workspace.folder.clone(), paths })
+}
+
+/// Worker step checking whether each referenced body file exists on disk.
+priv fn check_files_worker(id: model.Id, folder: str, paths: Vec<str>) -> Completion needs { model.contract.Files } {
+    let missing = Set.new<str>()
+    for p in paths {
+        let full = if p.starts_with("/") || folder.is_empty() { p.clone() } else { "$folder/$p" }
+        let exists = match try model.contract.Files.info(full) {
+            .Ok(.Some(info)) => info.kind is .File | .Link
+            _ => false
+        }
+        if !exists { let _ = missing.insert(p.clone()) }
+    }
+    .FilesChecked { id, missing }
+}
+
+priv fn files_checked(mut s: State, id: model.Id, move missing: Set<str>) {
+    if document(s, id) is .Some(i) {
+        desktop.request.http.set_missing_files(mut s.documents[i].editor, move missing)
+    }
+}
+
+/// Applies session-persistent column widths to a newly opened document.
+priv fn apply_widths(mut s: State, id: model.Id) {
+    let .Some(i) = document(s, id) else { return }
+    let keys = [k.clone() for k in s.table_widths.keys()]
+    for k in keys {
+        if s.table_widths.get_cloned(k) is .Some(w) { s.documents[i].editor.widths.insert(k.clone(), w) }
+    }
+}
+
+/// Propagates resized column widths across open documents while the app is open.
+priv fn sync_widths(mut s: State, id: model.Id) {
+    let .Some(i) = document(s, id) else { return }
+    let changed = false
+    let keys = [k.clone() for k in s.documents[i].editor.widths.keys()]
+    for k in keys {
+        if s.documents[i].editor.widths.get_cloned(k) is .Some(w) && s.table_widths.get_cloned(k) != .Some(w) {
+            s.table_widths.insert(k.clone(), w)
+            changed = true
+        }
+    }
+    if !changed { return }
+    let shared_keys = [k.clone() for k in s.table_widths.keys()]
+    let pairs: Vec<(str, widget.table.Widths)> = []
+    for k in shared_keys {
+        if s.table_widths.get_cloned(k) is .Some(w) { pairs.push((k.clone(), w)) }
+    }
+    for doc in mut s.documents {
+        if doc.editor.document.id == id { continue }
+        for (k, w) in pairs { doc.editor.widths.insert(k.clone(), w) }
+    }
+}
+
+priv fn has_active_env(s: State) -> bool {
+    s.workspace.shelves[OWN].now().is_some() || s.workspace.shelves[SHARED].now().is_some()
+}
+
+/// Known variable names that are stored as secrets or read from `.env` / OS environment.
+priv fn secret_names_for(s: State, id: model.Id, root: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for shelf in s.workspace.shelves { for v in shelf.local { out.push("process.env.${v.name}") } }
+    for v in s.computer { out.push("process.env.${v.name}") }
+    for layer in in_use(s) {
+        for v in layer.variables {
+            if v.enabled && v.secret.is_some() && !out.any({ x => x == v.name }) { out.push(v.name.clone()) }
+        }
+    }
+    if !root {
+        for v in s.workspace.collection.defaults.pre_vars {
+            if v.enabled && v.secret.is_some() && !out.any({ x => x == v.name }) { out.push(v.name.clone()) }
+        }
+    }
+    if document(s, id) is .Some(i) {
+        for v in s.documents[i].editor.document.pre_vars {
+            if v.enabled && v.secret.is_some() && !out.any({ x => x == v.name }) { out.push(v.name.clone()) }
+        }
+    }
+    out
+}
+
+priv fn find_plain_value(s: State, id: model.Id, var_name: str) -> Option<str> {
+    let layers = in_use(s)
+    for k in 0..layers.len() {
+        let layer = layers[layers.len() - 1 - k]
+        if variable_in(layer.variables, var_name, false) is .Some(v) { return .Some(v.value.clone()) }
+    }
+    if variable_in(s.workspace.collection.defaults.pre_vars, var_name, false) is .Some(v) { return .Some(v.value.clone()) }
+    if document(s, id) is .Some(i) && variable_in(s.documents[i].editor.document.pre_vars, var_name, false) is .Some(v) {
+        return .Some(v.value.clone())
+    }
+    .None
+}
+
+/// A secret on its way from a field of `tab` into `environment`. The field keeps it until it is stored.
+priv struct SecretMove { tab: model.Id, environment: model.Id, name: str, old: str = "" }
+
+/// Moves a plaintext credential or non-secret variable into a secret variable of the active environment.
+priv fn move_secret_to_env(mut s: State, id: model.Id, name: str, move value: model.Secret, existing: Option<str>, mut c: ui.Cmds<Msg>) {
+    let which = if s.workspace.shelves[OWN].now().is_some() { OWN }
+        else if s.workspace.shelves[SHARED].now().is_some() { SHARED }
+        else {
+            c.send(.Notice(.Show(.Error("ยังไม่ได้เลือก environment ที่เปิดอยู่ เลือกหรือสร้างในหน้า Environments ก่อนย้ายค่าลับ"))))
+            return
+        }
+    if s.environments.open {
+        c.send(.Notice(.Show(.Error("ปิดหน้า Environments ก่อนย้ายค่าลับ"))))
+        return
+    }
+    if s.changing {
+        c.send(.Notice(.Show(.Error(BUSY))))
+        return
+    }
+    let raw = match existing {
+        .Some(old_name) => match find_plain_value(s, id, old_name) {
+            .Some(v) => move v
+            .None => {
+                c.send(.Notice(.Show(.Error("ไม่พบค่าของตัวแปร $old_name สำหรับย้ายไปตัวแปรลับ"))))
+                return
+            }
+        }
+        .None => value.open().to_owned()
+    }
+    let shelf = s.workspace.shelves[which]
+    let .Some(at) = shelf.list.find_index({ e => e.id == shelf.chosen }) else { return }
+    let was = shelf.list[at].clone()
+    let path = shelf.files[at].clone()
+    let last = was.clone()
+    let coming = s.edits.clone()
+    for wish in s.wishes { if wish is .Environments { edits, .. } { coming.append_move(edits.clone()) } }
+    for edit in coming { if edit is .Write { now, .. } && now.id == was.id { last = now.clone() } }
+    let now = last.clone()
+    let ids = s.ids.split(1)
+    let promoted = false
+    for row in mut now.variables {
+        if row.enabled && row.name == name {
+            row.value = ""
+            row.secret = .Some(model.Sensitive.from_text(raw.clone()))
+            promoted = true
+            break
+        }
+    }
+    if !promoted {
+        now.variables.push(.{ id: ids.next(), name: name.clone(), value: "", secret: .Some(model.Sensitive.from_text(raw.clone())) })
+    }
+    // Remove any remaining enabled plaintext duplicate of the same name in this environment.
+    let cleaned: Vec<model.Variable> = []
+    let kept_secret = false
+    for row in move now.variables {
+        if !row.enabled || row.name != name { cleaned.push(move row); continue }
+        if row.secret.is_some() && !kept_secret { kept_secret = true; cleaned.push(move row) }
+    }
+    now.variables = move cleaned
+    let old = if promoted { "" } else { existing.clone() ?? "" }
+    s.secret_moves.push(SecretMove { tab: id, environment: was.id, name: name.clone(), old })
+    let edits: Vec<desktop.catalog.EnvironmentEdit> = [.Write { path, was: was.name.clone(), now }]
+    if is_writing(s) { s.wishes.push(.Environments { which, edits }) } else { write_environments(mut s, which, edits) }
+}
+
+/// The fields let go of the secrets that are stored now, and keep those that could not be. Says what moved.
+priv fn secrets_stored(mut s: State, edits: Vec<desktop.catalog.EnvironmentEdit>, finished: Vec<u64>) -> str {
+    let said = ""
+    let waiting: Vec<SecretMove> = []
+    for m in std.mem.take(mut s.secret_moves) {
+        let .Some(at) = edits.find_index({ edit => edit is .Write { now, .. } && now.id == m.environment && now.variables.any({ row => row.name == m.name && row.secret.is_some() }) }) else {
+            waiting.push(m.clone())
+            continue
+        }
+        if !finished.contains(at) { continue }
+        if document(s, m.tab) is .Some(i) && desktop.request.http.secret_moved(mut s.documents[i].editor, m.name) { edited(mut s, m.tab) }
+        said = "ย้ายค่าลับไปที่ตัวแปร ${m.name} แล้ว"
+        if !m.old.is_empty() { said = "$said · ค่าเดิมยังอยู่ในตัวแปร ${m.old}" }
+    }
+    s.secret_moves = move waiting
+    said
+}
+
+/// Permanently silences the inline sensitive-field warning across restarts.
+priv fn dismiss_secret_warning(mut s: State) {
+    s.settings.values.quiet_secret_warning = true
+    s.settings.unsaved = true
+    remember(mut s)
+    for doc in mut s.documents { doc.editor.quiet_warning = true }
+}

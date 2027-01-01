@@ -1,0 +1,191 @@
+/// Tests for API descriptions from URL (same safe fetch as OpenAPI Sync) and "make a collection of it" (EX:09 · U10).
+namespace desktop.openapi.spec
+
+priv fn redirect_reply(location: str) -> Vec<model.contract.SendEvent> {
+    [
+        .Started { at: 0 }
+        .Headers(model.contract.ResponseHead { status: 302, headers: [.{ name: "Location", value: location.clone() }], remote: "127.0.0.1:80" })
+        .Finished { timing: model.contract.Timing {}, wire_size: 0, trailers: [] }
+    ]
+}
+
+priv fn drain_spec(mut s: desktop.shell.State, mut c: ui.Cmds<desktop.shell.Msg>)
+    needs { desktop.shell.Folders, desktop.response.SavePanel, desktop.response.body.Pictures, model.contract.Files, desktop.catalog.Catalog, request.send.Sends, std.sys.Random, std.sys.Clock, std.tasks.Tasks, std.test.Asserts } {
+    let halts = desktop.shell.Halts.new(1)
+    defer halts.release()
+    for _ in 0..30 {
+        let jobs = desktop.shell.jobs(mut s)
+        if jobs.is_empty() { return }
+        for job in move jobs {
+            match move job {
+                .SpecFetch { number, id, timeout_ms } => provide { runner.pipeline.Outside.Nothing } {
+                    desktop.shell.carry(.None, halts, .SpecFetch { number, id, timeout_ms }) { move res => desktop.shell.on(mut s, .Complete(Box.new(move res)), mut c) }
+                }
+                other => desktop.shell.perform(move other) { move res => desktop.shell.on(mut s, .Complete(Box.new(move res)), mut c) }
+            }
+        }
+    }
+    assert false
+}
+
+priv fn typed_field(text: str) -> ui.FieldChange {
+    ui.FieldChange { operation: .Commit, text: text.clone(), selection: .{ anchor: 0, caret: 1000 } }
+}
+
+priv fn open_from_url(mut s: desktop.shell.State, url: str, name: str, mut c: ui.Cmds<desktop.shell.Msg>) {
+    desktop.shell.on(mut s, .Spec(.OpenUrl), mut c)
+    desktop.shell.on(mut s, .Spec(.UrlText(typed_field(url))), mut c)
+    if !name.is_empty() { desktop.shell.on(mut s, .Spec(.Name(typed_field(name))), mut c) }
+    desktop.shell.on(mut s, .Spec(.Yes), mut c)
+}
+
+test "API spec page fetches OpenAPI from URL following same-host redirect, saves to workspace, and builds a collection" {
+    provide {
+        model.contract.Files.Fake, model.contract.Secrets.Fake, std.tasks.PoolTasks
+        desktop.catalog.Catalog.Disk("/cache"), desktop.shell.Folders.Fake(.Some("/work/built"))
+        desktop.response.SavePanel.Fake(.None), desktop.response.body.Pictures.Fake
+        model.contract.Transport.Fake, Quiet, std.sys.Clock.Fixed, std.sys.Random.Fixed
+    } {
+        model.contract.FilesControl.put("/work/workspace.api", "workspace 1\nname: Work\n\n[collection]\nname: Shop\npath: shop\n")
+        model.contract.FilesControl.put("/work/shop/collection.api", "collection 1\nname: Shop\n")
+        model.contract.Files.make_folder("/work/built")?
+        model.contract.TransportControl.reply_once("/spec.yaml", redirect_reply("/v2/shop.yaml"))
+        model.contract.TransportControl.reply_once("/v2/shop.yaml", model.contract.answer(200, SHOP))
+
+        let c = ui.Cmds.new<desktop.shell.Msg>()
+        let s = desktop.shell.initial(.{ folder: "/work/shop" })
+        drain_spec(mut s, mut c)
+        desktop.shell.on(mut s, .ShowSpecs, mut c)
+        open_from_url(mut s, "https://api.example.test/spec.yaml", "", mut c)
+        assert s.spec.fetch_active.is_some()
+        drain_spec(mut s, mut c)
+        // Spec was fetched through redirect, saved in workspace apispec/, enlisted, and parsed.
+        assert s.spec.open && s.spec.fetch_active.is_none() && s.spec.sheet.title == "ร้านกาแฟน้ำค้าง"
+        assert s.spec.path.starts_with("/work/apispec/") && s.spec.path.ends_with(".yaml")
+        assert s.spec.sheet.endpoints.len() == 4
+        assert model.contract.TransportControl.requests().len() == 2
+
+        // "Make a collection of it" builds a real collection in /work/built and opens it.
+        desktop.shell.on(mut s, .Spec(.MakeCollection), mut c)
+        drain_spec(mut s, mut c)
+        // Go-to notice/workspace switch triggers loading the new collection.
+        while c.pop() is .Some(eff) {
+            if eff is .Send { msg } { desktop.shell.on(mut s, move msg, mut c) }
+        }
+        drain_spec(mut s, mut c)
+        assert !s.spec.open
+        assert s.workspace.folder.starts_with("/work/built")
+        assert s.tree.items.count({ item => item.kind is .Request(.Http) }) >= 4
+    }
+}
+
+test "API spec URL fetch enforces sync safety rules: rejects userinfo, cross-host redirect, HTTPS downgrade, non-OpenAPI and supports cancel" {
+    provide {
+        model.contract.Files.Fake, model.contract.Secrets.Fake, std.tasks.PoolTasks
+        desktop.catalog.Catalog.Disk("/cache"), desktop.shell.Folders.Fake(.None)
+        desktop.response.SavePanel.Fake(.None), desktop.response.body.Pictures.Fake
+        model.contract.Transport.Fake, Quiet, std.sys.Clock.Fixed, std.sys.Random.Fixed
+    } {
+        model.contract.FilesControl.put("/work/workspace.api", "workspace 1\nname: Work\n\n[collection]\nname: Shop\npath: shop\n")
+        model.contract.FilesControl.put("/work/shop/collection.api", "collection 1\nname: Shop\n")
+        model.contract.Files.make_folder("/work/built")?
+        let c = ui.Cmds.new<desktop.shell.Msg>()
+        let s = desktop.shell.initial(.{ folder: "/work/shop" })
+        drain_spec(mut s, mut c)
+        desktop.shell.on(mut s, .ShowSpecs, mut c)
+
+        // 1. Userinfo in URL rejected before any network send.
+        open_from_url(mut s, "https://user:pass@api.example.test/spec.yaml", "", mut c)
+        assert s.spec.question is .Url && s.spec.bad && model.contract.TransportControl.requests().is_empty()
+        desktop.shell.on(mut s, .Spec(.Back), mut c)
+
+        // 2. Cross-host redirect refused.
+        model.contract.TransportControl.reply_once("/cross", redirect_reply("https://evil.example.test/spec.yaml"))
+        open_from_url(mut s, "https://api.example.test/cross", "", mut c)
+        drain_spec(mut s, mut c)
+        assert s.spec.bad && s.spec.said.contains("evil.example.test") && s.spec.path.is_empty()
+
+        // 3. HTTPS -> HTTP downgrade refused.
+        model.contract.TransportControl.reply_once("/down", redirect_reply("http://api.example.test/spec.yaml"))
+        open_from_url(mut s, "https://api.example.test/down", "", mut c)
+        drain_spec(mut s, mut c)
+        assert s.spec.bad && s.spec.said.contains("HTTPS") && s.spec.path.is_empty()
+
+        // 4. Non-OpenAPI HTML rejected cleanly without creating a file.
+        model.contract.TransportControl.reply_once("/page", model.contract.answer(200, "<html>not a spec</html>"))
+        open_from_url(mut s, "https://api.example.test/page", "", mut c)
+        drain_spec(mut s, mut c)
+        assert s.spec.bad && s.spec.said.contains("OpenAPI") && s.spec.path.is_empty()
+
+        // 5. StopFetch cancels an in-flight URL fetch and ignores any late response.
+        open_from_url(mut s, "https://api.example.test/slow", "", mut c)
+        let .Some(num) = s.spec.fetch_active else { assert false; return }
+        desktop.shell.on(mut s, .Spec(.StopFetch), mut c)
+        assert s.spec.fetch_active.is_none() && s.spec.said.contains("หยุด")
+        url_fetched(mut s.spec, num, "https://api.example.test/slow", .Ok(SHOP))
+        assert s.spec.path.is_empty()
+    }
+}
+
+test "text typed while an address loads is asked about before the page shows the fetched description" {
+    provide {
+        model.contract.Files.Fake, model.contract.Secrets.Fake, std.tasks.PoolTasks
+        desktop.catalog.Catalog.Disk("/cache"), desktop.shell.Folders.Fake(.None)
+        desktop.response.SavePanel.Fake(.None), desktop.response.body.Pictures.Fake
+        model.contract.Transport.Fake, Quiet, std.sys.Clock.Fixed, std.sys.Random.Fixed
+    } {
+        model.contract.FilesControl.put("/work/workspace.api", "workspace 1\nname: Work\n\n[collection]\nname: Shop\npath: shop\n")
+        model.contract.FilesControl.put("/work/shop/collection.api", "collection 1\nname: Shop\n")
+        model.contract.TransportControl.reply_once("/one.yaml", model.contract.answer(200, SHOP))
+        model.contract.TransportControl.reply_once("/two.yaml", model.contract.answer(200, SHOP))
+        let c = ui.Cmds.new<desktop.shell.Msg>()
+        let s = desktop.shell.initial(.{ folder: "/work/shop" })
+        drain_spec(mut s, mut c)
+        desktop.shell.on(mut s, .ShowSpecs, mut c)
+        open_from_url(mut s, "https://api.example.test/one.yaml", "one", mut c)
+        drain_spec(mut s, mut c)
+        let first = s.spec.path.clone()
+        assert first.contains("one")
+
+        open_from_url(mut s, "https://api.example.test/two.yaml", "two", mut c)
+        s.spec.editor.set_text("openapi: 3.0.0 # typed meanwhile")
+        drain_spec(mut s, mut c)
+        assert s.spec.question is .Leave(.Open(_)) && s.spec.path == first
+        assert s.spec.editor.text().contains("typed meanwhile")
+        desktop.shell.on(mut s, .Spec(.Discard), mut c)
+        drain_spec(mut s, mut c)
+        assert s.spec.path.contains("two") && s.spec.editor.text() == SHOP
+    }
+}
+
+test "API spec URL dialog and Make Collection button lay out headless in both themes with zero idle frames" {
+    let s = initial()
+    begin(mut s)
+    let c = ui.Cmds.new<Msg>()
+    let _ = on(mut s, .OpenUrl, mut c)
+    assert s.question is .Url
+    for light in [false, true] {
+        let t = if light { widget.theme.blood_light() } else { widget.theme.blood() }
+        let scene = ui.Scene.open<Msg>(512, 1280.0, 800.0)
+        defer scene.close()
+        scene.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let kind = scene.step_with(s, mut sh, ui.OutlineText {}, |st, mut v| {
+            v.col("root", ui.Box.fill()) { mut v =>
+                v.scope("spec", |move m: Msg| -> Msg { move m }) { mut child => draw(st, mut child, t.clone()) }
+            }
+        })
+        assert !(kind is .Idle)
+        for canvas in scene.slab.v.decl.canvases { assert canvas.dropped == 0 }
+        let ask_body = widget.overlay.panel_id(root().child("ask")).child("body")
+        assert scene.rect_of(ask_body.child("url").child("field")).is_some()
+        assert scene.rect_of(ask_body.child("answers").child("yes")).is_some()
+        for _ in 0..5 {
+            assert scene.step_with(s, mut sh, ui.OutlineText {}, |st, mut v| {
+                v.col("root", ui.Box.fill()) { mut v =>
+                    v.scope("spec", |move m: Msg| -> Msg { move m }) { mut child => draw(st, mut child, t.clone()) }
+                }
+            }) is .Idle
+        }
+    }
+}

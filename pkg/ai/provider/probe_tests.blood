@@ -1,0 +1,73 @@
+namespace ai.provider
+
+priv fn run_probe_models(s: Stage, p: Provider) -> ProbeOutcome needs { model.contract.Secrets, std.sys.Clock } {
+    provide { request.send.Exchanges(s.hub), Assistant.Live(s.desk) } {
+        Assistant.set(turned_on())
+        check_models(p)
+    }
+}
+
+priv fn run_probe_tiny(s: Stage, p: Provider, model: str) -> ProbeOutcome needs { model.contract.Secrets, std.sys.Clock } {
+    provide { request.send.Exchanges(s.hub), Assistant.Live(s.desk) } {
+        Assistant.set(turned_on())
+        send_probe(p, model)
+    }
+}
+
+test "connection check asks /models first and returns the model list without sending a chat request" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let body = r#"{"object":"list","data":[{"id":"m-chat","object":"model"},{"id":"m-fast","object":"model"}]}"#
+        let outcome = ProbeOutcome.NeedsTinyRequest("")
+        let heard = stage([no("200 OK", "", body)]) { s =>
+            if (try local(s.port, .ChatCompletions)) is .Ok(p) { outcome = run_probe_models(s, p) }
+        }?
+        assert heard.len() == 1 && heard[0].starts_with("GET /v1/models HTTP/1.1\r\n")
+        assert outcome == .Listed([.{ id: "m-chat", name: "m-chat" }, .{ id: "m-fast", name: "m-fast" }])
+    }
+}
+
+test "when /models is missing, check_models stops to warn and send_probe sends the smallest request" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let chat_ok = "$STREAM${sample(.ChatCompletions)}"
+        let first = ProbeOutcome.Answered { model: "", note: "" }
+        let second = ProbeOutcome.NeedsTinyRequest("")
+        let warn = ""
+        let heard = stage([no("404 Not Found", "", "not found"), [.Say(chat_ok)]]) { s =>
+            if (try local(s.port, .ChatCompletions)) is .Ok(p) {
+                first = run_probe_models(s, p)
+                warn = probe_warning(p, "tiny-local")
+                second = run_probe_tiny(s, p, "tiny-local")
+            }
+        }?
+        assert first is .NeedsTinyRequest(_)
+        assert warn.contains("/models") && warn.contains("tiny-local") && warn.contains("1 โทเค็น")
+        let .Answered { model, .. } = second else { assert false; return }
+        assert model == "tiny-local"
+        assert heard.len() == 2 && heard[0].starts_with("GET /v1/models ") && heard[1].starts_with("POST /v1/chat/completions ")
+        assert heard[1].contains("\"max_tokens\":1") && heard[1].contains("\"ping\"")
+    }
+}
+
+test "responses format probe requests at least 16 output tokens and scrubs key from errors" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let outcome = ProbeOutcome.NeedsTinyRequest("")
+        let heard = stage([no("401 Unauthorized", "", "{\"error\":{\"message\":\"bad $KEY\"}}")]) { s =>
+            if (try local(s.port, .Responses)) is .Ok(p) { outcome = run_probe_models(s, p) }
+        }?
+        assert heard.len() == 1
+        let .Failed { failure, message } = outcome else { assert false; return }
+        assert failure.kind is .KeyRefused && failure.status == 401 && message.contains("คีย์ API") && !message.contains(KEY)
+
+        let resp_ok = "$STREAM${sample(.Responses)}"
+        let second = ProbeOutcome.NeedsTinyRequest("")
+        let heard2 = stage([[.Say(resp_ok)]]) { s =>
+            if (try local(s.port, .Responses)) is .Ok(p) {
+                assert probe_max_output(p) == 16
+                second = run_probe_tiny(s, p, "small-r")
+            }
+        }?
+        let .Answered { model, .. } = second else { assert false; return }
+        assert model == "small-r"
+        assert heard2.len() == 1 && heard2[0].contains("\"max_output_tokens\":16")
+    }
+}

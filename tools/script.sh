@@ -7,10 +7,12 @@ trap 'rm -r "$stage"' EXIT
 mkdir "$stage/checks" "$stage/pkg"
 cp -R pkg/model pkg/script pkg/convert pkg/net pkg/request pkg/runner pkg/collection pkg/store pkg/mac "$stage/pkg/"
 cp -R vendor "$stage/"
+# เทสต์ของ package อื่นต้องการสิทธิ์ที่ชุดเทียบนี้ไม่มี
+find "$stage/pkg" -name '*_tests.blood' -exec rm {} +
 awk 'BEGIN { print "Lock { deps: [" }
      /^    LockedDep / { block = ""; keep = 0 }
      { block = block $0 "\n" }
-     /name: "(regex|http|html|schedule|tls|tls[.]io)"/ { keep = 1 }
+     /name: "(ansi|regex|http|html|md|schedule|tls|tls[.]io)"/ { keep = 1 }
      /^    }/ && keep { printf "%s", block }
      END { print "] }" }' package.lock > "$stage/package.lock"
 sed '/via: .*watch/d;s/^    members:.*/    members: ["checks", "pkg\/*", "vendor\/*"]/' workspace.blood > "$stage/workspace.blood"
@@ -31,4 +33,4 @@ run_blood() {
 }
 run_blood check --all-errors checks
 run_blood lint checks
-run_blood test checks/compare_tests.blood --engine native --show-output
+run_blood test checks/crypto.blood checks/compare_tests.blood --engine native --show-output

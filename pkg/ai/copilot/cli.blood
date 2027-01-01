@@ -1,0 +1,139 @@
+namespace ai.copilot
+
+/// Timeout when invoking the GitHub CLI (matches Bruno's `GH_TIMEOUT_MS`).
+priv const GH_TIMEOUT_MS: u64 = 10_000
+
+/// Cap on bytes captured from the GitHub CLI stdout/stderr.
+priv const CLI_OUTPUT_LIMIT: u64 = 16_384
+
+/// Where to find the GitHub CLI (`gh`). In tests use `CliProgram.at(path)` with a small test script.
+@derive(Eq, Show)
+pub struct CliProgram {
+    priv explicit: Option<str> = .None
+    priv search_path: str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+    priv timeout_ms: u64 = GH_TIMEOUT_MS
+}
+
+/// Default macOS search locations, safe to construct on any worker thread without `std.sys.Env`.
+pub fn CliProgram.system() -> CliProgram { CliProgram {} }
+
+/// Captures `PATH` on the main thread before handing off to a worker.
+pub fn CliProgram.from_env(timeout_ms: u64 = GH_TIMEOUT_MS) -> CliProgram needs { std.sys.Env } {
+    let base = std.sys.Env.var("PATH") ?? ""
+    let merged = if base.is_empty() { "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin" } else { "$base:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin" }
+    CliProgram { explicit: .None, search_path: move merged, timeout_ms }
+}
+
+/// Points directly at a specific program path (used in tests with a small script in `TempDir`).
+pub fn CliProgram.at(path: str, timeout_ms: u64 = GH_TIMEOUT_MS) -> CliProgram {
+    CliProgram { explicit: .Some(path.clone()), search_path: "", timeout_ms }
+}
+
+priv fn sign_in_with_cli(s: Session, program: CliProgram)
+    needs { std.sys.Process, std.sys.Fs, model.contract.Secrets, model.contract.Transport } fails { Error } {
+    cancel(s)
+    s.board.with { mut b => b.last_error = .None }
+    let token = read_cli_token(program) catch { e => { record_error(s, e); fail e } }
+    store_github_token(s, move token, .GitHubCli) catch { e => { record_error(s, e); fail e } }
+}
+
+priv fn read_cli_token(program: CliProgram) -> str needs { std.sys.Process, std.sys.Fs } fails { Error } {
+    let exe = resolve_cli_binary(program)?
+    let cmd = std.sys.command(exe)
+    cmd.args = ["auth", "token", "--hostname", "github.com"]
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch { err => {
+        if err.kind is .NotFound { fail Error { kind: .CliMissing, detail: "GitHub CLI (gh) is not installed." } }
+        fail Error { kind: .CliFailed, detail: "GitHub CLI could not be started: ${err.kind.message()}" }
+    } }
+    child.close_stdin()
+    let (out, err_bytes, cut) = drain_cli(mut child, program.timeout_ms) catch { e => {
+        child.abort()
+        fail e
+    } }
+    if cut {
+        child.abort()
+        fail Error { kind: .CliFailed, detail: "GitHub CLI output exceeded size limit." }
+    }
+    let exit = child.wait() catch { err =>
+        fail Error { kind: .CliFailed, detail: "GitHub CLI failed: ${err.kind.message()}" }
+    }
+    match exit {
+        .Code(0) => {}
+        _ => {
+            let note = std.text.from_utf8_lossy(err_bytes).trim().clone()
+            fail Error { kind: .CliSignedOut, detail: if note.is_empty() { "GitHub CLI is not signed in." } else { move note } }
+        }
+    }
+    let text = std.text.from_utf8_lossy(out).trim().clone()
+    if text.is_empty() { fail Error { kind: .CliSignedOut, detail: "GitHub CLI returned no token." } }
+    if !valid_token(text) {
+        // Never echo invalid stdout into the error detail in case it contains a malformed credential.
+        fail Error { kind: .CliFailed, detail: "GitHub CLI returned a token in an unexpected format." }
+    }
+    text
+}
+
+priv fn resolve_cli_binary(program: CliProgram) -> str needs { std.sys.Fs } fails { Error } {
+    if program.explicit is .Some(path) {
+        if path.is_empty() || (try std.sys.Fs.exists(path)) != .Ok(true) {
+            fail Error { kind: .CliMissing, detail: "GitHub CLI program was not found." }
+        }
+        return path.clone()
+    }
+    for dir in program.search_path.split(":") {
+        if !dir.starts_with("/") { continue }
+        let candidate = "$dir/gh"
+        if (try std.sys.Fs.exists(candidate)) == .Ok(true) {
+            let resolved = std.sys.Fs.resolve(candidate) catch { _ => candidate.clone() }
+            return resolved
+        }
+    }
+    fail Error { kind: .CliMissing, detail: "GitHub CLI (gh) is not installed." }
+}
+
+priv fn drain_cli(mut child: std.sys.IoChild, timeout_ms: u64) -> (std.bytes.Bytes, std.bytes.Bytes, bool)
+    fails { Error } {
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let scratch = std.bytes.Bytes.new()
+    let out_open = true
+    let err_open = true
+    let start = std.perf.now_ns()
+    let budget = (if timeout_ms == 0 { GH_TIMEOUT_MS } else { timeout_ms }).saturating_mul(1_000_000)
+    loop {
+        if std.perf.now_ns() - start > budget {
+            fail Error { kind: .CliFailed, detail: "GitHub CLI timed out." }
+        }
+        if out_open {
+            scratch.clear()
+            out_open = read_cli_pipe(mut child, mut scratch, true)?
+            if append_bounded(mut out, scratch, CLI_OUTPUT_LIMIT) { return (move out, move err, true) }
+        }
+        if err_open {
+            scratch.clear()
+            err_open = read_cli_pipe(mut child, mut scratch, false)?
+            let _ = append_bounded(mut err, scratch, CLI_OUTPUT_LIMIT)
+        }
+        if !out_open && !err_open {
+            let done = child.wait_within(5_000_000) catch { _ => fail Error { kind: .CliFailed, detail: "GitHub CLI wait failed." } }
+            if done.is_some() { return (move out, move err, false) }
+        }
+    }
+}
+
+priv fn read_cli_pipe(mut child: std.sys.IoChild, mut buf: std.bytes.Bytes, stdout: bool) -> bool fails { Error } {
+    let n = try {
+        if stdout { child.read_stdout_within(mut buf, 5_000_000)? } else { child.read_stderr_within(mut buf, 5_000_000)? }
+    } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => return true
+        _ => fail Error { kind: .CliFailed, detail: "Failed reading GitHub CLI output." }
+    }
+    n != 0
+}
+
+priv fn append_bounded(mut dest: std.bytes.Bytes, src: std.bytes.Bytes, limit: u64) -> bool {
+    let room = limit.saturating_sub(dest.len())
+    let take = std.num.min(room, src.len())
+    dest.push_bytes(src.view_of()[..take])
+    take < src.len()
+}

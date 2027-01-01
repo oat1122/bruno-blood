@@ -34,21 +34,42 @@ priv const STOPPED: str = "หยุดแล้ว · กดตรวจอี�
 priv const EXPIRED: str = "เกิน 30 วินาที · ตรวจการเชื่อมต่อแล้วลองอีกครั้ง"
 priv const INVALID: str = "ใช้ได้เฉพาะ HTTP หรือ HTTPS ที่ไม่มีชื่อผู้ใช้หรือรหัสผ่าน"
 
+/// Validates that `address` is a plain HTTP/HTTPS URL with no userinfo (same rule as OpenAPI Sync).
+pub fn validate_url(address: str) -> Result<std.url.Url, str> {
+    let trimmed = address.trim()
+    let url = std.url.parse(trimmed) ?? { return .Err(INVALID) }
+    if !url.userinfo.is_empty() || !(url.scheme == "http" || url.scheme == "https") || url.host.is_empty() { return .Err(INVALID) }
+    let .Ok(source) = try convert.openapi.sync.source(trimmed) else { return .Err(INVALID) }
+    if !(source.kind is .Url) { return .Err(INVALID) }
+    .Ok(url)
+}
+
+/// Validates one redirect step: same host, no HTTPS-to-HTTP downgrade, no userinfo, and at most 5 hops.
+pub fn validate_redirect(base_host: str, current: std.url.Url, place: str, hop: u64) -> Result<std.url.Url, str> {
+    if hop >= 5 { return .Err("เปลี่ยนปลายทางเกิน 5 ครั้ง · ใช้ลิงก์ปลายทางโดยตรง") }
+    let next = std.url.resolve(current.text, place) ?? { return .Err(INVALID) }
+    let .Ok(source) = try convert.openapi.sync.source(next.text) else { return .Err(INVALID) }
+    if !(source.kind is .Url) || !next.userinfo.is_empty() { return .Err(INVALID) }
+    if source.host != base_host { return .Err("ปลายทางเปลี่ยนเป็น ${source.host} · ตรวจชื่อเครื่องแล้วเชื่อมต่อใหม่") }
+    if current.scheme == "https" && next.scheme != "https" { return .Err("ปลายทางเปลี่ยนจาก HTTPS เป็น HTTP · ใช้ลิงก์ HTTPS โดยตรง") }
+    .Ok(next)
+}
+
 /// Refuses redirects across hosts and rechecks approval before every send.
 pub fn download(at: collection.exchange.sync.Place, task: Task, t: Transfer) -> Result<str, str>
     needs { model.contract.Files, request.send.Sends, std.sys.Clock } {
     let end = std.perf.now_ns() + 30_000_000_000
     let address = task.location.clone()
-    let base = std.url.parse(address) ?? { return .Err(INVALID) }
+    let base = validate_url(address)?
     for hop in 0..6 {
         if t.stopped(task.number) { return .Err(STOPPED) }
         let .Ok(w) = try collection.exchange.sync.watch(at) else { return .Err(UNAPPROVED) }
         if !allowed(w, task) { return .Err(UNAPPROVED) }
-        let url = std.url.parse(address) ?? { return .Err(INVALID) }
-        if !url.userinfo.is_empty() || !(url.scheme == "http" || url.scheme == "https") || url.host != base.host { return .Err(INVALID) }
+        let url = validate_url(address)?
+        if url.host != base.host { return .Err(INVALID) }
         let ms = end.saturating_sub(std.perf.now_ns()) / 1_000_000
         if ms == 0 { return .Err(EXPIRED) }
-        let job = question(url, task.options, ms)
+        let job = url_job(url, task.options, ms, (std.time.wall_ns() / 1_000_000).to_u64())
         let send: Option<model.contract.SendId> = t.current.with { mut active =>
             if task.number <= active.ended { return .None }
             active.number = task.number
@@ -56,27 +77,24 @@ pub fn download(at: collection.exchange.sync.Place, task: Task, t: Transfer) -> 
             active.send
         }
         let .Some(id) = send else { return .Err(STOPPED) }
-        let result = collect(id, end)
+        let result = collect_url(id, end)
         t.current.with { mut a => a.send = .None }
         if t.stopped(task.number) { return .Err(STOPPED) }
-        let next = match move result {
+        let place = match move result {
             .Text(text) => return .Ok(move text)
             .Problem(why) => return .Err(move why)
-            .Redirect(place) => std.url.resolve(address, place) ?? { return .Err(INVALID) }
+            .Redirect(place) => place
         }
-        let .Ok(source) = try convert.openapi.sync.source(next.text) else { return .Err(INVALID) }
-        if !(source.kind is .Url) || !next.userinfo.is_empty() { return .Err(INVALID) }
-        if source.host != base.host { return .Err("ปลายทางเปลี่ยนเป็น ${source.host} · ตรวจชื่อเครื่องแล้วเชื่อมต่อใหม่") }
-        if url.scheme == "https" && next.scheme != "https" { return .Err("ปลายทางเปลี่ยนจาก HTTPS เป็น HTTP · ใช้ลิงก์ HTTPS โดยตรง") }
-        if hop == 5 { break }
+        let next = validate_redirect(base.host, url, place, hop)?
         address = next.text.clone()
     }
     .Err("เปลี่ยนปลายทางเกิน 5 ครั้ง · ใช้ลิงก์ปลายทางโดยตรง")
 }
 
-priv fn question(url: std.url.Url, options: model.contract.WireOptions, ms: u64) -> request.send.Job needs { std.sys.Clock } {
+/// Builds a sealed, cookie-free, no-redirect GET job for fetching an OpenAPI description from `url`.
+pub fn url_job(url: std.url.Url, options: model.contract.WireOptions, ms: u64, stamp: u64) -> request.send.Job {
     let query = if url.query is .Some(q) && !q.is_empty() { "$q&" } else { "" }
-    let address = "${url.origin()}${url.path}?${query}_=${std.time.wall_ns() / 1_000_000}"
+    let address = "${url.origin()}${url.path}?${query}_=$stamp"
     let r = model.Request {
         url: address, method: .Get, auth: .{ mode: .None }
         settings: .{ follow_redirects: false, encode_url: false, timeout: .Millis(ms) }
@@ -85,9 +103,11 @@ priv fn question(url: std.url.Url, options: model.contract.WireOptions, ms: u64)
     request.send.Job { request: r, context: .{ options: options.clone() }, send_cookies: false, store_cookies: false, own_question: true, sealed: true }
 }
 
-priv enum Reply { Text(str), Problem(str), Redirect(str) }
+/// Outcome of one HTTP request when fetching an OpenAPI description from a URL.
+pub enum FetchReply { Text(str), Problem(str), Redirect(str) }
 
-priv fn collect(id: model.contract.SendId, end: u64) -> Reply needs { request.send.Sends } {
+/// Streams and decodes a UTF-8 OpenAPI description up to `LIMIT` bytes before `end` (monotonic ns).
+pub fn collect_url(id: model.contract.SendId, end: u64) -> FetchReply needs { request.send.Sends } {
     let bytes: Vec<u8> = []
     let head = model.contract.ResponseHead { status: 0 }
     let refused = ""

@@ -1,0 +1,218 @@
+namespace ai.copilot
+
+/// Made-up test tokens and client id. None are real; every test searches outputs for them.
+priv const TEST_CLIENT_ID: str = "test-bruno-blood-client-0001"
+priv const GH_TOKEN: str = "gho_test_github_token_0123456789"
+priv const SHORT_TOKEN: str = "tid_test_short_copilot_987654321"
+priv const SHORT_TOKEN_2: str = "tid_test_renewed_copilot_555666777"
+priv const DEV_CODE: str = "dev_code_secret_0123456789abcdef"
+
+/// One action performed by a local test server after reading one HTTP request.
+priv enum Act { Say(str), Pause(i64), Hold }
+
+@derive(Copy)
+priv struct Door {
+    listener: view std.os.Fd
+    log: view std.sync.Channel<Vec<u8>>
+    turn: view std.sync.Atomic<u64>
+    over: view std.sync.Atomic<bool>
+}
+
+@derive(Copy)
+priv struct Rig {
+    hub: view request.send.Hub
+    desk: view ai.provider.Desk
+    web_port: u16
+    api_port: u16
+    copilot_port: u16
+    offset_s: view std.sync.Atomic<i64>
+}
+
+priv struct Heard {
+    web: Vec<str>
+    api: Vec<str>
+    copilot: Vec<str>
+}
+
+priv fn read_offset(offset_s: std.sync.Atomic<i64>) -> i64 { offset_s.load(.Acquire) }
+
+/// Real monotonic clock + sleep, wrapping `std.sys.Clock` with a test-controlled wall-clock offset in seconds.
+priv layer ShiftClock(offset_s: std.sync.Atomic<i64>): std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 { std.sys.Clock.now() }
+    fn wall() -> std.time.Timestamp {
+        let base = std.sys.Clock.wall()
+        std.time.Timestamp { ns: base.ns + read_offset(offset_s) * 1_000_000_000 }
+    }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { std.sys.Clock.zone_offset(t)? }
+    fn sleep(d: std.time.Duration) { std.sys.Clock.sleep(d) }
+}
+
+priv fn nap(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.Duration { ns: ms * 1_000_000 }) }
+
+priv fn hear_http(fd: std.os.Fd) -> Option<Vec<u8>> needs { std.sys.Net } {
+    let rx = std.bytes.Bytes.new()
+    loop {
+        let data = rx.view_of()
+        let head = std.bytes.find(data, 0, data.len, "\r\n\r\n") + 4
+        if head <= data.len && data.len - head >= content_len(std.text.from_utf8_lossy(data[..head])) {
+            return .Some(data.to_vec())
+        }
+        match try std.sys.Net.recv_upto(fd, mut rx, 65536) {
+            .Ok(n) if n > 0 => {}
+            _ => return .None
+        }
+    }
+}
+
+priv fn content_len(head: str) -> u64 {
+    for line in head.lines() {
+        let low = ascii_lower(line)
+        if low.starts_with("content-length:") { return std.num.parse_u64(line[15..].trim()) ?? 0 }
+    }
+    0
+}
+
+priv fn perform_acts(fd: std.os.Fd, acts: Vec<Act>) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    for act in acts {
+        match act {
+            .Say(text) => std.sys.Net.send(fd, text)?
+            .Pause(ms) => nap(ms)
+            .Hold => { let _ = hear_http(fd) }
+        }
+    }
+}
+
+priv fn is_over(flag: std.sync.Atomic<bool>) -> bool { flag.load(.Acquire) }
+
+priv fn turn_of(n: std.sync.Atomic<u64>) -> u64 { n.load(.Acquire) }
+
+priv fn bump_turn(n: std.sync.Atomic<u64>) { let _ = n.fetch_add(1, .AcqRel) }
+
+priv fn shift_wall(offset_s: std.sync.Atomic<i64>, seconds: i64) { offset_s.store(seconds, .Release) }
+
+priv fn serve_one(door: Door, index: u64, acts: Vec<Act>) needs { std.sys.Net, std.sys.Clock } {
+    while !is_over(door.over) {
+        if turn_of(door.turn) == index && (try std.sys.Net.accept_nonblocking(door.listener)) is .Ok(fd) {
+            bump_turn(door.turn)
+            defer std.sys.Net.close_quiet(move fd)
+            let _ = try std.sys.Net.set_nonblocking(fd, false)
+            let .Some(req) = hear_http(fd) else { return }
+            let _ = door.log.send(move req)
+            let _ = try perform_acts(fd, acts)
+            return
+        }
+        nap(1)
+    }
+}
+
+priv fn work_hub(hub: request.send.Hub) needs {
+    std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks
+    model.contract.Secrets, request.cookie.Cookies
+} {
+    let link = request.send.Link.new()
+    defer link.release()
+    provide { net.r#loop.Tcp, model.contract.Keys.None } { let _ = try request.send.work(hub, link) }
+}
+
+priv fn watch_desk(hub: request.send.Hub, desk: ai.provider.Desk) {
+    provide { request.send.Exchanges(hub) } { ai.provider.watch(desk) }
+}
+
+priv fn stop_desk(hub: request.send.Hub, desk: ai.provider.Desk) {
+    provide { request.send.Exchanges(hub) } { desk.stop() }
+}
+
+priv fn drain_log(log: std.sync.Channel<Vec<u8>>) -> Vec<str> {
+    let out: Vec<str> = []
+    while log.try_recv() is .Ok(raw) { out.push(std.text.from_utf8_lossy(raw)) }
+    out
+}
+
+priv fn open_loopback() -> (std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    let setup = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        std.sys.Net.local_port(fd)?
+    }
+    match move setup {
+        .Ok(port) => (move fd, port)
+        .Err(e) => { std.sys.Net.close_quiet(move fd); fail e }
+    }
+}
+
+/// Runs `act` against 3 separate local `127.0.0.1` servers (GitHub web, GitHub API, Copilot API).
+@inline
+priv fn stage(web_plan: Vec<Vec<Act>>, api_plan: Vec<Vec<Act>>, copilot_plan: Vec<Vec<Act>>, act: |Rig| -> ()) -> Heard
+    needs {
+        std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.tasks.Tasks
+        model.contract.Secrets, request.cookie.Cookies
+    } fails { std.sys.IoError } {
+    let (web_fd, web_port) = open_loopback()?
+    defer std.sys.Net.close_quiet(move web_fd)
+    let (api_fd, api_port) = open_loopback()?
+    defer std.sys.Net.close_quiet(move api_fd)
+    let (cop_fd, copilot_port) = open_loopback()?
+    defer std.sys.Net.close_quiet(move cop_fd)
+
+    let web_log = std.sync.Channel.new<Vec<u8>>(64)
+    defer web_log.release()
+    let api_log = std.sync.Channel.new<Vec<u8>>(64)
+    defer api_log.release()
+    let cop_log = std.sync.Channel.new<Vec<u8>>(64)
+    defer cop_log.release()
+
+    let over = std.sync.Atomic.new(false)
+    let web_turn = std.sync.Atomic.new(0u64)
+    let api_turn = std.sync.Atomic.new(0u64)
+    let cop_turn = std.sync.Atomic.new(0u64)
+    let offset_s = std.sync.Atomic.new(0i64)
+
+    let web_door = Door { listener: web_fd, log: web_log, turn: web_turn, over }
+    let api_door = Door { listener: api_fd, log: api_log, turn: api_turn, over }
+    let cop_door = Door { listener: cop_fd, log: cop_log, turn: cop_turn, over }
+
+    let hub = request.send.Hub.new(4)
+    defer hub.release()
+    let desk = ai.provider.Desk.new()
+    defer desk.release()
+
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        tasks.push(fork { request.send.resolve(hub) })
+        for i in 0u64..web_plan.len() { tasks.push(fork { serve_one(web_door, i, web_plan[i]) }) }
+        for i in 0u64..api_plan.len() { tasks.push(fork { serve_one(api_door, i, api_plan[i]) }) }
+        for i in 0u64..copilot_plan.len() { tasks.push(fork { serve_one(cop_door, i, copilot_plan[i]) }) }
+        for _ in 0u64..4 { tasks.push(fork { work_hub(hub) }) }
+        tasks.push(fork { watch_desk(hub, desk) })
+        act(Rig { hub, desk, web_port, api_port, copilot_port, offset_s })
+        over.store(true, .Release)
+        stop_desk(hub, desk)
+        hub.stop()
+        tasks.drain_with { move t => t.join_ok() }
+    }
+    Heard { web: drain_log(web_log), api: drain_log(api_log), copilot: drain_log(cop_log) }
+}
+
+priv fn rig_endpoints(r: Rig, client_id: str = TEST_CLIENT_ID, poll_unit_ms: u64 = 10) -> Endpoints fails { Error } {
+    Endpoints.local(
+        "http://127.0.0.1:${r.web_port}", "http://127.0.0.1:${r.api_port}",
+        "http://127.0.0.1:${r.copilot_port}", client_id, poll_unit_ms
+    )?
+}
+
+priv fn http_json(status: str, body: str, extra_headers: str = "") -> Vec<Act> {
+    [.Say("HTTP/1.1 $status\r\nContent-Type: application/json\r\n${extra_headers}Content-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body")]
+}
+
+priv const SSE_HEAD: str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+
+priv fn token_reply(token: str, expires_at: i64, refresh_in: i64, endpoint: str = "") -> Vec<Act> {
+    let ep_part = if endpoint.is_empty() { "" } else { ",\"endpoints\":{\"api\":\"$endpoint\"}" }
+    http_json("200 OK", "{\"token\":\"$token\",\"expires_at\":$expires_at,\"refresh_in\":$refresh_in$ep_part}")
+}
+
+priv fn assert_no_tokens(label: str, text: str) needs { std.r#test.Asserts } {
+    if text.contains(GH_TOKEN) || text.contains(SHORT_TOKEN) || text.contains(SHORT_TOKEN_2) || text.contains(DEV_CODE) {
+        std.test.fail_msg("token leaked in $label: $text")
+    }
+}

@@ -1,0 +1,209 @@
+namespace ai.copilot
+
+priv fn run_begin(r: Rig, s: Session) -> Result<DevicePrompt, Error> needs { std.sys.Clock } {
+    provide { request.send.Exchanges(r.hub) } { try begin(s) }
+}
+
+priv fn run_poll(r: Rig, s: Session, p: DevicePrompt) -> Result<(), Error> needs { model.contract.Secrets, std.sys.Clock } {
+    provide { request.send.Exchanges(r.hub) } { try poll(s, p) }
+}
+
+priv fn run_cancel(r: Rig, s: Session) {
+    provide { request.send.Exchanges(r.hub) } { cancel(s) }
+}
+
+test "empty OAUTH_CLIENT_ID refuses device sign-in with NotConfigured and sends nothing" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        assert OAUTH_CLIENT_ID.is_empty()
+        let prod = Session.new()
+        defer prod.release()
+        let prod_err: Option<Error> = .None
+        let local_err: Option<Error> = .None
+        let heard = stage([], [], []) { r =>
+            prod_err = run_begin(r, prod).err()
+            if (try rig_endpoints(r, "")) is .Ok(ep) {
+                let s = Session.new(ep)
+                defer s.release()
+                local_err = run_begin(r, s).err()
+            }
+        }?
+        assert prod_err is .Some(Error { kind: .NotConfigured, .. })
+        assert local_err is .Some(Error { kind: .NotConfigured, .. })
+        assert heard.web.is_empty() && heard.api.is_empty() && heard.copilot.is_empty()
+    }
+}
+
+test "device flow returns code and URL, polls authorization_pending, recovers from 500, and keeps token in Keychain" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        assert device_happy_case()?
+    }
+}
+
+priv fn device_happy_case() -> bool needs {
+    std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.tasks.Tasks
+    model.contract.Secrets, request.cookie.Cookies, std.r#test.Asserts
+} fails { std.sys.IoError } {
+    let verify_uri = "https://github.com/login/device"
+    let code_json = "{\"device_code\":\"$DEV_CODE\",\"user_code\":\"WXYZ-5678\",\"verification_uri\":\"$verify_uri\",\"expires_in\":50,\"interval\":1}"
+    let plan: Vec<Vec<Act>> = [
+        http_json("200 OK", code_json)
+        http_json("200 OK", r#"{"error":"authorization_pending"}"#)
+        http_json("502 Bad Gateway", r#"{"error":"temporary"}"#)
+        http_json("200 OK", "{\"access_token\":\"$GH_TOKEN\",\"token_type\":\"bearer\",\"scope\":\"read:user\"}")
+    ]
+    let prompt_out: Option<DevicePrompt> = .None
+    let mid_status: Option<Status> = .None
+    let end_status: Option<Status> = .None
+    let poll_ok = false
+    let signed_in = false
+    let stored_token = ""
+    let heard = stage(plan, [], []) { r =>
+        let .Ok(ep) = (try rig_endpoints(r, TEST_CLIENT_ID.clone(), 10)) else { return }
+        let s = Session.new(ep.clone())
+        defer s.release()
+        let .Ok(prompt) = run_begin(r, s) else { return }
+        prompt_out = .Some(prompt.clone())
+        mid_status = .Some(s.status())
+        if run_poll(r, s, prompt).is_ok() { poll_ok = true }
+        end_status = .Some(s.status())
+        if (try is_signed_in(s)) == .Ok(true) { signed_in = true }
+        if (try model.contract.Secrets.get(github_slot(ep))) is .Ok(.Some(tok)) { stored_token = tok.open().to_owned() }
+    }?
+    let .Some(p) = prompt_out else { return false }
+    assert p.user_code == "WXYZ-5678" && p.verification_uri == verify_uri && p.interval == 1
+    assert_no_tokens("prompt", "$p")
+    assert mid_status == .Some(.{ state: .SigningIn { user_code: "WXYZ-5678", verification_uri: verify_uri } })
+    assert poll_ok && signed_in && stored_token == GH_TOKEN
+    assert end_status == .Some(.{ state: .SignedIn { source: .DeviceFlow, account: .None } })
+    assert_no_tokens("status", "$end_status")
+    assert heard.web.len() == 4 && heard.api.is_empty() && heard.copilot.is_empty()
+    assert heard.web[0].starts_with("POST /login/device/code HTTP/1.1\r\n")
+    assert heard.web[0].contains("client_id=$TEST_CLIENT_ID") && heard.web[0].contains("scope=read%3Auser")
+    assert heard.web[0].contains("User-Agent: bruno-blood/0.1.0\r\n") && !heard.web[0].contains("Authorization:")
+    assert heard.web[1].starts_with("POST /login/oauth/access_token HTTP/1.1\r\n")
+    assert heard.web[1].contains("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code")
+    true
+}
+
+test "device flow honors slow_down interval bump" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let code_json = "{\"device_code\":\"$DEV_CODE\",\"user_code\":\"SLOW-0001\",\"verification_uri\":\"https://github.com/login/device\",\"expires_in\":200,\"interval\":1}"
+        // slow_down without interval (+5 -> 6 units), then slow_down with explicit interval 8, then access_token.
+        let slow_plan: Vec<Vec<Act>> = [
+            http_json("200 OK", code_json)
+            http_json("200 OK", r#"{"error":"slow_down"}"#)
+            http_json("200 OK", r#"{"error":"slow_down","interval":8}"#)
+            http_json("200 OK", "{\"access_token\":\"$GH_TOKEN\"}")
+        ]
+        let elapsed_ms = 0u64
+        let slow_ok = false
+        let _ = stage(slow_plan, [], []) { r =>
+            let .Ok(ep) = (try rig_endpoints(r, TEST_CLIENT_ID.clone(), 15)) else { return }
+            let s = Session.new(ep)
+            defer s.release()
+            let .Ok(p) = run_begin(r, s) else { return }
+            let t0 = std.perf.now_ns()
+            slow_ok = run_poll(r, s, p).is_ok()
+            elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000
+        }?
+        // Total wait = (1 + 6 + 8) * 15ms = 225ms
+        assert slow_ok && elapsed_ms >= 200
+    }
+}
+
+priv fn poll_outcome(plan: Vec<Vec<Act>>, unit_ms: u64) -> Option<Error> needs {
+    std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.tasks.Tasks
+    model.contract.Secrets, request.cookie.Cookies
+} fails { std.sys.IoError } {
+    let err: Option<Error> = .None
+    let _ = stage(plan, [], []) { r =>
+        let .Ok(ep) = (try rig_endpoints(r, TEST_CLIENT_ID.clone(), unit_ms)) else { return }
+        let s = Session.new(ep)
+        defer s.release()
+        if run_begin(r, s) is .Ok(p) { err = run_poll(r, s, p).err() }
+    }?
+    err
+}
+
+test "device flow handles expired_token, access_denied, and local deadline expiry" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let code_json = "{\"device_code\":\"$DEV_CODE\",\"user_code\":\"ERR-0001\",\"verification_uri\":\"https://github.com/login/device\",\"expires_in\":200,\"interval\":1}"
+        assert poll_outcome([http_json("200 OK", code_json.clone()), http_json("200 OK", r#"{"error":"expired_token"}"#)], 5)? is .Some(Error { kind: .Expired, .. })
+        assert poll_outcome([http_json("200 OK", code_json), http_json("200 OK", r#"{"error":"access_denied"}"#)], 5)? is .Some(Error { kind: .Denied, .. })
+        let short_code = "{\"device_code\":\"$DEV_CODE\",\"user_code\":\"DEAD-0001\",\"verification_uri\":\"https://github.com/login/device\",\"expires_in\":3,\"interval\":2}"
+        assert poll_outcome([http_json("200 OK", short_code), http_json("200 OK", r#"{"error":"authorization_pending"}"#)], 15)? is .Some(Error { kind: .Expired, .. })
+    }
+}
+
+priv fn cancel_after(r: Rig, s: Session, p: DevicePrompt, delay_ms: i64) -> (Result<(), Error>, u64)
+    needs { model.contract.Secrets, std.sys.Clock, std.tasks.Tasks } {
+    scope {
+        let poller = fork { run_poll(r, s, p) }
+        nap(delay_ms)
+        let t0 = std.perf.now_ns()
+        run_cancel(r, s)
+        let res = poller.join_ok()
+        (move res, (std.perf.now_ns() - t0) / 1_000_000)
+    }
+}
+
+test "cancel ends device polling promptly during sleep and mid-request without storing a token" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let long_sleep = "{\"device_code\":\"$DEV_CODE\",\"user_code\":\"CANC-1111\",\"verification_uri\":\"https://github.com/login/device\",\"expires_in\":300,\"interval\":100}"
+        let sleep_res: Result<(), Error> = .Ok(())
+        let sleep_ms = 9999u64
+        let _ = stage([http_json("200 OK", long_sleep)], [], []) { r =>
+            let .Ok(ep) = (try rig_endpoints(r, TEST_CLIENT_ID.clone(), 50)) else { return }
+            let s = Session.new(ep)
+            defer s.release()
+            if run_begin(r, s) is .Ok(p) {
+                let (res, took) = cancel_after(r, s, p, 30)
+                sleep_res = move res
+                sleep_ms = took
+            }
+        }?
+        assert sleep_res is .Err(Error { kind: .Cancelled, .. }) && sleep_ms < 500
+
+        // Cancel while HTTP request itself is held open by server
+        let quick = "{\"device_code\":\"$DEV_CODE\",\"user_code\":\"CANC-2222\",\"verification_uri\":\"https://github.com/login/device\",\"expires_in\":300,\"interval\":1}"
+        let wire_res: Result<(), Error> = .Ok(())
+        let wire_ms = 9999u64
+        let _ = stage([http_json("200 OK", quick), [.Hold]], [], []) { r =>
+            let .Ok(ep) = (try rig_endpoints(r, TEST_CLIENT_ID.clone(), 10)) else { return }
+            let s = Session.new(ep)
+            defer s.release()
+            if run_begin(r, s) is .Ok(p) {
+                let (res, took) = cancel_after(r, s, p, 60)
+                wire_res = move res
+                wire_ms = took
+            }
+        }?
+        assert wire_res is .Err(Error { kind: .Cancelled, .. }) && wire_ms < 500
+    }
+}
+
+test "device flow rejects untrusted verification_uri and masks device_code in Thai errors" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let phish = "{\"device_code\":\"$DEV_CODE\",\"user_code\":\"PHISH-1\",\"verification_uri\":\"https://phish.example/login/device\",\"expires_in\":30,\"interval\":1}"
+        let phish_err: Option<Error> = .None
+        let _ = stage([http_json("200 OK", phish)], [], []) { r =>
+            let .Ok(ep) = (try rig_endpoints(r, TEST_CLIENT_ID.clone(), 10)) else { return }
+            let s = Session.new(ep)
+            defer s.release()
+            phish_err = run_begin(r, s).err()
+        }?
+        assert phish_err is .Some(Error { kind: .UntrustedHost, .. })
+
+        let good = "{\"device_code\":\"$DEV_CODE\",\"user_code\":\"THAI-1\",\"verification_uri\":\"https://github.com/login/device\",\"expires_in\":30,\"interval\":1}"
+        let thai_err: Option<Error> = .None
+        let _ = stage([http_json("200 OK", good), http_json("400 Bad Request", "{\"error\":\"bad_verification_code\",\"error_description\":\"รหัสผิดพลาด $DEV_CODE 🚫\"}")], [], []) { r =>
+            let .Ok(ep) = (try rig_endpoints(r, TEST_CLIENT_ID.clone(), 5)) else { return }
+            let s = Session.new(ep)
+            defer s.release()
+            if run_begin(r, s) is .Ok(p) { thai_err = run_poll(r, s, p).err() }
+        }?
+        let .Some(err) = thai_err else { assert false; return }
+        assert err.kind == .Rejected && err.detail == "รหัสผิดพลาด <hidden> 🚫"
+        assert_no_tokens("thai device error", "$err")
+    }
+}

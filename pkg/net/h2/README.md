@@ -35,7 +35,8 @@ Follow.place(s: Self) -> str
 
 | The server | What happens |
 |---|---|
-| answers `204` with `content-length: 0` | taken as it is meant, also when it names the `204` by its number in the header table |
+| answers `204` with a `content-length` | taken as an empty answer, whatever the length says (RFC 9113, 8.1.1), also when it names the `204` by its number in the header table. With a body the request ends with `Broken(.Length)` |
+| answers with a status above 599 | taken as it is, up to 999 |
 | sends a bad header, more or less than it announced, or more than the window | that request ends with `Broken`, the others go on |
 | ends a stream with NO_ERROR after the headers of an answer | the answer counts as complete, and what is left of the request stays here. But a `content-length` is a promise: when bytes of it are missing, the request ends with `Broken(.Length)` |
 | refuses a stream after an answer has begun, be it only a 103 | that request ends, and is not sent again |

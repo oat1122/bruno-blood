@@ -46,5 +46,5 @@ Of 1,000 seeds the old code differed in 181, now none; but the generator avoids 
 3. A writer marked `yes` does not wait for cookies: stays, it is told in `Summary.issues`.
 4. "The server got the same set" allows GET, HEAD, OPTIONS that are sent again: yes.
 Left for the window: show `Why.text(...)` of `Event.Waiting` and `runner.batch.outlook` before a run (sheet `runs`).
-A plan of 30,000 takes 22.6 ms the first time, over the 20 ms of the sheet; measure again when the computer is quiet.
+A plan of 30,000 took 22.6 ms the first time. Since 2027-01-01 names are read in place and looked up once: 17.4 ms the first time and 14.5 ms after that, with scripts and while the computer was busy.
 Merge: feat/app moved on by 45 commits; merge feat/app into feat/after first, then check and test pkg/runner. The branch `wip/after` is older than `1956739f` and not needed any more.

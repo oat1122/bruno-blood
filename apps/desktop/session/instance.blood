@@ -1,0 +1,211 @@
+// Single-instance kernel file lock and Unix-domain handoff socket.
+namespace desktop.session
+
+/// What a second launch asks the running window to do. Empty target means focus only.
+@derive(Eq, Show, std.Json)
+pub struct Handoff {
+    target: str = ""
+}
+
+/// Held by the primary instance for its lifetime. Closing the process releases the kernel flock automatically.
+pub struct Primary {
+    priv lock_fd: i32
+    priv listener: i32
+    sock_path: str
+}
+
+/// Outcome of attempting to start as the sole app instance.
+pub enum Claim {
+    Primary(Primary)
+    /// Delivered the handoff payload to the running primary instance; this launch should exit.
+    HandedOff
+    /// Lock or socket could not be established; proceed standalone rather than failing to launch.
+    Unavailable
+}
+
+priv const MAX_HANDOFF_BYTES: u64 = 8192
+priv const MAX_UNIX_PATH: u64 = 100
+priv const CONNECT_TRIES: u64 = 25
+/// Total read budget per handoff connection (1 second across all chunks, not per chunk).
+priv const HANDOFF_READ_TIMEOUT_NS: u64 = 1_000_000_000
+/// Poll slice so raising `stop` ends a silent handoff connection promptly without waiting the full timeout.
+priv const HANDOFF_POLL_SLICE_NS: u64 = 100_000_000
+
+/// Resolves a relative CLI target against the launching process's `cwd` before handing off to a running instance.
+pub fn absolutize_target(target: str, cwd: str) -> str {
+    let trimmed = target.trim()
+    if trimmed.is_empty() { return "" }
+    if trimmed.starts_with("/") { return std.path.normalize(trimmed) }
+    if cwd.is_empty() { return trimmed.clone() }
+    std.path.normalize(std.path.join(cwd, trimmed))
+}
+
+/// Extracts the first non-flag path argument from CLI args without resolving relative paths.
+pub fn launch_target(args: [str]) -> Handoff {
+    for arg in args {
+        let trimmed = arg.trim()
+        if trimmed.is_empty() || trimmed.starts_with("-") { continue }
+        return Handoff { target: trimmed.clone() }
+    }
+    Handoff {}
+}
+
+/// Extracts the first non-flag path argument and resolves it against `cwd` so relative paths keep their meaning in the primary window.
+pub fn launch_target_in(args: [str], cwd: str) -> Handoff {
+    let raw = launch_target(args)
+    if raw.target.is_empty() { return raw }
+    Handoff { target: absolutize_target(raw.target, cwd) }
+}
+
+/// Chooses a Unix socket path under `dir`, falling back to `/tmp` when `dir` would exceed `UNIX_PATH_MAX`.
+pub fn socket_path(dir: str) -> str {
+    let direct = std.path.join(dir, "instance.sock")
+    if direct.len() < MAX_UNIX_PATH { return direct }
+    "/tmp/bb-inst-${std.hash.xxh64(dir, 0)}.sock"
+}
+
+/// Acquires the single-instance lock or hands off `handoff` to the running primary instance.
+/// A stale lock file left behind by a crashed process has no kernel flock and never blocks a new start.
+pub fn claim(dir: str, handoff: Handoff) -> Claim needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    if (try std.sys.Fs.make_dir_all(dir)) is .Err(_) { return .Unavailable }
+    let lock_path = std.path.join(dir, "instance.lock")
+    let .Ok(lock_fd) = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock_path), .ReadWriteCreateNoFollow, 0o600) else {
+        return .Unavailable
+    }
+    let locked = try std.sys.Fs.lock(lock_fd, .ExclusiveNonBlocking)
+    match move locked {
+        .Ok(_) => {
+            let sock = socket_path(dir)
+            // We hold the exclusive lock, so any leftover socket entry belongs to a dead instance.
+            let _ = try std.sys.Fs.remove(sock)
+            let .Ok(listener) = try std.sys.Unix.listen_with_mode(sock, 8, 0o600) else {
+                std.sys.Fs.close_quiet(move lock_fd)
+                return .Unavailable
+            }
+            .Primary(Primary { lock_fd: std.os.into_raw(move lock_fd), listener: std.os.into_raw(move listener), sock_path: sock })
+        }
+        .Err(e) if e.kind is .WouldBlock => {
+            std.sys.Fs.close_quiet(move lock_fd)
+            if deliver(socket_path(dir), handoff) { .HandedOff } else { .Unavailable }
+        }
+        .Err(_) => {
+            std.sys.Fs.close_quiet(move lock_fd)
+            .Unavailable
+        }
+    }
+}
+
+priv fn deliver(sock_path: str, handoff: Handoff) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    let payload = "${std.json.encode(handoff)}\n"
+    for _ in 0..CONNECT_TRIES {
+        match try std.sys.Unix.connect(sock_path) {
+            .Ok(conn) => {
+                let sent = try std.sys.Net.send(conn, payload)
+                if sent is .Ok(_) {
+                    let ack = std.bytes.Bytes.with_capacity(8)
+                    let _ = try std.sys.Net.recv_upto(conn, mut ack, 8)
+                    std.sys.Net.close_quiet(move conn)
+                    return true
+                }
+                std.sys.Net.close_quiet(move conn)
+                return false
+            }
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(40))
+        }
+    }
+    false
+}
+
+/// Accepts incoming handoffs until `stop` is raised. Call `wake_stop` to unblock accept on shutdown.
+pub fn Primary.serve(p: Primary, stop: std.sync.Atomic<bool>, on_handoff: |move Handoff| -> ())
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let listener = std.os.from_raw(p.listener)
+    loop {
+        if stop.load(.Acquire) { break }
+        let .Ok(client) = try std.sys.Unix.accept(listener) else {
+            if stop.load(.Acquire) { break }
+            // Avoid a 100% CPU spin on persistent accept errors (e.g. EMFILE/ENFILE).
+            std.sys.Clock.sleep(std.time.millis(25))
+            continue
+        }
+        if stop.load(.Acquire) {
+            std.sys.Net.close_quiet(move client)
+            break
+        }
+        let msg = read_handoff(client, stop, HANDOFF_READ_TIMEOUT_NS)
+        if move msg is .Some(h) {
+            let _ = try std.sys.Net.send(client, [1u8])
+            std.sys.Net.close_quiet(move client)
+            on_handoff(move h)
+        } else {
+            std.sys.Net.close_quiet(move client)
+        }
+    }
+    let _ = std.os.into_raw(move listener)
+}
+
+/// Reads one newline-delimited handoff payload within `timeout_ns` total (never blocking indefinitely on a silent peer).
+priv fn read_handoff(client: std.os.Fd, stop: std.sync.Atomic<bool>, timeout_ns: u64) -> Option<Handoff>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if (try std.sys.Net.set_nonblocking(client, true)) is .Err(_) { return .None }
+    let deadline = std.perf.now_ns() + timeout_ns
+    let poller: Option<std.sys.Poller> = match try std.sys.Poll.open() {
+        .Ok(q) => match try std.sys.Poll.register_fd(mut q, client.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) {
+            .Ok(_) => .Some(move q)
+            .Err(_) => { let _ = try std.sys.Poll.close(mut q); .None }
+        }
+        .Err(_) => .None
+    }
+    let out = read_handoff_loop(client, stop, deadline, mut poller)
+    if move poller is .Some(q) { let _ = try std.sys.Poll.close(mut q) }
+    out
+}
+
+priv fn read_handoff_loop(client: std.os.Fd, stop: std.sync.Atomic<bool>, deadline: u64, mut poller: Option<std.sys.Poller>) -> Option<Handoff>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let buf = std.bytes.Bytes.with_capacity(256)
+    let chunk = std.bytes.Bytes.with_capacity(256)
+    let events: Vec<std.sys.PollEvent> = []
+    while buf.len() < MAX_HANDOFF_BYTES {
+        if stop.load(.Acquire) { return .None }
+        chunk.clear()
+        match try std.sys.Net.recv_upto(client, mut chunk, std.num.min(512, MAX_HANDOFF_BYTES - buf.len())) {
+            .Ok(0) => break
+            .Ok(_) => {
+                buf.push_bytes(chunk.view_of())
+                let view = buf.view_of()
+                if std.bytes.find_byte(view, 0, view.len(), 10) < view.len() { break }
+            }
+            .Err(e) if e.kind is .WouldBlock => {
+                let now = std.perf.now_ns()
+                if now >= deadline { return .None }
+                let wait_ns = std.num.min(deadline - now, HANDOFF_POLL_SLICE_NS)
+                if std.mem.take(mut poller) is .Some(q) {
+                    events.clear()
+                    let _ = try std.sys.Poll.wait(mut q, mut events, .Some(wait_ns))
+                    poller = .Some(move q)
+                } else {
+                    std.sys.Clock.sleep(std.time.millis(10))
+                }
+            }
+            .Err(_) => break
+        }
+    }
+    if buf.len() == 0 { return .None }
+    let text = buf.to_str() catch { _ => return .None }
+    let line = text[..std.bytes.find_byte(text, 0, text.len(), 10)].trim()
+    if line.is_empty() { return .None }
+    try { Option<Handoff>.Some(std.json.decode<Handoff>(line)?) } catch { _ => .None }
+}
+
+/// Wakes a blocked `serve` loop so shutdown joins immediately.
+pub fn wake_stop(sock_path: str) needs { std.sys.Unix, std.sys.Net } {
+    if (try std.sys.Unix.connect(sock_path)) is .Ok(fd) { std.sys.Net.close_quiet(move fd) }
+}
+
+/// Closes listener and lock handles and removes the socket path (leaving the lock file intact for flock).
+pub fn Primary.release(move p: Primary) needs { std.sys.Fs, std.sys.Net } {
+    std.sys.Net.close_quiet(std.os.from_raw(p.listener))
+    let _ = try std.sys.Fs.remove(p.sock_path)
+    std.sys.Fs.close_quiet(std.os.from_raw(p.lock_fd))
+}

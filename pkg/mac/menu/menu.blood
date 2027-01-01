@@ -4,7 +4,9 @@ namespace mac.menu
 pub enum Entry {
     Separator
     /// Picking it writes the byte `tag`. A hidden one is there for its keys alone.
-    Item { tag: u8, title: str, keys: Option<Keys>, hidden: bool = false }
+    Item { tag: u8, title: str, keys: Option<Keys>, hidden: bool = false, enabled: bool = true }
+    /// Nested submenu (e.g. Open Recent) that can be replaced dynamically via `Items.replace_submenu`.
+    Submenu { title: str, entries: Vec<Entry> }
 }
 
 /// A menu key equivalent: its character without Shift, and which modifier keys are held.
@@ -12,7 +14,11 @@ pub enum Entry {
 pub struct Keys { key: u32, cmd: bool = true, shift: bool = false, option: bool = false, control: bool = false }
 
 /// The items that are in the bar. They live as long as the app.
-pub struct Items { priv made: Vec<(u8, Obj)> = [] }
+pub struct Items {
+    priv made: Vec<(u8, Obj)> = []
+    priv target: Option<Obj> = .None
+    priv submenus: Vec<(str, Obj)> = []
+}
 
 /// For an app without a bar.
 pub fn no_items() -> Items { Items {} }
@@ -20,21 +26,30 @@ pub fn no_items() -> Items { Items {} }
 pub struct Menu {
     pub title: str
     pub entries: Vec<Entry>
+    /// Insert entries at the top of the existing macOS Application menu (index 0) instead of adding a top-level menu.
+    pub app_menu: bool = false
 }
 
-/// Puts the menus into the bar of this app: the first one behind the app menu, the last one at the right end,
-/// the others before Window. A menu that `ui` has made already gets the entries at its top. Picks arrive as bytes on
-/// `fd`, which has to stay open as long as the app runs. Call it once, on the main thread, when the first window is
-/// open. None means that AppKit has no bar or refused.
+/// Puts the menus into the bar of this app: app_menu entries go at the top of index 0, the first top-level menu behind
+/// the app menu, the last one at the right end, the others before Window. A menu that `ui` has made already gets the
+/// entries at its top. Picks arrive as bytes on `fd`, which has to stay open as long as the app runs. Call it once, on
+/// the main thread, when the first window is open. None means that AppKit has no bar or refused.
 pub fn install(menus: Vec<Menu>, fd: i32) -> Option<Items> needs { Bar } {
     let pool = Bar.pool()
     defer Bar.drain(pool)
     let bar = Bar.main_menu(Bar.shared(Bar.app_class()))?
     let target = receiver(fd)?
-    let items = Items {}
+    let items = Items { target: .Some(target) }
+    let top_total = menus.count({ m => !m.app_menu })
+    let top_seen = 0u64
     for i in 0..menus.len() {
+        if menus[i].app_menu {
+            let _ = add_to_app(bar, menus[i], target, mut items)
+            continue
+        }
         let end = Bar.size(bar)
-        let at = if i == 0 { std.num.min(1, end) } else if i + 1 == menus.len() { end } else { std.num.max(0, end - 1) }
+        let at = if top_seen == 0 { std.num.min(1, end) } else if top_seen + 1 == top_total { end } else { std.num.max(0, end - 1) }
+        top_seen += 1
         let _ = add(bar, menus[i], at, target, mut items)
     }
     .Some(move items)
@@ -45,6 +60,20 @@ pub fn Items.press(s: Items, tag: u8, keys: Option<Keys>) needs { Bar } {
     let pool = Bar.pool()
     defer Bar.drain(pool)
     for (one, item) in s.made { if one == tag { set_keys(item, keys) } }
+}
+
+/// Replaces every item inside a named submenu (such as Open Recent). Main thread only.
+pub fn Items.replace_submenu(s: Items, title: str, entries: Vec<Entry>) needs { Bar } {
+    let .Some(target) = s.target else { return }
+    let pool = Bar.pool()
+    defer Bar.drain(pool)
+    let found: Option<Obj> = .None
+    for (name, sub) in s.submenus {
+        if name == title { found = .Some(sub); break }
+    }
+    let .Some(list) = found else { return }
+    Bar.remove_all(list)
+    insert_leaf_entries(list, entries, target)
 }
 
 priv const SHIFT: u64 = 1 << 17
@@ -71,26 +100,20 @@ priv fn receiver(fd: i32) -> Option<Obj> needs { Bar } {
     .Some(target)
 }
 
+priv fn add_to_app(bar: Obj, menu: Menu, target: Obj, mut items: Items) -> Option<Obj> needs { Bar } {
+    if Bar.size(bar) <= 0 { return .None }
+    let app_item = Bar.item_at(bar, 0)?
+    let list = Bar.submenu(app_item)?
+    insert_entries(list, menu.entries, target, mut items, true)
+    .Some(list)
+}
+
 priv fn add(bar: Obj, menu: Menu, at: i64, target: Obj, mut items: Items) -> Obj needs { Bar } {
     let title = text(menu.title)
     defer Bar.release(title)
     let there = if Bar.item_named(bar, title) is .Some(holder) { Bar.submenu(holder) } else { Option<Obj>.None }
     let list = there ?? Bar.menu_from(Bar.alloc(Bar.menu_class()), title)
-    for i in 0..menu.entries.len() {
-        match menu.entries[i] {
-            .Separator => Bar.insert(list, Bar.separator(Bar.item_class()), i.to_i64())
-            .Item { tag, title: name, keys, hidden } => {
-                let item = make(name, .Some(Bar.selector(c"pick:")))
-                set_keys(item, keys)
-                Bar.set_target(item, target)
-                Bar.set_tag(item, tag.to_i64())
-                if hidden { Bar.set_hidden(item, true); Bar.keep_keys(item, true) }
-                Bar.insert(list, item, i.to_i64())
-                Bar.release(item)
-                items.made.push((tag, item))
-            }
-        }
-    }
+    insert_entries(list, menu.entries, target, mut items, true)
     if there.is_some() { return list }
     let holder = make(menu.title, .None)
     Bar.set_submenu(holder, list)
@@ -98,6 +121,62 @@ priv fn add(bar: Obj, menu: Menu, at: i64, target: Obj, mut items: Items) -> Obj
     Bar.release(holder)
     Bar.release(list)
     list
+}
+
+priv fn insert_entries(list: Obj, entries: Vec<Entry>, target: Obj, mut items: Items, record_keys: bool) needs { Bar } {
+    for i in 0..entries.len() {
+        match entries[i] {
+            .Separator => Bar.insert(list, Bar.separator(Bar.item_class()), i.to_i64())
+            .Item { tag, title: name, keys, hidden, enabled } => {
+                let item = make(name, if enabled { .Some(Bar.selector(c"pick:")) } else { .None })
+                set_keys(item, keys)
+                if enabled {
+                    Bar.set_target(item, target)
+                    Bar.set_tag(item, tag.to_i64())
+                } else {
+                    Bar.set_enabled(item, false)
+                }
+                if hidden { Bar.set_hidden(item, true); Bar.keep_keys(item, true) }
+                Bar.insert(list, item, i.to_i64())
+                Bar.release(item)
+                if record_keys { items.made.push((tag, item)) }
+            }
+            .Submenu { title: sub_title, entries: children } => {
+                let title_obj = text(sub_title)
+                let sub = Bar.menu_from(Bar.alloc(Bar.menu_class()), title_obj)
+                Bar.release(title_obj)
+                insert_leaf_entries(sub, children, target)
+                let holder = make(sub_title, .None)
+                Bar.set_submenu(holder, sub)
+                Bar.insert(list, holder, i.to_i64())
+                items.submenus.push((sub_title.clone(), sub))
+                Bar.release(holder)
+                Bar.release(sub)
+            }
+        }
+    }
+}
+
+priv fn insert_leaf_entries(list: Obj, entries: Vec<Entry>, target: Obj) needs { Bar } {
+    for i in 0..entries.len() {
+        match entries[i] {
+            .Separator => Bar.insert(list, Bar.separator(Bar.item_class()), i.to_i64())
+            .Item { tag, title: name, keys, hidden, enabled } => {
+                let item = make(name, if enabled { .Some(Bar.selector(c"pick:")) } else { .None })
+                set_keys(item, keys)
+                if enabled {
+                    Bar.set_target(item, target)
+                    Bar.set_tag(item, tag.to_i64())
+                } else {
+                    Bar.set_enabled(item, false)
+                }
+                if hidden { Bar.set_hidden(item, true); Bar.keep_keys(item, true) }
+                Bar.insert(list, item, i.to_i64())
+                Bar.release(item)
+            }
+            .Submenu { .. } => {}
+        }
+    }
 }
 
 priv fn make(title: str, action: Option<Sel>) -> Obj needs { Bar } {

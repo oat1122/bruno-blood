@@ -1,0 +1,190 @@
+/// Resolves the GraphQL schema type, field, argument, or enum value referenced at a byte offset in a query.
+namespace desktop.request.graphql
+
+/// Schema documentation destination resolved from a query cursor or ⌘-click offset.
+@derive(Eq, Show)
+pub struct Target {
+    kind_type: str
+    /// Owning field name or enum value name to highlight on the type documentation page.
+    field: str = ""
+    /// Argument name under `field`, when the cursor is on a field argument.
+    arg: str = ""
+}
+
+priv fn in_span(sp: request.graphql.Span, at: u64) -> bool { sp.from < sp.to && at >= sp.from && at <= sp.to }
+
+priv fn is_ident_byte(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' }
+
+priv fn word_bounds(text: str, at: u64) -> Option<(u64, u64)> {
+    if text.is_empty() { return .None }
+    let pos = std.num.min(at, text.len())
+    if pos == text.len() || !is_ident_byte(text.byte(pos)) {
+        if pos > 0 && is_ident_byte(text.byte(pos - 1)) { pos -= 1 } else { return .None }
+    }
+    let from = pos
+    while from > 0 && is_ident_byte(text.byte(from - 1)) { from -= 1 }
+    let to = pos
+    while to < text.len() && is_ident_byte(text.byte(to)) { to += 1 }
+    .Some((from, to))
+}
+
+priv fn word_at(text: str, at: u64) -> str {
+    if word_bounds(text, at) is .Some((from, to)) { text[from..to].clone() } else { "" }
+}
+
+/// If `from` is preceded by `<key>:` (ignoring whitespace), returns `<key>`.
+priv fn key_before_colon(text: str, from: u64) -> str {
+    let i = from
+    while i > 0 && (text.byte(i - 1) == ' ' || text.byte(i - 1) == '\t' || text.byte(i - 1) == '\n' || text.byte(i - 1) == '\r') { i -= 1 }
+    if i == 0 || text.byte(i - 1) != ':' { return "" }
+    i -= 1
+    while i > 0 && (text.byte(i - 1) == ' ' || text.byte(i - 1) == '\t' || text.byte(i - 1) == '\n' || text.byte(i - 1) == '\r') { i -= 1 }
+    if i == 0 || !is_ident_byte(text.byte(i - 1)) { return "" }
+    let end = i
+    while i > 0 && is_ident_byte(text.byte(i - 1)) { i -= 1 }
+    text[i..end].clone()
+}
+
+/// Resolves the schema documentation target at byte offset `at` inside `query`.
+pub fn resolve_at(book: request.graphql.Schema, query: str, at: u64) -> Option<Target> {
+    let o = request.graphql.outline(query)
+    for op in o.operations {
+        if at < op.at.from || at > op.at.to { continue }
+        if resolve_operation(book, o, query, op, at) is .Some(t) { return .Some(t) }
+    }
+    // Fallback for a type name written inside an incomplete or mid-edit query.
+    let w = word_at(query, at)
+    if !w.is_empty() && book.type_of(w).is_some() { return .Some(Target { kind_type: w }) }
+    .None
+}
+
+priv fn resolve_operation(book: request.graphql.Schema, o: request.graphql.Outline, query: str, op: request.graphql.Operation, at: u64) -> Option<Target> {
+    let root_type = if op.word == "fragment" {
+        if !op.of.is_empty() && at >= op.name_at.to && at <= op.head && word_at(query, at) == op.of && book.type_of(op.of).is_some() {
+            return .Some(Target { kind_type: op.of.clone() })
+        }
+        op.of.clone()
+    } else {
+        let root = request.graphql.root_of(book, op.word).to_owned()
+        if !root.is_empty() && op.at.from < op.head && at <= op.at.from + op.word.len() && query[op.at.from..].starts_with(op.word) && book.type_of(root).is_some() {
+            return .Some(Target { kind_type: root })
+        }
+        root
+    }
+    for v in op.variables {
+        if !in_span(v.at, at) { continue }
+        let tname = request.graphql.named(v.value).to_owned()
+        if book.type_of(tname).is_some() { return .Some(Target { kind_type: tname }) }
+    }
+    if !root_type.is_empty() && in_span(op.body, at) {
+        return resolve_parts(book, o, op, query, op.parts, root_type, at)
+    }
+    .None
+}
+
+priv fn resolve_parts(
+    book: request.graphql.Schema, o: request.graphql.Outline, op: request.graphql.Operation
+    query: str, parts: [request.graphql.Part], owner: str, at: u64
+) -> Option<Target> {
+    for p in parts {
+        if at < p.at.from || at > p.at.to { continue }
+        match p.kind {
+            .On => {
+                if in_span(p.name_at, at) && book.type_of(p.name).is_some() {
+                    return .Some(Target { kind_type: p.name.clone() })
+                }
+                if in_span(p.body, at) {
+                    return resolve_parts(book, o, op, query, p.parts, p.name, at)
+                }
+            }
+            .Spread => {
+                if o.operations.find({ f => f.word == "fragment" && f.name == p.name }) is .Some(frag) {
+                    if book.type_of(frag.of).is_some() { return .Some(Target { kind_type: frag.of.clone() }) }
+                }
+            }
+            .Field => {
+                if resolve_field(book, o, op, query, p, owner, at) is .Some(t) { return .Some(t) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn resolve_field(
+    book: request.graphql.Schema, o: request.graphql.Outline, op: request.graphql.Operation
+    query: str, p: request.graphql.Part, owner: str, at: u64
+) -> Option<Target> {
+    let f = book.field_of(owner, p.name)
+    // Match both the real field name and an alias (`alias: fieldName`).
+    if in_span(.{ from: p.at.from, to: p.name_at.to }, at) && f.is_some() {
+        return .Some(Target { kind_type: owner.clone(), field: p.name.clone() })
+    }
+    if in_span(p.args_at, at) && f is .Some(field_def) {
+        for a in p.args {
+            if !in_span(a.at, at) { continue }
+            let .Some(arg_def) = field_def.args.find({ d => d.name == a.name }) else { continue }
+            if in_span(a.value_at, at) {
+                if resolve_arg_value(book, op, query, a.value, arg_def.of, at) is .Some(t) { return .Some(t) }
+            }
+            return .Some(Target { kind_type: owner.clone(), field: p.name.clone(), arg: a.name.clone() })
+        }
+    }
+    if in_span(p.body, at) && f is .Some(field_def) {
+        let next_owner = request.graphql.named(field_def.of).to_owned()
+        return resolve_parts(book, o, op, query, p.parts, next_owner, at)
+    }
+    .None
+}
+
+priv fn resolve_arg_value(
+    book: request.graphql.Schema, op: request.graphql.Operation, query: str, raw: str, arg_type: str, at: u64
+) -> Option<Target> {
+    let trimmed = raw.trim()
+    if trimmed.len() > 1 && trimmed.byte(0) == '$' {
+        let var_name = trimmed[1..].clone()
+        if op.variables.find({ x => x.name == var_name }) is .Some(v) {
+            let tname = request.graphql.named(v.value).to_owned()
+            if book.type_of(tname).is_some() { return .Some(Target { kind_type: tname }) }
+        }
+    }
+    let named_type = request.graphql.named(arg_type).to_owned()
+    let .Some(t) = book.type_of(named_type) else { return .None }
+    let .Some((w_from, w_to)) = word_bounds(query, at) else { return .None }
+    let w = query[w_from..w_to].clone()
+    if t.shape is .Enum && t.choices.any({ c => c.name == w }) {
+        return .Some(Target { kind_type: named_type, field: w })
+    }
+    if t.shape is .Input {
+        if t.fields.any({ fld => fld.name == w }) { return .Some(Target { kind_type: named_type, field: w }) }
+        let key = key_before_colon(query, w_from)
+        if !key.is_empty() && t.fields.find({ fld => fld.name == key }) is .Some(fld) {
+            let val_type = request.graphql.named(fld.of).to_owned()
+            if book.type_of(val_type) is .Some(vt) && vt.shape is .Enum && vt.choices.any({ c => c.name == w }) {
+                return .Some(Target { kind_type: val_type, field: w })
+            }
+        }
+    }
+    .None
+}
+
+/// Opens the schema panel on `target` and selects its field, argument, or enum value row.
+priv fn jump_to(mut s: State, book: request.graphql.Schema, target: Target, height: f32) {
+    s.open = true
+    s.find = ui.TextField {}
+    s.hits = []
+    s.roll = widget.roll.Roll {}
+    if s.trail.is_empty() || s.trail[s.trail.len() - 1] != target.kind_type { s.trail.push(target.kind_type.clone()) }
+    if target.field.is_empty() { return }
+    let all = page(book, target.kind_type)
+    if all.find_index({ r => (r.sort is .Field | .Choice) && r.name == target.field }) is .Some(fi) {
+        let chosen_idx = fi
+        if !target.arg.is_empty() {
+            let k = fi + 1
+            while k < all.len() && all[k].sort is .Argument {
+                if all[k].name == target.arg { chosen_idx = k; break }
+                k += 1
+            }
+        }
+        widget.roll.choose(mut s.roll, chosen_idx, all.len(), height)
+    }
+}

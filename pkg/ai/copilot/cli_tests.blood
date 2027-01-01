@@ -1,0 +1,85 @@
+namespace ai.copilot
+
+priv fn write_script(dir: str, name: str, body: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(dir, name)
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 0o755)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, "#!/bin/sh\n$body\n")?
+    path
+}
+
+test "from_github_cli reads token from a test script, stores it in Keychain, and verifies arguments" {
+    provide { std.sys.Host, model.contract.Secrets.Fake, model.contract.Transport.Fake } {
+        let tmp = std.r#test.TempDir.with_prefix("copilot-cli-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let args_file = tmp.join("args.txt")?
+        let script = write_script(tmp.path(), "fake-gh", "printf '%s' \"$$*\" > '$args_file'\nprintf '%s\\n' '$GH_TOKEN'")?
+
+        let ep = Endpoints.local("http://127.0.0.1:1001", "http://127.0.0.1:1002", "http://127.0.0.1:1003")?
+        let s = Session.new(ep.clone())
+        defer s.release()
+        // Pre-seed a stale short token to verify from_github_cli clears it.
+        model.contract.Secrets.put(session_slot(ep), model.Secret.new("{\"token\":\"$SHORT_TOKEN\",\"expires_at\":9999999999,\"endpoint\":\"http://127.0.0.1:1003\"}"))?
+
+        from_github_cli(s, CliProgram.at(script))?
+        assert std.sys.Fs.read_text(args_file)? == "auth token --hostname github.com"
+        assert is_signed_in(s)?
+        assert s.status() == .{ state: .SignedIn { source: .GitHubCli, account: .None } }
+        assert_no_tokens("cli status", "${s.status()}")
+        let stored_gh = model.contract.Secrets.get(github_slot(ep))?
+        assert stored_gh is .Some(t) && t.open() == GH_TOKEN
+        assert model.contract.Secrets.get(session_slot(ep))?.is_none()
+    }
+}
+
+test "from_github_cli reports missing binary, signed-out exit, empty output, bad format, and timeout" {
+    provide { std.sys.Host, model.contract.Secrets.Fake, model.contract.Transport.Fake } {
+        let tmp = std.r#test.TempDir.with_prefix("copilot-cli-err-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let ep = Endpoints.local("http://127.0.0.1:1001", "http://127.0.0.1:1002", "http://127.0.0.1:1003")?
+        let s = Session.new(ep.clone())
+        defer s.release()
+
+        // Missing executable
+        let missing_path = tmp.join("does-not-exist")?
+        let missing = try from_github_cli(s, CliProgram.at(missing_path))
+        assert missing is .Err(Error { kind: .CliMissing, .. })
+
+        // Non-zero exit with Thai message on stderr
+        let signed_out = write_script(tmp.path(), "gh-out", "echo 'ยังไม่ได้ล็อกอิน 🔐' >&2\nexit 1")?
+        let err_out = try from_github_cli(s, CliProgram.at(signed_out))
+        assert err_out is .Err(Error { kind: .CliSignedOut, .. })
+        if err_out is .Err(e) { assert e.detail.contains("ยังไม่ได้ล็อกอิน 🔐") }
+
+        // Empty stdout with exit 0
+        let empty = write_script(tmp.path(), "gh-empty", "printf '   \\n'")?
+        assert (try from_github_cli(s, CliProgram.at(empty))) is .Err(Error { kind: .CliSignedOut, .. })
+
+        // Invalid token format (contains spaces): raw output must never leak into error detail
+        let bad = write_script(tmp.path(), "gh-bad", "printf 'not a valid secret-token-12345'")?
+        let err_bad = try from_github_cli(s, CliProgram.at(bad))
+        assert err_bad is .Err(Error { kind: .CliFailed, .. })
+        if err_bad is .Err(e) { assert !e.detail.contains("secret-token-12345") }
+
+        // Hanging process killed promptly on timeout
+        let slow = write_script(tmp.path(), "gh-slow", "sleep 10")?
+        let t0 = std.perf.now_ns()
+        let err_slow = try from_github_cli(s, CliProgram.at(slow, 150))
+        let took_ms = (std.perf.now_ns() - t0) / 1_000_000
+        assert err_slow is .Err(Error { kind: .CliFailed, .. }) && took_ms < 2000
+
+        // Nothing stored in Keychain after any failure
+        assert !is_signed_in(s)?
+    }
+}
+
+test "nothing invokes GitHub CLI automatically without explicit from_github_cli call" {
+    provide { std.sys.Host, model.contract.Secrets.Fake, model.contract.Transport.Fake } {
+        let ep = Endpoints.local("http://127.0.0.1:1001", "http://127.0.0.1:1002", "http://127.0.0.1:1003")?
+        let s = Session.new(ep)
+        defer s.release()
+        assert !is_signed_in(s)?
+        assert s.status() == .{ state: .SignedOut }
+        assert (try models(s, false)) is .Err(Error { kind: .NotSignedIn, .. })
+    }
+}

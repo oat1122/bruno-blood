@@ -18,9 +18,12 @@ priv fn switch_to(mut s: State, move target: Target) -> Action {
             result = .Changed
         }
         .Variables(variables) => {
+            if variables { s.graph.vars_open = true }
             if s.variables == variables { resume(mut s); return .None }
-            if s.is_query() { s.query_at = s.editor.selection().head }
             s.variables = variables
+            resume(mut s)
+            if s.search.open { seek_from_caret(mut s, false) }
+            return .None
         }
         .Path(path) => s.path = path
         .Post(post) => s.post = post
@@ -85,11 +88,27 @@ priv fn act(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) -> Action {
         .Url(change) => {
             if !(s.url.field.apply_change(change) is .Changed) { return .None }
             if s.document.kind is .Grpc { s.document.url = s.url.field.value.clone(); return .Changed }
+            if s.drafts.is_empty() && !(s.tab is .Params && s.grid.bulk) && edit_tail_query(mut s.url, s.document.url) {
+                let last = s.url.query.len() - 1
+                let q = s.url.query[last]
+                if s.tab is .Params && !s.path && s.grid.rows.len() == s.url.query.len() && s.grid.rows[last].id == q.id.number() {
+                    s.grid.rows[last].value = q.value.clone()
+                    s.grid.end_edit()
+                }
+                if s.document.query_params.len() == s.url.query.len() && s.document.query_params[last].id == q.id {
+                    s.document.query_params[last].bare = q.bare && q.value.is_empty()
+                    s.document.query_params[last].value = q.value.clone()
+                } else { s.document.query_params = query_params(s.url) }
+                s.document.url = s.url.field.value.clone()
+                return .Changed
+            }
             read_url(mut s.url, mut s.ids)
             sync_params(mut s)
             s.document.url = s.url.field.value.clone()
             s.document.path_params = path_params(s.url)
-            s.document.query_params = query_params(s.url)
+            if !sync_query_doc(mut s.document.query_params, s.url.query.view_of()) {
+                s.document.query_params = query_params(s.url)
+            }
             return .Changed
         }
         .Verb(change) => {
@@ -120,14 +139,22 @@ priv fn act(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) -> Action {
         .Path(path) => return switch_to(mut s, .Path(path))
         .Post(post) => return switch_to(mut s, .Post(post))
         .Variables(mode) => return switch_to(mut s, .Variables(mode))
-        .Phase(phase) => return phase_code(mut s, phase)
-        .Auth(m) => if desktop.request.auth.on(mut s.auth, mut s.document.auth, move m) { return .Changed }
+        .Phase(phase) => { s.script_phase = phase; return phase_code(mut s, phase) }
+        .AiPreset { section, prompt } => return .AiPreset { section, prompt: prompt.clone() }
+        .Auth(m) => match move desktop.request.auth.on_action(mut s.auth, mut s.document.auth, move m) {
+            .Changed => return .Changed
+            .MoveSecret { name, value, existing } => return .MoveSecret { name, value, existing }
+            .DismissWarning => return .DismissWarning
+            .None => {}
+        }
         .Token(aim) => return .Token(aim)
         .TokenView(.Hide) => s.oauth_token.hide()
         .TokenView(.Reveal(part)) => return .RevealToken(part)
         .GoToAuth(target) => return .GoToAuth(target)
         .Extras(kind) => return switch_to(mut s, .Extras(kind))
         .Switch(key) => return switch_setting(mut s, key)
+        .OmitRuntime(name) => return toggle_runtime_header(mut s, name)
+        .ToggleRuntime => s.show_runtime = !s.show_runtime
         .Back => s.stop = widget.form.Stop {}
         .Read(turn) => s.turn = turn
         .Setting { key, edit } => return edit_setting(mut s, key, edit)
@@ -135,22 +162,64 @@ priv fn act(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) -> Action {
         .AddTag(tag) => return add_tag(mut s, tag)
         .DropTag(tag) => return drop_tag(mut s, tag)
         .Grid(m) => return grid_event(mut s, move m, mut c)
+        .QueryCode(m) => {
+            if !s.is_graph() { return .None }
+            if m is .Press { .. } | .Context { .. } | .Focused { on: true } | .Key { .. } | .Typed { .. } { s.variables = false }
+            if m is .Context { x, y, wx, wy } { return menu_at(s.editor, x, y, ui.canvas.Pt.new(wx, wy)) }
+            if m is .Press { x, y, cmd: true, .. } && s.editor.offset_at(x, y) is .Some(at) {
+                c.send(.Graph(.Jump { at, height: 300.0, explicit: false }))
+            }
+            if m is .Key { .. } | .Typed { .. } {
+                s.keys += 1
+                c.after(std.time.millis(PAUSE_MS), .Look { keys: s.keys })
+            }
+            code_event(mut s, move m, mut c, true)
+            s.pending = true
+        }
+        .VarsCode(m) => {
+            if !s.is_graph() { return .None }
+            if m is .Press { .. } | .Context { .. } | .Focused { on: true } | .Key { .. } | .Typed { .. } { s.variables = true }
+            if m is .Context { x, y, wx, wy } { return menu_at(s.vars_editor, x, y, ui.canvas.Pt.new(wx, wy)) }
+            if m is .Key { .. } | .Typed { .. } {
+                s.keys += 1
+                c.after(std.time.millis(PAUSE_MS), .Look { keys: s.keys })
+            }
+            vars_code_event(mut s, move m, mut c)
+            s.vars_pending = true
+        }
         .Code(m) => {
             if !has_code(s) { return .None }
-            if m is .Context { x, y, wx, wy } {
-                let link: Option<str> = match s.editor.url_at_over("", x, y) { .Some(hit) => .Some(hit.url), .None => .None }
-                return .EditorMenu { point: ui.canvas.Pt.new(wx, wy), link }
+            if m is .Context { x, y, wx, wy } { return menu_at(s.editor, x, y, ui.canvas.Pt.new(wx, wy)) }
+            if s.is_graph() && s.variables {
+                if m is .Key { .. } | .Typed { .. } {
+                    s.keys += 1
+                    c.after(std.time.millis(PAUSE_MS), .Look { keys: s.keys })
+                }
+                vars_code_event(mut s, move m, mut c)
+                s.vars_pending = true
+                return .None
+            }
+            if s.is_graph() && m is .Press { x, y, cmd: true, .. } && s.editor.offset_at(x, y) is .Some(at) {
+                c.send(.Graph(.Jump { at, height: 300.0, explicit: false }))
             }
             if is_looked_at(s) && m is .Key { .. } | .Typed { .. } {
                 s.keys += 1
                 c.after(std.time.millis(PAUSE_MS), .Look { keys: s.keys })
             }
-            code_event(mut s, move m, mut c)
+            code_event(mut s, move m, mut c, false)
             s.pending = true
         }
+        .VarsSplit { msg, limits } => s.graph.on_vars_split(msg, limits)
+        .BuilderSplit { msg, limits } => s.graph.on_builder_split(msg, limits)
+        .ToggleVars => {
+            s.graph.vars_open = !s.graph.vars_open
+            if !s.graph.vars_open { s.variables = false }
+        }
+        .VarsFault => if s.vars_fault is .At { at, .. } { s.variables = true; s.vars_editor.select(at, at); s.vars_editor.reveal() }
+        .JumpDoc => if s.is_graph() { c.send(.Graph(.Jump { at: s.editor.selection().head, height: 300.0, explicit: true })) }
         .Tidy if s.is_behind() => c.after(std.time.millis(1), .Tidy)
         .Tidy => if is_tidied(s) { return tidy(mut s) }
-        .Fault if s.is_query() => visit_fault(mut s, false)
+        .Fault if s.is_graph() => visit_fault(mut s, false)
         .NextFault => visit_fault(mut s, true)
         // The first click leads to the first one, and every later one goes on from there.
         .Fault if !s.unturned.is_empty() => {
@@ -171,4 +240,9 @@ priv fn act(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) -> Action {
         .Look { .. } => look(mut s)
     }
     .None
+}
+
+priv fn menu_at(editor: widget.editor.core.State, x: f32, y: f32, point: ui.canvas.Pt) -> Action {
+    let link: Option<str> = match editor.url_at_over("", x, y) { .Some(hit) => .Some(hit.url), .None => .None }
+    .EditorMenu { point, link }
 }

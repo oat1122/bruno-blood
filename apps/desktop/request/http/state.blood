@@ -8,6 +8,10 @@ pub enum Tab { Params, Headers, Auth, Body, Vars, Script, Tests, Assert, Docs, E
 @derive(Copy, Eq, Show)
 pub enum TextFile { None, App, Module }
 
+/// Which file picker target the request pane asked the window to open.
+@derive(Copy, Eq, Show)
+pub enum Browse { Multipart(u64), FileBody(u64) }
+
 /// Events sent back to the frame without carrying any document contents.
 @derive(Eq)
 pub enum Action {
@@ -28,6 +32,14 @@ pub enum Action {
     GoToAuth(model.Id)
     /// Explicitly reveals one kept OAuth 2.0 token part from the Keychain/Hub.
     RevealToken(request.auth.oauth2.TokenPart)
+    /// Opens the macOS multi-file panel for a multipart part or file body.
+    Browse(Browse)
+    /// Moves a sensitive auth value (or marks an existing variable) as a secret in the open environment.
+    MoveSecret { name: str, value: model.Secret, existing: Option<str> }
+    /// Dismisses the inline sensitive-field warning for good.
+    DismissWarning
+    /// Starts an AI section generation from a ready-made preset button.
+    AiPreset { section: ai.tools.Section, prompt: str }
 }
 
 /// A picker retains its source for focus restoration.
@@ -38,7 +50,6 @@ pub enum Picker { Method, Body, Sections, Auth, Operator(u64), Data(u64), Messag
 priv enum EditorSlot {
     None
     Body(model.BodyMode)
-    GraphqlVars
     Script
     Tests
     Docs
@@ -68,6 +79,20 @@ pub struct State {
     /// Kept OAuth 2.0 token metadata and on-demand viewer state.
     oauth_token: desktop.request.auth.TokenView = desktop.request.auth.TokenView {}
     known: Vec<str> = []
+    /// Known variable names that are already stored as secrets (environment secrets and `.env`).
+    secret_names: Vec<str> = []
+    /// Whether an environment is currently active so secrets can be moved into it.
+    has_env: bool = false
+    /// Whether the user permanently dismissed the inline sensitive-field warning.
+    quiet_warning: bool = false
+    /// Resized column widths per table kind, kept while the app is open.
+    widths: Map<str, widget.table.Widths> = Map.new()
+    /// Table kinds whose description column is currently shown.
+    priv describe: Set<str> = Set.new()
+    /// Whether the automatic runtime headers section below Headers is expanded.
+    priv show_runtime: bool = true
+    /// Body file paths reported missing by the disk check before sending.
+    missing_files: Set<str> = Set.new()
     tab: Tab = .Params
     priv ids: model.Ids
     priv url: Address
@@ -93,6 +118,7 @@ pub struct State {
     priv origin: ui.Id = ui.Id.none()
     priv path: bool = false
     priv post: bool = false
+    priv script_phase: model.ScriptPhase = .PreRequest
     priv variables: bool = false
     priv auth: desktop.request.auth.State = desktop.request.auth.State.new()
     priv extras: Extra = .Form
@@ -108,8 +134,11 @@ pub struct State {
     failed_tabs: Vec<Tab> = []
     priv grid: widget.table.State = widget.table.State.new()
     priv editor: widget.editor.core.State = widget.editor.core.State.new("")
+    priv vars_editor: widget.editor.core.State = widget.editor.core.State.new("")
     priv pending: bool = false
+    priv vars_pending: bool = false
     priv fault: Fault = .None
+    priv vars_fault: Fault = .None
     /// The commands of JavaScript in this script that have no counterpart in Lua.
     priv unturned: Vec<convert.js.report.Mark> = []
     /// What the Lua compiler says about it.
@@ -126,8 +155,8 @@ pub struct State {
     priv twins: Vec<Twin> = []
     /// The last key takes a change back, or makes it again.
     priv unwinds: bool = false
+    priv vars_unwinds: bool = false
     /// Where the caret was in the query when its variables came on screen.
-    priv query_at: u64 = 0
     priv search: Search = Search {}
     /// Counts the keys, so that only the last one of a row has the text looked at.
     priv keys: u64 = 0
@@ -163,6 +192,7 @@ pub enum Msg {
     Post(bool)
     Variables(bool)
     Phase(model.ScriptPhase)
+    AiPreset { section: ai.tools.Section, prompt: str }
     Auth(desktop.request.auth.Msg)
     Token(request.send.Aim)
     TokenView(desktop.request.auth.TokenMsg)
@@ -173,11 +203,22 @@ pub enum Msg {
     TagInput(ui.FieldChange)
     AddTag(str)
     DropTag(str)
+    /// Toggles one automatic runtime header in `settings.omit_headers`.
+    OmitRuntime(str)
+    /// Expands or collapses the automatic runtime headers list.
+    ToggleRuntime
     /// To the focused control of a form that is scrolled away from it.
     Back
     Read(widget.form.Turn)
     Grid(widget.table.Msg)
     Code(widget.editor.core.Msg)
+    QueryCode(widget.editor.core.Msg)
+    VarsCode(widget.editor.core.Msg)
+    VarsSplit { msg: widget.split.Msg, limits: widget.split.Limits }
+    BuilderSplit { msg: widget.split.Msg, limits: widget.split.Limits }
+    ToggleVars
+    VarsFault
+    JumpDoc
     Tidy
     /// To the place that cannot be read.
     Fault
@@ -210,6 +251,23 @@ pub fn initial(move document: model.Request, move ids: model.Ids) -> State {
     s
 }
 
+/// Applies user-configured editor font size, row height and face slot to the code editors in this tab.
+pub fn set_editor_font(mut s: State, size: f32, row_h: f32, face: u8, font_rev: u64) {
+    s.editor.options.size = size
+    s.editor.options.row_h = row_h
+    s.editor.options.face = face
+    s.editor.options.font_rev = font_rev
+    for (_, ed) in mut s.others {
+        ed.options.size = size
+        ed.options.row_h = row_h
+        ed.options.face = face
+        ed.options.font_rev = font_rev
+    }
+}
+
+/// Current code editor font size and row height.
+pub fn editor_font_metrics(s: State) -> (f32, f32) { (s.editor.options.size, s.editor.options.row_h) }
+
 /// Inner bounds after the frame has positioned its divider.
 pub struct Layout {
     theme: widget.theme.Theme
@@ -220,6 +278,8 @@ pub struct Layout {
     live: bool = false
     /// What is known of the server of a GraphQL request.
     known: Option<view desktop.request.graphql.Known> = .None
+    /// Whether AI preset buttons may appear in script and docs pages.
+    ai_enabled: bool = false
 }
 
 /// Notify the frame about deferred editor writes and unfinished layout separately.

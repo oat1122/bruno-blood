@@ -116,9 +116,11 @@ An unknown option is an error. No DTD, no entities from outside.
 
 ### `require` of a local file
 
-`require("./lib/sign")` finds `lib/sign.lua` beside the file that asks, also with `../`. The file ends with `return`.
+`require("lib/sign")` finds `lib/sign.lua` from the collection root (matching Bruno's request, folder and collection scripts;
+a name that collides with a built-in library such as `hash` is written `"hash.lua"`). Inside a module file turned by
+`turn_file`, `require("./constants")` and `require("../shared")` stay relative to that module file. The file ends with `return`.
 It runs once per run of a script, and `req`, `res`, `bru` in it are those of the script. A path that leaves the collection
-and its additional script folders is refused.
+is refused.
 
 ## D5
 
@@ -131,9 +133,9 @@ and its additional script folders is refused.
 | `expect(value).to.have.jsonSchema(schema[, options])` | An assertion, also with `Not` | Bruno's own assertion, `pm.response.to.have.jsonSchema` | 76 |
 
 An error has `message`, `instancePath` (`/items/0/id`), `schemaPath` and `keyword`, as in Ajv, and `dataPath` with the text of
-`instancePath`, as in tv4. Every check lists all errors. Options: `coerceTypes`, `useDefaults`, `removeAdditional`, `validateFormats`.
-`jsonSchema` also gets `allErrors` and `strict`, which change nothing here. Formats in use: `date-time date time duration email
-hostname ipv4 ipv6 uri uri-reference uri-template uuid json-pointer regex byte int32 int64 float double`.
+`instancePath`, as in tv4. Every check lists all errors. Options: `coerceTypes`, `useDefaults`, `removeAdditional`, `validateFormats`,
+`strict` (`strict = false` allows unknown keywords; default strict mode rejects them). `jsonSchema` also accepts `allErrors`.
+Formats in use: `date-time date time duration email hostname ipv4 ipv6 uri uri-reference uri-template uuid json-pointer regex byte int32 int64 float double`.
 `pattern` and the names in `patternProperties` are patterns of JavaScript with the flag `u`: `script.ported.pattern` reads them.
 A schema that is wrong raises an error that starts with `JSON schema compile error`: two tests of Bruno compare that.
 

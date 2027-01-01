@@ -1,11 +1,106 @@
 namespace collection.git
 
-priv fn network(folder: str, move args: Vec<str>, t: Transfer) needs { Git } fails { Problem } {
+/// Optional branch and SSH identity key path (stat-only, never read) for cloning.
+@derive(Eq, Show)
+pub struct CloneOptions {
+    branch: str = ""
+    ssh_key: str = ""
+}
+
+/// Branch names discovered from a remote repository without cloning it first.
+@derive(Eq, Show)
+pub struct RemoteBranches {
+    branches: Vec<str> = []
+    default_branch: str = ""
+}
+
+/// Formats a shell-safe `GIT_SSH_COMMAND` pointing ssh at `key_path` without ever reading the key file.
+pub fn format_ssh_command(key_path: str) -> str fails { Problem } {
+    if key_path.is_empty() { return "" }
+    if !key_path.starts_with("/") { fail issue(.Invalid, "Choose an absolute path for the SSH key.") }
+    for i in 0..key_path.len() {
+        let b = key_path.byte(i)
+        if b < 32 || b == 127 { fail issue(.Invalid, "The SSH key path contains invalid characters.") }
+    }
+    let quoted = "'${key_path.replace("'", "'\\''")}'"
+    "ssh -i $quoted -o IdentitiesOnly=yes -o BatchMode=yes"
+}
+
+/// Validates that `key_path` points to an existing regular file by metadata only (never opens or reads the key).
+priv fn ssh_command(key_path: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let path = key_path.trim()
+    if path.is_empty() { return "" }
+    let cmd = format_ssh_command(path)?
+    let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
+        _ => fail issue(.Invalid, "Choose an existing SSH private key file.")
+    }
+    if !(stat.kind is .File) { fail issue(.Invalid, "The SSH key path must be a regular file.") }
+    cmd
+}
+
+/// Parses `git ls-remote --symref <url> HEAD refs/heads/*` output into sorted branch names and default branch.
+pub fn parse_ls_remote(text: str) -> RemoteBranches {
+    let out = RemoteBranches {}
+    for line in text.split("\n") {
+        let trimmed = line.trim_end()
+        if trimmed.is_empty() { continue }
+        if trimmed.starts_with("ref: refs/heads/") {
+            let tab = std.bytes.find_byte(trimmed, 0, trimmed.len(), 9)
+            if tab > 16 && tab < trimmed.len() && trimmed[tab + 1..] == "HEAD" {
+                out.default_branch = trimmed[16..tab].clone()
+            }
+            continue
+        }
+        let tab = std.bytes.find_byte(trimmed, 0, trimmed.len(), 9)
+        if tab < trimmed.len() && trimmed[tab + 1..].starts_with("refs/heads/") {
+            let name = trimmed[tab + 12..].clone()
+            if !name.is_empty() && !out.branches.contains(name) { out.branches.push(move name) }
+        }
+    }
+    out.branches.sort_by { a, b => a.cmp(b) }
+    if !out.default_branch.is_empty() && out.branches.find_index({ b => b == out.default_branch }) is .Some(idx) && idx > 0 {
+        if (try out.branches.remove(idx)) is .Ok(def) { let _ = try out.branches.insert(0, move def) }
+    }
+    out
+}
+
+priv fn checked_remote_url(address_text: str) needs { Git } fails { Problem } {
+    let private = kept_address(address_text)? is .Private
+    // Settings of Git may lead to another address.
+    let real = one_line(run(readonly("/"), ["ls-remote", "--get-url", "--", address_text.clone()])?)?
+    if address(real)? is .PlainHttp && private { fail issue(.Refused, "The settings of Git turn this into ${redact(real)}, which is not encrypted. Enter that address itself if you want it.") }
+}
+
+/// Lists remote branches and default branch using `git ls-remote --symref`, optionally authenticating with an SSH key path.
+pub fn remote_branches(address_text: str, ssh_key: str, t: Transfer) -> RemoteBranches needs { Git, std.sys.Fs } fails { Problem } {
+    checked_remote_url(address_text)?
     stopped(t)?
-    let c = writing(folder)
-    let ssh = run(readonly(folder), ["config", "--get", "-z", "core.sshCommand"])?
-    if ssh.code > 1 || ssh.cut { fail rejected(ssh) }
-    c.batch = ssh.code == 1
+    let ssh_cmd = ssh_command(ssh_key)?
+    let c = readonly("/")
+    c.batch = ssh_cmd.is_empty()
+    if !ssh_cmd.is_empty() { c.env.push("GIT_SSH_COMMAND=$ssh_cmd") }
+    c.args.append_move(["ls-remote", "--symref", "--", address_text.clone(), "HEAD", "refs/heads/*"])
+    let r = Git.run(c, t)?
+    if r.code != 0 { fail rejected(r) }
+    if r.cut { fail cut_problem() }
+    let text = r.out.to_str() catch { _ => fail malformed() }
+    parse_ls_remote(text)
+}
+
+priv fn network(folder: str, move args: Vec<str>, t: Transfer) needs { Git } fails { Problem } {
+    send(writing(folder), move args, t)?
+}
+
+/// `ssh` is the command for SSH. Without one it is that of the settings.
+priv fn send(move c: Invocation, move args: Vec<str>, t: Transfer, ssh: str = "") needs { Git } fails { Problem } {
+    stopped(t)?
+    if ssh.is_empty() {
+        let own = run(readonly(c.folder), ["config", "--get", "-z", "core.sshCommand"])?
+        if own.code > 1 || own.cut { fail rejected(own) }
+        c.batch = own.code == 1
+    } else {
+        c.env.push("GIT_SSH_COMMAND=$ssh")
+    }
     c.args.append_move(move args)
     let r = Git.run(c, t)?
     if r.code != 0 { fail rejected(r) }
@@ -14,15 +109,28 @@ priv fn network(folder: str, move args: Vec<str>, t: Transfer) needs { Git } fai
 
 /// Clone into a directory created exclusively by this call. Refuses an address with a password in it.
 pub fn clone(address_text: str, to: str, t: Transfer) -> Repo needs { Git, std.sys.Fs } fails { Problem } {
-    let private = kept_address(address_text)? is .Private
+    clone_with(address_text, to, CloneOptions {}, t)?
+}
+
+/// Clone with optional branch selection and SSH identity key path (passed via `GIT_SSH_COMMAND`, never saved to `.git/config`).
+pub fn clone_with(address_text: str, to: str, options: CloneOptions, t: Transfer) -> Repo needs { Git, std.sys.Fs } fails { Problem } {
+    let branch = options.branch.trim().clone()
+    if !branch.is_empty() { name_ok(branch)? }
+    let ssh_cmd = ssh_command(options.ssh_key)?
+    checked_remote_url(address_text)?
     stopped(t)?
-    // Settings of Git may lead to another address.
-    let real = one_line(run(readonly("/"), ["ls-remote", "--get-url", "--", address_text.clone()])?)?
-    if address(real)? is .PlainHttp && private { fail issue(.Refused, "The settings of Git turn this into ${redact(real)}, which is not encrypted. Enter that address itself if you want it.") }
     if !to.starts_with("/") { fail issue(.Invalid, "Choose an absolute destination path.") }
     std.sys.Fs.create_dir_mode(to, 0o700) catch { _ => fail issue(.Io, "Choose a new, writable folder.") }
     let id = std.sys.Fs.stat(to) catch { _ => { let _ = try std.sys.Fs.remove(to); fail io_problem() } }
-    network("/", ["clone", "--progress", "--no-recurse-submodules", "--", address_text.clone(), to.clone()], t) catch { e => {
+    let args: Vec<str> = ["clone", "--progress", "--no-recurse-submodules"]
+    if !branch.is_empty() {
+        args.push("--branch")
+        args.push(branch.clone())
+    }
+    args.push("--")
+    args.push(address_text.clone())
+    args.push(to.clone())
+    send(writing("/"), move args, t, ssh_cmd) catch { e => {
         try {
             if std.sys.Fs.exists(to)? {
                 let now = std.sys.Fs.stat(to)?
@@ -91,10 +199,12 @@ pub fn push(repo: Repo, t: Transfer) needs { Git } fails { Problem } {
     stopped(t)?
     let dest = target(repo, .Push)?
     // Git has no option against a remote that mirrors.
-    let args: Vec<str> = ["-c", "remote.${dest.remote}.mirror=false", "push", "--progress", "--no-follow-tags", "--recurse-submodules=no"]
+    let c = writing(repo.root)
+    add_setting(mut c, "remote.${dest.remote}.mirror", "false")
+    let args: Vec<str> = ["push", "--progress", "--no-follow-tags", "--recurse-submodules=no"]
     if !dest.tracked { args.push("--set-upstream") }
     args.push("--")
     args.push(dest.remote.clone())
     args.push("HEAD:${dest.branch}")
-    network(repo.root, move args, t)?
+    send(move c, move args, t)?
 }

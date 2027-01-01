@@ -1,34 +1,203 @@
 namespace desktop.settings
 
-test "assistant starts off, stores no key in settings, and binds a new key to its endpoint" {
+test "assistant starts off with safe defaults, stores no key in settings, and supports multiple providers" {
     let s = initial(decode("{}"))
-    assert !s.values.assistant.on && !s.values.assistant.completion
+    assert !s.values.assistant.on && !s.values.assistant.completion && !s.values.assistant.auto_complete && !s.values.assistant.save_history
+    assert s.values.assistant.scope == (ai.redact.Scope {})
     begin(mut s)
     let _ = on(mut s, .Section(.Assistant))
     assert key_jobs(mut s).is_empty()
-    let _ = on(mut s, .Assistant(.Source(.Custom)))
-    let _ = on(mut s, .Assistant(.Base(typed("http://user:made-up@localhost/v1"))))
-    assert s.values.assistant.base.is_empty()
-    let _ = on(mut s, .Assistant(.Base(typed("http://localhost:11434/v1"))))
     let _ = on(mut s, .Assistant(.Enable))
-    let _ = on(mut s, .Assistant(.Model(typed("small"))))
-    let _ = on(mut s, .Assistant(.Hide(typed("id, phone"))))
-    let _ = on(mut s, .Assistant(.Complete))
+    let _ = on(mut s, .Assistant(.AddProfile))
+    let ep_id = s.assistant.selected.clone()
+    assert ep_id == "endpoint-1"
+    let _ = on(mut s, .Assistant(.ProfileName(typed("Ollama local"))))
+    let _ = on(mut s, .Assistant(.Base(typed("http://user:made-up@localhost/v1"))))
+    assert s.values.assistant.profile(ep_id).get()?.base.is_empty()
+    let _ = on(mut s, .Assistant(.Base(typed("http://localhost:11434/v1"))))
     let _ = on(mut s, .Assistant(.Key(typed("made-up-secret"))))
     let _ = on(mut s, .Assistant(.Keep))
     assert !std.json.encode(s.values).contains("made-up")
     assert decode(std.json.encode(s.values)) == s.values
     assert s.assistant.key.value.is_empty()
     let jobs = key_jobs(mut s)
-    assert jobs.len() == 2 && jobs[1].action is .Keep(_) && jobs[1].provider.origin() == "http://localhost:11434"
+    assert jobs.any({ j => j.action is .Keep(_) && j.provider.origin() == "http://localhost:11434" })
+    // Base and keyed stay locked while a key is kept.
     let _ = on(mut s, .Assistant(.Base(typed("http://localhost:11435/v1"))))
     let _ = on(mut s, .Assistant(.Keyed))
-    assert s.values.assistant.base == "http://localhost:11434/v1" && s.values.assistant.keyed
-    let _ = on(mut s, .Assistant(.Source(.Anthropic)))
-    key_result(mut s, jobs[1].turn, .Some(true), "")
-    assert !s.assistant.kept
-    key_result(mut s, s.assistant.turn, .Some(false), "too short")
-    assert s.assistant.note.contains("too short") && !s.assistant.locked
-    let _ = on(mut s, .Assistant(.Forget))
-    assert key_jobs(mut s).any({ j => j.action is .Forget && j.provider == ai.provider.anthropic() })
+    assert s.values.assistant.profile(ep_id).get()?.base == "http://localhost:11434/v1"
+    assert s.values.assistant.profile(ep_id).get()?.keyed
+
+    // Add a second endpoint and assign separate models for chat and completion.
+    let _ = on(mut s, .Assistant(.AddProfile))
+    let ep2 = s.assistant.selected.clone()
+    assert ep2 == "endpoint-2"
+    let _ = on(mut s, .Assistant(.ProfileName(typed("Fast local"))))
+    let _ = on(mut s, .Assistant(.Base(typed("http://127.0.0.1:8080/v1"))))
+    let _ = on(mut s, .Assistant(.Keyed))
+    let _ = on(mut s, .Assistant(.NewModel(typed("fast-complete"))))
+    let _ = on(mut s, .Assistant(.AddModel))
+    let _ = on(mut s, .Assistant(.UseComplete { provider: ep2.clone(), model: "fast-complete" }))
+    let _ = on(mut s, .Assistant(.SelectProfile(ep_id.clone())))
+    let _ = on(mut s, .Assistant(.NewModel(typed("chat-big"))))
+    let _ = on(mut s, .Assistant(.AddModel))
+    let _ = on(mut s, .Assistant(.UseChat { provider: ep_id.clone(), model: "chat-big" }))
+    assert s.values.assistant.provider()?.origin() == "http://localhost:11434"
+    assert s.values.assistant.chat_model_id() == "chat-big"
+    assert s.values.assistant.completion_provider()?.origin() == "http://127.0.0.1:8080"
+    assert s.values.assistant.completion_model_id() == "fast-complete"
+
+    // Removing a keyed custom endpoint asks confirmation first, then queues Forget and clears chat pointer.
+    let _ = key_jobs(mut s)
+    let _ = on(mut s, .Assistant(.RemoveProfile(ep_id.clone())))
+    assert s.assistant.confirm_remove == .Some(ep_id.clone()) && key_jobs(mut s).is_empty()
+    assert s.values.assistant.profile(ep_id).is_some()
+    let _ = on(mut s, .Assistant(.ConfirmRemoveProfile(ep_id.clone())))
+    assert key_jobs(mut s).any({ j => j.action is .Forget && j.provider.origin() == "http://localhost:11434" })
+    assert s.values.assistant.profile(ep_id).is_none() && s.values.assistant.chat_provider.is_empty()
+}
+
+test "connection check tries /models first, merges returned models, and warns before smallest request" {
+    let s = initial(Values {})
+    begin(mut s)
+    let _ = on(mut s, .Section(.Assistant))
+    let _ = on(mut s, .Assistant(.Enable))
+    let _ = on(mut s, .Assistant(.AddProfile))
+    let ep = s.assistant.selected.clone()
+    let _ = on(mut s, .Assistant(.Base(typed("http://localhost:11434/v1"))))
+    let _ = on(mut s, .Assistant(.Keyed))
+    let _ = on(mut s, .Assistant(.Probe))
+    let jobs = probe_jobs(mut s)
+    assert jobs.len() == 1 && jobs[0].action is .CheckModels && s.assistant.probe_busy
+    probe_result(mut s, jobs[0].turn, ep.clone(), .Listed([.{ id: "m-one", name: "One" }, .{ id: "m-two", name: "Two" }]))
+    assert !s.assistant.probe_busy && !s.assistant.probe_error && s.assistant.probe_note.contains("2 โมเดล")
+    assert s.values.assistant.profile(ep).get()?.models == ["m-one", "m-two"]
+
+    // When /models is absent, warn first and wait for confirmation before sending tiny request.
+    let _ = on(mut s, .Assistant(.Probe))
+    let jobs2 = probe_jobs(mut s)
+    assert jobs2.len() == 1
+    probe_result(mut s, jobs2[0].turn, ep.clone(), .NeedsTinyRequest("no list"))
+    let .Some(w) = s.assistant.confirm_probe else { assert false; return }
+    assert w.contains("/models") && w.contains("m-one")
+    assert probe_jobs(mut s).is_empty()
+    let _ = on(mut s, .Assistant(.ConfirmProbe))
+    let jobs3 = probe_jobs(mut s)
+    assert jobs3.len() == 1 && jobs3[0].action is .SendTiny("m-one")
+    probe_result(mut s, jobs3[0].turn, ep.clone(), .Answered { model: "m-one", note: "เชื่อมต่อสำเร็จ" })
+    assert !s.assistant.probe_busy && !s.assistant.probe_error && s.assistant.probe_note.contains("เชื่อมต่อสำเร็จ")
+}
+
+test "privacy switches, custom lists, auto-complete and history persistence toggles work independently" {
+    let s = initial(Values {})
+    begin(mut s)
+    let _ = on(mut s, .Section(.Assistant))
+    let _ = on(mut s, .Assistant(.Enable))
+    let _ = on(mut s, .Assistant(.Scope(.Address)))
+    let _ = on(mut s, .Assistant(.Scope(.Headers)))
+    let _ = on(mut s, .Assistant(.Scope(.Variables)))
+    let _ = on(mut s, .Assistant(.Scope(.Body)))
+    let _ = on(mut s, .Assistant(.Scope(.Response)))
+    assert s.values.assistant.scope == (ai.redact.Scope { address: false, headers: false, variables: false, body: false, response: false })
+    let _ = on(mut s, .Assistant(.HideHeaders(typed("X-Custom, X-Secret"))))
+    let _ = on(mut s, .Assistant(.HideVariables(typed("member_id, session_id"))))
+    assert s.values.assistant.custom_headers() == ["X-Custom", "X-Secret"]
+    assert s.values.assistant.custom_variables() == ["member_id", "session_id"]
+    // Auto-complete requires completion enabled first and resets when completion turns off.
+    let _ = on(mut s, .Assistant(.AutoComplete(true)))
+    assert !s.values.assistant.auto_complete
+    let _ = on(mut s, .Assistant(.Complete))
+    let _ = on(mut s, .Assistant(.AutoComplete(true)))
+    assert s.values.assistant.completion && s.values.assistant.auto_complete
+    let _ = on(mut s, .Assistant(.Complete))
+    assert !s.values.assistant.completion && !s.values.assistant.auto_complete
+    let _ = on(mut s, .Assistant(.SaveHistory))
+    assert s.values.assistant.save_history
+    assert decode(std.json.encode(s.values)) == s.values
+}
+
+test "all three AI settings sub-tabs lay out cleanly in both dark and light themes" {
+    let s = initial(Values {})
+    begin(mut s)
+    let _ = on(mut s, .Section(.Assistant))
+    let _ = on(mut s, .Assistant(.Enable))
+    let _ = on(mut s, .Assistant(.Complete))
+    let _ = on(mut s, .Assistant(.AutoComplete(true)))
+    for tab in [AiTab.Providers, .Complete, .Privacy] {
+        let _ = on(mut s, .Assistant(.Tab(tab)))
+        for t in [widget.theme.blood(), widget.theme.blood_light()] {
+            let sh = ui.FakeShell {}
+            let scene = ui.Scene.open<Msg>(512, 1000.0, 700.0)
+            defer scene.close()
+            scene.prefer(.Instant)
+            let _ = scene.step_with(s, mut sh, ui.OutlineText {}) { state, mut v => draw(state, mut v, t) }
+            let text = std.text.from_utf8_lossy(scene.slab.v.decl.bytes)
+            let .Some(rect) = scene.rect_of(widget.overlay.panel_id(ui.key("page"))) else { assert false; return }
+            assert rect.w > 400.0 && rect.h > 300.0
+            if tab is .Providers { assert text.contains("ลองเชื่อมต่อ") && text.contains("เพิ่มผู้ให้บริการ") }
+            if tab is .Complete { assert text.contains("ขอเองเมื่อหยุดพิมพ์") && text.contains("ค่าใช้จ่าย") }
+            if tab is .Privacy { assert text.contains("ส่งที่อยู่ request") && text.contains("เก็บบทสนทนา AI") }
+        }
+    }
+}
+
+priv fn settings_draw(s: State, mut v: ui.View<Msg>) { draw(s, mut v, widget.theme.blood()) }
+priv fn settings_on(mut s: State, move msg: Msg, move c: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let _ = on(mut s, move msg)
+    move c
+}
+
+test "removing a keyed profile asks in the row, Escape cancels, and shared Keychain keys stay until last profile leaves" {
+    let vals = Values {
+        assistant: .{
+            on: true
+            providers: [
+                .{ id: "openai", name: "OpenAI", source: .OpenAI, enabled: true }
+                .{ id: "anthropic", name: "Anthropic", source: .Anthropic, enabled: true }
+                .{ id: "personal", name: "Shared One", source: .Custom, base: "https://api.example.com/v1", keyed: true, enabled: true }
+                .{ id: "", name: "Shared Two", source: .Custom, base: "https://API.example.com:443/v2/", keyed: true, enabled: true }
+                .{ id: "free-local", name: "Free Local", source: .Custom, base: "http://localhost:11434/v1", keyed: false, enabled: true }
+            ]
+            chat_provider: "personal"
+        }
+    }
+    let s = initial(vals)
+    begin(mut s)
+    let _ = on(mut s, .Section(.Assistant))
+    let check_jobs = key_jobs(mut s)
+    assert check_jobs.len() == 1
+    key_result(mut s, check_jobs[0].turn, .Some(true), "")
+    // Keyless custom profile deletes immediately without confirmation or Forget.
+    let _ = on(mut s, .Assistant(.RemoveProfile("free-local")))
+    assert s.values.assistant.profile("free-local").is_none() && s.assistant.confirm_remove.is_none()
+    assert key_jobs(mut s).is_empty()
+
+    // Keyed profile asks inline confirmation first; Escape cancels confirmation without closing Settings.
+    let _ = on(mut s, .Assistant(.RemoveProfile("personal")))
+    assert s.assistant.confirm_remove == .Some("personal") && s.values.assistant.profile("personal").is_some()
+    assert key_jobs(mut s).is_empty()
+
+    let sh = ui.FakeShell {}
+    let scene = ui.Scene.open<Msg>(512, 1000.0, 700.0)
+    defer scene.close()
+    scene.prefer(.Instant)
+    let _ = scene.step_outline_with(s, mut sh, ui.OutlineText {}, settings_draw)
+    let bytes = std.text.from_utf8_lossy(scene.slab.v.decl.bytes)
+    assert bytes.contains("ลบถาวร") && bytes.contains("ไม่ลบ")
+    scene.input_with(mut s, .Key { key: .Escape }, settings_draw, settings_on)
+    let _ = scene.step_outline_with(s, mut sh, ui.OutlineText {}, settings_draw)
+    assert s.open && s.assistant.confirm_remove.is_none() && s.values.assistant.profile("personal").is_some()
+
+    // Confirming removal while another profile resolves to the same Keychain slot keeps the key.
+    let _ = on(mut s, .Assistant(.RemoveProfile("personal")))
+    let _ = on(mut s, .Assistant(.ConfirmRemoveProfile("personal")))
+    assert s.values.assistant.profile("personal").is_none()
+    assert !key_jobs(mut s).any({ j => j.action is .Forget })
+
+    // Confirming removal of the last profile using that key finally queues Forget.
+    let _ = on(mut s, .Assistant(.RemoveProfile("")))
+    assert s.assistant.confirm_remove == .Some("") && s.values.assistant.profile("").is_some()
+    let _ = on(mut s, .Assistant(.ConfirmRemoveProfile("")))
+    assert s.values.assistant.profile("").is_none()
+    assert key_jobs(mut s).any({ j => j.action is .Forget && j.provider.origin() == "https://api.example.com:443" })
 }

@@ -1,0 +1,126 @@
+/// Tests for gRPC over Unix domain sockets and veiled sent metadata in Aimed.
+namespace request.grpc
+
+/// The one that a test gets on macOS leaves no room for the path of a socket.
+priv layer ShortPaths: std.sys.Env needs { std.sys.Env } {
+    fn var(name: str) -> Option<str> { if name == "TMPDIR" { .Some("/tmp") } else { .None } }
+    ..
+}
+
+priv fn short_dir(prefix: str) -> std.r#test.TempDir needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    provide { ShortPaths } { std.r#test.TempDir.with_prefix(prefix)? }
+}
+
+priv fn unix_play(sock: str, move acts: Vec<Act>, move known: net.grpc.call.peer.Known) -> (Vec<str>, Vec<Log>) needs {
+    std.sys.Clock, std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Random, std.sys.Unix, std.tasks.Tasks, model.contract.Secrets
+} fails { std.sys.IoError, model.Problem } {
+    let stand = net.grpc.call.peer.Stand.open_unix(sock, net.grpc.call.peer.Manner {}, move known)?
+    defer stand.release()
+    let hub = Hub.new(1)
+    defer hub.release()
+    let schema = Shared.new(notes()?)
+    defer schema.release()
+    let (served, worked, logs) = scope {
+        let peer = fork { stand.serve()? }
+        let worker = fork { sender(hub)? }
+        let logs = talk_all(hub, move acts, schema)
+        hub.stop()
+        let worked = worker.join()
+        stand.stop()
+        (peer.join(), move worked, move logs)
+    }
+    served?
+    worked?
+    (stand.seen(), move logs)
+}
+
+@timeout(ms: 20000)
+test "unary, streaming, connection reuse and veiled metadata work over unix: and unix:///" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake } {
+        let dir = short_dir("g_unix")?
+        defer { let _ = try dir.close() }
+        let sock = dir.join("api.sock")?
+        let one = with_metadata(call_job("One"), [("X-Client", "local"), ("Authorization", "Bearer {{tok}}")])
+        one.request.url = "unix:$sock"
+        one.layers = [.{ level: .Environment, variables: [.{ name: "tok", secret: .Some(.Unsaved(model.Secret.new("made-up-unix-token"))) }] }]
+        let echo = call_job("Echo")
+        echo.request.url = "unix://$sock"
+        let (seen, logs) = unix_play(sock, [
+            Act { job: move one }
+            Act { job: move echo, deeds: [.Tell(r#"{"text":"hi","number":7}"#), .End] }
+        ], net.grpc.call.peer.Known {})?
+        assert logs.len() == 2
+        assert logs[0].heard == [note_json("one", 0)] && ending_of(logs[0]).code == 0
+        assert logs[1].heard == [note_json("hi", 7)] && ending_of(logs[1]).code == 0
+        // Second call reused the Unix socket connection parked by the first call.
+        assert logs[0].names.contains("connected") && logs[1].names.contains("reused")
+        assert seen.count({ line => line.ends_with(" open") }) == 1
+        // Aimed carries sent metadata with secrets veiled.
+        assert logs[0].events[1] is .Aimed { address, metadata, .. }
+            && address == "unix:$sock/t.S/One"
+            && metadata.any({ h => std.text.ascii_lower_str(h.name) == "x-client" && h.value == "local" })
+            && metadata.any({ h => std.text.ascii_lower_str(h.name) == "authorization" && h.value == request.send.HIDDEN })
+        assert !"${logs[0].events}".contains("made-up-unix-token")
+    }
+}
+
+priv fn learn_once(hub: Hub, move job: request.send.Job) -> Result<net.grpc.schema.Book, model.contract.Failure> {
+    provide { Calls.Live(hub) } { try services(move job) }
+}
+
+@timeout(ms: 20000)
+test "gRPC reflection works over a unix: socket" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake } {
+        let dir = short_dir("g_ref")?
+        defer { let _ = try dir.close() }
+        let sock = dir.join("ref.sock")?
+        let stand = net.grpc.call.peer.Stand.open_unix(sock, net.grpc.call.peer.Manner {}, known("v1"))?
+        defer stand.release()
+        let hub = Hub.new(1)
+        defer hub.release()
+        let job = call_job("One")
+        job.request.url = "unix:$sock"
+        let (served, worked, found) = scope {
+            let peer = fork { stand.serve()? }
+            let worker = fork { sender(hub)? }
+            let found = learn_once(hub, move job)
+            hub.stop()
+            let worked = worker.join()
+            stand.stop()
+            (peer.join(), move worked, move found)
+        }
+        served?
+        worked?
+        let book = found?
+        assert book.method("/t.S/One").is_some()
+    }
+}
+
+test "missing unix socket and unix-abstract report clear failures, and grpcurl emits -unix" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake } {
+        let dir = short_dir("g_miss")?
+        defer { let _ = try dir.close() }
+        let missing = dir.join("absent.sock")?
+        let hub = Hub.new(1)
+        defer hub.release()
+        let schema = Shared.new(notes()?)
+        defer schema.release()
+        let job_missing = call_job("One")
+        job_missing.request.url = "unix:$missing"
+        let job_abs = call_job("One")
+        job_abs.request.url = "unix-abstract:my-service"
+        let (worked, logs) = scope {
+            let worker = fork { sender(hub)? }
+            let logs = talk_all(hub, [Act { job: move job_missing }, Act { job: move job_abs }], schema)
+            hub.stop()
+            (worker.join(), move logs)
+        }
+        worked?
+        assert failure_of(logs[0]).contains(missing)
+        assert failure_of(logs[1]).contains("unix-abstract") && failure_of(logs[1]).contains("macOS")
+        let cmd_job = call_job("One")
+        cmd_job.request.url = "unix:///tmp/cafe.sock"
+        let cmd = grpcurl(cmd_job, "/t.S/One", ["{}"])
+        assert cmd.contains("-plaintext") && cmd.contains("-unix") && cmd.contains("/tmp/cafe.sock")
+    }
+}
