@@ -13,6 +13,7 @@ pub enum After {
 pub fn on(mut s: State, move msg: Msg) -> Action {
     match move msg {
         .Close => {
+            if s.drag.is_some() { s.drag = .None; return .None }
             // The results so far stay on the page, so no run is lost with one key.
             if s.phase is .Running { halt(mut s); return .None }
             if s.phase is .Stopping { return .None }
@@ -24,14 +25,15 @@ pub fn on(mut s: State, move msg: Msg) -> Action {
         .Typed { which, change } => {
             type_in(mut s, which, change)
             s.problem = ""
+            if which is .Delay { refresh_outlook(mut s) }
             if which is .Include | .Exclude { return relist(mut s) }
         }
         .Turn(which) => {
             s.problem = ""
             match which {
                 .Deep => { s.deep = !s.deep; return relist(mut s) }
-                .Serial => s.serial = !s.serial
-                .Bail => s.bail = !s.bail
+                .Serial => { s.serial = !s.serial; refresh_outlook(mut s) }
+                .Bail => { s.bail = !s.bail; refresh_outlook(mut s) }
             }
         }
         .Start => {
@@ -56,7 +58,14 @@ pub fn on(mut s: State, move msg: Msg) -> Action {
         .Every(on) => {
             s.problem = ""
             for item in s.items { let _ = if on { s.off.remove(item.id) } else { s.off.insert(item.id) } }
+            refresh_outlook(mut s)
         }
+        .Reset => reset_order(mut s)
+        .Move { up, height } => move_current(mut s, up, height)
+        .DragBegin { row, y } => drag_begin(mut s, row, y)
+        .DragMove { y, slot, height } => drag_move(mut s, y, slot, height)
+        .DragEnd { slot, height } => drag_end(mut s, slot, height)
+        .DragCancel => s.drag = .None
         .Filter(filter) => {
             s.filter = filter
             sift(mut s)
@@ -112,20 +121,39 @@ priv fn give_up(mut s: State) {
 /// Works out the list on the worker.
 pub fn list(mut s: State, run: u64, move items: Vec<model.Item>) {
     s.run = run
+    s.list_run = run
     s.late = true
+    s.preview = .None
     s.pending.push(.List { run, items: move items, selection: s.scope() })
 }
 
-/// Reads the files on the worker. Of `source` only the requests that the list has go out.
+/// Works out the list and, when small enough, its pre-run outlook on the worker.
+pub fn list_source(mut s: State, run: u64, move source: Source) {
+    s.run = run
+    s.list_run = run
+    s.late = true
+    s.preview = .None
+    s.pending.push(.ListSource { run, source: move source, selection: s.scope() })
+}
+
+/// Reads the files on the worker. Of `source` only the requests that the list has go out, in the list's current order.
 pub fn prepare(mut s: State, run: u64, move source: Source) {
     s.run = run
     s.trusted = source.trusted
     s.options.layers = source.layers.clone()
     s.options.suspects = source.suspects.clone()
     let chosen = Set.new<model.Id>()
-    for item in s.items { if !s.off.contains(item.id) { let _ = chosen.insert(item.id) } }
+    let ordered: Vec<model.Id> = []
+    for item in s.items {
+        if !s.off.contains(item.id) {
+            let _ = chosen.insert(item.id)
+            ordered.push(item.id)
+        }
+    }
     source.items.retain { item => item.kind is .Folder || chosen.contains(item.id) }
-    s.pending.push(.Load { run, source: move source, selection: s.scope() })
+    let selection = s.scope()
+    selection.requests = move ordered
+    s.pending.push(.Load { run, source: move source, selection })
 }
 
 /// Nothing was sent, for this reason.
@@ -162,6 +190,11 @@ pub fn finish(mut s: State, move done: Done) -> After {
             s.listing = false
             s.late = false
             take_items(mut s, move items)
+        }
+        .Outlook { run, preview } => {
+            if run != s.list_run || !(s.phase is .Idle) { return .None }
+            s.preview = .Some(move preview)
+            refresh_outlook(mut s)
         }
         .Loaded { run, suite, names } => {
             if run != s.run || !(s.phase is .Preparing) { return .None }
@@ -201,13 +234,16 @@ priv fn above(path: str) -> str {
     path[..end.saturating_sub(1)].clone()
 }
 
-/// What was left out stays out, even after a tag had taken it off the list. The current row stays on its request.
+/// What was left out stays out, even after a tag had taken it off the list. Custom order and the current row stay on their requests.
 priv fn take_items(mut s: State, move items: Vec<Item>) {
-    if is_choosing(s) && s.current is .Some(line) {
+    s.natural = [item.id for item in items]
+    let ordered = apply_order(s.order, move items)
+    if is_choosing(s) && s.current is .Some(line) && line < s.items.len() {
         let id = s.items[line].id
-        s.current = items.find_index { item => item.id == id }
+        s.current = ordered.find_index { item => item.id == id }
     }
-    s.items = move items
+    s.items = move ordered
+    refresh_outlook(mut s)
 }
 
 priv fn advance(mut s: State, move step: Step) {
@@ -216,10 +252,11 @@ priv fn advance(mut s: State, move step: Step) {
     match move step.what {
         .Waiting(why) => {
             // The answer is here, but the ones before it are not.
-            if why is .Ordered { s.rows[i].took = step.now - s.rows[i].start }
+            if why is .Ordered { s.rows[i].took = step.now - s.rows[i].start; s.rows[i].note = "" }
+            else { s.rows[i].note = move step.note }
             s.rows[i].mark = .Waiting(why)
         }
-        .Running => { s.rows[i].mark = .Running; s.rows[i].start = step.now; s.rows[i].took = 0 }
+        .Running => { s.rows[i].mark = .Running; s.rows[i].note = ""; s.rows[i].start = step.now; s.rows[i].took = 0 }
         .Over(row) => {
             let (start, took) = (s.rows[i].start, s.rows[i].took)
             let sent = s.rows[i].mark is .Running | .Waiting(.Ordered)
