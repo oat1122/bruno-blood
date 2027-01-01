@@ -28,33 +28,48 @@ priv fn notes_with(share: u64) -> Notes { Notes { held: std.sync.Atomic.new(shar
 /// Runs the function of the phase in every file that has it, on an outcome of its own. When one breaks, the ones after it do
 /// not run, and what was done until then stays.
 priv fn perform(mut s: script.api.http.State, act: Act) -> Option<script.engine.Kind> needs { Outside, std.tasks.Tasks } {
+    let ignored: Option<OnFail> = .None
+    perform_keeping(mut s, act, mut ignored)
+}
+
+/// Runs the function of the phase in every file that has it, keeping the latest `req.onFail` VM during phase 0.
+priv fn perform_keeping(mut s: script.api.http.State, act: Act, mut on_fail: Option<OnFail>) -> Option<script.engine.Kind>
+    needs { Outside, std.tasks.Tasks } {
     s.outcome = model.contract.ScriptOutcome {}
     s.clears = []
     act.shade.cover.with { mut c => c.written = 0 }
     if !act.levels.any({ l => l.facts.has[act.phase] }) { return .None }
     s.context.phase = PHASES[act.phase]
-    let broken = in_order(mut s, act)
+    let broken = in_order(mut s, act, mut on_fail)
     learn(act.shade, s)
     if s.context.trusted { close(mut s.outcome.changes, act.shade) } else { for change in mut s.outcome.changes { change.suspect = true } }
     broken
 }
 
-priv fn in_order(mut s: script.api.http.State, act: Act) -> Option<script.engine.Kind> needs { Outside, std.tasks.Tasks } {
+priv fn in_order(mut s: script.api.http.State, act: Act, mut on_fail: Option<OnFail>) -> Option<script.engine.Kind>
+    needs { Outside, std.tasks.Tasks } {
     let count = act.levels.len()
     for i in 0..count {
         // The request comes last before it is sent, and first with its answer.
         let inward = act.phase == 0 || act.flow is .Sequential
         let level = act.levels[if inward { i } else { count - 1 - i }]
         if !level.facts.has[act.phase] { continue }
-        let broken = play(mut s, act, level)
+        let broken = play_keeping(mut s, act, level, mut on_fail)
         if broken.is_some() { return broken }
     }
     .None
 }
 
 priv fn play(mut s: script.api.http.State, act: Act, level: Level) -> Option<script.engine.Kind> needs { Outside, std.tasks.Tasks } {
+    let ignored: Option<OnFail> = .None
+    play_keeping(mut s, act, level, mut ignored)
+}
+
+priv fn play_keeping(mut s: script.api.http.State, act: Act, level: Level, mut on_fail: Option<OnFail>) -> Option<script.engine.Kind>
+    needs { Outside, std.tasks.Tasks } {
     let clock = clock_of(act.kit, act.time)
     set_clock(mut s.context, clock)
+    s.has_on_fail = false
     let state = std.sync.Mutex.new(std.mem.replace(mut s, script.api.http.State.new(.{ phase: .PreRequest })))
     let rows = std.sync.Mutex.new(Vec.new<model.contract.TestResult>())
     let deeds = Deeds { begun: std.sync.Atomic.new(false), done: std.sync.Atomic.new(false), wrote: std.sync.Atomic.new(false) }
@@ -68,11 +83,18 @@ priv fn play(mut s: script.api.http.State, act: Act, level: Level) -> Option<scr
     if raised(deeds.wrote) && act.notes is .Some(n) { raise(n.wrote) }
     s = std.sync.Mutex.into_inner(move state)
     s.outcome.tests.append_move(std.sync.Mutex.into_inner(move rows))
-    let .Err(failure) = move ended else { return .None }
-    let kind = failure.kind
-    learn(act.shade, s)
-    s.outcome.error = .Some(explained(move failure, level, raised(deeds.begun), act.shade))
-    .Some(kind)
+    match move ended {
+        .Ok(maybe) => {
+            if move maybe is .Some(parked) { on_fail = .Some(OnFail { parked: move parked, level: level.clone() }) }
+            .None
+        }
+        .Err(failure) => {
+            let kind = failure.kind
+            learn(act.shade, s)
+            s.outcome.error = .Some(explained(move failure, level, raised(deeds.begun), act.shade))
+            .Some(kind)
+        }
+    }
 }
 
 /// Five scripts inside each other, with what this app needs between them, have to fit into the 8 MB of a thread.
@@ -80,7 +102,7 @@ priv const NESTED: u64 = 40
 
 priv fn never() -> f64 { 0.0 }
 
-priv fn start(level: Level, scene: Scene) needs { Outside, std.tasks.Tasks } fails { script.engine.Failure } {
+priv fn start(level: Level, scene: Scene) -> Option<script.engine.Parked> needs { Outside, std.tasks.Tasks } fails { script.engine.Failure } {
     let kit = scene.kit
     let limits: script.engine.Limits = if scene.desk.is_some() { .{ native: NESTED } } else { .{} }
     let own = script.engine.Run.new(scene.shade.stop, kit.memory, limits)
@@ -88,7 +110,8 @@ priv fn start(level: Level, scene: Scene) needs { Outside, std.tasks.Tasks } fai
     launch(level, scene, how)?
 }
 
-priv fn launch(level: Level, scene: Scene, how: script.engine.Run) needs { Outside, std.tasks.Tasks } fails { script.engine.Failure } {
+priv fn launch(level: Level, scene: Scene, how: script.engine.Run) -> Option<script.engine.Parked>
+    needs { Outside, std.tasks.Tasks } fails { script.engine.Failure } {
     let kit = scene.kit
     let invocation = script.api.http.Invocation { how, state: scene.state }
     let program = program_in(kit.shelf, level.text, how)?
@@ -105,8 +128,14 @@ priv fn launch(level: Level, scene: Scene, how: script.engine.Run) needs { Outsi
         CollectionFiles(scene), script.api.libs.Runtime(kit.libs, move file, how)
         script.ported.Runtime(kit.js, inputs), Errand(scene), script.api.net.Net(scene.state, kit.net), Stage(scene)
     } {
-        let ended = program.with { ready => try script.api.http.run(template, ready, invocation) }
-        ended?
+        if scene.phase == 0 {
+            let ended = program.with { ready => try script.api.http.run_keeping(template, ready, invocation, { => scene.state.with { st => st.has_on_fail } }) }
+            ended?
+        } else {
+            let ended = program.with { ready => try script.api.http.run(template, ready, invocation) }
+            ended?
+            .None
+        }
     }
 }
 

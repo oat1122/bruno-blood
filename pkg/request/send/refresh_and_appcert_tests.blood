@@ -1,0 +1,91 @@
+namespace request.send
+
+priv fn live_tokens(s: Stage, folder: str) -> Vec<request.auth.oauth2.Token> {
+    let stop = std.sync.Atomic.new(false)
+    provide { Sends.Live(s.hub) } { Sends.oauth2_tokens(folder, stop) }
+}
+
+priv fn live_reset_oauth2(s: Stage, folder: str, token_id: str) {
+    let stop = std.sync.Atomic.new(false)
+    provide { Sends.Live(s.hub) } { Sends.reset_oauth2(folder, token_id, stop) }
+}
+
+test "Aim.Refresh explicitly renews a fresh token using refresh_token and fails cleanly without one" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let renewed_json = "{\"access_token\":\"made-up-renewed-2\",\"expires_in\":120}"
+        let no_grant = reply("400 Bad Request", "Content-Type: application/json\r\n", "{\"error\":\"invalid_grant\"}")
+        let script = Script { connections: [[issued(renewed_json), no_grant]] }
+        let heard = stage(1, script, { s =>
+            let r = signing(s, "/orders")
+            let key = plant_token(r, GOOD, 0)
+            // Fresh token is still renewed explicitly on Aim.Refresh.
+            let (events, timeline) = whole_events(s, Job { request: r.clone(), aim: .Refresh })
+            assert events.any({ e => e is .Token { lasts: .Some(ms) } && ms > 100_000 && ms <= 120_000 })
+            assert last(events) is .Finished { .. } && timeline.exchanges.len() == 1
+            let after = held(key)
+            assert after.get("access_token") == "made-up-renewed-2" && after.get("refresh_token") == "made-up-renew-1"
+            // Failed manual refresh keeps the existing token and does not fall back to a new sign-in.
+            let failed = failure_of(whole_send(s, Job { request: r.clone(), aim: .Refresh }))
+            assert failed.kind is .SignIn && failed.detail == "invalid_grant"
+            assert held(key).get("access_token") == "made-up-renewed-2"
+            // Without a refresh_token it fails before calling the server.
+            let _ = plant_token(r, "{\"access_token\":\"made-up-only\"}", 0)
+            let _ = whole_events(s, Job { request: r.clone(), aim: .SignOut })
+            let _ = plant_token(r, "{\"access_token\":\"made-up-only\"}", 0)
+            let missing_rt = failure_of(whole_send(s, Job { request: r, aim: .Refresh }))
+            assert missing_rt.kind is .SignIn && missing_rt.detail.contains("No refresh token")
+        })?
+        assert heard.len() == 2 && heard[0].contains("grant_type=refresh_token") && heard[0].contains("refresh_token=made-up-renew-1")
+    }
+}
+
+test "collection client certificates take precedence over app-wide ones and use separate Keychain folders" {
+    provide { model.contract.Secrets.Fake } {
+        model.contract.Secrets.put(.{ folder: "/col", name: "col-pass" }, model.Secret.new("made-up-col-pass"))?
+        model.contract.Secrets.put(.{ folder: "", name: "cert:app-1" }, model.Secret.new("made-up-app-pass"))?
+        let col_cert = model.Certificate { domain: "api.example.test", files: .Pfx { path: "col.p12" }, passphrase: .Stored("col-pass") }
+        let app_cert = model.Certificate { domain: "*.example.test", files: .Pfx { path: "/abs/app.p12" }, passphrase: .Stored("cert:app-1") }
+        let app_disabled = model.Certificate { domain: "other.example.test", files: .Pfx { path: "/abs/off.p12" }, enabled: false }
+        let scope = request.vars.Scope { folder: "/col", unlock: opened }
+        // Collection wins on api.example.test.
+        let opts1 = model.contract.WireOptions {}
+        offer_all(mut opts1, .{ url: "https://api.example.test/v1", root: "/col", certificates: [col_cert.clone()] }, [app_cert.clone()], mut scope)?
+        assert opts1.certificate == .Some(.Pfx { path: "/col/col.p12" }) && opts1.passphrase.open() == "made-up-col-pass"
+        // App-wide matches other.example.test (skipping disabled) with absolute path and app Keychain folder.
+        let opts2 = model.contract.WireOptions {}
+        offer_all(mut opts2, .{ url: "https://other.example.test/v1", root: "/col", certificates: [col_cert] }, [app_disabled, app_cert], mut scope)?
+        assert opts2.certificate == .Some(.Pfx { path: "/abs/app.p12" }) && opts2.passphrase.open() == "made-up-app-pass"
+    }
+}
+
+test "oauth2 credential placeholders resolve only when trusted, are veiled, and clear on reset_oauth2" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let script = Script { connections: [[reply("200 OK", "", "untrusted"), reply("200 OK", "", "trusted"), reply("200 OK", "", "after-reset")]] }
+        let heard = stage(1, script, { s =>
+            let oauth_req = signing(s, "/auth")
+            oauth_req.auth.oauth2.token_id = "shop"
+            let _ = plant_token(oauth_req, "{\"access_token\":\"made-up-secret-tok\",\"scope\":\"orders:read\",\"expires_in\":3600}", 0)
+            let req = asking(s, "/use")
+            req.headers.push(.{ name: "X-Tok", value: "{{$$oauth2.shop.access_token}}" })
+            req.headers.push(.{ name: "X-Scope", value: "{{$$oauth2.shop.scope}}" })
+            // Untrusted: stays literal.
+            let r1 = whole_send(s, Job { request: req.clone(), trusted: false })
+            assert answer_of(r1).head.status == 200
+            // Trusted: expands and veils in timeline.
+            let r2 = whole_send(s, Job { request: req.clone(), trusted: true })
+            assert answer_of(r2).head.status == 200
+            let timeline_str = "${r2.timeline}"
+            assert !timeline_str.contains("made-up-secret-tok") && !timeline_str.contains("orders:read")
+            // Hub token query and reset_oauth2 work through Sends.Live.
+            let listed = live_tokens(s, "")
+            assert listed.len() == 1 && listed[0].token_id == "shop"
+            live_reset_oauth2(s, "", "shop")
+            assert live_tokens(s, "").is_empty()
+            let r3 = whole_send(s, Job { request: req, trusted: true })
+            assert answer_of(r3).head.status == 200
+        })?
+        assert heard[0].contains("X-Tok: {{$$oauth2.shop.access_token}}")
+        assert heard[1].contains("X-Tok: made-up-secret-tok") && heard[1].contains("X-Scope: orders:read")
+        assert heard[2].contains("X-Tok: {{$$oauth2.shop.access_token}}")
+    }
+}

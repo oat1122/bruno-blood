@@ -1,0 +1,89 @@
+namespace desktop.settings
+
+test "app-wide client certificates support PEM/PFX CRUD, file picking, Keychain passphrases, and never serialize secrets" {
+    let s = initial(Values {})
+    begin(mut s)
+    let _ = on(mut s, .Section(.Certificates))
+    let _ = on(mut s, .Cert(.Add))
+    assert s.values.certificates.len() == 1 && s.values.certificates[0].id == "c-1" && s.unsaved
+    let _ = on(mut s, .Cert(.Edit { index: 0, field: .Domain, change: typed(" *.api.test ") }))
+    let _ = on(mut s, .Cert(.Pick { index: 0, field: .Cert }))
+    assert s.picking == .Some(.CertFile { index: 0, field: .Cert })
+    let target = s.picking.take() ?? .Pac
+    picked_file(mut s, target, "/tmp/client.crt")
+    let _ = on(mut s, .Cert(.Edit { index: 0, field: .Key, change: typed("/tmp/client.key") }))
+    let _ = on(mut s, .Cert(.Edit { index: 0, field: .Passphrase, change: typed("made-up-cert-pass") }))
+    // Passphrase never appears in serialized settings JSON.
+    let encoded = std.json.encode(s.values)
+    assert !encoded.contains("made-up-cert-pass")
+    let ops = take_cert_secrets(mut s)
+    assert ops.len() == 1 && ops[0] is .Keep { key, secret } && key == "cert:c-1" && secret.open() == "made-up-cert-pass"
+    assert s.values.certificates[0].passphrase_kept && take_cert_secrets(mut s).is_empty()
+    // Converted model certificates carry Keychain key name and paths.
+    let built = client_certificates(s.values)
+    assert built.len() == 1 && built[0].domain == "*.api.test"
+    assert built[0].files == .Pem { cert: "/tmp/client.crt", key: "/tmp/client.key" }
+    assert built[0].passphrase == .Stored("cert:c-1")
+    // Switch to PFX and clear passphrase.
+    let _ = on(mut s, .Cert(.Kind(0)))
+    assert s.values.certificates[0].kind is .Pfx
+    let _ = on(mut s, .Cert(.ClearPassphrase(0)))
+    assert !s.values.certificates[0].passphrase_kept
+    let ops2 = take_cert_secrets(mut s)
+    assert ops2.len() == 1 && ops2[0] is .Forget(k) && k == "cert:c-1"
+    // Removing a certificate with a kept passphrase schedules Keychain deletion.
+    let _ = on(mut s, .Cert(.Edit { index: 0, field: .Passphrase, change: typed("made-up-2") }))
+    let _ = take_cert_secrets(mut s)
+    let _ = on(mut s, .Cert(.Remove(0)))
+    assert s.values.certificates.is_empty()
+    let ops3 = take_cert_secrets(mut s)
+    assert ops3.len() == 1 && ops3[0] is .Forget(k) && k == "cert:c-1"
+}
+
+test "system proxy inspection redacts credentials, probes URLs read-only, and PAC browse/refresh work" {
+    assert redact_proxy_url("http://alice:made-up-pw@proxy.local:8080") == "http://•••@proxy.local:8080"
+    assert redact_proxy_url("socks5://proxy.local:1080") == "socks5://proxy.local:1080"
+    let m = net.proxy.Machine {
+        environment: .{ https: "http://bob:made-up-env@env-proxy.test:8443", bypass: "internal.test" }
+        system: .{ http: "http://mac-proxy.test:3128", script: "http://pac.test/proxy.pac" }
+    }
+    let (r1, e1) = probe_summary(m, "https://api.example.com/v1")
+    assert !e1 && r1.contains("env-proxy.test:8443") && !r1.contains("made-up-env")
+    let (r2, e2) = probe_summary(m, "https://internal.test/v1")
+    assert !e2 && r2.contains("เชื่อมต่อตรง")
+    let (r3, e3) = probe_summary(m, "http://api.example.com/v1")
+    assert !e3 && r3.contains("http://pac.test/proxy.pac")
+    let (r4, e4) = probe_summary(m, "ftp://bad.test")
+    assert e4 && r4.contains("http://")
+    // Settings state triggers system proxy refresh and PAC pick/refresh cleanly.
+    let s = initial(Values { proxy: .Mac })
+    begin(mut s)
+    let _ = on(mut s, .Section(.Sending))
+    let (want_sys, want_pac) = take_proxy_work(mut s)
+    assert want_sys && want_pac.is_none()
+    receive_system_proxy(mut s, m)
+    let _ = on(mut s, .Proxy(.Probe(typed("https://api.example.com"))))
+    // Switch to PAC, pick local file, and trigger manual refresh.
+    let _ = on(mut s, .Way(.Script))
+    let _ = on(mut s, .Proxy(.PickPac))
+    assert s.picking == .Some(.Pac)
+    picked_file(mut s, .Pac, "/tmp/my proxy.pac")
+    assert s.values.proxy_script == "file:///tmp/my%20proxy.pac"
+    let _ = on(mut s, .Proxy(.RefreshPac))
+    let (want_sys2, want_pac2) = take_proxy_work(mut s)
+    assert !want_sys2 && want_pac2 == .Some("file:///tmp/my%20proxy.pac")
+    receive_pac_refresh(mut s, "ล้างแคชและอ่านไฟล์ PAC ใหม่แล้ว", false)
+    assert !s.inspect.pac_error && s.inspect.pac_status.contains("อ่านไฟล์ PAC ใหม่แล้ว")
+    // Rendered system proxy view never leaks embedded credentials.
+    provide { ui.WindowHost, widget.editor.core.rows.Shape.Grid(8.0) } {
+        let _ = on(mut s, .Way(.Mac))
+        let sh = ui.Window.open(800.0, 600.0, "settings", .Dark, .Headless { scale: .Scale1x })
+        defer sh.close()
+        let scene = ui.Scene.open<Msg>(512, 800.0, 600.0)
+        defer scene.close()
+        scene.prefer(.Instant)
+        let _ = scene.step_with(s, mut sh, ui.OutlineText {}) { st, mut v => draw(st, mut v, widget.theme.blood()) }
+        let bytes = std.text.from_utf8_lossy(scene.slab.v.decl.bytes)
+        assert bytes.contains("env-proxy.test:8443") && !bytes.contains("made-up-env")
+    }
+}

@@ -1,0 +1,153 @@
+/// Token queries and resets served by idle hub workers (which hold the Keychain service).
+namespace request.send
+
+@derive(Copy, Eq)
+priv enum TokenOpKind { List, One, Reset }
+
+priv linear struct TokenOp {
+    kind: TokenOpKind
+    folder: str
+    token_id: str
+    key: model.contract.SecretKey
+    reply: std.sync.Sink<Vec<request.auth.oauth2.Token>>
+    waiting: std.sync.Receiver<Vec<request.auth.oauth2.Token>>
+}
+
+priv fn dismiss_token_op(move op: TokenOp) {
+    let TokenOp { reply, waiting, .. } = move op
+    waiting.release()
+    reply.close()
+    reply.release()
+}
+
+priv fn answer_token_op(hub: Hub, move op: TokenOp) needs { model.contract.Secrets } {
+    let TokenOp { kind, folder, token_id, key, reply, waiting } = move op
+    defer waiting.release()
+    defer reply.release()
+    if waiting.is_closed() { return }
+    let out: Vec<request.auth.oauth2.Token> = match kind {
+        .List => tokens_in(hub, folder)
+        .One => if one_token_in(hub, key) is .Some(t) { [move t] } else { [] }
+        .Reset => { reset_token_in(hub, folder, token_id); [] }
+    }
+    let _ = reply.try_send(move out)
+}
+
+/// All kept, non-cleared OAuth 2.0 tokens for `folder` (in-memory purses and Keychain).
+priv fn tokens_in(hub: Hub, folder: str) -> Vec<request.auth.oauth2.Token> needs { model.contract.Secrets } {
+    let out: Vec<request.auth.oauth2.Token> = []
+    let seen: Vec<model.contract.SecretKey> = []
+    hub.board.with { b =>
+        for p in b.purses {
+            if p.key.folder != folder { continue }
+            if p.token is .Some(t) {
+                seen.push(p.key.clone())
+                out.push(t.clone())
+            } else if p.cleared > 0 {
+                seen.push(p.key.clone())
+            }
+        }
+    }
+    let keys = match try model.contract.Secrets.keys(folder) { .Ok(k) => move k, .Err(_) => [] }
+    for key in keys {
+        if !key.name.starts_with("oauth2:") || seen.contains(key) { continue }
+        let .Ok(.Some(packed)) = try model.contract.Secrets.get(key) else { continue }
+        let .Some(token) = request.auth.oauth2.Token.unpack(packed) else { continue }
+        if hold_token(hub, key, Held { token: token.clone(), from: 0 }) {
+            seen.push(key.clone())
+            out.push(move token)
+        }
+    }
+    out
+}
+
+/// One kept, non-cleared OAuth 2.0 token by exact slot key.
+priv fn one_token_in(hub: Hub, key: model.contract.SecretKey) -> Option<request.auth.oauth2.Token> needs { model.contract.Secrets } {
+    let (at_hand, cleared) = hub.board.with { mut b =>
+        let i = purse_at(mut b, key)
+        (b.purses[i].token.clone(), b.purses[i].cleared)
+    }
+    if at_hand.is_some() { return at_hand }
+    if cleared > 0 { return .None }
+    let .Ok(.Some(packed)) = try model.contract.Secrets.get(key) else { return .None }
+    let token = request.auth.oauth2.Token.unpack(packed)?
+    if hold_token(hub, key, Held { token: token.clone(), from: 0 }) { .Some(move token) } else { .None }
+}
+
+/// Clears every OAuth 2.0 token with `token_id` in `folder` from memory and the Keychain.
+priv fn reset_token_in(hub: Hub, folder: str, token_id: str) needs { model.contract.Secrets } {
+    let matching = hub.board.with { mut b =>
+        b.last += 1
+        let clear_id = b.last
+        let found: Vec<model.contract.SecretKey> = []
+        for i in 0..b.purses.len() {
+            if b.purses[i].key.folder != folder { continue }
+            if b.purses[i].token is .Some(t) && t.token_id == token_id {
+                found.push(b.purses[i].key.clone())
+            }
+        }
+        (clear_id, found)
+    }
+    let clear_id = matching.0
+    let removed: Vec<model.contract.SecretKey> = []
+    for key in matching.1 {
+        clear_on(hub, key, clear_id)
+        let _ = try model.contract.Secrets.remove(key)
+        removed.push(key.clone())
+    }
+    let keys = match try model.contract.Secrets.keys(folder) { .Ok(k) => move k, .Err(_) => [] }
+    for key in keys {
+        if !key.name.starts_with("oauth2:") || removed.contains(key) { continue }
+        let .Ok(.Some(packed)) = try model.contract.Secrets.get(key) else { continue }
+        let .Some(token) = request.auth.oauth2.Token.unpack(packed) else { continue }
+        if token.token_id != token_id { continue }
+        clear_on(hub, key, clear_id)
+        let _ = try model.contract.Secrets.remove(key)
+    }
+}
+
+priv fn dispatch_token_op(hub: Hub, kind: TokenOpKind, folder: str, token_id: str, key: model.contract.SecretKey, stop: std.sync.Atomic<bool>) -> Vec<request.auth.oauth2.Token> {
+    let reply = std.sync.Channel.new<Vec<request.auth.oauth2.Token>>(1)
+    defer reply.release()
+    let desk = hub.board.with { mut b =>
+        if b.closed { reply.close(); return Option<u64>.None }
+        let waiting = reply.with_receiver { r => r.share() }
+        b.token_ops.push(TokenOp { kind, folder: folder.clone(), token_id: token_id.clone(), key: key.clone(), reply: reply.sink(), waiting })
+        let next = desk_for(b, "")
+        if next is .Some(i) { b.desks[i].called = true }
+        next
+    }
+    if desk is .Some(i) { let _ = hub.bells[i].try_send(()) }
+    while !stop.load(.Acquire) {
+        match reply.recv_timeout(5_000_000) {
+            .Err(.Timeout) => continue
+            .Ok(tokens) => return tokens.clone()
+            .Err(_) => return []
+        }
+    }
+    []
+}
+
+/// Whether any field in `job` references an `$oauth2.` variable.
+pub fn has_oauth_ref(job: Job) -> bool {
+    if job.request.url.contains("$$oauth2.") { return true }
+    if job.request.headers.any({ h => h.enabled && (h.name.contains("$$oauth2.") || h.value.contains("$$oauth2.")) }) { return true }
+    if job.request.query_params.any({ q => q.enabled && (q.name.contains("$$oauth2.") || q.value.contains("$$oauth2.")) }) { return true }
+    if job.request.path_params.any({ p => p.enabled && p.value.contains("$$oauth2.") }) { return true }
+    if job.context.collection.defaults.headers.any({ h => h.enabled && h.value.contains("$$oauth2.") }) { return true }
+    for f in job.context.folders { if f.defaults.headers.any({ h => h.enabled && h.value.contains("$$oauth2.") }) { return true } }
+    if job.request.body.json.contains("$$oauth2.") || job.request.body.text.contains("$$oauth2.") || job.request.body.xml.contains("$$oauth2.")
+        || job.request.body.sparql.contains("$$oauth2.") || job.request.body.graphql.query.contains("$$oauth2.")
+        || job.request.body.graphql.variables.contains("$$oauth2.") { return true }
+    if job.request.body.form.any({ p => p.enabled && (p.name.contains("$$oauth2.") || p.value.contains("$$oauth2.")) }) { return true }
+    for part in job.request.body.parts {
+        if part.enabled && part.value is .Text(t) && t.contains("$$oauth2.") { return true }
+    }
+    for s in sensitives(request.prepare.effective(job.request, job.context)) {
+        if s is .Plain(t) && t.contains("$$oauth2.") { return true }
+    }
+    for layer in job.layers {
+        if layer.variables.any({ v => v.enabled && v.value.contains("$$oauth2.") }) { return true }
+    }
+    false
+}

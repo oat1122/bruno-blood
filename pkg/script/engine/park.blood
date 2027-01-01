@@ -1,0 +1,82 @@
+/// Parking a VM after a script finishes so a registered callback (such as `req.onFail`) can run later.
+namespace script.engine
+
+/// A finished VM frozen into portable owned state until resumed or dropped.
+pub struct Parked {
+    priv vm: lua.Frozen
+    priv name: str
+}
+
+/// Runs `script` on a fresh copy of `template`. When `keep()` is true after a clean run, detaches the VM
+/// from the pool and returns a portable snapshot so `resume` can invoke a callback registered during the run.
+pub fn run_keeping(template: Template, script: Script, how: Run, keep: || -> bool) -> Option<Parked> from {}
+    needs { Host } fails { Failure } {
+    let alone: lua.Pool = lua.Pool.tree(tree_limits(how.limits, template))
+    let tree: view lua.Pool = how.tree ?? alone
+    run_keeping_in(tree, template, script, how, keep) catch {
+        f => {
+            if f.kind is .Limit { tree.end(.Limit) }
+            if f.kind is .Cancelled { tree.end(.Cancelled) }
+            fail f
+        },
+    }
+}
+
+priv fn run_keeping_in(
+    tree: view lua.Pool, template: Template, script: Script, how: Run, keep: || -> bool,
+) -> Option<Parked> from {} needs { Host } fails { Failure } {
+    if how.depth > MAX_INSIDE { fail limit("scripts run each other more than $MAX_INSIDE deep", script.name) }
+    let pool: view lua.Pool = how.memory.pool
+    pool.reserve(template.size, .Some(tree)) catch { e => fail limit(e.message, script.name) }
+    let vm = copy_of(template, how.limits)
+    vm.watch(how.stop, pool, .Some(tree), .Some(template.size)) catch { e => fail limit(e.message, script.name) }
+    let ran = provide { Bridge(Run { tree: .Some(tree), ..how }) } {
+        try vm.run_traced(script.chunk, false)
+    }
+    vm.unwatch()
+    match move ran {
+        .Ok(_) => {
+            if !keep() { return .None }
+            .Some(Parked { vm: vm.freeze(), name: script.name.clone() })
+        }
+        .Err(f) => fail failure_of(move f, script.name)
+    }
+}
+
+/// Runs `script` inside a previously parked VM under fresh limits and cancellation watch.
+pub fn resume(move parked: Parked, script: Script, how: Run) needs { Host } fails { Failure } {
+    let Parked { vm: frozen, name } = move parked
+    let vm = frozen.thaw()
+    let size = vm.size()
+    let alone: lua.Pool = lua.Pool.tree(resume_limits(how.limits, size))
+    let tree: view lua.Pool = how.tree ?? alone
+    resume_in(tree, mut vm, name, size, script, how) catch {
+        f => {
+            if f.kind is .Limit { tree.end(.Limit) }
+            if f.kind is .Cancelled { tree.end(.Cancelled) }
+            fail f
+        },
+    }
+}
+
+priv fn resume_in(
+    tree: view lua.Pool, mut vm: lua.Vm, name: str, size: u64, script: Script, how: Run,
+) needs { Host } fails { Failure } {
+    if how.depth > MAX_INSIDE { fail limit("scripts run each other more than $MAX_INSIDE deep", name) }
+    let pool: view lua.Pool = how.memory.pool
+    vm.set_limits(vm_limits(how.limits))
+    pool.reserve(size, .Some(tree)) catch { e => fail limit(e.message, name) }
+    vm.watch(how.stop, pool, .Some(tree), .Some(size)) catch { e => fail limit(e.message, name) }
+    let ran = provide { Bridge(Run { tree: .Some(tree), ..how }) } {
+        try vm.run_traced(script.chunk, false)
+    }
+    vm.unwatch()
+    if move ran is .Err(f) { fail failure_of(move f, name) }
+}
+
+priv fn resume_limits(limits: Limits, size: u64) -> lua.Limits {
+    lua.Limits {
+        max_mem_bytes: std.u64.saturating_add(limits.memory, size),
+        ..vm_limits(limits)
+    }
+}

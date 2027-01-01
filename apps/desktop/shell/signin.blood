@@ -1,0 +1,176 @@
+// Inherited auth lookup/navigation, OAuth 2.0 token inspection & completion names, app cert Keychain handoff, and PAC refresh.
+namespace desktop.shell
+
+priv const MAX_PAC_BYTES: u64 = 1_048_576
+priv const PAC_TIMEOUT_MS: u64 = 5_000
+
+/// Resolves the concrete parent folder or collection whose sign-in rule applies to an inheriting tab at `path`.
+priv fn resolve_inherited(s: State, path: str, folders: Vec<model.Folder>) -> Option<desktop.request.auth.Inherited> {
+    let prefixes: Vec<str> = []
+    for end in 0..path.len() {
+        if path.byte(end) == '/' { prefixes.push(path[..end].clone()) }
+    }
+    let count = std.num.min(folders.len(), prefixes.len())
+    for step in 0..count {
+        let idx = count - 1 - step
+        let f = folders[idx]
+        if f.defaults.auth.mode is .Inherit { continue }
+        let dir = prefixes[idx]
+        let target = if s.tree.items.find({ item => item.kind is .Folder && item.path == dir }) is .Some(it) { it.id } else { model.Id.none() }
+        let source = if !f.name.is_empty() { f.name.clone() } else { std.path.file_name(dir) ?? dir.clone() }
+        return .Some(desktop.request.auth.Inherited { source, target, is_folder: true, auth: f.defaults.auth.clone() })
+    }
+    let root_id = if s.tree.items.find({ item => item.path.is_empty() }) is .Some(it) { it.id } else { s.workspace.collection.id }
+    let root_auth = s.workspace.collection.defaults.auth.clone()
+    if root_auth.mode is .Inherit { root_auth.mode = .None }
+    .Some(desktop.request.auth.Inherited {
+        source: title_of(s.workspace.collection, s.workspace.folder)
+        target: root_id, is_folder: false, auth: move root_auth
+    })
+}
+
+/// Opens the parent folder or collection tab directly on its Auth section.
+priv fn show_auth(mut s: State, id: model.Id) {
+    if !id.exists() { return }
+    open_tab(mut s, id)
+    s.auth_of = id
+    auth_wait(mut s)
+}
+
+priv fn auth_wait(mut s: State) {
+    let .Some(i) = document(s, s.auth_of) else { return }
+    desktop.request.http.show(mut s.documents[i].editor, .Auth)
+    s.auth_of = model.Id.none()
+}
+
+/// Whether `tab` currently signs in with OAuth 2.0 (directly or via an inherited parent).
+priv fn is_oauth2_doc(s: State, tab: model.Id) -> bool {
+    let .Some(i) = document(s, tab) else { return false }
+    if s.request(tab).is_none() { return false }
+    let a = s.documents[i].editor.document.auth.mode
+    a is .Oauth2 || (a is .Inherit && s.documents[i].editor.inherited_auth is .Oauth2)
+}
+
+/// Requests the current collection's OAuth 2.0 token variable names for editor completion (names only, never values).
+priv fn ask_oauth2_names(mut s: State) {
+    if s.workspace.folder.is_empty() { return }
+    s.pending.push(.Oauth2Names { folder: s.workspace.folder.clone() })
+}
+
+/// Queries the Hub/Keychain for the kept OAuth 2.0 token summary (and optional explicit reveal) of `tab`.
+priv fn ask_oauth2_token(mut s: State, tab: model.Id, reveal: Option<request.auth.oauth2.TokenPart>) {
+    let .Some(i) = document(s, tab) else { return }
+    if !is_oauth2_doc(s, tab) {
+        s.documents[i].editor.oauth_token.set_summary(request.auth.oauth2.Summary {}, 0)
+        return
+    }
+    let job = outgoing(s, i)
+    if job.request.auth.mode is .Inherit && s.documents[i].editor.inherited_rule is .Some(rule) {
+        job.request.auth = rule.auth.clone()
+    }
+    s.pending.push(.Oauth2Inspect { tab, job: move job, reveal })
+}
+
+priv fn oauth2_names_job(folder: str) -> Completion needs { request.send.Sends } {
+    let stop = std.sync.Atomic.new(false)
+    let names: Vec<str> = []
+    for tok in request.send.Sends.oauth2_tokens(folder, stop) {
+        let list = tok.credential_names()
+        for n in list {
+            if !names.contains(n) { names.push(n.clone()) }
+        }
+    }
+    .Oauth2Names { folder: folder.clone(), names }
+}
+
+priv fn oauth2_inspect_job(tab: model.Id, job: request.send.Job, reveal: Option<request.auth.oauth2.TokenPart>) -> Completion
+    needs { request.send.Sends, std.sys.Clock } {
+    let wall_ms = std.time.wall_ns() / 1_000_000
+    let .Some(key) = request.send.token_slot(job) else {
+        return .Oauth2Token { tab, summary: request.auth.oauth2.Summary {}, wall_ms, revealed: .None }
+    }
+    let stop = std.sync.Atomic.new(false)
+    let .Some(tok) = request.send.Sends.oauth2_token(key, stop) else {
+        return .Oauth2Token { tab, summary: request.auth.oauth2.Summary {}, wall_ms, revealed: .None }
+    }
+    let summary = tok.summary()
+    let revealed: Option<request.auth.oauth2.Revealed> = if reveal is .Some(part) { tok.reveal(part) } else { .None }
+    .Oauth2Token { tab, summary, wall_ms, revealed }
+}
+
+/// Opens the native file picker for app-wide client certificates or a local PAC file.
+priv fn choose_settings_file(mut s: State) needs { Folders } {
+    let .Some(target) = s.settings.picking.take() else { return }
+    let title = match target {
+        .Pac => "เลือกไฟล์สคริปต์ PAC"
+        .CertFile { .. } => "เลือกไฟล์ใบรับรองหรือกุญแจ"
+    }
+    if Folders.file(title) is .Some(path) {
+        desktop.settings.picked_file(mut s.settings, target, path)
+    }
+}
+
+/// Queues any pending read-only system proxy inspection or manual PAC refresh requested in Settings.
+priv fn flush_proxy_work(mut s: State) {
+    let (want_sys, want_pac) = desktop.settings.take_proxy_work(mut s.settings)
+    if want_sys { s.pending.push(.ProxySystem) }
+    if move want_pac is .Some(url) { s.pending.push(.PacRefresh(move url)) }
+}
+
+/// Queues Keychain updates for app-wide client certificate passphrases when Settings closes.
+priv fn keep_cert_secrets(mut s: State) {
+    for op in move desktop.settings.take_cert_secrets(mut s.settings) {
+        s.pending.push(.KeepCertSecret(move op))
+    }
+}
+
+/// Clears the Hub's cached PAC scripts and re-reads/validates `url` (bounded size & timeout; never executes PAC JS).
+pub fn refresh_pac(url: str) -> Completion needs { request.send.Sends, model.contract.Files, std.sys.Clock } {
+    request.send.Sends.clear_pac()
+    let trimmed = url.trim()
+    if trimmed.is_empty() { return .PacRefreshed { status: "ใส่ที่อยู่ของสคริปต์ PAC ก่อน", error: true } }
+    if trimmed.starts_with("file://") {
+        let raw = trimmed[7..].clone().replace("%20", " ")
+        let .Some(info) = model.contract.Files.info(raw) ?? { return .PacRefreshed { status: "อ่านข้อมูลไฟล์ PAC ไม่ได้", error: true } } else {
+            return .PacRefreshed { status: "ไม่พบไฟล์ PAC ที่ระบุ", error: true }
+        }
+        if !(info.kind is .File) { return .PacRefreshed { status: "เส้นทางที่ระบุไม่ใช่ไฟล์", error: true } }
+        if info.size > MAX_PAC_BYTES { return .PacRefreshed { status: "ไฟล์ PAC ใหญ่เกิน 1 MB", error: true } }
+        let bytes = model.contract.Files.read(raw) ?? { return .PacRefreshed { status: "อ่านไฟล์ PAC ไม่ได้", error: true } }
+        return check_pac_text(bytes, "อ่านไฟล์ PAC ใหม่แล้ว")
+    }
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        return .PacRefreshed { status: "รองรับเฉพาะ http://, https:// หรือ file://", error: true }
+    }
+    let job = request.send.Job {
+        request: model.Request { url: trimmed.clone() }
+        context: .{ options: .{ proxy: .Direct, timeout_ms: PAC_TIMEOUT_MS } }
+        send_cookies: false, store_cookies: false, own_question: true, sealed: true
+    }
+    let id = request.send.Sends.send(move job)
+    let deadline = std.perf.now_ns() + PAC_TIMEOUT_MS * 1_000_000
+    let res = request.send.collect_while(model.Id.none(), id, { => std.perf.now_ns() < deadline })
+    match move res.outcome {
+        .Answered(ans) => {
+            if ans.head.status < 200 || ans.head.status >= 300 {
+                return .PacRefreshed { status: "เซิร์ฟเวอร์ PAC ตอบกลับสถานะ ${ans.head.status}", error: true }
+            }
+            if ans.body.len() > MAX_PAC_BYTES {
+                return .PacRefreshed { status: "สคริปต์ PAC ใหญ่เกิน 1 MB", error: true }
+            }
+            check_pac_text(ans.body, "โหลดสคริปต์ PAC ใหม่แล้ว")
+        }
+        .Failed(f) => .PacRefreshed { status: "โหลดสคริปต์ PAC ไม่สำเร็จ: ${f.detail}", error: true }
+        _ => .PacRefreshed { status: "โหลดสคริปต์ PAC ไม่ทันเวลา", error: true }
+    }
+}
+
+priv fn check_pac_text(bytes: Vec<u8>, ok_verb: str) -> Completion {
+    let .Ok(text) = try std.text.from_utf8_slice(bytes) else {
+        return .PacRefreshed { status: "ไฟล์ PAC ไม่ใช่ข้อความ UTF-8", error: true }
+    }
+    if net.proxy.unanswered(text) is .Some(kind) {
+        return .PacRefreshed { status: "สคริปต์ PAC มีคำสั่ง $kind ที่ macOS ไม่รองรับ", error: true }
+    }
+    .PacRefreshed { status: "ล้างแคชและ$ok_verb (${bytes.len()} ไบต์)", error: false }
+}
