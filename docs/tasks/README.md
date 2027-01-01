@@ -9,20 +9,20 @@
 
 | ลำดับ | ใบงาน | เรื่อง | สถานะ |
 |---|---|---|---|
-| 1 | [scratch](scratch.md) · [บันทึกการออกแบบ](notes/scratch.md) | request ที่ยังไม่มีที่เก็บ และตัวอย่างในหน้าเริ่มต้น | เขียนแล้ว รอตรวจ |
-| 2 | [tables](tables.md) | ตาราง ช่องกรอก และไฟล์ของ request | กำลังเขียน |
-| 3 | [tree](tree.md) | คัดลอก เลือกหลายแถว และลากข้าม collection | เขียนแล้ว รอตรวจ |
-| 4 | [envs](envs.md) | หน้า environment และไฟล์ `.env` | เขียนแล้ว รอตรวจ |
-| 5 | [signin](signin.md) | token, auth ที่รับมาจากโฟลเดอร์ และ certificate | เขียนแล้ว รอตรวจ |
+| 1 | [scratch](scratch.md) · [บันทึกการออกแบบ](notes/scratch.md) | request ที่ยังไม่มีที่เก็บ และตัวอย่างในหน้าเริ่มต้น | เสร็จ · Gemini เขียน Claude ตรวจ |
+| 2 | [tables](tables.md) | ตาราง ช่องกรอก และไฟล์ของ request | เสร็จ · Gemini เขียน Claude ตรวจ |
+| 3 | [tree](tree.md) | คัดลอก เลือกหลายแถว และลากข้าม collection | เสร็จ · Gemini เขียน Claude ตรวจ |
+| 4 | [envs](envs.md) | หน้า environment และไฟล์ `.env` | เสร็จ · Gemini เขียน Claude ตรวจ |
+| 5 | [signin](signin.md) | token, auth ที่รับมาจากโฟลเดอร์ และ certificate | เสร็จ · Gemini เขียน Claude ตรวจ |
 | 6 | [closing](closing.md) | ปิดแท็บ บันทึกอัตโนมัติ และเส้นแบ่งหน้าจอ | เขียนแล้ว รอตรวจ |
-| 7 | [spaces](spaces.md) | workspace หลายอัน และค้นหาข้าม collection | เขียนแล้ว รอตรวจ |
-| 8 | [writing](writing.md) | ช่องแก้โค้ด | กำลังเขียน |
-| 9 | [runs](runs.md) | หน้ารันทั้งชุดและ tag · แสดงเหตุที่ request ต้องรอด้วย (`runner.batch.outlook`, `Event.Waiting`) | เขียนแล้ว รอตรวจ |
+| 7 | [spaces](spaces.md) | workspace หลายอัน และค้นหาข้าม collection | เสร็จ · Gemini เขียน Claude ตรวจ |
+| 8 | [writing](writing.md) | ช่องแก้โค้ด | เสร็จ · Gemini เขียน Claude ตรวจ |
+| 9 | [runs](runs.md) | หน้ารันทั้งชุดและ tag · แสดงเหตุที่ request ต้องรอด้วย (`runner.batch.outlook`, `Event.Waiting`) | เสร็จ · Gemini เขียน Claude ตรวจ |
 | 10 | [wires](wires.md) | ส่วนที่เหลือของ GraphQL, gRPC และ OpenAPI | กำลังเขียน |
 | 11 | [system](system.md) | เมนู การตั้งค่า และการเปิดแอป | กำลังเขียน |
 | 12 | [helper](helper.md) | ผู้ช่วย AI หลายผู้ให้บริการ | กำลังเขียน |
-| 13 | [grpcscript](grpcscript.md) | สคริปต์ของ gRPC (X15) | ยังไม่เริ่ม |
-| 14 | [libscripted](libscripted.md) | ตัวแปลง JavaScript ใช้ไลบรารีที่มีแล้ว | ยังไม่เริ่ม |
+| 13 | [grpcscript](grpcscript.md) | สคริปต์ของ gRPC (X15) | กำลังเขียน |
+| 14 | [libscripted](libscripted.md) | ตัวแปลง JavaScript ใช้ไลบรารีที่มีแล้ว | กำลังเขียน |
 | 15 | [wire](wire.md) | เทียบไบต์ที่ส่งออกกับ Bruno (B11) | ยังไม่เริ่ม |
 | 16 | [copilot](copilot.md) | GitHub Copilot (X17) · ต้องให้ user ลงทะเบียน OAuth app ก่อนจึงใช้จริงได้ | ยังไม่เริ่ม |
 
@@ -32,13 +32,13 @@
 
 | ใบตรวจ | เรื่อง | ผล |
 |---|---|---|
-| [aisafer](review/aisafer.md) | AI: สิ่งที่ออกจากเครื่อง และการซ่อนค่าลับ | ยังไม่ตรวจ |
+| [aisafer](review/aisafer.md) | AI: สิ่งที่ออกจากเครื่อง และการซ่อนค่าลับ | Claude ตรวจแล้ว ใช้ได้ |
 | [git4r](review/git4r.md) | Git | ยังไม่ตรวจ |
-| [ntlmr](review/ntlmr.md) | NTLM | ยังไม่ตรวจ |
+| [ntlmr](review/ntlmr.md) | NTLM | Claude ตรวจแล้ว ใช้ได้ · ผูกบัญชีกับ connection ด้วย hash จึงไม่ใช้ข้ามบัญชี |
 | [h2r2](review/h2r2.md) | HTTP/2 | ยังไม่ตรวจ |
-| [foundr](review/foundr.md) | สคริปต์กับ Bruno ให้ผลตรงกัน (D18) | ยังไม่ตรวจ |
+| [foundr](review/foundr.md) | สคริปต์กับ Bruno ให้ผลตรงกัน (D18) | Claude ตรวจแล้ว ใช้ได้ |
 | [workspacer](review/workspacer.md) | workspace | ยังไม่ตรวจ |
-| [importr](review/importr.md) · [postmanr](review/postmanr.md) · [cliimportr](review/cliimportr.md) | นำเข้าและส่งออก | ยังไม่ตรวจ |
+| [importr](review/importr.md) · [postmanr](review/postmanr.md) · [cliimportr](review/cliimportr.md) | นำเข้าและส่งออก | Claude ตรวจแล้ว ใช้ได้ ทั้งสามใบ (รวมตัวเขียน OpenAPI และ Postman) |
 | [pagesr3](review/pagesr3.md) · [specr](review/specr.md) · [varcardr](review/varcardr.md) · [aipager](review/aipager.md) | หน้า gRPC, terminal, OpenAPI, การ์ดตัวแปร, ผู้ช่วย AI | ยังไม่ตรวจ |
 | [smallr](review/smallr.md) | การแก้เล็ก ๆ 3 จุด | ยังไม่ตรวจ |
 | ไม่มีใบ: [after](notes/after.md), [viewer](notes/viewer.md), [netgaps](notes/netgaps.md) | รันพร้อมกันแบบรู้ว่าใครรอใคร, หน้าผลลัพธ์, ช่องว่างของเครือข่าย | ยังไม่ตรวจ |
