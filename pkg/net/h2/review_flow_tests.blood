@@ -1,0 +1,251 @@
+/// Review tests for HTTP/2 carrier scheduling, retry boundaries and flow control.
+namespace net.h2
+
+test "who may go over HTTP/1.1 does not wait behind one that takes only HTTP/2" {
+    provide { std.sys.Poll.Live, std.sys.Net.Live } {
+        let lines = Lines.new(3)
+        defer lines.release()
+        let c = Carrier {
+            io: net.r#loop.Connections.open(std.sys.SocketAddr.localhost(0), 4)?
+            rides: [Ride {} for _ in 0u64..3], news: [false, false, false]
+        }
+        defer c.io.shutdown()?
+        let key = net.pool.Key { host: "127.0.0.1", port: 443, scheme: .Https }
+        let i = site_of(mut c, key)
+        c.sites[i].old_until = std.perf.now_ns() + REMEMBER
+        // Seat 0 is dialling forced HTTP/2; seat 1 (only=true) waits in front of seat 2 (only=false).
+        c.sites[i].diallers.push(Waiter { seat: 0, turn: 1, only: true })
+        c.sites[i].waiting.push(Waiter { seat: 1, turn: 1, only: true })
+        c.sites[i].waiting.push(Waiter { seat: 2, turn: 1, only: false })
+        for seat in 0u64..3 { lines.desks[seat].with { mut d => d.turn = 1 } }
+        assign(mut c, lines)
+        let told = lines.desks[2].with { mut d => d.told.len() }
+        assert told == 1 && c.sites[i].waiting.len() == 1
+    }
+}
+
+priv fn rev_goaway_close_server(listener: std.os.Fd, last: u32, over: std.sync.Atomic<bool>, seen: std.sync.Atomic<u64>) needs { std.sys.Net, std.sys.Clock } {
+    while !over.load(.Acquire) {
+        let .Ok(fd) = try std.sys.Net.accept_nonblocking(listener) else {
+            std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+            continue
+        }
+        defer std.sys.Net.close_quiet(move fd)
+        let rx = std.bytes.Bytes.new()
+        let out = std.bytes.Bytes.new()
+        let h2 = http.H2Conn.open(.Server, http.H2Config.streaming(), mut out)
+        let sent = false
+        while !over.load(.Acquire) && !sent {
+            match try std.sys.Net.recv_upto(fd, mut rx, 4096) {
+                .Ok(0) => break
+                .Ok(_) => {
+                    let at: u64 = 0
+                    while (try h2.receive_stream(rx.view_of(), mut at, mut out)) is .Ok(.Some(ev)) {
+                        if ev is .Headers { stream, .. } {
+                            let n = seen.fetch_add(1, .AcqRel)
+                            let wire = std.bytes.Bytes.new()
+                            wire.push_bytes(out.view_of())
+                            out.clear()
+                            if n == 0 {
+                                put_goaway(mut wire, last, 0, "")
+                            } else {
+                                put_frame(mut wire, 1, 5, stream, [0x88u8])
+                            }
+                            let _ = try std.sys.Net.send(fd, wire.view_of())
+                            sent = true
+                        }
+                    }
+                    if !out.is_empty() { let _ = try std.sys.Net.send(fd, out.view_of()); out.clear() }
+                    rx.consume(at)
+                }
+                .Err(e) if e.kind is .WouldBlock => std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+                _ => break
+            }
+        }
+    }
+}
+
+test "GOAWAY with every last_stream_id boundary for GET and POST" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Dns.Live } {
+        // Stream 1 is the first request: last=0 -> unseen (retries even POST); last=1, 3, 0x7fff_ffff -> may be handled (no replay on EOF).
+        for last in [0u32, 1, 3, 0x7fff_ffff] {
+            for method in ["GET", "POST"] {
+                let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+                defer std.sys.Net.close_quiet(move listener)
+                std.sys.Net.set_nonblocking(listener, true)?
+                let port = std.sys.Net.local_port(listener)?
+                let over = std.sync.Atomic.new(false)
+                let seen = std.sync.Atomic.new(0u64)
+                let body = if method == "POST" { std.bytes.of_str("pay") } else { [] }
+                let papers: Vec<Paper> = []
+                scope {
+                    let server = fork { rev_goaway_close_server(listener, last, over, seen) }
+                    papers = provide { net.r#loop.Tcp } { crew(port, [.{ path: "/goaway", method: method.clone(), body }], 1) }
+                    over.store(true, .Release)
+                    server.join_ok()
+                }
+                let retries = last == 0
+                assert papers[0].outcome.retried == retries
+                assert seen.load(.Acquire) == if retries { 2 } else { 1 }
+                assert if retries { papers[0].ended == "done" } else { papers[0].ended == "Fault.Disconnected" }
+            }
+        }
+    }
+}
+
+priv fn rev_refuse_once_server(listener: std.os.Fd, over: std.sync.Atomic<bool>, seen: std.sync.Atomic<u64>) needs { std.sys.Net, std.sys.Clock } {
+    while !over.load(.Acquire) {
+        let .Ok(fd) = try std.sys.Net.accept_nonblocking(listener) else {
+            std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+            continue
+        }
+        defer std.sys.Net.close_quiet(move fd)
+        let rx = std.bytes.Bytes.new()
+        let out = std.bytes.Bytes.new()
+        let h2 = http.H2Conn.open(.Server, http.H2Config.streaming(), mut out)
+        let got: u64 = 0
+        let answered = false
+        while !over.load(.Acquire) && !answered {
+            match try std.sys.Net.recv_upto(fd, mut rx, 65536) {
+                .Ok(0) => break
+                .Ok(_) => {
+                    let at: u64 = 0
+                    while (try h2.receive_stream(rx.view_of(), mut at, mut out)) is .Ok(.Some(ev)) {
+                        match move ev {
+                            .Headers { stream, .. } => {
+                                let n = seen.fetch_add(1, .AcqRel)
+                                if n == 0 {
+                                    // Refuse immediately without 100 Continue while client has not yet called upload().
+                                    put_number(mut out, 3, stream, 7)
+                                } else {
+                                    let _ = try h2.send_continue(stream, mut out)
+                                }
+                            }
+                            .Data { stream, bytes, end_stream } => {
+                                got += bytes.len()
+                                let _ = try h2.release_stream_capacity(stream, bytes.len(), mut out)
+                                if end_stream {
+                                    let ok_h: Vec<http.H2Field> = [http.H2Field.new(":status", "200")]
+                                    let _ = try h2.send_headers(stream, move ok_h, false, mut out)
+                                    let _ = try h2.send_data(stream, "$got", true, mut out)
+                                    answered = true
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if !out.is_empty() { let _ = try std.sys.Net.send(fd, out.view_of()); out.clear() }
+                    rx.consume(at)
+                }
+                .Err(e) if e.kind is .WouldBlock => std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+                _ => break
+            }
+        }
+    }
+}
+
+test "line dying mid-upload never replays a POST and body read once obeys Expect/REFUSED_STREAM" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Dns.Live } {
+        // Reused line drops while a multi-frame POST is mid-upload: POST must not replay; GET on next line succeeds.
+        let big = Vec.filled<u8>(200_000, 'p')
+        let (papers, seen) = play(.{ window: 16_384 }, [.{ path: "/bytes/1" }, .{ path: "/drop", method: "POST", body: move big }, .{ path: "/bytes/2" }], 1)?
+        assert papers[0].ended == "done" && papers[1].ended == "Fault.Disconnected" && !papers[1].outcome.retried
+        assert papers[2].ended == "done" && count_of(seen, "POST /drop") == 1
+
+        // Expect: 100-continue where peer sends 100 Continue THEN REFUSED_STREAM must NOT replay (heard interim).
+        let refused = "0000040300ssssssss00000007"
+        let heard100 = Call { path: "/once/$refused/size", method: "POST", pieces: 2, headers: [("Expect", "100-continue")] }
+        let (stopped, saw100) = play(.{}, [move heard100], 1)?
+        assert stopped[0].ended == "Fault.Disconnected" && !stopped[0].outcome.retried && count_of(saw100, "POST") == 1
+
+        // Expect: 100-continue where peer sends REFUSED_STREAM WITHOUT 100 Continue (t.laid == 0) retries transparently.
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+        let over = std.sync.Atomic.new(false)
+        let hits = std.sync.Atomic.new(0u64)
+        let again: Vec<Paper> = []
+        scope {
+            let server = fork { rev_refuse_once_server(listener, over, hits) }
+            let wait_body = Call { path: "/size", method: "POST", pieces: 2, headers: [("Expect", "100-continue")] }
+            again = provide { net.r#loop.Tcp } { crew(port, [move wait_body], 1) }
+            over.store(true, .Release)
+            server.join_ok()
+        }
+        assert again[0].ended == "done" && again[0].body == "32768" && again[0].outcome.retried && hits.load(.Acquire) == 2
+    }
+}
+
+priv fn rev_one_byte_server(listener: std.os.Fd, over: std.sync.Atomic<bool>) needs { std.sys.Net, std.sys.Clock } {
+    while !over.load(.Acquire) {
+        let .Ok(fd) = try std.sys.Net.accept_nonblocking(listener) else {
+            std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+            continue
+        }
+        defer std.sys.Net.close_quiet(move fd)
+        let rx = std.bytes.Bytes.new()
+        let out = std.bytes.Bytes.new()
+        let h2 = http.H2Conn.open(.Server, http.H2Config.streaming(), mut out)
+        let replied = false
+        while !over.load(.Acquire) && !replied {
+            match try std.sys.Net.recv_upto(fd, mut rx, 4096) {
+                .Ok(0) => break
+                .Ok(_) => {
+                    let at: u64 = 0
+                    while (try h2.receive_stream(rx.view_of(), mut at, mut out)) is .Ok(.Some(ev)) {
+                        if ev is .Headers { stream, .. } {
+                            let wire = std.bytes.Bytes.new()
+                            wire.push_bytes(out.view_of())
+                            out.clear()
+                            put_frame(mut wire, 1, 4, stream, hex("880f0d023332") ?? [])
+                            for k in 0u64..32 {
+                                put_frame(mut wire, 0, if k == 31 { 1 } else { 0 }, stream, "a")
+                            }
+                            let _ = try std.sys.Net.send(fd, wire.view_of())
+                            replied = true
+                        }
+                    }
+                    if !out.is_empty() { let _ = try std.sys.Net.send(fd, out.view_of()); out.clear() }
+                    rx.consume(at)
+                }
+                .Err(e) if e.kind is .WouldBlock => std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+                _ => break
+            }
+        }
+    }
+}
+
+@timeout(ms: 30000)
+test "unread stream stalls only itself, 1-byte server and upload timeout leave line usable" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Dns.Live } {
+        // One stream nobody reads (slow 20 ms per 16 KiB over 6 MiB, cancelled at 200 ms) while 20 sibling streams finish, then reuse line.
+        let calls: Vec<Call> = [.{ path: "/bytes/6000000", slow: 20, stop_ms: 200 }]
+        for _ in 0u64..20 { calls.push(.{ path: "/bytes/4096" }) }
+        let (papers, seen) = play(.{}, calls, 6)?
+        assert papers[0].ended == "Fault.Cancelled" && papers[0].late > 0 && papers[0].late < 80_000_000
+        for i in 1u64..21 { assert papers[i].ended == "done" && papers[i].size == 4096 }
+        assert count_of(seen, " open") == 1
+
+        // Upload stuck past server stream window (window=16_384, body=100_000, server /hang does not read) times out cleanly and leaves the line usable.
+        let stuck = Call { path: "/hang", method: "POST", body: Vec.filled<u8>(100_000, 'z'), timeout_ms: 80 }
+        let (after_zero, seen_zero) = play(.{ window: 16_384 }, [move stuck, .{ path: "/bytes/2" }], 1)?
+        assert after_zero[0].ended == "Fault.Timeout" && after_zero[1].ended == "done" && after_zero[1].body == "xx"
+        assert count_of(seen_zero, " open") == 1
+
+        // Server giving 1-byte DATA frames over live TCP.
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+        let over = std.sync.Atomic.new(false)
+        let got: Vec<Paper> = []
+        scope {
+            let server = fork { rev_one_byte_server(listener, over) }
+            got = provide { net.r#loop.Tcp } { crew(port, [.{ path: "/one-by-one" }], 1) }
+            over.store(true, .Release)
+            server.join_ok()
+        }
+        assert got.len() == 1 && got[0].ended == "done" && got[0].size == 32 && got[0].body == "a".repeat(32)
+    }
+}

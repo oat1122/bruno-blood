@@ -1,0 +1,284 @@
+namespace request.send
+
+// Defect: signing.blood furnish loads OAuth 1.0 private key from file without masking it in trip.mask.
+test "review: OAuth 1.0 private key read from file is masked in trip mask" {
+    provide { std.sys.Host, model.contract.Secrets.Fake } {
+        let dir = std.r#test.TempDir.new()?
+        defer { let _ = try dir.close() }
+        let file = dir.join("rev.pem")?
+        let secret_pem = "made-up-private-key-material"
+        std.sys.Fs.write(file, std.bytes.of_str(secret_pem))?
+        let root = file[..file.len() - 7].clone()
+        let one = model.Request { url: "http://127.0.0.1/" }
+        one.auth = model.Auth { mode: .Oauth1, oauth1: model.Oauth1 { consumer_key: "shop", method: .RsaSha1, private_key: .File("rev.pem") } }
+        let trip = depart(Job { request: one })?
+        furnish(mut trip, "", root)?
+        std.test.assert_eq("key file masked", masked(trip.mask, "leak $secret_pem end"), "leak <hidden> end")
+    }
+}
+
+// Defect: collection custom proxy allows colon in username and port 0.
+test "review: collection proxy rejects colon in username and port 0 before sending" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let f_colon = model.contract.Failure { kind: .InvalidRequest, detail: "" }
+        let f_zero = model.contract.Failure { kind: .InvalidRequest, detail: "" }
+        let heard = stage(1, Script { connections: [] }, { s =>
+            let ctx1 = behind(s)
+            ctx1.collection.config.proxy.auth_enabled = true
+            ctx1.collection.config.proxy.username = "ann:bob"
+            ctx1.collection.config.proxy.password = .Plain("made-up-pw")
+            let r1 = far("/")
+            r1.settings.timeout = .Millis(500)
+            f_colon = failure_of(whole_send(s, Job { request: r1, context: ctx1 }))
+            let ctx2 = behind(s)
+            ctx2.collection.config.proxy.port = "0"
+            let r2 = far("/")
+            r2.settings.timeout = .Millis(500)
+            f_zero = failure_of(whole_send(s, Job { request: r2, context: ctx2 }))
+        })?
+        assert heard.is_empty()
+        assert f_colon.kind is .Proxy && !f_colon.detail.contains("made-up-pw")
+        assert f_zero.kind is .Proxy
+    }
+}
+
+test "review: Digest stale=true 401 after 401 does not loop, and missing qop and auth-int behave safely" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let stale = "WWW-Authenticate: Digest realm=\"r\", nonce=\"n1\", qop=\"auth\", stale=true\r\n"
+        let stale2 = "WWW-Authenticate: Digest realm=\"r\", nonce=\"n2\", qop=\"auth\", stale=true\r\n"
+        let legacy = "WWW-Authenticate: Digest realm=\"r\", nonce=\"old\"\r\n"
+        let auth_int = "WWW-Authenticate: Digest realm=\"r\", nonce=\"n\", qop=\"auth-int\"\r\n"
+        let script = Script { connections: [
+            [reply("401 Unauthorized", stale, "first"), reply("401 Unauthorized", stale2, "second")],
+            [reply("401 Unauthorized", legacy, "ask"), reply("200 OK", "", "ok-legacy")],
+            [reply("401 Unauthorized", auth_int, "no-int")],
+        ] }
+        let s1: u16 = 0
+        let b1 = ""
+        let x1: u64 = 0
+        let b2 = ""
+        let s3: u16 = 0
+        let b3 = ""
+        let heard = stage(1, script, { s =>
+            let r1 = whole_send(s, Job { request: digest_for(s, "/stale") })
+            s1 = answer_of(r1).head.status
+            b1 = std.text.from_utf8_lossy(answer_of(r1).body)
+            x1 = r1.timeline.exchanges.len()
+            let r2 = whole_send(s, Job { request: digest_for(s, "/legacy") })
+            b2 = std.text.from_utf8_lossy(answer_of(r2).body)
+            let r3 = whole_send(s, Job { request: digest_for(s, "/int") })
+            s3 = answer_of(r3).head.status
+            b3 = std.text.from_utf8_lossy(answer_of(r3).body)
+        })?
+        assert s1 == 401 && b1 == "second" && x1 == 2
+        assert b2 == "ok-legacy" && !heard[3].contains("qop=")
+        assert s3 == 401 && b3 == "no-int"
+        assert heard.len() == 5
+    }
+}
+
+test "review: proxy slow, half, 200-then-EOF, and 407 never leak password and never reuse across proxies or accounts" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let secret = "made-up-proxy-secret"
+        let b64 = std.enc.base64_str("ann:$secret", .Standard)
+        let slow_f = model.contract.Failure { kind: .InvalidRequest, detail: "" }
+        let half_f = model.contract.Failure { kind: .InvalidRequest, detail: "" }
+        let empty200_f = model.contract.Failure { kind: .InvalidRequest, detail: "" }
+        let slow_log = ""
+        let half_log = ""
+        let empty200_log = ""
+        let script = Script { connections: [
+            [[.Pause(350), .Say(OK)]],
+            [[.Say("HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\nhalf")]],
+            [[.Say("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n")]],
+        ] }
+        let _ = stage(1, script, { s =>
+            let ctx = behind(s)
+            ctx.collection.config.proxy.auth_enabled = true
+            ctx.collection.config.proxy.username = "ann"
+            ctx.collection.config.proxy.password = .Unsaved(model.Secret.new(secret.clone()))
+            let r_slow = far("/slow")
+            r_slow.settings.timeout = .Millis(100)
+            let d1 = whole_send(s, Job { request: r_slow, context: ctx.clone() })
+            slow_f = failure_of(d1)
+            slow_log = "${d1.timeline}"
+            let d2 = whole_send(s, Job { request: far("/half"), context: ctx.clone() })
+            half_f = failure_of(d2)
+            half_log = "${d2.timeline}"
+            let d3 = whole_send(s, Job { request: far("/empty200"), context: ctx })
+            empty200_f = failure_of(d3)
+            empty200_log = "${d3.timeline}"
+        })?
+        assert slow_f.kind is .Timeout
+        assert half_f.kind is .Closed
+        assert empty200_f.kind is .Closed
+        for text in [slow_f.detail, half_f.detail, empty200_f.detail, slow_log, half_log, empty200_log] {
+            assert !text.contains(secret) && !text.contains(b64)
+        }
+
+        // Distinct proxy ports and distinct accounts produce distinct connection keys and never share a socket.
+        let listener2 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener2)
+        let port2 = std.sys.Net.local_port(listener2)?
+        let port1: u16 = 0
+        let reused_flags: Vec<str> = []
+        let ok = reply("200 OK", "", "ok")
+        let _ = stage(1, Script { connections: [[ok.clone()], [ok.clone()]] }, { s =>
+            port1 = s.port
+            // Live send: account 1 then unauthenticated on same proxy must open two separate connections.
+            for login in ["ann:one", ""] {
+                let opts = model.contract.WireOptions { proxy: .Through("http://127.0.0.1:${s.port}"), proxy_auth: model.Secret.new(login.clone()) }
+                for e in send(s, model.contract.WireRequest { url: "http://shop.invalid/", options: opts }) {
+                    if e is .Connected { reused, .. } { reused_flags.push("$reused") }
+                }
+            }
+        })?
+        let k1 = address("http://shop.invalid/", .{ proxy: .Through("http://127.0.0.1:$port1"), proxy_auth: model.Secret.new("ann:one") })?
+        let k2 = address("http://shop.invalid/", .{ proxy: .Through("http://127.0.0.1:$port2"), proxy_auth: model.Secret.new("ann:one") })?
+        let k3 = address("http://shop.invalid/", .{ proxy: .Through("http://127.0.0.1:$port1"), proxy_auth: model.Secret.new("ann:two") })?
+        let k4 = address("http://shop.invalid/", .{ proxy: .Through("http://127.0.0.1:$port1") })?
+        assert k1.key != k2.key && k1.key != k3.key && k1.key != k4.key && k3.key != k4.key
+        std.test.assert_eq("no reuse across accounts", reused_flags, ["false", "false"])
+    }
+}
+
+priv layer RevPac(answer: net.proxy.Answer, report: view std.sync.Channel<model.contract.SendEvent>, tried: view std.sync.Mutex<Vec<str>>):
+    net.r#loop.Transport needs { net.r#loop.Transport, std.sys.Net } {
+    fn start(mut io: net.r#loop.Connections, id: std.sys.Token) -> bool {
+        let label = if io.via is .Some(v) { v.server.text() } else { "direct" }
+        tried.with { mut list => list.push(label.clone()) }
+        if io.via is .Some(v) && v.tunnel {
+            if (try std.sys.Net.connect(io.target, .None)) is .Ok(fd) { std.sys.Net.close_quiet(move fd) }
+            let detail = "The proxy ${net.proxy.joined(v.server.host, v.server.port)} cannot be reached."
+            let _ = report.try_send(.Failed { failure: .{ kind: .Proxy, phase: .Connect, detail }, timing: model.contract.Timing {} })
+            return false
+        }
+        net.r#loop.Transport.start(mut io, id)
+    }
+    fn consult(_script: str, _address: str, _stop: std.sync.Atomic<bool>) -> net.proxy.Answer { answer.clone() }
+    ..
+}
+
+priv fn rev_pac_staff(hub: Hub, answer: net.proxy.Answer, tried: view std.sync.Mutex<Vec<str>>) needs {
+    std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks
+    model.contract.Secrets, request.cookie.Cookies
+} {
+    let link = Link.new()
+    defer link.release()
+    provide { net.r#loop.Tcp, model.contract.Keys.None } {
+        provide { RevPac(answer, link.report, tried) } { let _ = try work(hub, link) }
+    }
+}
+
+priv fn rev_pac_run(script: Script, answer: net.proxy.Answer, url_fn: |u16| -> str, pac_file: str) -> (Vec<str>, Vec<str>, model.contract.SendResult)
+    needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.tasks.Tasks, model.contract.Secrets, request.cookie.Cookies }
+    fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let port = std.sys.Net.local_port(listener)?
+    let url = url_fn(port)
+    let log = std.sync.Channel.new<Vec<u8>>(16)
+    defer log.release()
+    let over = std.sync.Atomic.new(false)
+    let turn = std.sync.Atomic.new(0u64)
+    let door = Door { listener, log, turn, over }
+    let hub = Hub.new(1)
+    defer hub.release()
+    let tried = std.sync.Mutex.new<Vec<str>>([])
+    let done = model.contract.SendResult { request: model.Id.none(), outcome: .Skipped }
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        tasks.push(fork { resolve(hub) })
+        for i in 0u64..script.connections.len() { tasks.push(fork { attend(door, i, script.connections[i]) }) }
+        tasks.push(fork { rev_pac_staff(hub, answer.clone(), tried) })
+        let ctx = request.prepare.Context { options: .{ proxy: .Script("file://$pac_file"), timeout_ms: 2000 } }
+        let req = model.Request { url: url.clone() }
+        done = whole_send(Stage { hub, port }, Job { request: req, context: ctx })
+        over.store(true, .Release)
+        hub.stop()
+        tasks.drain_with { move t => t.join_ok() }
+    }
+    let heard: Vec<str> = []
+    while log.try_recv() is .Ok(request) { heard.push(std.text.from_utf8_lossy(request)) }
+    let routes = std.sync.Mutex.into_inner(move tried)
+    (heard, routes, done)
+}
+
+// Defect: PAC answer PROXY a; SOCKS b; DIRECT only tries the first entry and never falls through in order.
+test "review: PAC chain falls through PROXY -> SOCKS -> DIRECT in order, and raising script fails" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let dir = std.r#test.TempDir.new()?
+        defer { let _ = try dir.close() }
+        let pac = dir.join("rules.pac")?
+        std.sys.Fs.write(pac, std.bytes.of_str("function FindProxyForURL(u, h) { return 'PROXY a:1; SOCKS b:2; DIRECT'; }"))?
+        // Obtain an unused local port that refuses connections immediately.
+        let dead: u16 = {
+            let dead_sock = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move dead_sock)
+            std.sys.Net.local_port(dead_sock)?
+        }
+
+        // 1. PROXY dead; SOCKS dead; DIRECT -> falls through in exact order to DIRECT on local target.
+        let chain_direct = net.proxy.Answer.Chain(["http://127.0.0.1:$dead", "socks5://127.0.0.1:$dead", ""])
+        let (heard1, tried1, done1) = rev_pac_run(Script { connections: [[reply("200 OK", "", "direct-ok")]] }, chain_direct, { p => "http://127.0.0.1:$p/direct" }, pac)?
+        assert answer_of(done1).head.status == 200 && answer_of(done1).body == std.bytes.of_str("direct-ok")
+        assert heard1.len() == 1 && heard1[0].starts_with("GET /direct HTTP/1.1\r\n")
+        assert tried1 == ["http://127.0.0.1:$dead", "socks5://127.0.0.1:$dead", "direct"]
+
+        // 2. PROXY dead; PROXY live; DIRECT -> falls through to the second proxy before DIRECT.
+        let live_sock = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move live_sock)
+        std.sys.Net.set_nonblocking(live_sock, true)?
+        let live_port = std.sys.Net.local_port(live_sock)?
+        let live_log = std.sync.Channel.new<Vec<u8>>(4)
+        defer live_log.release()
+        let live_over = std.sync.Atomic.new(false)
+        let live_turn = std.sync.Atomic.new(0u64)
+        let live_door = Door { listener: live_sock, log: live_log, turn: live_turn, over: live_over }
+        let chain_second = net.proxy.Answer.Chain(["http://127.0.0.1:$dead", "http://127.0.0.1:$live_port", ""])
+        let done2 = model.contract.SendResult { request: model.Id.none(), outcome: .Skipped }
+        let tried2: Vec<str> = []
+        scope {
+            let proxy_task = fork { attend(live_door, 0, [reply("200 OK", "", "via-second")]) }
+            let run2 = try rev_pac_run(Script { connections: [] }, chain_second, { _ => "http://shop.invalid/second" }, pac)
+            live_over.store(true, .Release)
+            proxy_task.join_ok()
+            if move run2 is .Ok((_, tr2, res2)) { tried2 = move tr2; done2 = move res2 }
+        }
+        assert answer_of(done2).head.status == 200 && answer_of(done2).body == std.bytes.of_str("via-second")
+        assert tried2 == ["http://127.0.0.1:$dead", "http://127.0.0.1:$live_port"]
+        let via_heard: Vec<str> = []
+        while live_log.try_recv() is .Ok(r) { via_heard.push(std.text.from_utf8_lossy(r)) }
+        assert via_heard.len() == 1 && via_heard[0].starts_with("GET http://shop.invalid/second HTTP/1.1\r\n")
+
+        // 3. PROXY returning 407 does NOT bypass auth by falling through to DIRECT.
+        let gate_sock = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move gate_sock)
+        std.sys.Net.set_nonblocking(gate_sock, true)?
+        let gate_port = std.sys.Net.local_port(gate_sock)?
+        let gate_log = std.sync.Channel.new<Vec<u8>>(4)
+        defer gate_log.release()
+        let gate_over = std.sync.Atomic.new(false)
+        let gate_turn = std.sync.Atomic.new(0u64)
+        let gate_door = Door { listener: gate_sock, log: gate_log, turn: gate_turn, over: gate_over }
+        let chain_407 = net.proxy.Answer.Chain(["http://127.0.0.1:$gate_port", ""])
+        let done407 = model.contract.SendResult { request: model.Id.none(), outcome: .Skipped }
+        let heard407: Vec<str> = []
+        let tried407: Vec<str> = []
+        scope {
+            let auth_task = fork { attend(gate_door, 0, [reply("407 Proxy Authentication Required", "Proxy-Authenticate: Basic realm=\"gate\"\r\n", "")]) }
+            let run407 = try rev_pac_run(Script { connections: [] }, chain_407, { p => "http://127.0.0.1:$p/protected" }, pac)
+            gate_over.store(true, .Release)
+            auth_task.join_ok()
+            if move run407 is .Ok((h407, tr407, res407)) { heard407 = move h407; tried407 = move tr407; done407 = move res407 }
+        }
+        assert heard407.is_empty() && tried407 == ["http://127.0.0.1:$gate_port"]
+        assert failure_of(done407).kind is .Proxy && failure_of(done407).detail.contains("user name and password")
+
+        // 4. Raising PAC script fails with Proxy error and never falls back silently to DIRECT.
+        let (heard3, tried3, done3) = rev_pac_run(Script { connections: [] }, .Failed("ReferenceError: boom"), { p => "http://127.0.0.1:$p/nope" }, pac)?
+        assert heard3.is_empty() && tried3.is_empty() && failure_of(done3).kind is .Proxy && failure_of(done3).detail.contains("ReferenceError: boom")
+    }
+}
+

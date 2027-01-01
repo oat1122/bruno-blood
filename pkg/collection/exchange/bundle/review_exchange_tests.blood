@@ -1,0 +1,120 @@
+namespace collection.exchange.bundle
+
+priv fn rv_bundle_all_texts(folder: str) -> Vec<(str, str)> needs { model.contract.Files, model.contract.FilesControl } fails { model.contract.FileError } {
+    let out: Vec<(str, str)> = []
+    let queue: Vec<str> = [folder.clone()]
+    while !queue.is_empty() {
+        let dir = queue.pop() ?? ""
+        for info in model.contract.Files.list(dir)? {
+            let p = "$dir/${info.name}"
+            if info.kind is .Folder { queue.push(p) }
+            else { out.push((p.clone(), model.contract.FilesControl.text_of(p) ?? "")) }
+        }
+    }
+    out
+}
+
+test "exchange bundle rejects UTF-16 and broken UTF-8 cleanly and accepts BOM" {
+    provide { model.contract.Files.Fake, model.contract.Secrets.Fake, std.tasks.PoolTasks } {
+        // UTF-16LE BOM + "{"
+        model.contract.Files.write("/utf16le.json", [0xFFu8, 0xFE, 0x7B, 0x00, 0x7D, 0x00])?
+        let r1 = try read("/utf16le.json", mut model.Ids.new())
+        assert r1 is .Err(p) && p.kind is .NotText
+
+        // UTF-16BE BOM + "{"
+        model.contract.Files.write("/utf16be.json", [0xFEu8, 0xFF, 0x00, 0x7B, 0x00, 0x7D])?
+        let r2 = try read("/utf16be.json", mut model.Ids.new())
+        assert r2 is .Err(p) && p.kind is .NotText
+
+        // Broken UTF-8
+        model.contract.Files.write("/broken.yml", [0x6Fu8, 0x70, 0xFF, 0xFE])?
+        let r3 = try read("/broken.yml", mut model.Ids.new())
+        assert r3 is .Err(p) && p.kind is .NotText
+
+        // Valid UTF-8 with BOM
+        model.contract.FilesControl.put("/bom.yml", "\u{FEFF}opencollection: \"1.0.0\"\ninfo: {name: BomSaved}\nitems: []\n")
+        let r4 = read("/bom.yml", mut model.Ids.new())?
+        assert r4.collection.name == "BomSaved"
+    }
+}
+
+test "exchange bundle saves hostile names safely inside destination without collisions or overlong segments" {
+    provide { model.contract.Files.Fake, model.contract.Secrets.Fake, std.tasks.PoolTasks } {
+        let long = std.text.repeat("ก้", 100)
+        let json = r##"{"name":"../../escape/col","version":"1","items":[{"type":"http-request","name":"../evil/req","request":{"method":"GET","url":"http://localhost"}},{"type":"http-request","name":"bad\u0000nul","request":{"method":"GET","url":"http://localhost"}},{"type":"http-request","name":"LONGNAME","request":{"method":"GET","url":"http://localhost"}},{"type":"http-request","name":"CaseItem","request":{"method":"GET","url":"http://localhost"}},{"type":"http-request","name":"caseitem","request":{"method":"GET","url":"http://localhost"}},{"type":"http-request","name":"caf\u00e9","request":{"method":"GET","url":"http://localhost"}},{"type":"http-request","name":"cafe\u0301","request":{"method":"GET","url":"http://localhost"}}]}"##.replace("LONGNAME", long)
+        model.contract.FilesControl.put("/in/hostile.json", json)
+        model.contract.FilesControl.put("/dest/keep", "")
+        let found = read("/in/hostile.json", mut model.Ids.new())?
+        let saved = collection.exchange.save(move found, "/dest")?
+        assert saved.folder.starts_with("/dest/") && !saved.folder.contains("..")
+        let files = rv_bundle_all_texts(saved.folder)?
+        let api_files = [p.clone() for (p, _) in files if p.ends_with(".api") && !p.ends_with("/collection.api")]
+        assert api_files.len() == 7
+        for (p, _) in files {
+            assert p.starts_with("${saved.folder}/") && !p.contains("/../") && !p.contains("\u{0}")
+            for seg in p.split("/") { assert seg.len() <= 255 }
+        }
+    }
+}
+
+// End-to-end secret verification for both Bruno JSON and OpenCollection YAML (includes defect BUNDLE-7)
+test "defect: exchange bundle keeps all Bruno JSON and OpenCollection secrets in Keychain and never in plain files" {
+    provide { model.contract.Files.Fake, model.contract.Secrets.Fake, std.tasks.PoolTasks } {
+        let json = r##"{"name":"SecJson","version":"1",
+          "brunoConfig":{"version":"1","name":"SecJson","type":"collection",
+            "proxy":{"enabled":true,"protocol":"http","hostname":"p","port":8080,"auth":{"enabled":true,"username":"u","password":"SECRET_PROXY_JSON"}},
+            "clientCertificates":{"certs":[{"domain":"https://a","type":"cert","certFilePath":"c","keyFilePath":"k","passphrase":"SECRET_CERT_JSON"}]}},
+          "root":{"request":{"auth":{"mode":"bearer","bearer":{"token":"SECRET_COL_JSON"}}}},
+          "environments":[{"name":"E","variables":[{"name":"k","value":"SECRET_ENV_JSON","secret":true}]}],
+          "items":[{"type":"http-request","name":"R","request":{"method":"GET","url":"http://localhost","auth":{"mode":"basic","basic":{"username":"u","password":"SECRET_REQ_JSON"}}}}]}"##
+        model.contract.FilesControl.put("/in/sec.json", json)
+        model.contract.FilesControl.put("/out1/keep", "")
+        let j_found = read("/in/sec.json", mut model.Ids.new())?
+        let j_saved = collection.exchange.save(move j_found, "/out1")?
+        for (_, text) in rv_bundle_all_texts(j_saved.folder)? {
+            for secret in ["SECRET_PROXY_JSON", "SECRET_CERT_JSON", "SECRET_COL_JSON", "SECRET_ENV_JSON", "SECRET_REQ_JSON"] {
+                assert !text.contains(secret)
+            }
+        }
+        let j_secrets: Vec<str> = []
+        for k in model.contract.Secrets.keys(j_saved.folder)? {
+            if model.contract.Secrets.get(k)? is .Some(s) { j_secrets.push(s.open().to_owned()) }
+        }
+        for secret in ["SECRET_PROXY_JSON", "SECRET_CERT_JSON", "SECRET_COL_JSON", "SECRET_ENV_JSON", "SECRET_REQ_JSON"] {
+            assert j_secrets.contains(secret)
+        }
+
+        let oc = r#"opencollection: "1.0.0"
+info: {name: SecOC}
+config:
+  proxy: {inherit: false, config: {protocol: http, hostname: p, port: "8080", auth: {username: u, password: "SECRET_PROXY_OC"}}}
+  clientCertificates:
+    - {domain: "https://a", type: cert, certFilePath: c, keyFilePath: k, passphrase: "SECRET_CERT_OC"}
+  environments:
+    - name: E
+      variables:
+        - {name: k, value: "SECRET_ENV_OC", secret: true}
+request:
+  auth: {type: bearer, token: "SECRET_COL_OC"}
+items:
+  - info: {name: R, type: http}
+    http: {method: GET, url: "http://localhost", auth: {type: basic, username: u, password: "SECRET_REQ_OC"}}
+"#
+        model.contract.FilesControl.put("/in/sec.yml", oc)
+        model.contract.FilesControl.put("/out2/keep", "")
+        let o_found = read("/in/sec.yml", mut model.Ids.new())?
+        let o_saved = collection.exchange.save(move o_found, "/out2")?
+        for (_, text) in rv_bundle_all_texts(o_saved.folder)? {
+            for secret in ["SECRET_PROXY_OC", "SECRET_CERT_OC", "SECRET_COL_OC", "SECRET_ENV_OC", "SECRET_REQ_OC"] {
+                assert !text.contains(secret)
+            }
+        }
+        let o_secrets: Vec<str> = []
+        for k in model.contract.Secrets.keys(o_saved.folder)? {
+            if model.contract.Secrets.get(k)? is .Some(s) { o_secrets.push(s.open().to_owned()) }
+        }
+        for secret in ["SECRET_PROXY_OC", "SECRET_CERT_OC", "SECRET_COL_OC", "SECRET_ENV_OC", "SECRET_REQ_OC"] {
+            assert o_secrets.contains(secret)
+        }
+    }
+}

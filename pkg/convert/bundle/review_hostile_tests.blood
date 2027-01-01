@@ -1,0 +1,143 @@
+namespace convert.bundle
+
+priv fn rv_bundle_said(warnings: Vec<convert.postman.Warning>) -> str {
+    std.text.join(["${w.place}: ${w.problem.detail}" for w in warnings], "\n")
+}
+
+test "hostile YAML alias bomb in OpenCollection is bounded and fails fast" {
+    let text = "opencollection: \"1.0.0\"\ninfo: {name: Bomb}\na0: &a0 [x,x,x,x,x,x,x,x,x,x]\n"
+    for i in 1..10 {
+        text.push("a$i: &a$i [")
+        for j in 0..10 {
+            if j > 0 { text.push(",") }
+            text.push("*a${i - 1}")
+        }
+        text.push("]\n")
+    }
+    text.push("items: []\n")
+    let t0 = std.perf.now_ns()
+    let res = try read(text, mut model.Ids.new())
+    let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000
+    assert res.is_err() && elapsed_ms < 5_000
+}
+
+test "hostile depth 100000 in Bruno JSON, OpenCollection YAML and environments fails cleanly" {
+    let deep_arr = "{\"name\":\"Deep\",\"version\":\"1\",\"items\":${"[".repeat(100_000)}${"]".repeat(100_000)}}"
+    assert (try read(deep_arr, mut model.Ids.new())).is_err()
+
+    let deep_obj = "{\"name\":\"Deep\",\"version\":\"1\",\"items\":[${"{\"a\":".repeat(100_000)}1${"}".repeat(100_000)}]}"
+    assert (try read(deep_obj, mut model.Ids.new())).is_err()
+
+    let deep_yml = "opencollection: \"1.0.0\"\ninfo: {name: Deep}\nitems: ${"[".repeat(100_000)}${"]".repeat(100_000)}\n"
+    assert (try read(deep_yml, mut model.Ids.new())).is_err()
+
+    let deep_env = "{\"name\":\"Env\",\"variables\":${"[".repeat(100_000)}${"]".repeat(100_000)}}"
+    assert (try read_environments(deep_env, mut model.Ids.new())).is_err()
+}
+
+test "hostile BOM and embedded NUL characters do not crash bundle readers" {
+    let bom_json = "\u{FEFF}{\"name\":\"BomJson\",\"version\":\"1\",\"items\":[{\"type\":\"http-request\",\"name\":\"R\",\"request\":{\"method\":\"GET\",\"url\":\"http://localhost\"}}]}"
+    let j = read(bom_json, mut model.Ids.new())?
+    assert j.collection.name == "BomJson" && j.entries.len() == 1
+
+    let bom_oc = "\u{FEFF}opencollection: \"1.0.0\"\ninfo: {name: BomOC}\nitems:\n  - info: {name: R, type: http}\n    http: {method: GET, url: http://localhost}\n"
+    let o = read(bom_oc, mut model.Ids.new())?
+    assert o.collection.name == "BomOC" && o.entries.len() == 1
+
+    let bom_env = "\u{FEFF}{\"name\":\"BomEnv\",\"variables\":[{\"name\":\"a\",\"value\":\"1\"}]}"
+    let e = read_environments(bom_env, mut model.Ids.new())?
+    assert e.environments.len() == 1 && e.environments[0].name == "BomEnv"
+
+    let nul_json = "{\"name\":\"Nul\",\"version\":\"1\",\"items\":[{\"type\":\"http-request\",\"name\":\"bad\\u0000name\",\"request\":{\"method\":\"GET\",\"url\":\"http://localhost\"}}]}"
+    let nj = read(nul_json, mut model.Ids.new())?
+    assert nj.entries.len() == 1
+
+    let raw_nul_oc = "opencollection: \"1.0.0\"\ninfo: {name: a\u{0}b}\nitems: []\n"
+    let _ = try read(raw_nul_oc, mut model.Ids.new())
+}
+
+test "hostile 50 MB bundle in memory reads cleanly without crashing" {
+    let big = std.text.repeat("a", 50_000_000)
+    let json = "{\"name\":\"Huge\",\"version\":\"1\",\"items\":[{\"type\":\"http-request\",\"name\":\"Big\",\"request\":{\"method\":\"POST\",\"url\":\"http://localhost\",\"body\":{\"mode\":\"text\",\"text\":\"$big\"}}}]}"
+    let found = read(json, mut model.Ids.new())?
+    let .Request(q) = found.entries[0].document else { return std.test.fail_msg("expected request") }
+    assert q.body.text.len() == 50_000_000
+}
+
+test "hostile names with slash, dotdot, 300 bytes, case and Unicode variants survive reading" {
+    let long_name = std.text.repeat("x", 300)
+    let json = r##"{"name":"Hostile","version":"1","items":[{"type":"http-request","name":"a/b/../c","request":{"method":"GET","url":"http://localhost"}},{"type":"http-request","name":"LONG300","request":{"method":"GET","url":"http://localhost"}},{"type":"http-request","name":"Users","request":{"method":"GET","url":"http://localhost"}},{"type":"http-request","name":"users","request":{"method":"GET","url":"http://localhost"}},{"type":"http-request","name":"caf\u00e9","request":{"method":"GET","url":"http://localhost"}},{"type":"http-request","name":"cafe\u0301","request":{"method":"GET","url":"http://localhost"}}]}"##.replace("LONG300", long_name)
+    let found = read(json, mut model.Ids.new())?
+    assert found.entries.len() == 6
+}
+
+// Defect BUNDLE-7: OpenCollection environment secret variable with a value loses its value instead of going to Keychain (.Unsaved)
+test "defect: OpenCollection environment secret value lands in Keychain as Unsaved instead of being silently lost" {
+    let oc = r#"opencollection: "1.0.0"
+info: {name: Secrets}
+config:
+  environments:
+    - name: Prod
+      variables:
+        - {name: apiKey, value: "oc-super-secret-123", secret: true}
+        - {name: typedSecret, value: {type: string, data: "oc-typed-secret-456"}, secret: true}
+        - {name: emptySecret, secret: true}
+items: []
+"#
+    let found = read(oc, mut model.Ids.new())?
+    assert found.environments.len() == 1
+    let vars = found.environments[0].variables.clone()
+    assert vars.len() == 3
+    assert vars[0].value.is_empty() && vars[0].secret is .Some(.Unsaved(s)) && s.open() == "oc-super-secret-123"
+    assert vars[1].value.is_empty() && vars[1].secret is .Some(.Unsaved(s)) && s.open() == "oc-typed-secret-456"
+    assert vars[2].value.is_empty() && vars[2].secret is .Some(.Stored(_))
+    assert !rv_bundle_said(found.warnings).contains("oc-super-secret-123")
+    assert !rv_bundle_said(found.warnings).contains("oc-typed-secret-456")
+}
+
+// Defect BUNDLE-8: OpenCollection item without info.seq gets seq=1 from bru.decode and jumps ahead of seq=2 items
+test "defect: OpenCollection items without info.seq stay in file order instead of jumping ahead of numbered items" {
+    let oc = r#"opencollection: "1.0.0"
+info: {name: Order}
+items:
+  - info: {name: NumberedTwo, type: http, seq: 2}
+    http: {method: GET, url: http://localhost/2}
+  - info: {name: UnnumberedSecond, type: http}
+    http: {method: GET, url: http://localhost/u}
+"#
+    let found = read(oc, mut model.Ids.new())?
+    let names = [q.name.clone() for one in found.entries if one.document is .Request(q)]
+    assert names == ["NumberedTwo", "UnnumberedSecond"]
+}
+
+// Defect BUNDLE-9e: Bruno JSON non-object request field and non-object rows in tables are silently dropped without warnings
+test "defect: Bruno JSON non-object request and non-object table rows emit warnings" {
+    let json = r##"{"name":"BadRows","version":"1","items":[
+      {"type":"http-request","name":"BrokenReq","request":123},
+      {"type":"http-request","name":"RowWarn","request":{
+        "method":"POST","url":"http://localhost",
+        "headers":[42,{"name":"X-Ok","value":"1","enabled":true}],
+        "params":["bad-param",{"name":"q","value":"1","type":"query","enabled":true}],
+        "assertions":[true,{"name":"res.status","value":"eq 200","enabled":true}],
+        "body":{"mode":"multipartForm","multipartForm":["bad-part"],"file":[7],"grpc":[8],"ws":[9]}
+      },"examples":["bad-example"]}
+    ],"environments":[{"name":"E","variables":["bad-var",{"name":"ok","value":"1"}]}]}"##
+    let found = read(json, mut model.Ids.new())?
+    let names = [q.name.clone() for one in found.entries if one.document is .Request(q)]
+    // BrokenReq has non-object request: 123, so it must be left out with a warning rather than creating an empty request.
+    assert names == ["RowWarn"]
+    let notes = rv_bundle_said(found.warnings)
+    assert notes.contains("BrokenReq")
+    assert notes.contains("RowWarn") && found.warnings.len() >= 9
+    assert !notes.contains("bad-var") && !notes.contains("bad-param") && !notes.contains("bad-part")
+}
+
+// Defect BUNDLE-9f: Bruno JSON folder silently ignores non-empty description and settings because check() whitelists them
+test "defect: Bruno JSON folder warns when non-empty description or settings cannot be kept" {
+    let json = r##"{"name":"FolderWarn","version":"1","items":[
+      {"type":"folder","name":"F","description":"Folder description","settings":{"timeout":500},"items":[]}
+    ]}"##
+    let found = read(json, mut model.Ids.new())?
+    let notes = rv_bundle_said(found.warnings)
+    assert notes.contains("folder.description") && notes.contains("folder.settings")
+}
