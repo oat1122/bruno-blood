@@ -45,6 +45,7 @@
 | [aipager](review/aipager.md) | หน้าผู้ช่วย AI | Claude ตรวจแล้ว · พบงานที่ค้างคิวหายระหว่างรอผู้ใช้ยืนยัน แก้แล้ว |
 | [smallr](review/smallr.md) | การแก้เล็ก ๆ 3 จุด | ยังไม่ตรวจ |
 | [signr](review/signr.md) · [writersr](review/writersr.md) · [oldimportr](review/oldimportr.md) · [panelsr](review/panelsr.md) | ส่วนเก่าที่ Claude เขียนและยังไม่มีโมเดลอื่นตรวจ: การเซ็นและ proxy · โค้ดตัวอย่าง รายงาน และการจัดรูป · นำเข้า WSDL กับ Insomnia และการเขียนหลายไฟล์ · Devtools เอกสาร mock ตัวแปร | ยังไม่ตรวจ |
+| [secrets](review/secrets.md) · [hunt](review/hunt.md) | ทั้งแอป: ค่าลับและสิ่งที่มาจากข้างนอก · ล่าบั๊กตามคู่มือ | ยังไม่ตรวจ |
 | ไม่มีใบ: [after](notes/after.md), [viewer](notes/viewer.md), [netgaps](notes/netgaps.md) | รันพร้อมกันแบบรู้ว่าใครรอใคร, หน้าผลลัพธ์, ช่องว่างของเครือข่าย | Claude ตรวจแล้ว ใช้ได้ |
 
 ## branch อื่นที่เก็บไว้อ่าน
