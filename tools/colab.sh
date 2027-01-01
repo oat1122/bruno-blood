@@ -43,7 +43,7 @@ run() {
     done
     on "cat /content/log/$id.txt" >"$out/$id.txt"
     /usr/bin/grep -nE '^error|^refused |fail cases|timeout cases|listed=|^ok: |panicked' "$out/$id.txt" | cut -c1-600 | tail -60
-    mac=$(/usr/bin/grep -cE '^refused .*(os = "macos"|undefined symbol: (nw_|k?Sec|kCF|CF))' "$out/$id.txt")
+    mac=$(/usr/bin/grep -cE '^refused .*os = "macos"' "$out/$id.txt")
     [ "$mac" = 0 ] || say "$mac เทสต์ต้องรันบน Mac ด้วย tools/blood.sh test"
     say "ออกด้วย $code · ผลเต็ม build/colab/$id.txt"
     exit "$code"
