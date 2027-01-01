@@ -1,0 +1,25 @@
+-- Parse XML strings across pre-request, post-response and test phases.
+local xml = require("xml")
+function pre_request()
+  xml.parse("<root>Hello xml2js - pre request!</root>", function(err, result)
+    bru.setVar("xml2js-test-result-pre-request", result)
+  end)
+end
+function post_response()
+  xml.parse("<root>Hello xml2js - post response!</root>", function(err, result)
+    bru.setVar("xml2js-test-result-post-response", result)
+  end)
+end
+function tests()
+  test("xml2js parseString in scripts - pre request", function()
+    expect(bru.getVar("xml2js-test-result-pre-request")).to.eql({ root = "Hello xml2js - pre request!" })
+  end)
+  test("xml2js parseString in scripts - post response", function()
+    expect(bru.getVar("xml2js-test-result-post-response")).to.eql({ root = "Hello xml2js - post response!" })
+  end)
+  test("xml2js parseString in tests", function()
+    xml.parse("<root>Hello inside test!</root>", function(err, result)
+      expect(result).to.eql({ root = "Hello inside test!" })
+    end)
+  end)
+end

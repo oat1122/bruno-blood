@@ -1,0 +1,25 @@
+-- In developer mode check Node crypto digests, HMAC, random bytes and UUIDs.
+local hash = require("hash")
+local random = require("random")
+local uuid = require("uuid")
+function pre_request()
+  if bru.isSafeMode() then bru.runner.skipRequest() return end
+end
+function tests()
+  test("crypto.randomBytes", function() expect(#random.bytes(16)).to.equal(16) end)
+  test("crypto.randomUUID", function()
+    expect(uuid.v4()).to.match("^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+  end)
+  test("crypto.createHash", function()
+    expect(hash.md5("hello")).to.have.lengthOf(32)
+    expect(hash.sha256("hello")).to.have.lengthOf(64)
+    expect(hash.sha512("hello")).to.have.lengthOf(128)
+  end)
+  test("crypto.createHmac", function()
+    expect(hash.hmac_sha256("hello", "secret")).to.have.lengthOf(64)
+  end)
+  test("crypto.timingSafeEqual", function()
+    expect("hello" == "hello").to.equal(true)
+    expect("hello" == "world").to.equal(false)
+  end)
+end

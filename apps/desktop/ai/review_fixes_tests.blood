@@ -1,0 +1,194 @@
+namespace desktop.ai
+
+priv layer SteppingRandom: std.sys.Random {
+    let counter: Shared<Mutex<u64>> = Shared.new_mutex(1)
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let seed = counter.with_mutex { mut c => let v = c; c += 1; v }
+        std.rand.stream_bytes(seed, n)
+    }
+}
+
+priv fn run_chat_turn(mut s: State, mut settings: desktop.settings.State, reply_text: str)
+    needs { ai.provider.Assistant, ai.provider.AssistantControl, model.contract.Secrets, desktop.catalog.Catalog, ChatStore, std.sys.Clock, std.sys.Random } {
+    ai.provider.AssistantControl.reply([reply_text.clone()], [])
+    let q = std.sync.Channel.new<Work>(0)
+    defer q.release()
+    prepare(mut s, .{ input: example_input() })
+    dispatch(mut s, q, settings.values)
+    work(q) { move news =>
+        receive(mut s, move news, mut settings)
+        if s.phase is .Review(_) { let _ = press(mut s, .Send); dispatch(mut s, q, settings.values) }
+        else if !(s.phase is .Reading(_) | .Preparing) {
+            dispatch(mut s, q, settings.values)
+            q.close()
+        }
+    }
+}
+
+test "persist_active uses wall-clock time so new talks sort ahead of disk talks and never collide across restarts" {
+    provide { model.contract.Secrets.Fake, ai.provider.Assistant.Fake, desktop.catalog.Catalog.Fake, ChatStore.Fake, std.sys.Clock.Test, SteppingRandom } {
+        let old_wall: u64 = 1_700_000_000_000
+        let now_wall: u64 = 1_800_000_000_000
+        ChatStore.save(Talk {
+            id: "disk-old", folder: "/demo", path: "a.api", title: "old talk", updated_at: old_wall
+            lines: [.{ person: true, text: "old" }, .{ person: false, text: "older reply" }]
+        })?
+        std.sys.Clock.Test.advance(std.time.millis(now_wall.to_i64()))
+
+        let vals = enabled()
+        vals.assistant.save_history = true
+        let settings = desktop.settings.initial(vals.clone())
+        let s1 = initial()
+        visit(mut s1, .Some(page("a.api")), vals.assistant)
+        s1.open = true
+        let q_load = std.sync.Channel.new<Work>(0)
+        defer q_load.release()
+        run_worker_once(mut s1, mut settings, q_load)
+        assert s1.saved.len() == 1 && s1.saved[0].id == "disk-old"
+
+        s1.threads[s1.at].draft.set("fresh question")
+        run_chat_turn(mut s1, mut settings, "fresh answer")
+        // Immediately in memory (without re-reading disk), the newest talk sorts first with wall-clock time.
+        assert s1.saved.len() == 2
+        assert s1.saved[0].id != "disk-old" && s1.saved[0].updated_at == now_wall
+        assert s1.saved[1].id == "disk-old"
+        let first_id = s1.saved[0].id.clone()
+        assert is_safe_id(first_id)
+
+        // Fresh state (simulating restart at the exact same wall-clock ms) gets a distinct id and never overwrites first_id.
+        let s2 = initial()
+        visit(mut s2, .Some(page("a.api")), vals.assistant)
+        s2.open = true
+        s2.threads[s2.at].draft.set("second session")
+        run_chat_turn(mut s2, mut settings, "second answer")
+        let all = ChatStore.list("/demo", "a.api")
+        assert all.len() == 3
+        assert all.any({ t => t.id == first_id }) && all.any({ t => t.id == "disk-old" })
+        assert s2.saved[0].id != first_id && s2.saved[0].updated_at == now_wall
+    }
+}
+
+test "NewTalk, OpenTalk and Preset keep unsent draft through preview, cancel and finished answer" {
+    provide { model.contract.Secrets.Fake, ai.provider.Assistant.Fake, desktop.catalog.Catalog.Fake, ChatStore.Fake, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let vals = enabled()
+        vals.assistant.save_history = true
+        let settings = desktop.settings.initial(vals.clone())
+        let s = initial()
+        visit(mut s, .Some(page("a.api")), vals.assistant)
+        s.open = true
+        s.saved = [.{ id: "saved-1", folder: "/demo", path: "a.api", title: "old", updated_at: 10, lines: [.{ person: true, text: "old q" }, .{ person: false, text: "old a" }] }]
+        let keep = "ร่างคำถามที่ยังไม่ได้ส่ง"
+        s.threads[s.at].draft.set(keep.clone())
+
+        // NewTalk and OpenTalk preserve the unsent draft.
+        let _ = press(mut s, .NewTalk)
+        assert s.threads[s.at].draft.value == keep
+        let _ = press(mut s, .OpenTalk("saved-1"))
+        assert s.display.contains("old a") && s.threads[s.at].draft.value == keep
+
+        // Preset uses its own prompt without replacing draft; cancelling leaves draft intact.
+        let preset = presets_for(.Tests)[0]
+        assert press(mut s, .Preset { section: preset.section, prompt: preset.prompt.clone() }) is .Prepare
+        assert s.threads[s.at].draft.value == keep
+        let q1 = std.sync.Channel.new<Work>(0)
+        defer q1.release()
+        prepare(mut s, .{ input: example_input() })
+        dispatch(mut s, q1, settings.values)
+        work(q1) { move news =>
+            receive(mut s, move news, mut settings)
+            if !(s.phase is .Preparing) { q1.close() }
+        }
+        assert s.phase is .Review(_) && s.paper.text().contains("status code is 200")
+        assert s.threads[s.at].draft.value == keep
+        let _ = press(mut s, .Reject)
+        assert s.phase is .Idle && s.threads[s.at].draft.value == keep
+
+        // Completing a preset all the way to answer/diff still leaves the user's draft intact.
+        assert press(mut s, .Preset { section: preset.section, prompt: preset.prompt.clone() }) is .Prepare
+        ai.provider.AssistantControl.reply(["function tests()\n  test('200', function() end)\nend"], [])
+        let q2 = std.sync.Channel.new<Work>(0)
+        defer q2.release()
+        prepare(mut s, .{ input: example_input() })
+        dispatch(mut s, q2, settings.values)
+        work(q2) { move news =>
+            receive(mut s, move news, mut settings)
+            if s.phase is .Review(_) { let _ = press(mut s, .Send); dispatch(mut s, q2, settings.values) }
+            else if !(s.phase is .Reading(_) | .Preparing) { q2.close() }
+        }
+        assert s.phase is .Diff(_) && s.threads[s.at].draft.value == keep
+        let _ = press(mut s, .Reject)
+        assert s.threads[s.at].draft.value == keep
+
+        // Preset also sends cleanly when the user's draft is empty.
+        s.threads[s.at].draft = ui.TextField {}
+        assert press(mut s, .Preset { section: preset.section, prompt: preset.prompt.clone() }) is .Prepare
+        ai.provider.AssistantControl.reply(["function tests()\n  test('ok', function() end)\nend"], [])
+        let q3 = std.sync.Channel.new<Work>(0)
+        defer q3.release()
+        prepare(mut s, .{ input: example_input() })
+        dispatch(mut s, q3, settings.values)
+        work(q3) { move news =>
+            receive(mut s, move news, mut settings)
+            if s.phase is .Review(_) { let _ = press(mut s, .Send); dispatch(mut s, q3, settings.values) }
+            else if !(s.phase is .Reading(_) | .Preparing) { q3.close() }
+        }
+        assert s.phase is .Diff(_) && s.note.is_empty()
+    }
+}
+
+priv fn panel_draw(s: State, mut v: ui.View<Msg>) { draw(s, mut v, widget.theme.blood(), .Tests, 1280.0) }
+priv fn panel_on(mut s: State, move msg: Msg, move c: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let _ = on(mut s, move msg, mut c)
+    move c
+}
+
+test "DeleteTalk asks in the same row first, Escape says no, and ConfirmDeleteTalk removes" {
+    provide { model.contract.Secrets.Fake, ai.provider.Assistant.Fake, desktop.catalog.Catalog.Fake, ChatStore.Fake, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let vals = enabled()
+        vals.assistant.save_history = true
+        let settings = desktop.settings.initial(vals.clone())
+        ChatStore.save(Talk {
+            id: "talk-keep", folder: "/demo", path: "a.api", title: "keep me", updated_at: 50
+            lines: [.{ person: true, text: "hi" }]
+        })?
+        let s = initial()
+        visit(mut s, .Some(page("a.api")), vals.assistant)
+        s.open = true
+        let q_load = std.sync.Channel.new<Work>(0)
+        defer q_load.release()
+        run_worker_once(mut s, mut settings, q_load)
+        s.history_open = true
+
+        // First click only asks confirmation in the row; nothing is deleted yet.
+        let _ = press(mut s, .DeleteTalk("talk-keep"))
+        assert s.confirm_delete == .Some("talk-keep") && s.saved.len() == 1
+        assert ChatStore.list("/demo", "a.api").len() == 1
+
+        let sh = ui.FakeShell {}
+        let scene = ui.Scene.open<Msg>(512, 480.0, 640.0)
+        defer scene.close()
+        scene.prefer(.Instant)
+        let _ = scene.step_outline_with(s, mut sh, ui.OutlineText {}, panel_draw)
+        let bytes = std.text.from_utf8_lossy(scene.slab.v.decl.bytes)
+        assert bytes.contains("ลบถาวร") && bytes.contains("ไม่ลบ")
+
+        // Pressing Escape cancels confirmation without closing history or deleting the talk.
+        scene.input_with(mut s, .Key { key: .Escape }, panel_draw, panel_on)
+        let _ = scene.step_outline_with(s, mut sh, ui.OutlineText {}, panel_draw)
+        assert s.confirm_delete.is_none() && s.history_open && s.saved.len() == 1
+        assert ChatStore.list("/demo", "a.api").len() == 1
+
+        // Pressing Escape again closes history.
+        scene.input_with(mut s, .Key { key: .Escape }, panel_draw, panel_on)
+        assert !s.history_open
+
+        // Confirming deletes permanently.
+        s.history_open = true
+        let _ = press(mut s, .DeleteTalk("talk-keep"))
+        let _ = press(mut s, .ConfirmDeleteTalk("talk-keep"))
+        let q_del = std.sync.Channel.new<Work>(0)
+        defer q_del.release()
+        run_worker_once(mut s, mut settings, q_del)
+        assert s.saved.is_empty() && ChatStore.list("/demo", "a.api").is_empty()
+    }
+}

@@ -1,0 +1,291 @@
+namespace desktop.ai
+
+priv fn seed_talk(id: str) -> Talk {
+    Talk {
+        id: id.clone(), folder: "/demo", path: "a.api", title: "saved $id", updated_at: 100
+        lines: [.{ person: true, text: "hi" }, .{ person: false, text: "hello" }]
+    }
+}
+
+priv fn saved_settings() -> desktop.settings.Values {
+    let v = enabled()
+    v.assistant.save_history = true
+    v
+}
+
+test "LoadTalks while waiting for approval delivers talks and still answers after send" {
+    provide { model.contract.Secrets.Fake, ai.provider.Assistant.Fake, desktop.catalog.Catalog.Fake, ChatStore.Fake, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        ChatStore.save(seed_talk("t-saved"))?
+        let vals = saved_settings()
+        let settings = desktop.settings.initial(vals.clone())
+        let s = initial()
+        visit(mut s, .Some(page("a.api")), vals.assistant)
+        s.open = true
+        s.work.clear()
+        s.threads[s.at].draft.set("explain this")
+        ai.provider.AssistantControl.reply(["approved answer"], [])
+        let q = std.sync.Channel.new<Work>(0)
+        defer q.release()
+        prepare(mut s, .{ input: example_input() })
+        dispatch(mut s, q, settings.values)
+        let got_talks = false
+        work(q) { move news =>
+            let is_preview = news is .Answer { event: .Preview { .. }, .. }
+            if news is .Talks { list, .. } && list.any({ t => t.id == "t-saved" }) { got_talks = true }
+            receive(mut s, move news, mut settings)
+            if is_preview && s.phase is .Review(_) {
+                let _ = press(mut s, .ToggleHistory)
+                let _ = press(mut s, .ToggleHistory)
+                let _ = press(mut s, .Send)
+                dispatch(mut s, q, settings.values)
+                q.close()
+            }
+        }
+        assert got_talks && s.saved.any({ t => t.id == "t-saved" }) && s.saved.len() == 2
+        assert s.phase is .Idle && s.display.contains("approved answer")
+        assert ai.provider.AssistantControl.questions().len() == 1
+    }
+}
+
+test "RemoveTalk while waiting for approval deletes from ChatStore and still answers after send" {
+    provide { model.contract.Secrets.Fake, ai.provider.Assistant.Fake, desktop.catalog.Catalog.Fake, ChatStore.Fake, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let talk = seed_talk("t-drop")
+        ChatStore.save(talk.clone())?
+        let vals = saved_settings()
+        let settings = desktop.settings.initial(vals.clone())
+        let s = initial()
+        visit(mut s, .Some(page("a.api")), vals.assistant)
+        s.open = true
+        s.work.clear()
+        s.saved = [move talk]
+        s.threads[s.at].draft.set("explain after delete")
+        ai.provider.AssistantControl.reply(["after delete ok"], [])
+        let q = std.sync.Channel.new<Work>(0)
+        defer q.release()
+        prepare(mut s, .{ input: example_input() })
+        dispatch(mut s, q, settings.values)
+        let got_empty_talks = false
+        work(q) { move news =>
+            let is_preview = news is .Answer { event: .Preview { .. }, .. }
+            if news is .Talks { list, .. } && list.is_empty() { got_empty_talks = true }
+            receive(mut s, move news, mut settings)
+            if is_preview && s.phase is .Review(_) {
+                let _ = press(mut s, .DeleteTalk("t-drop"))
+                let _ = press(mut s, .ConfirmDeleteTalk("t-drop"))
+                let _ = press(mut s, .Send)
+                dispatch(mut s, q, settings.values)
+                q.close()
+            }
+        }
+        assert got_empty_talks && ChatStore.list("/demo", "a.api").is_empty()
+        assert !s.saved.any({ t => t.id == "t-drop" })
+        assert s.phase is .Idle && s.display.contains("after delete ok")
+    }
+}
+
+test "Key and Probe from settings while waiting for approval both reply and chat still answers" {
+    provide { model.contract.Secrets.Fake, ai.provider.Assistant.Fake, desktop.catalog.Catalog.Fake, ChatStore.Fake, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let vals = multi_provider_settings()
+        let settings = desktop.settings.initial(vals.clone())
+        desktop.settings.begin(mut settings)
+        let _ = desktop.settings.on(mut settings, .Section(.Assistant))
+        let _ = desktop.settings.on(mut settings, .Assistant(.SelectProfile("ep-chat")))
+        let _ = desktop.settings.key_jobs(mut settings)
+        let s = initial()
+        visit(mut s, .Some(page("a.api")), vals.assistant)
+        s.open = true
+        s.threads[s.at].draft.set("check while settings work")
+        ai.provider.AssistantControl.list([.{ id: "probed-model", name: "Probed" }])
+        ai.provider.AssistantControl.reply(["chat with settings ok"], [])
+        let q = std.sync.Channel.new<Work>(0)
+        defer q.release()
+        prepare(mut s, .{ input: example_input() })
+        dispatch(mut s, q, settings.values)
+        let got_key = false
+        let got_probe = false
+        work(q) { move news =>
+            let is_preview = news is .Answer { event: .Preview { .. }, .. }
+            if news is .Key { .. } { got_key = true }
+            if news is .Probe { .. } { got_probe = true }
+            receive(mut s, move news, mut settings)
+            if is_preview && s.phase is .Review(_) {
+                let _ = desktop.settings.on(mut settings, .Assistant(.Probe))
+                let _ = q.send(.Key(.{ turn: 7, provider: ai.provider.openai(), action: .Keep(model.Secret.new("made-up-test-key")) }))
+                dispatch_settings(mut s, mut settings, q)
+                let _ = press(mut s, .Send)
+                dispatch(mut s, q, settings.values)
+                q.close()
+            }
+        }
+        assert got_key && got_probe && ai.provider.has_key(ai.provider.openai())?
+        let ep = settings.values.assistant.profile("ep-chat").get()?
+        assert ep.models.contains("probed-model")
+        assert s.phase is .Idle && s.display.contains("chat with settings ok")
+    }
+}
+
+test "side jobs queued during first answer of tool-using chat run before second approval" {
+    provide { model.contract.Secrets.Fake, ai.provider.Assistant.Fake, desktop.catalog.Catalog.Fake, ChatStore.Fake, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        ChatStore.save(seed_talk("t-existing"))?
+        let vals = enabled()
+        let settings = desktop.settings.initial(vals.clone())
+        let s = initial()
+        visit(mut s, .Some(page("a.api")), vals.assistant)
+        s.open = true
+        s.threads[s.at].draft.set("read response and explain")
+        ai.provider.AssistantControl.reply(["reading"], [.{ name: "read_response", id: "r1", arguments: "{}" }])
+        ai.provider.AssistantControl.reply(["tool answer complete"], [])
+        let q = std.sync.Channel.new<Work>(0)
+        defer q.release()
+        prepare(mut s, .{ input: example_input() })
+        dispatch(mut s, q, settings.values)
+        let previews = 0u64
+        let got_talks = false
+        work(q) { move news =>
+            let is_preview = news is .Answer { event: .Preview { .. }, .. }
+            if news is .Talks { .. } { got_talks = true }
+            receive(mut s, move news, mut settings)
+            if is_preview && s.phase is .Review(_) {
+                previews += 1
+                let _ = press(mut s, .Send)
+                dispatch(mut s, q, settings.values)
+                if previews == 1 {
+                    let _ = q.send(.LoadTalks { folder: "/demo", path: "a.api" })
+                    let _ = q.send(.SaveTalk(seed_talk("t-during-stream")))
+                } else { q.close() }
+            }
+        }
+        assert previews == 2 && got_talks
+        assert ChatStore.list("/demo", "a.api").len() == 2
+        assert s.phase is .Idle && s.display.contains("tool answer complete")
+        assert ai.provider.AssistantControl.questions().len() == 2
+    }
+}
+
+test "Stop ends the wait while Begin and Reset arriving during wait are still run" {
+    provide { model.contract.Secrets.Fake, ai.provider.Assistant.Fake, desktop.catalog.Catalog.Fake, ChatStore.Fake, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        ChatStore.save(seed_talk("t-after-stop"))?
+        let vals = enabled()
+        let settings = desktop.settings.initial(vals.clone())
+        // 1. Stop ends the wait; a later Read is cancelled and later side jobs still run.
+        let s = initial()
+        visit(mut s, .Some(page("a.api")), vals.assistant)
+        s.open = true
+        s.threads[s.at].draft.set("will stop")
+        ai.provider.AssistantControl.reply(["should not finish"], [])
+        let q1 = std.sync.Channel.new<Work>(0)
+        defer q1.release()
+        prepare(mut s, .{ input: example_input() })
+        dispatch(mut s, q1, settings.values)
+        let got_talks = false
+        let finished = 0u64
+        work(q1) { move news =>
+            let is_preview = news is .Answer { event: .Preview { .. }, .. }
+            if news is .Talks { .. } { got_talks = true }
+            if news is .Answer { event: .Finished { .. }, .. } { finished += 1 }
+            receive(mut s, move news, mut settings)
+            if is_preview {
+                let saved_q: Option<ai.provider.Question> = match s.phase { .Review(q) => .Some(q.clone()), _ => .None }
+                if saved_q is .Some(q) {
+                    let _ = press(mut s, .Stop)
+                    dispatch(mut s, q1, settings.values)
+                    ai.provider.Assistant.set(.{ on: true })
+                    let stray = ai.provider.Assistant.ask(q.clone())
+                    let _ = q1.send(.Read(stray))
+                    let _ = q1.send(.LoadTalks { folder: "/demo", path: "a.api" })
+                    q1.close()
+                }
+            }
+        }
+        assert got_talks && finished == 0 && s.phase is .Idle
+
+        // 2. A second Begin arriving without Stop ends the first wait and is still executed.
+        let s2 = initial()
+        visit(mut s2, .Some(page("a.api")), vals.assistant)
+        s2.open = true
+        s2.threads[s2.at].draft.set("first question")
+        let q2 = std.sync.Channel.new<Work>(0)
+        defer q2.release()
+        prepare(mut s2, .{ input: example_input() })
+        let first_serial = s2.serial
+        dispatch(mut s2, q2, settings.values)
+        let second_serial = 0u64
+        let saw_second_preview = false
+        work(q2) { move news =>
+            match news {
+                .Answer { serial, event: .Preview { .. } } => {
+                    if serial == first_serial {
+                        s2.phase = .Idle
+                        s2.threads[s2.at].draft.set("second question")
+                        prepare(mut s2, .{ input: example_input() })
+                        second_serial = s2.serial
+                        dispatch(mut s2, q2, settings.values)
+                        q2.close()
+                    } else if serial == second_serial { saw_second_preview = true }
+                }
+                _ => {}
+            }
+        }
+        assert saw_second_preview
+
+        // 3. Complete runs side jobs while waiting and still finishes the approved completion.
+        let s3 = initial()
+        visit(mut s3, .Some(page("a.api")), vals.assistant)
+        s3.open = true
+        let _ = press(mut s3, .Mode(.Complete))
+        ai.provider.AssistantControl.reply(["42"], [])
+        let q3 = std.sync.Channel.new<Work>(0)
+        defer q3.release()
+        prepare(mut s3, .{ input: example_input(), cursor: .Some(.{ before: "local n = " }) })
+        dispatch(mut s3, q3, settings.values)
+        let comp_talks = false
+        work(q3) { move news =>
+            let is_preview = news is .Answer { event: .Preview { .. }, .. }
+            if news is .Talks { .. } { comp_talks = true }
+            receive(mut s3, move news, mut settings)
+            if is_preview && s3.phase is .Review(_) {
+                let _ = q3.send(.LoadTalks { folder: "/demo", path: "a.api" })
+                let _ = press(mut s3, .Send)
+                dispatch(mut s3, q3, settings.values)
+                q3.close()
+            }
+        }
+        assert comp_talks && s3.ghost == "42"
+
+        // 4. Reset arriving directly during complete wait clears cache instead of being dropped.
+        let s4 = initial()
+        visit(mut s4, .Some(page("a.api")), vals.assistant)
+        s4.open = true
+        let _ = press(mut s4, .Mode(.Complete))
+        ai.provider.AssistantControl.reply(["77"], [])
+        let q4 = std.sync.Channel.new<Work>(0)
+        defer q4.release()
+        prepare(mut s4, .{ input: example_input(), cursor: .Some(.{ before: "local n = " }) })
+        dispatch(mut s4, q4, settings.values)
+        let stage = 0u64
+        let reset_repreviewed = false
+        work(q4) { move news =>
+            let is_preview = news is .Answer { event: .Preview { .. }, .. }
+            let is_ghost = news is .Answer { event: .Ghost(_), .. }
+            receive(mut s4, move news, mut settings)
+            if stage == 0 && is_preview && s4.phase is .Review(_) {
+                let _ = press(mut s4, .Send)
+                dispatch(mut s4, q4, settings.values)
+            } else if stage == 0 && is_ghost {
+                stage = 1
+                let _ = press(mut s4, .Mode(.Complete))
+                prepare(mut s4, .{ input: example_input(), cursor: .Some(.{ before: "local m = " }) })
+                dispatch(mut s4, q4, settings.values)
+            } else if stage == 1 && is_preview {
+                stage = 2
+                let _ = q4.send(.Reset)
+                s4.phase = .Idle
+                s4.mode = .Complete
+                prepare(mut s4, .{ input: example_input(), cursor: .Some(.{ before: "local n = " }) })
+                dispatch(mut s4, q4, settings.values)
+                q4.close()
+            } else if stage == 2 && is_preview { reset_repreviewed = true }
+        }
+        assert reset_repreviewed
+    }
+}

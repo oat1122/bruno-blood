@@ -10,6 +10,8 @@ pub fn stop(mut s: State) {
     s.ghost = ""
     s.stream = ""
     s.note = ""
+    s.pending_person = ""
+    s.preset_words = ""
     s.mode = .Chat
     s.paper = widget.editor.core.State.new("")
     transcript(mut s)
@@ -17,9 +19,19 @@ pub fn stop(mut s: State) {
 
 /// Change the active request without carrying over drafts, approvals or completions.
 pub fn visit(mut s: State, move page: Option<Page>, options: desktop.settings.Assistant) {
-    if s.page == page && s.options == options { return }
+    if s.width_drag.is_none() && options.panel_width >= MIN_WIDTH.to_u32() && options.panel_width <= MAX_WIDTH.to_u32() {
+        s.width = options.panel_width.to_f32()
+    }
+    if s.page == page && s.options.same_runtime(options) {
+        s.options = options.clone()
+        return
+    }
     stop(mut s)
     s.sent = ""
+    s.history_open = false
+    s.confirm_delete = .None
+    s.model_picker = false
+    s.saved = []
     s.options = options.clone()
     s.page = move page
     s.work.push(.Reset)
@@ -29,6 +41,7 @@ pub fn visit(mut s: State, move page: Option<Page>, options: desktop.settings.As
     s.at = at
     s.prose = widget.prose.State.new()
     s.back = 0
+    if options.save_history { s.work.push(.LoadTalks { folder: p.folder.clone(), path: p.path.clone() }) }
     transcript(mut s)
 }
 
@@ -42,11 +55,19 @@ pub fn prepare(mut s: State, move context: Context) {
     }
     let t = s.threads[s.at]
     let plan = Plan { page: page.clone(), mode: s.mode, options: s.options.clone(), context, history: t.lines.clone(),
-        words: if s.mode is .Complete { "" } else { t.draft.value.trim().clone() } }
+        words: if s.mode is .Complete { "" } else if !s.preset_words.is_empty() { s.preset_words.clone() } else { t.draft.value.trim().clone() } }
     s.serial += 1
     s.phase = .Preparing
     s.note = ""
     s.work.push(.Begin { serial: s.serial, plan: Box.new(move plan) })
+}
+
+priv fn apply_setup(mut s: State, settings: desktop.settings.Values) needs { ai.provider.Assistant } {
+    let setup = ai.provider.Setup { on: true }
+    desktop.settings.choose(settings, mut setup.route)
+    setup.route.ca_path = settings.ca_path.clone()
+    s.enabled = true
+    ai.provider.Assistant.set(move setup)
 }
 
 /// Start only the exact reviewed question. No blocking reads here.
@@ -59,15 +80,22 @@ pub fn dispatch(mut s: State, queue: std.sync.Channel<Work>, settings: desktop.s
     for job in move std.mem.take(mut s.work) { let _ = queue.send(move job) }
     if !(s.phase is .Approved(_)) { return }
     let .Approved(q) = move std.mem.replace(mut s.phase, .Idle) else { return }
-    if !settings.assistant.on || settings.assistant != s.options { return }
-    let setup = ai.provider.Setup { on: true }
-    desktop.settings.choose(settings, mut setup.route)
-    setup.route.ca_path = settings.ca_path.clone()
-    s.enabled = true
-    ai.provider.Assistant.set(move setup)
+    if !settings.assistant.on || !settings.assistant.same_runtime(s.options) { return }
+    apply_setup(mut s, settings)
     let id = ai.provider.Assistant.ask(move q)
     s.phase = .Reading(id)
     let _ = queue.send(.Read(id))
+}
+
+/// Dispatch AI chat/completion work, Keychain operations, and provider connection probes.
+pub fn dispatch_settings(mut s: State, mut settings: desktop.settings.State, queue: std.sync.Channel<Work>) needs { ai.provider.Assistant } {
+    dispatch(mut s, queue, settings.values)
+    for job in move desktop.settings.key_jobs(mut settings) { let _ = queue.send(.Key(move job)) }
+    let probes = desktop.settings.probe_jobs(mut settings)
+    if !probes.is_empty() && settings.values.assistant.on {
+        apply_setup(mut s, settings.values)
+        for job in move probes { let _ = queue.send(.Probe(move job)) }
+    }
 }
 
 /// Route a panel event. Links in generated Markdown never open anything.
@@ -76,27 +104,61 @@ pub fn on(mut s: State, move m: Msg, mut c: ui.Cmds<Msg>) -> Action {
     if m is .Toggle {
         if !s.options.on { return .Configure }
         s.open = !s.open
-        if !s.open { stop(mut s) }
+        if !s.open { stop(mut s); s.history_open = false; s.confirm_delete = .None; s.model_picker = false }
         return .None
     }
     if s.page.is_none() || !s.options.on { return .None }
-    match move m {
+    match m {
+        .Resize { msg, available } => return resize_panel(mut s, msg, available)
+        .Preset { section: sec, prompt: text } => {
+            stop(mut s)
+            s.open = true
+            s.history_open = false
+            s.confirm_delete = .None
+            s.model_picker = false
+            s.mode = .Generate(sec)
+            s.preset_words = text.clone()
+            return .Prepare
+        }
         .Mode(mode) => {
             stop(mut s)
             s.open = true
+            s.history_open = false
+            s.confirm_delete = .None
+            s.model_picker = false
             s.mode = mode
             if mode is .Complete { return .Prepare }
         }
+        .ToggleHistory => {
+            s.history_open = !s.history_open
+            s.confirm_delete = .None
+            s.model_picker = false
+            if s.history_open {
+                if s.page is .Some(p) { s.work.push(.LoadTalks { folder: p.folder.clone(), path: p.path.clone() }) }
+            }
+        }
+        .ToggleModels => { s.model_picker = !s.model_picker; s.history_open = false; s.confirm_delete = .None }
+        .PickModel { provider, model } => {
+            s.model_picker = false
+            return .ChatModel { provider: provider.clone(), model: model.clone() }
+        }
+        .NewTalk => start_new_talk(mut s)
+        .OpenTalk(id) => open_saved_talk(mut s, id)
+        .DeleteTalk(id) => ask_delete_talk(mut s, id, mut c)
+        .ConfirmDeleteTalk(id) => confirm_delete_talk(mut s, id)
+        .CancelDeleteTalk => s.confirm_delete = .None
         .Write(change) if s.phase is .Idle => { let _ = s.threads[s.at].draft.apply_change(change) }
         .Inspect if !(s.phase is .Review(_)) && !s.sent.is_empty() => {
             s.inspect = !s.inspect
+            s.history_open = false
+            s.model_picker = false
             if s.inspect { s.paper = paper(s.sent) }
             else if s.phase is .Diff(e) { s.paper = paper(e.shown) }
         }
         .Preview if s.phase is .Idle => return .Prepare
         .Send if s.phase is .Review(_) => {
             let .Review(q) = move std.mem.replace(mut s.phase, .Idle) else { return .None }
-            if !(s.mode is .Complete) && s.threads[s.at].draft.value.trim().is_empty() && s.stream.is_empty() {
+            if !(s.mode is .Complete) && s.preset_words.is_empty() && s.threads[s.at].draft.value.trim().is_empty() && s.stream.is_empty() {
                 s.phase = .Review(move q)
                 s.note = "พิมพ์คำถามก่อนส่ง"
                 return .None

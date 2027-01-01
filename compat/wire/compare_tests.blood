@@ -1,0 +1,142 @@
+namespace wire
+
+priv struct Summary {
+    total: u64 = 0
+    equal: u64 = 0
+    on_purpose: u64 = 0
+    differs: u64 = 0
+    no_golden: u64 = 0
+    bad_goldens: u64 = 0
+    send_failures: u64 = 0
+    worker_ok: bool = false
+    report: str = ""
+}
+
+@timeout(ms: 120000)
+test "wire bytes match Bruno goldens or documented differences" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, model.contract.Files.Fake, request.cookie.Cookies.Memory } {
+        let wire_dir = locate_wire_dir()?
+        let allowed = load_allowed("$wire_dir/differences.md")?
+        let (recorded, worker_ok) = run_all(wire_dir)?
+        assert model.contract.FilesControl.trashed().is_empty()
+        let s = Summary { worker_ok }
+        for rec in recorded {
+            s.total += 1
+            if !rec.failed.is_empty() || rec.hops.is_empty() {
+                s.send_failures += 1
+                s.report.push("SEND_FAIL ${rec.name} | hops=${rec.hops.len()} ${rec.failed}\n")
+                continue
+            }
+            let gpath = "$wire_dir/goldens/${rec.name}.wire"
+            match load_golden(gpath) {
+                .Missing => {
+                    s.no_golden += 1
+                    let preview = preview_hops(rec.hops)
+                    s.report.push("NO_GOLDEN ${rec.name} (${rec.hops.len()} hop) | $preview\n")
+                }
+                .Bad(why) => {
+                    s.bad_goldens += 1
+                    s.differs += 1
+                    s.report.push("DIFF ${rec.name} | bad golden: $why\n")
+                }
+                .Found(hops) => {
+                    let diffs = compare_hops(rec.hops, hops)
+                    match judge(rec.name, move diffs, allowed) {
+                        .Equal => {
+                            s.equal += 1
+                                            s.report.push("EQUAL ${rec.name}\n")
+                        }
+                        .OnPurpose(list) => {
+                            s.on_purpose += 1
+                            let tags = std.text.join([d.tag.clone() for d in list], ", ")
+                            s.report.push("PURPOSE ${rec.name} | $tags\n")
+                        }
+                        .Differs(list) => {
+                            s.differs += 1
+                            for d in list {
+                                s.report.push("DIFF ${rec.name} | ${d.tag} | ${d.detail}\n")
+                            }
+                        }
+                        .NoGolden => { s.no_golden += 1 }
+                    }
+                }
+            }
+        }
+        std.sys.Stdio.write_out(s.report)?
+        std.sys.Stdio.write_out("wire summary: total=${s.total} | equal=${s.equal} | differs on purpose=${s.on_purpose} | differs=${s.differs} | no golden=${s.no_golden}\n")?
+        assert s.worker_ok
+        assert s.total >= 60
+        assert s.send_failures == 0
+        assert s.bad_goldens == 0
+        assert s.no_golden == 0
+        assert s.differs == 0
+    }
+}
+
+@timeout(ms: 120000)
+test "changing one byte of a golden reports differs" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, model.contract.Files.Fake, request.cookie.Cookies.Memory } {
+        let wire_dir = locate_wire_dir()?
+        let allowed = load_allowed("$wire_dir/differences.md")?
+        let (recorded, worker_ok) = run_all(wire_dir)?
+        assert worker_ok
+        let checked: u64 = 0
+        for rec in recorded {
+            if rec.name != "01-methods/get-plain" && rec.name != "03-headers/order" && rec.name != "04-body/json-plain" {
+                continue
+            }
+            let .Found(hops) = load_golden("$wire_dir/goldens/${rec.name}.wire") else {
+                std.r#test.fail_msg("no golden for ${rec.name}")
+                return
+            }
+            let clean = judge(rec.name, compare_hops(rec.hops, hops.clone()), allowed)
+            assert clean is .Equal
+
+            // Flip exactly one byte in each golden (target byte, header byte, or UTF-8 Thai body byte).
+            let mutated = hops.clone()
+            let raw = mutated[0].clone()
+            let flip_at = if rec.name == "01-methods/get-plain" {
+                std.bytes.find(raw, 0, raw.len(), "/wire/get") + 7
+            } else if rec.name == "03-headers/order" {
+                std.bytes.find(raw, 0, raw.len(), "X-Third: 3") + 9
+            } else {
+                raw.len() - 4
+            }
+            raw[flip_at] = if raw[flip_at] == 120u8 { 121u8 } else { 120u8 }
+            mutated[0] = move raw
+            let after = judge(rec.name, compare_hops(rec.hops, mutated), allowed)
+            assert after is .Differs(_)
+            checked += 1
+        }
+        assert checked == 3
+    }
+}
+
+test "comparator normalizes auto multipart boundary and axios auto-header order while enforcing exact bytes" {
+    let mp_body_g = "----------------------------111122223333444455556666\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nสวัสดี\r\n----------------------------111122223333444455556666--\r\n"
+    let mp_body_o = "----------------------------abcdef0123456789abcdef01\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nสวัสดี\r\n----------------------------abcdef0123456789abcdef01--\r\n"
+    let gold_auto = std.bytes.of_str(
+        "POST /wire/multipart HTTP/1.1\r\nAccept: application/json, text/plain, */*\r\nContent-Type: multipart/form-data; boundary=--------------------------111122223333444455556666\r\nUser-Agent: bruno-runtime/1.16.0\r\nContent-Length: ${mp_body_g.len()}\r\nAccept-Encoding: gzip, compress, deflate, br\r\nHost: 127.0.0.1:<port>\r\nConnection: keep-alive\r\n\r\n$mp_body_g"
+    )
+    let ours_auto = std.bytes.of_str(
+        "POST /wire/multipart HTTP/1.1\r\nAccept: application/json, text/plain, */*\r\nContent-Type: multipart/form-data; boundary=--------------------------abcdef0123456789abcdef01\r\nUser-Agent: bruno-runtime/1.16.0\r\nAccept-Encoding: gzip, compress, deflate, br\r\nConnection: keep-alive\r\nHost: 127.0.0.1:<port>\r\nContent-Length: ${mp_body_o.len()}\r\n\r\n$mp_body_o"
+    )
+    let mp_o: Vec<Vec<u8>> = [ours_auto]
+    let mp_g: Vec<Vec<u8>> = [gold_auto]
+    assert judge("mp", compare_hops(mp_o, mp_g), []) is .Equal
+
+    let h1: Vec<Vec<u8>> = [std.bytes.of_str("GET /a HTTP/1.1\r\nX-A: 1\r\nX-B: 2\r\nHost: 127.0.0.1:<port>\r\n\r\n")]
+    let h2: Vec<Vec<u8>> = [std.bytes.of_str("GET /a HTTP/1.1\r\nX-B: 2\r\nX-A: 1\r\nHost: 127.0.0.1:<port>\r\n\r\n")]
+    let swap_diffs = compare_hops(h1, h2)
+    assert judge("swap", swap_diffs.clone(), []) is .Differs(_)
+    let allow_swap: Vec<AllowRule> = [AllowRule { case_name: "swap", tag: "hop 0 user-headers" }]
+    assert judge("swap", move swap_diffs, allow_swap) is .OnPurpose(_)
+
+    let c1: Vec<Vec<u8>> = [std.bytes.of_str(
+        "POST /b HTTP/1.1\r\nContent-Type: multipart/mixed; boundary=wire-custom\r\nContent-Length: 30\r\nHost: 127.0.0.1:<port>\r\n\r\n--wire-custom\r\n--wire-custom--"
+    )]
+    let c2: Vec<Vec<u8>> = [std.bytes.of_str(
+        "POST /b HTTP/1.1\r\nContent-Type: multipart/mixed; boundary=wire-custon\r\nContent-Length: 30\r\nHost: 127.0.0.1:<port>\r\n\r\n--wire-custon\r\n--wire-custon--"
+    )]
+    assert judge("custom", compare_hops(c1, c2), []) is .Differs(_)
+}

@@ -1,5 +1,8 @@
 namespace desktop.shell
 
+/// Pause duration before automatic Lua completion prepares a preview (when enabled).
+priv const COMPLETE_PAUSE_NS: u64 = 1_200_000_000
+
 priv fn ai_msg(move msg: desktop.ai.Msg) -> Msg { .Ai(move msg) }
 
 priv fn ai_page(s: State) -> Option<desktop.ai.Page> {
@@ -11,6 +14,9 @@ priv fn ai_page(s: State) -> Option<desktop.ai.Page> {
 priv fn follow_ai(mut s: State) {
     let page = if s.settings.values.assistant.on { ai_page(s) } else { Option<desktop.ai.Page>.None }
     desktop.ai.visit(mut s.assistant, move page, s.settings.values.assistant)
+    if !s.settings.values.assistant.on || !s.settings.values.assistant.completion || !s.settings.values.assistant.auto_complete {
+        s.complete_at = .None
+    }
 }
 
 priv fn ai_veil(mut s: State, move veil: request.send.Veil) {
@@ -31,13 +37,14 @@ priv fn ai_changes(mut s: State, changes: Vec<model.contract.VarChange>) {
 }
 
 priv fn ai_input(s: State, i: u64) -> ai.redact.Input {
-    let names = s.settings.values.assistant.hidden.split(",")
+    let a = s.settings.values.assistant
     let layers = in_use(s)
     layers.push(.{ level: .Collection, variables: s.workspace.collection.defaults.pre_vars.clone() })
     layers.push(.{ level: .Runtime, variables: s.runtime.clone() })
     let input = ai.redact.Input {
-        request: s.documents[i].editor.document.clone(), items: s.tree.items.clone(), layers,
-        learned: s.learned.clone(), heard: s.heard.clone(), custom_headers: names.clone(), custom_variables: names
+        request: s.documents[i].editor.document.clone(), items: s.tree.items.clone(), layers
+        learned: s.learned.clone(), heard: s.heard.clone()
+        custom_headers: a.custom_headers(), custom_variables: a.custom_variables(), scope: a.scope
     }
     // Nobody marked these as secret. A short one is a word or a number, and without those there is no text left to send.
     for v in s.runtime { if request.vars.is_long(v.value) { input.learned.push(model.Secret.new(v.value.clone())) } }
@@ -57,17 +64,29 @@ priv fn ai_input(s: State, i: u64) -> ai.redact.Input {
 priv fn ai_event(mut s: State, move msg: desktop.ai.Msg, mut c: ui.Cmds<Msg>) {
     follow_ai(mut s)
     let .Some(i) = document(s, s.tabs.active) else { return }
-    if msg is .Toggle | .Mode(_) && s.variables.open { flip_variables(mut s, mut c) }
+    if msg is .Toggle | .Mode(_) | .Preset { .. } && s.variables.open { flip_variables(mut s, mut c) }
     if (msg is .Send && s.assistant.mode is .Complete) || msg is .Mode(.Complete) { c.focus(code_id(s)) }
     let focus = (msg is .Toggle | .Mode(_)) && !(msg is .Mode(.Complete))
     let action = scoped(mut c, ai_msg) { mut child => desktop.ai.on(mut s.assistant, move msg, mut child) }
     match move action {
         .Configure => {
+            s.complete_at = .None
             desktop.ai.stop(mut s.assistant)
             edit_settings(mut s, mut c)
             setting(mut s, .Section(.Assistant), mut c)
         }
+        .Width(w) => {
+            s.settings.values.assistant.panel_width = w
+            s.settings.unsaved = true
+        }
+        .ChatModel { provider, model } => {
+            s.settings.values.assistant.chat_provider = move provider
+            s.settings.values.assistant.chat_model = move model
+            s.settings.unsaved = true
+            follow_ai(mut s)
+        }
         .Prepare => {
+            s.complete_at = .None
             let context = desktop.ai.Context { input: ai_input(s, i) }
             if s.assistant.mode is .Complete {
                 let e = s.documents[i].editor.editor
@@ -105,6 +124,31 @@ priv fn can_complete(s: State, i: u64) -> bool {
         e.is_script() && !e.editor.is_composing() && !e.is_behind() && pick.anchor == pick.head && !s.assist.is_open() && is_clear(s)
 }
 
+priv fn schedule_complete(mut s: State, id: model.Id, msg: desktop.request.http.Msg) {
+    let a = s.settings.values.assistant
+    if !a.on || !a.completion || !a.auto_complete || id != s.tabs.active { return }
+    let .Code(m) = msg else { return }
+    if m is .Composing { .. } | .Press { .. } { s.complete_at = .None; return }
+    if !(m is .Typed { .. } | .Key { .. }) { return }
+    if m is .Key { key: .Escape | .Tab, .. } { s.complete_at = .None; return }
+    let .Some(i) = document(s, id) else { s.complete_at = .None; return }
+    let e = s.documents[i].editor
+    if is_trusted(s) && e.is_script() && !e.editor.is_composing() && !s.assist.is_open() && is_clear(s) && s.assistant.is_idle() {
+        s.complete_at = .Some(s.now + COMPLETE_PAUSE_NS)
+    } else { s.complete_at = .None }
+}
+
+priv fn trigger_auto_complete(mut s: State, due: u64, mut c: ui.Cmds<Msg>) {
+    if s.complete_at != .Some(due) { return }
+    s.complete_at = .None
+    let a = s.settings.values.assistant
+    if !a.on || !a.completion || !a.auto_complete || !s.assistant.is_idle() { return }
+    let .Some(i) = document(s, s.tabs.active) else { return }
+    if !can_complete(s, i) { return }
+    if s.documents[i].editor.editor.selection().head < 3 { return }
+    ai_event(mut s, .Mode(.Complete), mut c)
+}
+
 priv fn current_ghost(s: State, i: u64) -> bool {
     let e = s.documents[i].editor.editor
     can_complete(s, i) && e.revision() == s.assistant.revision && e.selection().head == s.assistant.caret
@@ -120,10 +164,12 @@ priv fn ai_key(mut s: State, msg: Msg) -> bool {
             desktop.request.http.complete(mut s.documents[i].editor, at, at, s.assistant.ghost)
             edited(mut s, id)
             s.assistant.ghost = ""
+            s.complete_at = .None
             return true
         }
+        s.complete_at = .None
         desktop.ai.stop(mut s.assistant)
-    } else if msg is .Bar(_) | .Assist(_) { desktop.ai.stop(mut s.assistant) }
+    } else if msg is .Bar(_) | .Assist(_) { s.complete_at = .None; desktop.ai.stop(mut s.assistant) }
     false
 }
 

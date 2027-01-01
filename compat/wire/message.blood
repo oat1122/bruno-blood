@@ -1,0 +1,151 @@
+namespace wire
+
+priv struct Header {
+    name: Vec<u8>
+    value: Vec<u8>
+}
+
+priv struct Message {
+    request_line: Vec<u8>
+    headers: Vec<Header>
+    body: Vec<u8>
+    framing_error: str = ""
+}
+
+priv fn replace_bytes(src: [u8], needle: [u8], with_text: [u8]) -> Vec<u8> {
+    if needle.len == 0 { return src.to_vec() }
+    let out = std.bytes.Bytes.with_capacity(src.len)
+    let at: u64 = 0
+    while at < src.len {
+        let hit = std.bytes.find(src, at, src.len, needle)
+        out.push_bytes(src[at..hit])
+        if hit == src.len { break }
+        out.push_bytes(with_text)
+        at = hit + needle.len
+    }
+    out.into_vec()
+}
+
+/// Replaces ephemeral loopback ports only in the header section, leaving binary bodies intact.
+priv fn normalize_ports(raw: [u8], primary_port: u16, other_port: u16) -> Vec<u8> {
+    let split = std.bytes.find(raw, 0, raw.len, "\r\n\r\n")
+    let head = replace_bytes(raw[..split], "127.0.0.1:$primary_port", "127.0.0.1:<port>")
+    head = replace_bytes(head, "localhost:$other_port", "localhost:<other-port>")
+    head = replace_bytes(head, "127.0.0.1:$other_port", "127.0.0.1:<other-port>")
+    let out = std.bytes.Bytes.with_capacity(head.len() + (raw.len - split))
+    out.push_bytes(head)
+    out.push_bytes(raw[split..])
+    out.into_vec()
+}
+
+priv fn is_auto_boundary(token: [u8]) -> bool {
+    if token.len < 36 || !std.bytes.starts_with(token, "--------------------") { return false }
+    for b in token {
+        let ok = b == 45 || (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn auto_boundary_of(headers: Vec<Header>) -> Option<Vec<u8>> {
+    for h in headers {
+        if !std.bytes.eq_ignore_ascii_case(h.name, 0, h.name.len(), "content-type") { continue }
+        let val = h.value.view_of()
+        let lower = std.text.ascii_lower_str(std.text.from_utf8_lossy(val))
+        if !lower.starts_with("multipart/") { continue }
+        let pos = std.bytes.find(lower, 0, lower.len(), "boundary=")
+        if pos == lower.len() { continue }
+        let start = pos + 9
+        let end = std.bytes.find_byte(val, start, val.len, 59)
+        let tok = std.bytes.trim_ascii(val[start..end])
+        if tok.len >= 2 && tok[0] == 34 && tok[tok.len - 1] == 34 { tok = tok[1..tok.len - 1] }
+        if is_auto_boundary(tok) { return .Some(tok.to_vec()) }
+    }
+    .None
+}
+
+priv fn parse_message(raw: [u8]) -> Message {
+    let split = std.bytes.find(raw, 0, raw.len, "\r\n\r\n")
+    if split == raw.len {
+        return Message { request_line: [], headers: [], body: [], framing_error: "missing CRLFCRLF terminator" }
+    }
+    let line_end = std.bytes.find(raw, 0, split, "\r\n")
+    let request_line = raw[..line_end].to_vec()
+    let headers: Vec<Header> = []
+    let at = if line_end < split { line_end + 2 } else { split }
+    let framing_error = ""
+    let declared_len: Option<u64> = .None
+    while at < split {
+        let end = std.bytes.find(raw, at, split, "\r\n")
+        let line = raw[at..end]
+        at = if end < split { end + 2 } else { split }
+        let colon = std.bytes.find_byte(line, 0, line.len, 58)
+        if colon == line.len {
+            framing_error = "header line without colon"
+            break
+        }
+        let name = line[..colon].to_vec()
+        let vstart = if colon + 1 < line.len && line[colon + 1] == 32 { colon + 2 } else { colon + 1 }
+        let value = line[vstart..].to_vec()
+        if std.bytes.eq_ignore_ascii_case(name, 0, name.len(), "content-length") {
+            let cur: u64 = 0
+            let trimmed = std.bytes.trim_ascii(value)
+            let parsed: Option<u64> = try std.bytes.parse_u64(trimmed, 10, mut cur)
+            if parsed is .Some(n) && cur == trimmed.len {
+                declared_len = .Some(n)
+            } else {
+                framing_error = "invalid Content-Length value"
+            }
+        }
+        headers.push(Header { name, value })
+    }
+    let body = raw[split + 4..].to_vec()
+    if framing_error.is_empty() && declared_len is .Some(n) && n != body.len() {
+        framing_error = "Content-Length $n does not match body length ${body.len()}"
+    }
+    if framing_error.is_empty() && auto_boundary_of(headers) is .Some(tok) {
+        let mark: Vec<u8> = std.bytes.of_str("<boundary>")
+        let old_len = body.len()
+        let open_old = std.bytes.Bytes.new()
+        open_old.push_str("--")
+        open_old.push_bytes(tok)
+        body = replace_bytes(body, open_old.view_of(), "--<boundary>")
+        for h in mut headers {
+            if std.bytes.eq_ignore_ascii_case(h.name, 0, h.name.len(), "content-type") {
+                h.value = replace_bytes(h.value, tok, mark)
+            } else if std.bytes.eq_ignore_ascii_case(h.name, 0, h.name.len(), "content-length") && body.len() != old_len {
+                h.value = std.bytes.of_str("${body.len()}")
+            }
+        }
+    }
+    Message { request_line, headers, body, framing_error }
+}
+
+priv fn show_bytes(data: [u8]) -> str {
+    let out = ""
+    for b in data {
+        if b >= 32 && b <= 126 { out.push_byte(b) }
+        else if b == 13 { out.push("\\r") }
+        else if b == 10 { out.push("\\n") }
+        else if b == 9 { out.push("\\t") }
+        else { out.push("\\x"); std.text.push_hex_u64_upper(mut out, b.to_u64(), 2) }
+    }
+    out
+}
+
+priv fn header_summary(list: Vec<Header>) -> str {
+    let parts = ["${show_bytes(h.name)}: ${show_bytes(h.value)}" for h in list]
+    std.text.join(parts, "; ")
+}
+
+priv fn preview_hops(hops: Vec<Vec<u8>>) -> str {
+    let parts: Vec<str> = []
+    for i in 0u64..hops.len() {
+        let m = parse_message(hops[i])
+        let head = show_bytes(m.request_line)
+        let hdrs = header_summary(m.headers)
+        let body = show_bytes(m.body)
+        parts.push("h$i=[$head | $hdrs | body(${m.body.len()})=$body]")
+    }
+    std.text.join(parts, " -> ")
+}
