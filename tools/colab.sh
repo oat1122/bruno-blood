@@ -13,7 +13,15 @@ cd "$root" || exit 1
 # Colab รับ ssh ได้ทีละสาย
 on() { lockf -s -k "$line" colab ssh -s "$vm" -- "$1" </dev/null; }
 say() { echo "colab: $*" >&2; }
-alive() { for _ in 1 2 3; do colab status -s "$vm" 2>&1 | grep -q "Hardware:" && return; sleep 3; done; return 1; }
+# คำสั่ง status พลาดเป็นบางครั้งทั้งที่เครื่องเปิดอยู่
+alive() {
+    for _ in 1 2 3 4 5 6 7 8; do
+        was=$(colab status -s "$vm" 2>&1)
+        case $was in *Hardware:*) return ;; *"not found"* | *"No active"*) break ;; esac
+        sleep 5
+    done
+    say "$was"; return 1
+}
 
 up() {
     alive || colab new -s "$vm" --high-mem >&2 || { say "เปิดเครื่องไม่ได้ ดู colab sessions"; exit 75; }
