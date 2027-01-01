@@ -24,7 +24,7 @@ priv fn run_scripted_grpc(
         scope {
             let reader = fork {
                 if (try line_ch.recv()) is .Ok(read) {
-                    desktop.request.grpc.listen_scripted(kit, board, move read, stop, { => 0u64 }) { move news =>
+                    desktop.request.grpc.listen_scripted(.Some(kit), board, move read, stop, { => 0u64 }) { move news =>
                         let _ = news_ch.send(move news)
                     }
                 }
@@ -131,7 +131,7 @@ priv fn cancel_scripted_grpc(
         scope {
             let reader = fork {
                 if (try line_ch.recv()) is .Ok(read) {
-                    desktop.request.grpc.listen_scripted(kit, board, move read, stop, { => 0u64 }) { move news =>
+                    desktop.request.grpc.listen_scripted(.Some(kit), board, move read, stop, { => 0u64 }) { move news =>
                         let _ = news_ch.send(move news)
                     }
                 }
@@ -188,5 +188,157 @@ test "desktop gRPC hook delivers after_call_end Review after user cancellation" 
         let a = s.documents[0].editor.rpc[0].answer
         std.test.assert_eq_str("cancel print", std.text.join(a.findings.printed, ","), "cancel-status:1")
         assert s.runtime.any({ v => v.name == "cancelled_ok" && v.value == "yes" })
+    }
+}
+
+priv fn exercise_no_kit_calls(
+    mut s: State, mut c: ui.Cmds<Msg>, hub: request.grpc.Hub, stand: net.grpc.call.peer.Stand
+) needs {
+    std.sys.Clock, std.tasks.Tasks, runner.pipeline.Outside, Folders, desktop.response.SavePanel, desktop.response.body.Pictures
+    model.contract.Files, desktop.catalog.Catalog, request.send.Sends, std.r#test.Asserts
+} {
+    let board = runner.grpc.Board.new()
+    defer board.release()
+    let stop = std.sync.Atomic.new(false)
+    let id = s.tabs.active
+    provide { request.grpc.Calls.Live(hub) } {
+        rpc_event(mut s, id, .Choose, mut c)
+        // 1. Direct call to `listen` with a scripted Read refuses in Thai and sends nothing.
+        on(mut s, .Send(id), mut c)
+        settle(mut s, mut c)
+        let calls1 = rpc_calls(mut s)
+        let (from1, line1) = calls1.pop() ?? { assert false; return }
+        desktop.request.grpc.listen(line1, { => 0u64 }) { move news => rpc_heard(mut s, from1, move news, mut c) }
+        assert stand.seen().is_empty()
+        assert s.documents[0].editor.rpc[0].answer.problem.contains("เตรียมตัวรันสคริปต์ไม่สำเร็จ")
+        assert s.documents[0].editor.rpc[0].answer.findings.problems.any({ p => p.contains("เตรียมตัวรันสคริปต์ไม่สำเร็จ") })
+
+        // 2. `listen_scripted` with `kit = .None` (Kit.new() failed) also refuses scripted call and sends nothing.
+        on(mut s, .Send(id), mut c)
+        settle(mut s, mut c)
+        let calls2 = rpc_calls(mut s)
+        let (from2, line2) = calls2.pop() ?? { assert false; return }
+        desktop.request.grpc.listen_scripted(.None, board, move line2, stop, { => 0u64 }) { move news => rpc_heard(mut s, from2, move news, mut c) }
+        assert stand.seen().is_empty()
+        assert s.documents[0].editor.rpc[0].answer.problem.contains("เตรียมตัวรันสคริปต์ไม่สำเร็จ")
+
+        // 3. Plain call with `kit = .None` still succeeds as today.
+        s.documents[0].editor.document.script.lua = ""
+        on(mut s, .Send(id), mut c)
+        settle(mut s, mut c)
+        let calls3 = rpc_calls(mut s)
+        let (from3, line3) = calls3.pop() ?? { assert false; return }
+        desktop.request.grpc.listen_scripted(.None, board, move line3, stop, { => 0u64 }) { move news => rpc_heard(mut s, from3, move news, mut c) }
+        assert !stand.seen().is_empty() && s.documents[0].editor.rpc[0].answer.ending.is_some()
+    }
+}
+
+@timeout(ms: 20000)
+test "scripted call reaching plain listen or missing kit fails in Thai without contacting peer" {
+    provide { std.sys.Host, LoadShop, runner.pipeline.Outside.Nothing, desktop.catalog.Catalog.Disk("/cache"), Folders.Fake(.Some("/shop/cafe.proto")), desktop.response.SavePanel.Fake(.None) } {
+        let c = ui.Cmds.new<Msg>()
+        let s = coffee_window(mut c)
+        let stand = net.grpc.call.peer.Stand.open(.{}, .{})?
+        defer stand.release()
+        edit(mut s, "127.0.0.1:${stand.port}", mut c)
+        s.documents[0].editor.document.script.lua = "function before_call_start() print('must-not-skip') end"
+        let hub = request.grpc.Hub.new(1)
+        defer hub.release()
+        scope {
+            let peer = fork { stand.serve()? }
+            let worker = fork { coffee_worker(hub)? }
+            exercise_no_kit_calls(mut s, mut c, hub, stand)
+            hub.stop()
+            let worked = worker.join()
+            stand.stop()
+            peer.join()?
+            worked?
+        }
+    }
+}
+
+priv fn exercise_shutdown_order(
+    mut s: State, mut c: ui.Cmds<Msg>, hub: request.grpc.Hub, kit: runner.pipeline.Kit
+) -> u64 needs {
+    std.sys.Clock, std.tasks.Tasks, runner.pipeline.Outside, Folders, desktop.response.SavePanel, desktop.response.body.Pictures
+    model.contract.Files, desktop.catalog.Catalog, request.send.Sends, std.r#test.Asserts
+} {
+    let board = runner.grpc.Board.new()
+    defer board.release()
+    let reads = std.sync.Channel.new<(Run, desktop.request.grpc.Read)>(4)
+    defer reads.release()
+    let writes = std.sync.Channel.new<(Run, desktop.request.grpc.Write)>(4)
+    defer writes.release()
+    let stop = std.sync.Atomic.new(false)
+    let id = s.tabs.active
+    let got_batch = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move got_batch)
+    let began = 0u64
+    provide { request.grpc.Calls.Live(hub) } {
+        scope {
+            let searches = fork { kit.serve() }
+            let listener = fork {
+                while (try reads.recv()) is .Ok((_, line)) {
+                    desktop.request.grpc.listen_scripted(.Some(kit), board, move line, stop, { => 0u64 }) { move news =>
+                        if news is .Event(.Batch(_)) { got_batch.notify_all() }
+                    }
+                }
+            }
+            let sender = fork {
+                while (try writes.recv()) is .Ok((_, work)) {
+                    let _ = desktop.request.grpc.write_scripted(board, move work)
+                }
+            }
+            rpc_event(mut s, id, .Choose, mut c)
+            on(mut s, .Send(id), mut c)
+            settle(mut s, mut c)
+            for line in move rpc_calls(mut s) { let _ = reads.try_send(move line) }
+            // Wait until the server reply reaches `after_message_receive` and enters the infinite loop.
+            assert got_batch.wait_timeout(5_000_000_000)
+            std.sys.Clock.sleep(std.time.millis(20))
+            began = std.perf.now_ns()
+            // Exact `main.blood` shutdown order: stop flag -> board abort -> hub stop -> close channels -> join listeners -> kit.stop() -> join serve.
+            stop.store(true, .Release)
+            board.abort_all()
+            hub.stop()
+            reads.close()
+            writes.close()
+            listener.join_ok()
+            sender.join_ok()
+            kit.stop()
+            searches.join_ok()
+        }
+    }
+    (std.perf.now_ns() - began) / 1_000_000
+}
+
+@timeout(ms: 20000)
+test "window shutdown order stops an infinite after_message_receive loop and releases kit cleanly" {
+    provide { std.sys.Host, LoadShop, runner.pipeline.Outside.Nothing, desktop.catalog.Catalog.Disk("/cache"), Folders.Fake(.Some("/shop/cafe.proto")), desktop.response.SavePanel.Fake(.None) } {
+        let c = ui.Cmds.new<Msg>()
+        let s = coffee_window(mut c)
+        let stand = net.grpc.call.peer.Stand.open(.{}, .{})?
+        defer stand.release()
+        edit(mut s, "127.0.0.1:${stand.port}", mut c)
+        s.documents[0].editor.document.script.lua = """
+            function after_message_receive()
+              while true do end
+            end
+        """
+        let hub = request.grpc.Hub.new(1)
+        defer hub.release()
+        let kit = runner.pipeline.Kit.new()?
+        defer kit.release()
+        let elapsed_ms = scope {
+            let peer = fork { stand.serve()? }
+            let worker = fork { coffee_worker(hub)? }
+            let ms = exercise_shutdown_order(mut s, mut c, hub, kit)
+            let worked = worker.join()
+            stand.stop()
+            peer.join()?
+            worked?
+            ms
+        }
+        assert elapsed_ms < 2000 && kit.memory_used() == 0
     }
 }

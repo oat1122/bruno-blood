@@ -78,6 +78,14 @@ priv fn rpc_event(mut s: State, id: model.Id, move msg: desktop.request.grpc.Msg
         }
         .Example(text) => { desktop.request.http.example_message(mut s.documents[i].editor, .Some(move text)); edited(mut s, id) }
         .Changed => { desktop.request.http.example_message(mut s.documents[i].editor, .None); edited(mut s, id) }
+        .Trust => {
+            trust(mut s, true)
+            c.send(.Notice(.Show(.Success("เชื่อถือ collection นี้แล้ว กดส่งอีกครั้ง"))))
+        }
+        .Script { phase, line } => {
+            if desktop.request.http.jump(mut s.documents[i].editor, phase, line) { c.focus(code_id(s)) }
+            else { c.send(.Notice(.Show(.Error("ไม่พบบรรทัดนี้ในสคริปต์ของ request")))) }
+        }
     }
 }
 
@@ -86,16 +94,18 @@ priv fn choose_proto(mut s: State) needs { Folders } {
     let .Some(i) = rpc_at(s, id) else { return }
     let .Some(path) = Folders.file("เลือกไฟล์ .proto") else { return }
     let relative = desktop.collection.relative_path(s.workspace.folder, path)
+    let note: Option<str> = .None
     if !s.workspace.folder.is_empty() && !relative.is_empty() && !s.workspace.collection.config.proto_files.contains(relative) {
         let protos = s.workspace.collection.config.proto_files.clone()
         protos.push(relative.clone())
-        let _ = persist_protobuf(mut s, protos, s.workspace.collection.config.import_paths.clone())
+        note = persist_protobuf(mut s, protos, s.workspace.collection.config.import_paths.clone())
     }
     if relative != s.documents[i].editor.document.grpc.proto_path {
         s.documents[i].editor.document.grpc.proto_path = move relative
         edited(mut s, id)
     }
     load_rpc(mut s, id, i)
+    if move note is .Some(why) { desktop.request.grpc.note_trouble(mut s.documents[i].editor.rpc[0], move why) }
 }
 
 priv fn choose_proto_import(mut s: State) needs { Folders } {
@@ -104,12 +114,14 @@ priv fn choose_proto_import(mut s: State) needs { Folders } {
     let .Some(path) = Folders.into("เลือกโฟลเดอร์สำหรับ import .proto") else { return }
     let relative = desktop.collection.relative_path(s.workspace.folder, path)
     if relative.is_empty() { return }
+    let note: Option<str> = .None
     let imports = s.workspace.collection.config.import_paths.clone()
     if !imports.any({ p => p.path == relative }) {
         imports.push(model.ImportPath { path: relative, enabled: true })
-        let _ = persist_protobuf(mut s, s.workspace.collection.config.proto_files.clone(), imports)
+        note = persist_protobuf(mut s, s.workspace.collection.config.proto_files.clone(), imports)
     }
     if !s.documents[i].editor.document.grpc.proto_path.is_empty() { load_rpc(mut s, id, i) }
+    if move note is .Some(why) { desktop.request.grpc.note_trouble(mut s.documents[i].editor.rpc[0], move why) }
 }
 
 priv fn load_rpc(mut s: State, id: model.Id, i: u64) {
@@ -119,7 +131,7 @@ priv fn load_rpc(mut s: State, id: model.Id, i: u64) {
     let from = new_run(mut s, id)
     s.tabs.opened[at].run = from.run
     s.documents[i].editor.rpc[0].learning = true
-    s.documents[i].editor.rpc[0].trouble = ""
+    desktop.request.grpc.clear_trouble(mut s.documents[i].editor.rpc[0])
     let key = rpc_source(s, i)
     s.documents[i].editor.rpc[0].loading = key.clone()
     let job = outgoing(s, i)
@@ -170,16 +182,18 @@ priv fn finish_rpc(mut s: State, tab: model.Id, i: u64) {
     }
 }
 
-priv fn cancel_rpc_call(mut s: State, doc: u64) {
+priv fn cancel_rpc_call(mut s: State, doc: u64, abort: bool) {
     let scripted = s.documents[doc].editor.rpc[0].scripted
     if s.documents[doc].editor.rpc[0].call.take() is .Some(call) {
-        if scripted { s.rpc_script_cancel.push(call.number()) } else { s.rpc_cancel.push(call) }
+        if scripted { s.rpc_script_cancel.push((call.number(), abort)) } else { s.rpc_cancel.push(call) }
     }
 }
 
 /// Drain and cancel scripted gRPC calls stopped from the window.
 pub fn cancel_rpc_scripts(mut s: State, board: runner.grpc.Board) needs { request.grpc.Calls } {
-    for id in std.mem.take(mut s.rpc_script_cancel) { board.cancel(id) }
+    for (id, abort) in std.mem.take(mut s.rpc_script_cancel) {
+        if abort { board.abort(id) } else { board.cancel(id) }
+    }
 }
 
 /// Take work after the usual preparation, secret lookup and prompts.
@@ -211,7 +225,7 @@ pub fn rpc_calls(mut s: State) -> Vec<(Run, desktop.request.grpc.Read)> needs { 
             let .Some((b, client_streaming)) = move found else { stop(mut s, from.tab); continue }
             book = .Some(move b)
             s.documents[i].editor.rpc[0].client = client_streaming
-            s.documents[i].editor.rpc[0].answer.findings = desktop.response.pane.Findings {}
+            desktop.request.grpc.set_findings(mut s.documents[i].editor.rpc[0].answer, desktop.response.pane.Findings {})
         }
         if !learning && runner.grpc.has_scripts(next.job) && book.is_some() {
             let .Some(b) = book.take() else { continue }
@@ -251,7 +265,9 @@ priv fn rpc_reviewed(mut s: State, from: Run, folder: str, environment: model.Id
     desktop.devtools.found(mut s.devtools, source, s.replies.wall, findings.clone())
     if !problems.is_empty() { c.send(.Notice(.Show(.Error(std.text.join(problems, " · "))))) }
     desktop.request.http.mark_errors(mut s.documents[i].editor, tests, assertions)
-    s.documents[i].editor.rpc[0].answer.findings = move findings
+    let show_findings = findings.wants_trust() || (s.documents[i].editor.rpc[0].answer.ending.is_none() && !findings.is_empty())
+    desktop.request.grpc.set_findings(mut s.documents[i].editor.rpc[0].answer, move findings)
+    if show_findings { s.documents[i].editor.rpc[0].answer.tab = 4 }
     s.documents[i].editor.rpc[0].scripted = false
 }
 

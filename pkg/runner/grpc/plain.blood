@@ -18,21 +18,30 @@ priv fn close_parts(move p: PortParts) {
     Shared.release_mutex(move gate)
 }
 
+priv fn close_waiters(parts: PortParts) {
+    Shared.with_mutex(parts.gate) { mut g => g.closed = true }
+    let _ = parts.done.try_send(())
+}
+
+priv fn is_cancelled(parts: PortParts, stop: std.sync.Atomic<bool>) -> bool {
+    stop.load(.Acquire) || Shared.with_mutex(parts.gate) { g => g.cancelled }
+}
+
 priv fn pass_through(
     move job: request.send.Job, move schema: Shared<net.grpc.schema.Book>, move parts: PortParts,
-    problems: Vec<str>, post: |move News| -> ()
+    stop: view std.sync.Atomic<bool>, problems: Vec<str>, post: |move News| -> ()
 ) needs { request.grpc.Calls, std.tasks.Tasks } {
     let wire_id = request.grpc.Calls.open(move job, move schema)
     let cancel_now = Shared.with_mutex(parts.gate) { mut g => g.wire = .Some(wire_id); g.cancelled }
-    if cancel_now { request.grpc.Calls.cancel(wire_id) }
-    drive_plain(wire_id, parts, post)
+    if cancel_now || is_raised(stop) { request.grpc.Calls.cancel(wire_id) }
+    drive_plain(wire_id, parts, stop, post)
     close_parts(move parts)
     if !problems.is_empty() {
         post(.Reviewed { review: .{ problems: problems.clone() }, timeline: .{} })
     }
 }
 
-priv fn drive_plain(wire_id: model.contract.SendId, parts: PortParts, post: |move News| -> ())
+priv fn drive_plain(wire_id: model.contract.SendId, parts: PortParts, stop: view std.sync.Atomic<bool>, post: |move News| -> ())
     needs { request.grpc.Calls, std.tasks.Tasks } {
     let pump_tx = parts.inbox.sink()
     defer pump_tx.release()
@@ -40,6 +49,11 @@ priv fn drive_plain(wire_id: model.contract.SendId, parts: PortParts, post: |mov
         let pump = fork { pump_wire(wire_id, pump_tx.share()) }
         let ended = false
         while (try parts.inbox.recv()) is .Ok(cmd) {
+            if is_cancelled(parts, stop) {
+                request.grpc.Calls.cancel(wire_id)
+                if !ended { post(.Event(.Cancelled)); ended = true }
+                break
+            }
             match move cmd {
                 .Say { id, job, json } => {
                     let res = say_plain(wire_id, move job, move json)
@@ -61,6 +75,7 @@ priv fn drive_plain(wire_id: model.contract.SendId, parts: PortParts, post: |mov
         }
         if !ended { request.grpc.Calls.cancel(wire_id) }
         parts.inbox.close()
+        close_waiters(parts)
         pump.join_ok()
     }
 }

@@ -1,0 +1,116 @@
+/// Tests for stopping full-inbox endless streams and waking multiple concurrent `say`/`finish` waiters.
+namespace runner.grpc
+
+priv fn drop_port(move p: Port) {
+    let Port { call_stop, end_stop, gate, inbox, done } = move p
+    Shared.release_atomic(move call_stop)
+    Shared.release_atomic(move end_stop)
+    Shared.release_mutex(move gate)
+    inbox.release()
+    done.release()
+}
+
+priv fn drive_full_inbox_stop(
+    kit: runner.pipeline.Kit, hub: request.grpc.Hub, schema: Shared<net.grpc.schema.Book>, move job: request.send.Job
+) -> (Result<(), SayError>, Result<(), SayError>, bool) needs {
+    std.sys.Clock, std.tasks.Tasks, runner.pipeline.Outside, std.r#test.Asserts
+} {
+    let stop = std.sync.Atomic.new(false)
+    let visit = runner.pipeline.Visit { path: "f/flood.api", stop, time: runner.pipeline.now(), trusted: true }
+    let (handle, port) = channel()
+    let work_box = std.sync.Channel.new<(Port, request.send.Job)>(1)
+    match work_box.try_send((move port, move job)) {
+        .Ok(_) => {}
+        .Err(.Full { item }) => { let (p, _) = move item; drop_port(move p) }
+        .Err(.Closed { item }) => { let (p, _) = move item; drop_port(move p) }
+    }
+    work_box.close()
+    let answered = std.sync.WaitFlag.new()
+    let release_window = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move answered)
+    defer std.sync.WaitFlag.close(move release_window)
+    let res = provide { request.grpc.Calls.Live(hub) } {
+        scope {
+            let runner_task = fork {
+                if (try work_box.recv()) is .Ok((p, j)) {
+                    run(kit, move j, schema.share(), visit, move p) { move news =>
+                        if news is .Event(.Answered { .. }) {
+                            answered.notify_all()
+                            let _ = release_window.wait_timeout(5_000_000_000)
+                        } else if news is .Event(.Batch(_)) {
+                            std.sys.Clock.sleep(std.time.millis(20))
+                        }
+                    }
+                }
+            }
+            assert answered.wait_timeout(5_000_000_000)
+            // Park two `say` waiters and one `finish` waiter while the window is stalled and the endless server fills all 32 inbox slots.
+            let t1 = fork { let h = handle.share(); defer h.release(); h.say_json(r#"{"text":"w1"}"#) }
+            let t2 = fork { let h = handle.share(); defer h.release(); h.say_json(r#"{"text":"w2"}"#) }
+            let t3 = fork { let h = handle.share(); defer h.release(); h.finish() }
+            std.sys.Clock.sleep(std.time.millis(60))
+            // `inbox` is full from the endless server; `stop()` must still end `run` and wake every waiter.
+            handle.stop()
+            release_window.notify_all()
+            let r1 = t1.join_ok()
+            let r2 = t2.join_ok()
+            let r3 = t3.join_ok()
+            runner_task.join_ok()
+            (move r1, move r2, r3)
+        }
+    }
+    work_box.close_drain { move item => let (p, _) = move item; drop_port(move p) }
+    handle.release()
+    move res
+}
+
+priv fn run_full_inbox_stop(with_script: bool) needs {
+    std.sys.Clock, std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Random, std.sys.Unix, std.tasks.Tasks
+    model.contract.Secrets, runner.pipeline.Outside, std.r#test.Asserts
+} fails { std.sys.IoError, model.Problem, script.engine.Failure } {
+    let stand = net.grpc.call.peer.Stand.open(.{}, .{})?
+    defer stand.release()
+    let hub = request.grpc.Hub.new(1)
+    defer hub.release()
+    let kit = runner.pipeline.Kit.new()?
+    defer kit.release()
+    let schema = Shared.new(test_schema()?)
+    defer schema.release()
+    let job = with_meta(base_job("Many"), [("x-count", "4000000")])
+    job.request.url = "127.0.0.1:${stand.port}"
+    if with_script {
+        job.request.script.lua = """
+            local seen = 0
+            function after_message_receive()
+              seen = seen + 1
+            end
+            function after_call_end()
+              print('ended:' .. seen)
+            end
+        """
+    }
+    let ((r1, r2, r3), served, worked) = scope {
+        let peer = fork { stand.serve()? }
+        let worker = fork { run_grpc_worker(hub)? }
+        let expect = fork { kit.serve() }
+        let res = drive_full_inbox_stop(kit, hub, schema, move job)
+        kit.stop()
+        expect.join_ok()
+        hub.stop()
+        let worked = worker.join()
+        stand.stop()
+        (move res, peer.join(), move worked)
+    }
+    served?
+    worked?
+    assert r1 is .Err(.Closed) && r2 is .Err(.Closed) && !r3
+    assert kit.memory_used() == 0
+}
+
+@timeout(ms: 20000)
+test "stop ends endless stream with full inbox and wakes two concurrent say waiters (scripted and plain)" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, runner.pipeline.Outside.Nothing } {
+        run_full_inbox_stop(true)?
+        run_full_inbox_stop(false)?
+    }
+}

@@ -7,31 +7,36 @@ pub fn run(
     visit: runner.pipeline.Visit, move port: Port, post: |move News| -> ()
 ) needs { request.grpc.Calls, runner.pipeline.Outside, std.sys.Clock, std.tasks.Tasks } {
     if runner.pipeline.grpc_silent(job) {
-        let Port { call_stop, gate, inbox, done } = move port
+        let Port { call_stop, end_stop, gate, inbox, done } = move port
         Shared.release_atomic(move call_stop)
-        pass_through(move job, move schema, PortParts { gate: move gate, inbox: move inbox, done: move done }, [], post)
+        Shared.release_atomic(move end_stop)
+        pass_through(move job, move schema, PortParts { gate: move gate, inbox: move inbox, done: move done }, visit.stop, [], post)
         return
     }
     let path = visit.path.to_owned()
     let levels = runner.pipeline.grpc_levels(kit, job, path, .Some(visit.stop))
     if levels.all.is_empty() {
-        let Port { call_stop, gate, inbox, done } = move port
+        let Port { call_stop, end_stop, gate, inbox, done } = move port
         Shared.release_atomic(move call_stop)
-        pass_through(move job, move schema, PortParts { gate: move gate, inbox: move inbox, done: move done }, levels.problems, post)
+        Shared.release_atomic(move end_stop)
+        pass_through(move job, move schema, PortParts { gate: move gate, inbox: move inbox, done: move done }, visit.stop, levels.problems, post)
         return
     }
-    let Port { call_stop, gate, inbox, done } = move port
+    let Port { call_stop, end_stop, gate, inbox, done } = move port
     defer Shared.release_atomic(move call_stop)
+    defer Shared.release_atomic(move end_stop)
     let job_box = Option.Some(move job)
     let schema_box = Option.Some(move schema)
     let levels_box = Option.Some(move levels)
     let parts_box = Option.Some(PortParts { gate: move gate, inbox: move inbox, done: move done })
     call_stop.with { cs =>
-        let .Some(j) = job_box.take() else { return }
-        let .Some(lv) = levels_box.take() else { return }
-        let .Some(sc) = schema_box.take() else { return }
-        let .Some(pt) = parts_box.take() else { sc.release(); return }
-        run_scripted(kit, move j, move sc, move lv, visit, cs, move pt, post)
+        end_stop.with { es =>
+            let .Some(j) = job_box.take() else { return }
+            let .Some(lv) = levels_box.take() else { return }
+            let .Some(sc) = schema_box.take() else { return }
+            let .Some(pt) = parts_box.take() else { sc.release(); return }
+            run_scripted(kit, move j, move sc, move lv, visit, cs, es, move pt, post)
+        }
     }
     if move schema_box is .Some(sc) { sc.release() }
     if move parts_box is .Some(pt) { close_parts(move pt) }
@@ -55,12 +60,20 @@ priv struct CallEnd {
     synthetic: Option<request.grpc.Event> = .None
 }
 
+priv fn raise_flag(flag: std.sync.Atomic<bool>) { flag.store(true, .Release) }
+
 priv fn run_scripted(
     kit: runner.pipeline.Kit, move job: request.send.Job, move schema: Shared<net.grpc.schema.Book>,
-    move levels: runner.pipeline.GrpcLevels, visit: runner.pipeline.Visit, call_stop: view std.sync.Atomic<bool>,
+    move levels: runner.pipeline.GrpcLevels, visit: runner.pipeline.Visit,
+    call_stop: view std.sync.Atomic<bool>, end_stop: view std.sync.Atomic<bool>,
     move parts: PortParts, post: |move News| -> ()
 ) needs { request.grpc.Calls, runner.pipeline.Outside, std.sys.Clock, std.tasks.Tasks } {
     defer close_parts(move parts)
+    if is_raised(visit.stop) || is_raised(call_stop) || is_cancelled(parts, visit.stop) {
+        schema.release()
+        post(.Event(.Cancelled))
+        return
+    }
     job.trusted = visit.trusted
     if visit.trusted { runner.pipeline.Outside.unseal(mut job, runner.pipeline.wanted(kit, job, visit), visit.stop) }
     let setup = runner.pipeline.grpc_setup(kit, mut job, visit, levels)
@@ -85,11 +98,38 @@ priv fn run_scripted(
     let base_mutex = std.sync.Mutex.new(move base_jobs)
     let tally = runner.pipeline.grpc_tally(visit.path.to_owned())
 
-    let done = drive_call(
-        kit, move job, move schema, move levels, info, setup.clock, setup.private, raw_meta, shown_meta,
-        veil, hid_meta || hid_url, visit, call_stop, parts,
-        http_mutex, grpc_mutex, rows_mutex, base_mutex, shade, tally, post
-    )
+    let done_flag = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move done_flag)
+    let watch_gate = parts.gate.share()
+    defer Shared.release_mutex(move watch_gate)
+    let watch_tx = parts.inbox.sink()
+    defer watch_tx.release()
+    let done = scope {
+        let watcher = fork {
+            let g = watch_gate.share()
+            let tx = watch_tx.share()
+            defer Shared.release_mutex(move g)
+            defer tx.release()
+            while !done_flag.wait_timeout(10_000_000) {
+                if is_raised(visit.stop) {
+                    raise_flag(call_stop)
+                    raise_flag(end_stop)
+                    let wire = Shared.with_mutex(g) { mut st => st.cancelled = true; st.aborted = true; st.wire }
+                    if wire is .Some(id) { request.grpc.Calls.cancel(id) }
+                    let _ = tx.try_send(.Cancel)
+                    break
+                }
+            }
+        }
+        let res = drive_call(
+            kit, move job, move schema, move levels, info, setup.clock, setup.private, raw_meta, shown_meta,
+            veil, hid_meta || hid_url, visit, call_stop, end_stop, parts,
+            http_mutex, grpc_mutex, rows_mutex, base_mutex, shade, tally, post
+        )
+        done_flag.notify_all()
+        watcher.join_ok()
+        move res
+    }
 
     let CallEnd { review, hid_any, lost, synthetic } = move done
     let saw_hidden = grpc_mutex.with { g => g.saw_hidden }
@@ -109,7 +149,7 @@ priv fn drive_call(
     kit: runner.pipeline.Kit, move job: request.send.Job, move schema: Shared<net.grpc.schema.Book>,
     move levels: runner.pipeline.GrpcLevels, info: MethodInfo, clock: runner.pipeline.Clock, private: bool,
     raw_meta: Vec<model.Pair>, shown_meta: Vec<model.Pair>, veil: Option<request.send.Veil>, init_hid: bool,
-    visit: runner.pipeline.Visit, call_stop: view std.sync.Atomic<bool>, parts: PortParts,
+    visit: runner.pipeline.Visit, call_stop: view std.sync.Atomic<bool>, end_stop: view std.sync.Atomic<bool>, parts: PortParts,
     http_mutex: std.sync.Mutex<script.api.http.State>, grpc_mutex: std.sync.Mutex<script.api.grpc.State>,
     rows_mutex: std.sync.Mutex<Vec<model.contract.TestResult>>, base_mutex: std.sync.Mutex<Vec<request.send.Job>>,
     shade: runner.pipeline.GrpcShade, tally: runner.pipeline.GrpcTally, post: |move News| -> ()
@@ -123,7 +163,7 @@ priv fn drive_call(
         base: base_mutex, tally: if reaches { .Some(tally) } else { .None }, visit: mid_visit, clock
     }
     let how = runner.pipeline.grpc_run(kit, call_stop, reaches)
-    let end_how = runner.pipeline.grpc_run(kit, visit.stop, reaches)
+    let end_how = runner.pipeline.grpc_run(kit, end_stop, reaches)
     let slots = new_slots(levels.all.len())
     let review = runner.batch.Review { problems: levels.problems.clone() }
     let lost: Vec<str> = []
@@ -221,16 +261,17 @@ priv fn drive_call(
     let cancel_now = Shared.with_mutex(parts.gate) { mut g => g.wire = .Some(wire_id); g.cancelled }
     if cancel_now || is_raised(call_stop) || is_raised(visit.stop) { request.grpc.Calls.cancel(wire_id) }
     let stream_hid = drive_scripted(
-        wire_id, parts, env, levels.all, flow, root, how,
+        wire_id, parts, visit.stop, env, levels.all, flow, root, how,
         mut job, base_mutex, grpc_mutex, shade, mut slots, mut review, mut lost,
         mut sent_count, mut recv_count, started_ns, post
     )
     hid_any = hid_any || stream_hid
 
     // Phase 3: after_call_end runs ONCE for every opened call (including user cancel), unless hard-aborted.
-    let aborted = is_raised(visit.stop) || Shared.with_mutex(parts.gate) { g => g.aborted }
+    let aborted = is_raised(visit.stop) || is_raised(end_stop) || Shared.with_mutex(parts.gate) { g => g.aborted }
     if !aborted && levels.all.any({ l => l.has[3] }) {
-        let end_env = runner.pipeline.GrpcEnv { visit, ..env }
+        let end_visit = runner.pipeline.Visit { stop: end_stop, ..visit }
+        let end_env = runner.pipeline.GrpcEnv { visit: end_visit, ..env }
         let end_veil = if visit.trusted { Option<request.send.Veil>.None } else { shade.blindfold() }
         let end_res = run_phase(end_env, levels.all, flow, 3, 0, root, end_veil, end_how, false, mut slots, mut lost)
         apply_changes(mut job, base_mutex, end_res.outcome.changes, end_res.secrets, end_res.resets)

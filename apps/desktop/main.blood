@@ -346,12 +346,15 @@ priv struct Queue {
 
 priv struct Rpc {
     hub: request.grpc.Hub
+    board: runner.grpc.Board
     reads: std.sync.Channel<(desktop.shell.Run, desktop.request.grpc.Read)>
     writes: std.sync.Channel<(desktop.shell.Run, desktop.request.grpc.Write)>
+    stop: std.sync.Atomic<bool>
 }
 
 priv fn send_rpc(mut s: desktop.shell.State, rpc: Rpc) {
     provide { request.grpc.Calls.Live(rpc.hub) } {
+        desktop.shell.cancel_rpc_scripts(mut s, rpc.board)
         for line in move desktop.shell.rpc_calls(mut s) { let _ = rpc.reads.try_send(move line) }
     }
     for work in move std.mem.take(mut s.rpc_writes) { let _ = rpc.writes.try_send(move work) }
@@ -365,11 +368,11 @@ priv fn rpc_worker(hub: request.grpc.Hub) needs {
     provide { net.r#loop.Tcp, mac.tls.Tls(link.options, link.report), mac.tls.Keys } { request.grpc.work(hub, link)? }
 }
 
-priv fn rpc_reader(rpc: Rpc, replies: std.sync.Channel<desktop.shell.Completion>, writer: std.os.Fd)
-    needs { std.sys.Net, std.sys.Clock } {
-    provide { request.grpc.Calls.Live(rpc.hub) } {
+priv fn rpc_reader(kit: Option<view runner.pipeline.Kit>, rpc: Rpc, replies: std.sync.Channel<desktop.shell.Completion>, writer: std.os.Fd)
+    needs { request.send.Sends, request.cookie.Cookies, model.contract.Files, std.tasks.Tasks, std.sys.Net, std.sys.Clock, mac.tls.Cc, std.sys.Random } {
+    provide { Attended(replies, .None), mac.tls.Scripts, runner.pipeline.Outside.Live, request.grpc.Calls.Live(rpc.hub) } {
         while (try rpc.reads.recv()) is .Ok((from, line)) {
-            desktop.request.grpc.listen(line, { => replies.len() }) { move news =>
+            desktop.request.grpc.listen_scripted(kit, rpc.board, move line, rpc.stop, { => replies.len() }) { move news =>
                 if replies.send(.Rpc { from, news: move news }) is .Ok(_) { std.sys.Net.send(writer, [1u8]) ?? return }
             }
         }
@@ -379,7 +382,7 @@ priv fn rpc_reader(rpc: Rpc, replies: std.sync.Channel<desktop.shell.Completion>
 priv fn rpc_writer(rpc: Rpc, replies: std.sync.Channel<desktop.shell.Completion>, writer: std.os.Fd) needs { std.sys.Net } {
     provide { request.grpc.Calls.Live(rpc.hub) } {
         while (try rpc.writes.recv()) is .Ok((from, work)) {
-            let news = desktop.request.grpc.write(move work)
+            let news = desktop.request.grpc.write_scripted(rpc.board, move work)
             if replies.send(.Rpc { from, news: move news }) is .Ok(_) { std.sys.Net.send(writer, [1u8]) ?? return }
         }
     }
@@ -388,7 +391,7 @@ priv fn rpc_writer(rpc: Rpc, replies: std.sync.Channel<desktop.shell.Completion>
 priv struct Window { retire: bool = false, bar: Option<mac.menu.Items> = .None, bar_turn: u64 = 0, recent_turn: u64 = 0, folder: str = "" }
 
 priv fn assisted(mut s: desktop.shell.State, queue: Queue, mut measure: desktop.shell.Measurement, hub: request.send.Hub, brain: ai.provider.Desk, replies: std.sync.Channel<desktop.shell.Completion>, chats_dir: str)
-    needs { desktop.catalog.Catalog, std.os.Libc, mac.tls.System, model.contract.Secrets, std.sys.Poll, std.sys.Fs, std.sys.Dns, std.tasks.Tasks, std.sys.Random, std.sys.Env, desktop.shell.Darwin, desktop.shell.AppKit, desktop.shell.DropKit, desktop.shell.DropAction, std.sys.Stdio, ui.WindowHost, widget.editor.core.rows.Shape, desktop.shell.Folders, desktop.response.SavePanel, request.send.Sends, request.websocket.Sockets, std.sys.Net, std.sys.Unix, std.sys.Clock, mac.menu.Bar, mac.keyboard.Layout, mac.frames.Layers, mac.zone.Zones } fails { std.sys.IoError } {
+    needs { desktop.catalog.Catalog, std.os.Libc, mac.tls.System, model.contract.Files, model.contract.Secrets, request.cookie.Cookies, std.sys.Poll, std.sys.Fs, std.sys.Dns, std.tasks.Tasks, std.sys.Random, std.sys.Env, desktop.shell.Darwin, desktop.shell.AppKit, desktop.shell.DropKit, desktop.shell.DropAction, std.sys.Stdio, ui.WindowHost, widget.editor.core.rows.Shape, desktop.shell.Folders, desktop.response.SavePanel, request.send.Sends, request.websocket.Sockets, std.sys.Net, std.sys.Unix, std.sys.Clock, mac.menu.Bar, mac.keyboard.Layout, mac.frames.Layers, mac.zone.Zones } fails { std.sys.IoError } {
     provide { request.send.Exchanges(hub), AiChatsFile(chats_dir.clone()) } { provide { desktop.shell.Overheard(replies) } { provide { ai.provider.Assistant.Live(brain) } {
         scope {
             let timer = fork { ai.provider.watch(brain) }
@@ -405,8 +408,41 @@ priv fn assisted(mut s: desktop.shell.State, queue: Queue, mut measure: desktop.
     } } }
 }
 
+priv fn run_rpc_workers(mut s: desktop.shell.State, queue: Queue, mut measure: desktop.shell.Measurement, mut r: ui.app.Runner<ui.app.Main, desktop.shell.Msg>, mut window: Window, rpc: Rpc, kit: Option<view runner.pipeline.Kit>)
+    needs { ai.provider.Assistant, std.os.Libc, mac.tls.System, model.contract.Files, model.contract.Secrets, request.cookie.Cookies, std.sys.Poll, std.sys.Fs, std.sys.Dns, std.tasks.Tasks, std.sys.Random, std.sys.Env, desktop.shell.Darwin, desktop.shell.AppKit, desktop.shell.DropKit, desktop.shell.DropAction, std.sys.Stdio, ui.WindowHost, widget.editor.core.rows.Shape, desktop.shell.Folders, desktop.response.SavePanel, request.send.Sends, request.websocket.Sockets, std.sys.Net, std.sys.Unix, std.sys.Clock, mac.menu.Bar, mac.keyboard.Layout, mac.frames.Layers, mac.zone.Zones } fails { std.sys.IoError } {
+    scope {
+        let workers = [fork { rpc_worker(rpc.hub)? } for _ in 0..desktop.shell.RPC_WORKERS]
+        let dns = fork { request.grpc.resolve(rpc.hub) }
+        let listeners = [fork { rpc_reader(kit, rpc, queue.replies, queue.writer) } for _ in 0..desktop.shell.RPC_WORKERS]
+        let sender = fork { rpc_writer(rpc, queue.replies, queue.writer) }
+        send_rpc(mut s, rpc)
+        let result = try drive(mut s, queue, mut measure, mut r, mut window, .Some(rpc))
+        brake(rpc.stop, true)
+        rpc.board.abort_all()
+        rpc.hub.stop()
+        rpc.reads.close()
+        rpc.writes.close()
+        for task in move listeners { task.join_ok() }
+        sender.join_ok()
+        for task in move workers { let _ = task.join() }
+        dns.join_ok()
+        result?
+    }
+}
+
+priv fn run_rpc_window(mut s: desktop.shell.State, queue: Queue, mut measure: desktop.shell.Measurement, mut r: ui.app.Runner<ui.app.Main, desktop.shell.Msg>, mut window: Window, rpc: Rpc, kit: Option<view runner.pipeline.Kit>)
+    needs { ai.provider.Assistant, std.os.Libc, mac.tls.System, model.contract.Files, model.contract.Secrets, request.cookie.Cookies, std.sys.Poll, std.sys.Fs, std.sys.Dns, std.tasks.Tasks, std.sys.Random, std.sys.Env, desktop.shell.Darwin, desktop.shell.AppKit, desktop.shell.DropKit, desktop.shell.DropAction, std.sys.Stdio, ui.WindowHost, widget.editor.core.rows.Shape, desktop.shell.Folders, desktop.response.SavePanel, request.send.Sends, request.websocket.Sockets, std.sys.Net, std.sys.Unix, std.sys.Clock, mac.menu.Bar, mac.keyboard.Layout, mac.frames.Layers, mac.zone.Zones } fails { std.sys.IoError } {
+    scope {
+        let searches = fork { if kit is .Some(k) { k.serve() } }
+        let result = try run_rpc_workers(mut s, queue, mut measure, mut r, mut window, rpc, kit)
+        if kit is .Some(k) { k.stop() }
+        searches.join_ok()
+        result?
+    }
+}
+
 priv fn window(mut s: desktop.shell.State, queue: Queue, mut measure: desktop.shell.Measurement)
-    needs { ai.provider.Assistant, std.os.Libc, mac.tls.System, model.contract.Secrets, std.sys.Poll, std.sys.Fs, std.sys.Dns, std.tasks.Tasks, std.sys.Random, std.sys.Env, desktop.shell.Darwin, desktop.shell.AppKit, desktop.shell.DropKit, desktop.shell.DropAction, std.sys.Stdio, ui.WindowHost, widget.editor.core.rows.Shape, desktop.shell.Folders, desktop.response.SavePanel, request.send.Sends, request.websocket.Sockets, std.sys.Net, std.sys.Unix, std.sys.Clock, mac.menu.Bar, mac.keyboard.Layout, mac.frames.Layers, mac.zone.Zones } fails { std.sys.IoError } {
+    needs { ai.provider.Assistant, std.os.Libc, mac.tls.System, model.contract.Files, model.contract.Secrets, request.cookie.Cookies, std.sys.Poll, std.sys.Fs, std.sys.Dns, std.tasks.Tasks, std.sys.Random, std.sys.Env, desktop.shell.Darwin, desktop.shell.AppKit, desktop.shell.DropKit, desktop.shell.DropAction, std.sys.Stdio, ui.WindowHost, widget.editor.core.rows.Shape, desktop.shell.Folders, desktop.response.SavePanel, request.send.Sends, request.websocket.Sockets, std.sys.Net, std.sys.Unix, std.sys.Clock, mac.menu.Bar, mac.keyboard.Layout, mac.frames.Layers, mac.zone.Zones } fails { std.sys.IoError } {
     let r = ui.app.Runner.open<ui.app.Main, desktop.shell.Msg>()
     defer r.close()
     r.set_idle_wait_ms(60000)
@@ -418,27 +454,22 @@ priv fn window(mut s: desktop.shell.State, queue: Queue, mut measure: desktop.sh
         let hub = request.grpc.Hub.new(desktop.shell.RPC_WORKERS)
         hub.home = std.sys.Env.var("HOME") ?? ""
         let rpc = Rpc {
-            hub: move hub, reads: std.sync.Channel.new<(desktop.shell.Run, desktop.request.grpc.Read)>(0)
+            hub: move hub, board: runner.grpc.Board.new()
+            reads: std.sync.Channel.new<(desktop.shell.Run, desktop.request.grpc.Read)>(0)
             writes: std.sync.Channel.new<(desktop.shell.Run, desktop.request.grpc.Write)>(0)
+            stop: std.sync.Atomic.new(false)
         }
         defer rpc.hub.release()
+        defer rpc.board.release()
         defer rpc.reads.release()
         defer rpc.writes.release()
-        scope {
-            let workers = [fork { rpc_worker(rpc.hub)? } for _ in 0..desktop.shell.RPC_WORKERS]
-            let dns = fork { request.grpc.resolve(rpc.hub) }
-            let listeners = [fork { rpc_reader(rpc, queue.replies, queue.writer) } for _ in 0..desktop.shell.RPC_WORKERS]
-            let sender = fork { rpc_writer(rpc, queue.replies, queue.writer) }
-            send_rpc(mut s, rpc)
-            let result = try drive(mut s, queue, mut measure, mut r, mut window, .Some(rpc))
-            rpc.hub.stop()
-            rpc.reads.close()
-            rpc.writes.close()
-            for task in move listeners { task.join_ok() }
-            sender.join_ok()
-            for task in move workers { let _ = task.join() }
-            dns.join_ok()
-            result?
+        match move try runner.pipeline.Kit.new() {
+            .Ok(kit) => {
+                let outcome = try run_rpc_window(mut s, queue, mut measure, mut r, mut window, rpc, .Some(kit))
+                kit.release()
+                outcome?
+            }
+            .Err(_) => run_rpc_window(mut s, queue, mut measure, mut r, mut window, rpc, .None)?
         }
         if !window.retire { return }
         window.retire = false

@@ -207,7 +207,7 @@ pub fn runner.grpc.run(
 ) needs { request.grpc.Calls, runner.pipeline.Outside, std.sys.Clock, std.tasks.Tasks }
 ```
 
-- ชนิดหลัก: `enum News { Event(request.grpc.Event), Reviewed { review: runner.batch.Review, timeline: model.contract.Timeline } }`, `enum SayError { Script(str), Wire(request.grpc.Refusal), MissingSecret(Vec<str>), Closed }`, `struct Handle` (`say`, `say_json`, `finish`, `cancel`, `stop`, `abort`, `share`, `release`), `struct Board` (`new`, `put`, `get`, `remove`, `cancel`, `stop`, `release`) สำหรับหน้าต่างที่ไม่เก็บค่า linear ไว้ใน `State`
+- ชนิดหลัก: `enum News { Event(request.grpc.Event), Reviewed { review: runner.batch.Review, timeline: model.contract.Timeline } }`, `enum SayError { Script(str), Wire(request.grpc.Refusal), MissingSecret(Vec<str>), Closed }`, `struct Handle` (`say`, `say_json`, `finish`, `cancel`, `stop`, `abort`, `abort_call`, `is_cancelled`, `share`, `release`), `struct Board` (`new`, `put`, `get`, `remove`, `cancel`, `abort`, `stop`, `abort_all`, `release`) สำหรับหน้าต่างที่ไม่เก็บค่า linear ไว้ใน `State`
 - **ไม่มีค่าใช้จ่ายเมื่อไม่มีสคริปต์**: เมื่อ `has_scripts(job)` เป็นเท็จ (หรือไฟล์มีแต่สคริปต์ HTTP) `run` เปิดสายตรงผ่าน `request.grpc.Calls` โดยไม่สร้าง VM หรือ `Review`
 - **การพังและขอบเขตของแต่ละฮุค**:
   - `before_call_start` พัง → หยุดการเรียกก่อนเปิดสาย ไม่รัน `after_call_end`
