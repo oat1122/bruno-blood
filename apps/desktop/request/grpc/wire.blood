@@ -1,7 +1,23 @@
 namespace desktop.request.grpc
 
 /// Work sent to the single writer, so a half-close cannot overtake a message.
-pub enum Write { Say(model.contract.SendId, request.send.Job), Finish(model.contract.SendId) }
+pub enum Write {
+    Say(model.contract.SendId, request.send.Job)
+    Finish(model.contract.SendId)
+    SayScript(u64, request.send.Job)
+    FinishScript(u64)
+}
+
+/// Payload for a gRPC call that runs collection, folder, or request Lua hooks off the UI thread.
+pub struct Scripted {
+    pub run_id: u64
+    pub job: request.send.Job
+    pub book: net.grpc.schema.Book
+    pub path: str
+    pub folder: str
+    pub environment: model.Id
+    pub trusted: bool = false
+}
 
 /// One reader drains one call, including after cancellation.
 pub struct Read {
@@ -10,10 +26,18 @@ pub struct Read {
     veil: request.send.Veil
     /// The server that is asked for its services, without secrets.
     address: str = ""
+    /// Present when the call carries gRPC scripts (opened on the worker in `listen_scripted`).
+    script: Option<Box<Scripted>> = .None
 }
 
 /// What the window receives from the reader or writer.
-pub enum News { Schema(Result<Schema, str>), Event(request.grpc.Event, i64), Wrote(str), Asked(model.contract.Exchange) }
+pub enum News {
+    Schema(Result<Schema, str>)
+    Event(request.grpc.Event, i64)
+    Wrote(str)
+    Asked(model.contract.Exchange)
+    Reviewed { folder: str, environment: model.Id, review: runner.batch.Review, timeline: model.contract.Timeline }
+}
 
 /// Open without waiting for the connection, or ask for the services.
 pub fn open(move job: request.send.Job, move book: Option<net.grpc.schema.Book>, move source: str) -> Read needs { request.grpc.Calls } {
@@ -22,6 +46,13 @@ pub fn open(move job: request.send.Job, move book: Option<net.grpc.schema.Book>,
     let scope = request.vars.Scope { layers: request.prepare.visible(job.request, job.context, job.layers) }
     let address = veil.text(scope.render(job.request.url.clone(), .Text))
     Read { address, id: request.grpc.Calls.learn(move job), source: .Some(move source), veil }
+}
+
+/// Package a scripted call for the worker; scripts never run on the window thread.
+pub fn open_scripted(move s: Scripted) -> Read {
+    let veil = veil_of(s.job)
+    let id = model.contract.SendId.from_number(s.run_id)
+    Read { id, source: .None, veil, script: .Some(Box.new(move s)) }
 }
 
 priv fn veil_of(job: request.send.Job) -> request.send.Veil { request.send.Veil.new(values_of(job)) }
@@ -54,8 +85,42 @@ pub fn write(move work: Write) -> News needs { request.grpc.Calls } {
     }
 }
 
+/// Route streaming sends and half-closes through `board` for scripted calls, falling back to `write` for plain calls.
+pub fn write_scripted(board: runner.grpc.Board, move work: Write) -> News needs { request.grpc.Calls } {
+    match move work {
+        .FinishScript(run_id) => {
+            if board.get(run_id) is .Some(h) {
+                let _ = h.finish()
+                h.release()
+            }
+            .Wrote("")
+        }
+        .SayScript(run_id, job) => {
+            let .Some(h) = board.get(run_id) else { return .Wrote("จบการส่งแล้ว") }
+            defer h.release()
+            let mask = veil_of(job)
+            match h.say(move job) {
+                .Ok(_) => .Wrote("")
+                .Err(.Script(reason)) => .Wrote(mask.text(reason))
+                .Err(.MissingSecret(missing)) => .Wrote("ยังไม่ได้ส่ง · ไม่มีค่าลับ ${std.text.join(missing, ", ")}")
+                .Err(.Wire(.Invalid(reason))) => .Wrote(mask.text(reason))
+                .Err(.Wire(.Full)) => .Wrote("คิวเต็ม กรุณาส่งใหม่")
+                .Err(.Wire(.TooLarge)) => .Wrote("ข้อความใหญ่เกิน 64 MiB")
+                .Err(.Wire(.Closed)) | .Err(.Closed) => .Wrote("จบการส่งแล้ว")
+            }
+        }
+        other => write(move other)
+    }
+}
+
 /// Apply backpressure before posting more events to the window.
 pub fn listen(line: Read, backlog: || -> u64, post: |move News| -> ()) needs { request.grpc.Calls, std.sys.Clock } {
+    if line.script is .Some(boxed) {
+        let s = boxed.view()
+        let plain = open(s.job.clone(), .Some(s.book.clone()), "")
+        drain_wire(plain.id, plain.veil, backlog, post)
+        return
+    }
     if line.source is .Some(key) {
         let asked = model.contract.Exchange { started: std.time.wall_ns() / 1_000_000, sent: .{ method: .Post, url: line.address.clone() } }
         let begun = std.perf.now_ns()
@@ -69,14 +134,52 @@ pub fn listen(line: Read, backlog: || -> u64, post: |move News| -> ()) needs { r
         }
         return
     }
+    drain_wire(line.id, line.veil, backlog, post)
+}
+
+priv fn drain_wire(id: model.contract.SendId, veil: request.send.Veil, backlog: || -> u64, post: |move News| -> ())
+    needs { request.grpc.Calls, std.sys.Clock } {
     let ahead = std.time.wall_ns() - std.perf.now_ns().to_i64()
-    while request.grpc.Calls.next(line.id) is .Some(event) {
+    while request.grpc.Calls.next(id) is .Some(event) {
         match move event {
-          .Batch(items) => {
-            while backlog() > 2 && !request.grpc.Calls.is_over(line.id) { std.sys.Clock.sleep(std.time.millis(8)) }
-            post(.Event(.Batch(screened(line.veil, move items)), ahead))
-          }
-          other => post(.Event(move other, ahead))
+            .Batch(items) => {
+                while backlog() > 2 && !request.grpc.Calls.is_over(id) { std.sys.Clock.sleep(std.time.millis(8)) }
+                post(.Event(.Batch(screened(veil, move items)), ahead))
+            }
+            other => post(.Event(move other, ahead))
+        }
+    }
+}
+
+priv fn is_stopped(flag: std.sync.Atomic<bool>) -> bool { flag.load(.Acquire) }
+
+/// Run a scripted (or plain) call off the window thread, registering its `Handle` in `board` while active.
+pub fn listen_scripted(
+    kit: runner.pipeline.Kit, board: runner.grpc.Board, move line: Read, stop: view std.sync.Atomic<bool>,
+    backlog: || -> u64, post: |move News| -> ()
+) needs { request.grpc.Calls, runner.pipeline.Outside, std.sys.Clock, std.tasks.Tasks } {
+    if line.script.is_none() {
+        listen(line, backlog, post)
+        return
+    }
+    let Read { veil, script, .. } = move line
+    let .Some(boxed) = move script else { return }
+    let Scripted { run_id, job, book, path, folder, environment, trusted } = boxed.take()
+    let (handle, port) = runner.grpc.channel()
+    board.put(run_id, move handle)
+    defer board.remove(run_id)
+    let visit = runner.pipeline.Visit { path, stop, time: runner.pipeline.now(), trusted }
+    let ahead = std.time.wall_ns() - std.perf.now_ns().to_i64()
+    runner.grpc.run(kit, move job, Shared.new(move book), visit, move port) { move news =>
+        match move news {
+            .Event(ev) => match move ev {
+                .Batch(items) => {
+                    while backlog() > 2 && !is_stopped(stop) { std.sys.Clock.sleep(std.time.millis(8)) }
+                    post(.Event(.Batch(screened(veil, move items)), ahead))
+                }
+                other => post(.Event(move other, ahead))
+            }
+            .Reviewed { review, timeline } => post(.Reviewed { folder: folder.clone(), environment, review: move review, timeline: move timeline })
         }
     }
 }

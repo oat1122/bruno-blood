@@ -1,0 +1,145 @@
+/// Host state for `bru.grpc.request` and `bru.grpc.response` across a gRPC call.
+namespace script.api.grpc
+
+/// Bounds for message history retained for `bru.grpc.*.messages` during long streams.
+pub const MAX_MESSAGES: u64 = 4096
+pub const MAX_MESSAGE_BYTES: u64 = 16_777_216
+/// Bounds for metadata mutations in `before_call_start`.
+priv const MAX_METADATA_ROWS: u64 = 512
+priv const MAX_METADATA_BYTES: u64 = 1_048_576
+priv const MAX_KEY_BYTES: u64 = 1024
+priv const MAX_VALUE_BYTES: u64 = 65_536
+
+/// Optional secret screener for untrusted gRPC scripts. Default leaves messages unchanged.
+pub service Mask default Mask.Open {
+    /// Hides secrets in JSON text, returning the safe JSON and whether anything changed.
+    fn screen(json: str) -> (str, bool)
+}
+
+pub layer Mask.Open: Mask {
+    fn screen(json: str) -> (str, bool) { (json.clone(), false) }
+}
+
+/// One sent or received gRPC message with its epoch-millisecond timestamp.
+pub struct Message {
+    data: str
+    timestamp: u64 = 0
+    /// Cached veiled JSON when read by an untrusted script; computed lazily on first read.
+    priv hidden: Option<str> = .None
+    priv masked: bool = false
+}
+
+/// Request side exposed as `bru.grpc.request`.
+pub struct Request {
+    url: str = ""
+    method: str = ""
+    method_type: str = "unary"
+    auth_mode: str = "none"
+    proto_path: str = ""
+    name: str = ""
+    /// Effective enabled metadata rows in order.
+    metadata: Vec<model.Pair> = []
+    /// Bounded history of messages already sent on the wire.
+    sent: std.VecDeque<Message> = std.VecDeque.new<Message>()
+    priv sent_bytes: u64 = 0
+    /// Message about to be sent (present only in `before_message_send`).
+    pending: Option<Message> = .None
+}
+
+/// Response side exposed as `bru.grpc.response` in `after_message_receive` and `after_call_end`.
+pub struct Response {
+    status_code: Option<u32> = .None
+    status_text: Option<str> = .None
+    duration: Option<u64> = .None
+    metadata: Vec<model.contract.Header> = []
+    trailers: Vec<model.contract.Header> = []
+    /// Bounded history of messages received so far.
+    received: std.VecDeque<Message> = std.VecDeque.new<Message>()
+    priv received_bytes: u64 = 0
+    /// Message just received (present only in `after_message_receive`).
+    current: Option<Message> = .None
+}
+
+/// Shared gRPC call state for one call's script execution. Keep inside a `Mutex<State>`.
+pub struct State {
+    phase: model.ScriptPhase = .BeforeCallStart
+    request: Request = Request {}
+    response: Response = Response {}
+    /// True once a script read a veiled field or message that differed from the raw value.
+    saw_hidden: bool = false
+    /// True if `before_call_start` wrote, removed or cleared request metadata.
+    metadata_changed: bool = false
+}
+
+pub fn State.new(move request: Request = Request {}) -> State { State { request } }
+
+pub fn Message.new(move data: str, timestamp: u64 = 0) -> Message { Message { data, timestamp } }
+
+pub fn Request.new() -> Request { Request {} }
+
+/// Append a sent message, evicting the oldest when history exceeds `MAX_MESSAGES` or `MAX_MESSAGE_BYTES`.
+pub fn State.push_sent(mut s: State, move msg: Message) {
+    s.request.sent_bytes += msg.data.len()
+    s.request.sent.push_back(move msg)
+    while s.request.sent.len() > MAX_MESSAGES || (s.request.sent_bytes > MAX_MESSAGE_BYTES && s.request.sent.len() > 1) {
+        let .Some(old) = s.request.sent.pop_front() else { break }
+        s.request.sent_bytes = s.request.sent_bytes.saturating_sub(old.data.len())
+    }
+}
+
+/// Append a received message, evicting the oldest when history exceeds `MAX_MESSAGES` or `MAX_MESSAGE_BYTES`.
+pub fn State.push_received(mut s: State, move msg: Message) {
+    s.response.received_bytes += msg.data.len()
+    s.response.received.push_back(move msg)
+    while s.response.received.len() > MAX_MESSAGES || (s.response.received_bytes > MAX_MESSAGE_BYTES && s.response.received.len() > 1) {
+        let .Some(old) = s.response.received.pop_front() else { break }
+        s.response.received_bytes = s.response.received_bytes.saturating_sub(old.data.len())
+    }
+}
+
+/// Drop cached veiled strings on all messages (used before a twin check with another mask).
+pub fn State.clear_masks(mut s: State) {
+    s.saw_hidden = false
+    if s.request.pending.take() is .Some(m) { s.request.pending = .Some(Message { data: move m.data, timestamp: m.timestamp }) }
+    if s.response.current.take() is .Some(m) { s.response.current = .Some(Message { data: move m.data, timestamp: m.timestamp }) }
+    let sent = std.mem.replace(mut s.request.sent, std.VecDeque.new<Message>())
+    while sent.pop_front() is .Some(m) { s.request.sent.push_back(Message { data: move m.data, timestamp: m.timestamp }) }
+    let received = std.mem.replace(mut s.response.received, std.VecDeque.new<Message>())
+    while received.pop_front() is .Some(m) { s.response.received.push_back(Message { data: move m.data, timestamp: m.timestamp }) }
+}
+
+/// Wire name for `bru.grpc.request.methodType`.
+pub fn method_type(kind: model.GrpcKind) -> str {
+    match kind {
+        .Unary => "unary"
+        .ClientStream => "client-streaming"
+        .ServerStream => "server-streaming"
+        .BidiStream => "bidi-streaming"
+        .Unknown => "unary"
+    }
+}
+
+/// Wire name for `bru.grpc.request.authMode`.
+pub fn auth_mode(mode: model.AuthMode) -> str {
+    match mode {
+        .Oauth2 => "oauth2"
+        .Oauth1 => "oauth1"
+        .Bearer => "bearer"
+        .Basic => "basic"
+        .ApiKey => "apikey"
+        .AwsV4 => "awsv4"
+        .Digest => "digest"
+        .Ntlm => "ntlm"
+        .Wsse => "wsse"
+        .EdgeGrid => "edgegrid"
+        .None | .Inherit => "none"
+    }
+}
+
+priv fn field(key: str, move value: lua.Value) -> lua.Entry {
+    lua.Entry { key: lua.Value.from_str(key), value }
+}
+
+priv fn item(at: u64, move value: lua.Value) -> lua.Entry {
+    lua.Entry { key: .Num((at + 1).to_f64()), value }
+}

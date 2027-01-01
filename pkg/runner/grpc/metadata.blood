@@ -1,0 +1,108 @@
+/// Effective gRPC request metadata merging, interpolation, screening, and write-back.
+namespace runner.grpc
+
+/// Merge enabled collection, folder, and request metadata rows in HTTP/gRPC override order.
+priv fn effective_metadata(job: request.send.Job) -> Vec<model.Pair> {
+    let out: Vec<model.Pair> = []
+    merge_rows(mut out, job.context.collection.defaults.headers, true)
+    for f in job.context.folders { merge_rows(mut out, f.defaults.headers, true) }
+    merge_rows(mut out, job.request.headers, false)
+    out
+}
+
+priv fn merge_rows(mut out: Vec<model.Pair>, rows: Vec<model.Pair>, skip_reserved: bool) {
+    for row in rows {
+        if !row.enabled || row.name.is_empty() { continue }
+        if skip_reserved && net.grpc.call.belongs_to_grpc(row.name.trim()) { continue }
+        if out.find_index({ x => std.text.eq_ignore_ascii_case(x.name, row.name) }) is .Some(i) {
+            out[i].value = row.value.clone()
+        } else {
+            out.push(model.Pair { name: row.name.clone(), value: row.value.clone() })
+        }
+    }
+}
+
+/// Mask any literal secrets in request metadata rows before showing them to untrusted scripts.
+priv fn screen_pairs(rows: Vec<model.Pair>, veil: Option<request.send.Veil>, stop: std.sync.Atomic<bool>) -> (Vec<model.Pair>, bool) {
+    let .Some(v) = veil else { return (rows.clone(), false) }
+    let out: Vec<model.Pair> = []
+    let hid = false
+    for row in rows {
+        let name = v.shown(row.name, false, stop)
+        let value = v.shown(row.value, false, stop)
+        if name != row.name || value != row.value { hid = true }
+        out.push(model.Pair { name, value, enabled: row.enabled })
+    }
+    (out, hid)
+}
+
+/// Write `before_call_start` metadata edits back into `job`, preserving unedited veiled values when untrusted.
+priv fn write_back_metadata(
+    mut job: request.send.Job, raw_initial: Vec<model.Pair>, shown_initial: Vec<model.Pair>,
+    current: Vec<model.Pair>, trusted: bool
+) {
+    let next: Vec<model.Pair> = []
+    for row in current {
+        if !row.enabled { continue }
+        let value = row.value.clone()
+        if !trusted {
+            if shown_initial.find_index({ s => std.text.eq_ignore_ascii_case(s.name, row.name) }) is .Some(i)
+                && shown_initial[i].value == row.value && i < raw_initial.len() {
+                value = raw_initial[i].value.clone()
+            }
+        }
+        next.push(model.Pair { name: row.name.clone(), value })
+    }
+    job.request.headers = move next
+    job.context.collection.defaults.headers.clear()
+    for f in mut job.context.folders { f.defaults.headers.clear() }
+}
+
+/// Render post-`before_call_start` metadata with variables filled in, veiling secrets when untrusted.
+priv fn rendered_metadata(job: request.send.Job, trusted: bool, veil: Option<request.send.Veil>, stop: std.sync.Atomic<bool>) -> (Vec<model.Pair>, bool) {
+    let scope = scope_for(job)
+    let raw = effective_metadata(job)
+    let out: Vec<model.Pair> = []
+    let hid = false
+    for row in raw {
+        let name = scope.render(row.name.clone(), .Text)
+        let value = scope.render(row.value.clone(), .Text)
+        if !trusted {
+            if veil is .Some(v) {
+                let sn = v.shown(name, false, stop)
+                let sv = v.shown(value, false, stop)
+                if sn != name || sv != value { hid = true }
+                name = move sn
+                value = move sv
+            }
+        }
+        out.push(model.Pair { name, value })
+    }
+    (out, hid)
+}
+
+/// Render request URL for post-`before_call_start` hooks, veiling secrets when untrusted.
+priv fn rendered_url(job: request.send.Job, trusted: bool, veil: Option<request.send.Veil>, stop: std.sync.Atomic<bool>) -> (str, bool) {
+    let scope = scope_for(job)
+    let url = scope.render(job.request.url.clone(), .Text)
+    if !trusted {
+        if veil is .Some(v) {
+            let safe = v.shown(url, false, stop)
+            let hid = safe != url
+            return (safe, hid)
+        }
+    }
+    (url, false)
+}
+
+priv fn scope_for(job: request.send.Job) -> request.vars.Scope {
+    request.vars.Scope {
+        layers: request.send.levels(job), folder: job.context.root.clone(), workspace: job.workspace.clone()
+        secrets: job.secrets.clone(), sealed: job.sealed, unlock: reveal
+    }
+}
+
+priv fn reveal(value: model.Sensitive) -> Option<str> {
+    if value is .Unsaved(s) { return .Some(s.open().to_owned()) }
+    .None
+}

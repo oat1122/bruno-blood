@@ -1,0 +1,233 @@
+/// Ordered worker-thread event loop for an open scripted gRPC stream (`before_message_send` & `after_message_receive`).
+namespace runner.grpc
+
+priv fn record_cancel(grpc_mutex: std.sync.Mutex<script.api.grpc.State>, started_ns: u64) {
+    let dur = (std.perf.now_ns() - started_ns) / 1_000_000
+    grpc_mutex.with { mut g =>
+        g.response.status_code = .Some(1)
+        g.response.status_text = .Some("Cancelled")
+        g.response.duration = .Some(dur)
+    }
+}
+
+priv fn drive_scripted(
+    wire_id: model.contract.SendId, parts: PortParts,
+    env: runner.pipeline.GrpcEnv, levels: Vec<runner.pipeline.GrpcLevel>,
+    flow: model.ScriptFlow, root: str, how: script.engine.Run,
+    mut job: request.send.Job, base_mutex: std.sync.Mutex<Vec<request.send.Job>>,
+    grpc_mutex: std.sync.Mutex<script.api.grpc.State>, shade: runner.pipeline.GrpcShade,
+    mut slots: Slots, mut review: runner.batch.Review, mut lost: Vec<str>,
+    mut sent_count: u64, mut recv_count: u64, started_ns: u64, post: |move News| -> ()
+) -> bool needs { request.grpc.Calls, runner.pipeline.Outside, std.sys.Clock, std.tasks.Tasks } {
+    let pump_tx = parts.inbox.sink()
+    defer pump_tx.release()
+    let has_send = levels.any({ l => l.has[1] })
+    let has_recv = levels.any({ l => l.has[2] })
+    let has_end = levels.any({ l => l.has[3] })
+    let hid_any = false
+    scope {
+        let pump = fork { pump_wire(wire_id, pump_tx.share()) }
+        let ended = false
+        while (try parts.inbox.recv()) is .Ok(cmd) {
+            match move cmd {
+                .Say { id, job: opt_job, json } => {
+                    if is_raised(env.visit.stop) {
+                        reply_say(parts, id, .Err(.Closed))
+                        if !ended { record_cancel(grpc_mutex, started_ns); post(.Event(.Cancelled)); ended = true }
+                        break
+                    }
+                    let res = handle_say(
+                        wire_id, move opt_job, move json, has_send, env, levels, flow, root, how,
+                        mut job, base_mutex, grpc_mutex, shade, mut slots, mut review, mut lost, mut sent_count
+                    )
+                    let halted = res is .Err(.Closed) && is_raised(env.visit.stop)
+                    reply_say(parts, id, move res)
+                    if halted {
+                        request.grpc.Calls.cancel(wire_id)
+                        if !ended { record_cancel(grpc_mutex, started_ns); post(.Event(.Cancelled)); ended = true }
+                        break
+                    }
+                }
+                .Finish { id } => reply_finish(parts, id, request.grpc.Calls.finish(wire_id))
+                .Wire(ev) => {
+                    match move ev {
+                        .Answered { status, metadata } => {
+                            let veil_now = if env.visit.trusted { Option<request.send.Veil>.None } else { shade.blindfold() }
+                            let (shown_meta, h) = if env.visit.trusted { (metadata.clone(), false) } else { screen_headers(metadata, veil_now, env.visit.stop) }
+                            hid_any = hid_any || h
+                            grpc_mutex.with { mut g => g.response.metadata = move shown_meta }
+                            post(.Event(.Answered { status, metadata: move metadata }))
+                        }
+                        .Batch(items) => {
+                            if !has_recv && !has_end {
+                                post(.Event(.Batch(move items)))
+                            } else {
+                                let heard: Vec<str> = []
+                                for item in items {
+                                    if item is .Heard { json, .. } { heard.push(json.clone()) }
+                                }
+                                post(.Event(.Batch(move items)))
+                                if !heard.is_empty() {
+                                    let stop_now = handle_heard_batch(
+                                        move heard, has_recv, env, levels, flow, root, how,
+                                        mut job, base_mutex, grpc_mutex, shade, mut slots, mut review, mut lost, mut recv_count
+                                    )
+                                    if stop_now {
+                                        request.grpc.Calls.cancel(wire_id)
+                                        if !ended { record_cancel(grpc_mutex, started_ns); post(.Event(.Cancelled)); ended = true }
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                        .Ended(ending) => {
+                            let dur = (std.perf.now_ns() - started_ns) / 1_000_000
+                            let raw_text = if ending.message.is_empty() { ending.name.clone() } else { ending.message.clone() }
+                            let veil_now = if env.visit.trusted { Option<request.send.Veil>.None } else { shade.blindfold() }
+                            let (st_text, h1) = if env.visit.trusted { (raw_text, false) } else { screen_text(raw_text, veil_now, env.visit.stop) }
+                            let (trailers, h2) = if env.visit.trusted { (ending.trailers.clone(), false) } else { screen_headers(ending.trailers, veil_now, env.visit.stop) }
+                            hid_any = hid_any || h1 || h2
+                            grpc_mutex.with { mut g =>
+                                g.response.status_code = .Some(ending.code)
+                                g.response.status_text = .Some(st_text)
+                                g.response.trailers = move trailers
+                                g.response.duration = .Some(dur)
+                            }
+                            post(.Event(.Ended(move ending)))
+                            ended = true
+                            break
+                        }
+                        .Failed(failure) => {
+                            let dur = (std.perf.now_ns() - started_ns) / 1_000_000
+                            let raw_text = if failure.detail.is_empty() { std.text.show(failure.kind) } else { failure.detail.clone() }
+                            let veil_now = if env.visit.trusted { Option<request.send.Veil>.None } else { shade.blindfold() }
+                            let (st_text, h1) = if env.visit.trusted { (raw_text, false) } else { screen_text(raw_text, veil_now, env.visit.stop) }
+                            hid_any = hid_any || h1
+                            grpc_mutex.with { mut g =>
+                                g.response.status_code = .Some(2)
+                                g.response.status_text = .Some(st_text)
+                                g.response.duration = .Some(dur)
+                            }
+                            post(.Event(.Failed(move failure)))
+                            ended = true
+                            break
+                        }
+                        .Cancelled => {
+                            record_cancel(grpc_mutex, started_ns)
+                            post(.Event(.Cancelled))
+                            ended = true
+                            break
+                        }
+                        other => post(.Event(move other))
+                    }
+                }
+                .WireDone => {
+                    if !ended { record_cancel(grpc_mutex, started_ns) }
+                    break
+                }
+                .Cancel => {
+                    request.grpc.Calls.cancel(wire_id)
+                    if !ended { record_cancel(grpc_mutex, started_ns); post(.Event(.Cancelled)); ended = true }
+                    break
+                }
+            }
+        }
+        if !ended { request.grpc.Calls.cancel(wire_id) }
+        parts.inbox.close()
+        pump.join_ok()
+    }
+    hid_any
+}
+
+priv fn handle_say(
+    wire_id: model.contract.SendId, move opt_job: Option<request.send.Job>, move raw_json: str, has_send: bool,
+    env: runner.pipeline.GrpcEnv, levels: Vec<runner.pipeline.GrpcLevel>, flow: model.ScriptFlow, root: str, how: script.engine.Run,
+    mut job: request.send.Job, base_mutex: std.sync.Mutex<Vec<request.send.Job>>,
+    grpc_mutex: std.sync.Mutex<script.api.grpc.State>, shade: runner.pipeline.GrpcShade,
+    mut slots: Slots, mut review: runner.batch.Review, mut lost: Vec<str>, mut sent_count: u64
+) -> Result<(), SayError> needs { request.grpc.Calls, runner.pipeline.Outside, std.sys.Clock, std.tasks.Tasks } {
+    let expanded = move raw_json
+    let was_reach: Option<runner.pipeline.GrpcReach> = .None
+    let say_job: Option<request.send.Job> = .None
+    if move opt_job is .Some(sj) {
+        let .Some(m) = sj.request.messages.get_view(0) else { return .Err(.Wire(.Invalid("missing message"))) }
+        runner.batch.take_in(mut sj, review.outcome.changes)
+        sj.private_values.append_move(job.private_values.clone())
+        let (text, missing) = request.grpc.worded(sj, m)
+        if !missing.is_empty() { return .Err(.MissingSecret(missing)) }
+        expanded = move text
+        if !env.visit.trusted && has_send { was_reach = .Some(runner.pipeline.grpc_reach(sj)) }
+        say_job = .Some(move sj)
+    }
+    sent_count += 1
+    if has_send {
+        let veil_now = if env.visit.trusted { Option<request.send.Veil>.None } else { shade.blindfold() }
+        grpc_mutex.with { mut g => g.request.pending = .Some(script.api.grpc.Message.new(expanded.clone(), now_epoch_ms())) }
+        let res = run_phase(env, levels, flow, 1, sent_count, root, veil_now, how, false, mut slots, mut lost)
+        grpc_mutex.with { mut g => g.request.pending = .None }
+        if res.cancelled {
+            merge_outcome(mut review.outcome, move res.outcome, 1)
+            return .Err(.Closed)
+        }
+        if move res.error_text is .Some(why) {
+            apply_changes(mut job, base_mutex, res.outcome.changes, res.secrets, res.resets)
+            merge_outcome(mut review.outcome, move res.outcome, 1)
+            return .Err(.Script(move why))
+        }
+        if !env.visit.trusted {
+            if was_reach is .Some(was) && say_job is .Some(sj) {
+                let checked = sj.clone()
+                runner.batch.take_in(mut checked, res.outcome.changes)
+                if runner.pipeline.grpc_misuse(was, runner.pipeline.grpc_reach(checked)) is .Some(why) {
+                    let detail = runner.pipeline.grpc_shade(shade, env.visit.stop, why.detail)
+                    res.outcome.changes = []
+                    let text = record_error(mut res.outcome, 1, sent_count, .{ message: detail })
+                    merge_outcome(mut review.outcome, move res.outcome, 1)
+                    return .Err(.Script(move text))
+                }
+            }
+        }
+        apply_changes(mut job, base_mutex, res.outcome.changes, res.secrets, res.resets)
+        merge_outcome(mut review.outcome, move res.outcome, 1)
+    }
+    match request.grpc.Calls.say(wire_id, expanded.clone()) {
+        .Ok(_) => {
+            grpc_mutex.with { mut g => g.push_sent(script.api.grpc.Message.new(move expanded, now_epoch_ms())) }
+            .Ok(())
+        }
+        .Err(r) => .Err(.Wire(r))
+    }
+}
+
+priv fn handle_heard_batch(
+    move heard: Vec<str>, has_recv: bool,
+    env: runner.pipeline.GrpcEnv, levels: Vec<runner.pipeline.GrpcLevel>, flow: model.ScriptFlow, root: str, how: script.engine.Run,
+    mut job: request.send.Job, base_mutex: std.sync.Mutex<Vec<request.send.Job>>,
+    grpc_mutex: std.sync.Mutex<script.api.grpc.State>, shade: runner.pipeline.GrpcShade,
+    mut slots: Slots, mut review: runner.batch.Review, mut lost: Vec<str>, mut recv_count: u64
+) -> bool needs { runner.pipeline.Outside, std.sys.Clock, std.tasks.Tasks } {
+    let share = if has_recv {
+        let got = runner.pipeline.grpc_take_share(env.kit, levels, env.visit.stop)
+        if got == 0 { return true }
+        got
+    } else { 0u64 }
+    defer runner.pipeline.grpc_give_share(env.kit, share)
+    let veil_now = if env.visit.trusted { Option<request.send.Veil>.None } else { shade.blindfold() }
+    for json in move heard {
+        if is_raised(env.visit.stop) { return true }
+        recv_count += 1
+        let msg = script.api.grpc.Message.new(move json, now_epoch_ms())
+        grpc_mutex.with { mut g =>
+            if has_recv { g.response.current = .Some(msg.clone()) }
+            g.push_received(move msg)
+        }
+        if has_recv {
+            let res = run_phase(env, levels, flow, 2, recv_count, root, veil_now, how, true, mut slots, mut lost)
+            grpc_mutex.with { mut g => g.response.current = .None }
+            apply_changes(mut job, base_mutex, res.outcome.changes, res.secrets, res.resets)
+            merge_outcome(mut review.outcome, move res.outcome, 2)
+            if res.cancelled { return true }
+        }
+    }
+    false
+}

@@ -1,0 +1,177 @@
+/// Real HTTP/2 server fixture (`net.grpc.call.peer.Stand` + `request.grpc.Hub` + `runner.pipeline.Kit`) for `runner.grpc` tests.
+namespace runner.grpc
+
+priv const PROTO: str = r#"syntax = "proto3";
+package t;
+message Note { string text = 1; int64 number = 2; }
+service S {
+  rpc One(Note) returns (Note);
+  rpc Many(Note) returns (stream Note);
+  rpc Last(stream Note) returns (Note);
+  rpc Echo(stream Note) returns (stream Note);
+}"#
+
+priv fn test_schema() -> net.grpc.schema.Book fails { model.Problem } {
+    net.grpc.schema.read([net.grpc.schema.File { path: "t.proto", text: PROTO }])?
+}
+
+priv enum Deed {
+    SayJson(str)
+    SayJob(request.send.Job)
+    Finish
+    Cancel
+    Abort
+    WaitMs(u64)
+}
+
+priv struct Report {
+    events: Vec<request.grpc.Event> = []
+    heard: Vec<str> = []
+    review: Option<runner.batch.Review> = .None
+    timeline: model.contract.Timeline = model.contract.Timeline {}
+    say_results: Vec<Result<(), SayError>> = []
+    seen: Vec<str> = []
+    elapsed_ns: u64 = 0
+    memory_after: u64 = 0
+}
+
+priv fn base_job(method: str) -> request.send.Job {
+    let ids = model.Ids.new()
+    let job = request.send.Job {
+        request: .{
+            id: ids.next(), kind: .Grpc, name: "note", url: "127.0.0.1:PORT"
+            messages: [.{ content: r#"{"text":"hello","number":1}"# }]
+        }
+    }
+    job.request.grpc.method = "/t.S/$method"
+    job.context.root = "/col"
+    job.context.collection.name = "Demo"
+    job.context.options.proxy = .Direct
+    job
+}
+
+priv fn with_meta(move job: request.send.Job, rows: Vec<(str, str)>) -> request.send.Job {
+    for (name, value) in rows { job.request.headers.push(.{ name: name.clone(), value: value.clone() }) }
+    job
+}
+
+priv fn run_grpc_worker(hub: request.grpc.Hub) needs {
+    std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, model.contract.Secrets
+} fails { std.sys.IoError } {
+    let link = request.send.Link.new()
+    defer link.release()
+    provide { net.r#loop.Tcp, model.contract.Keys.None } { request.grpc.work(hub, link)? }
+}
+
+priv fn drive_deeds(h: Handle, deeds: Vec<Deed>) -> Vec<Result<(), SayError>> needs { request.grpc.Calls, std.sys.Clock } {
+    let out: Vec<Result<(), SayError>> = []
+    for d in deeds {
+        match d {
+            .SayJson(json) => out.push(h.say_json(json.clone()))
+            .SayJob(j) => out.push(h.say(j.clone()))
+            .Finish => { let _ = h.finish() }
+            .Cancel => h.cancel()
+            .Abort => h.abort()
+            .WaitMs(ms) => std.sys.Clock.sleep(.{ ns: (ms * 1_000_000).to_i64() })
+        }
+    }
+    out
+}
+
+priv fn execute_one(
+    kit: runner.pipeline.Kit, hub: request.grpc.Hub, schema: Shared<net.grpc.schema.Book>,
+    move job: request.send.Job, trusted: bool, move deeds: Vec<Deed>
+) -> Report needs { runner.pipeline.Outside, std.sys.Clock, std.tasks.Tasks } {
+    let stop = std.sync.Atomic.new(false)
+    let visit = runner.pipeline.Visit { path: "f/note.api", stop, time: runner.pipeline.now(), trusted }
+    let (handle, port) = channel()
+    let out = Report {}
+    let began = std.perf.now_ns()
+    provide { request.grpc.Calls.Live(hub) } {
+        scope {
+            let actor = fork { drive_deeds(handle, deeds) }
+            run(kit, move job, schema.share(), visit, move port) { move news =>
+                match move news {
+                    .Event(ev) => {
+                        if ev is .Batch(items) {
+                            for item in items { if item is .Heard { json, .. } { out.heard.push(json.clone()) } }
+                        } else {
+                            out.events.push(move ev)
+                        }
+                    }
+                    .Reviewed { review, timeline } => {
+                        out.review = .Some(move review)
+                        out.timeline = move timeline
+                    }
+                }
+            }
+            out.say_results = actor.join_ok()
+        }
+    }
+    handle.release()
+    out.elapsed_ns = std.perf.now_ns() - began
+    out.memory_after = kit.memory_used()
+    out
+}
+
+/// Spin up a real h2 gRPC server (`Stand`), a `Hub`, and a `Kit`, execute one call with deeds, and return its report.
+priv fn play_call(move job: request.send.Job, trusted: bool, move deeds: Vec<Deed>) -> Report needs {
+    std.sys.Clock, std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Random, std.tasks.Tasks, model.contract.Secrets, runner.pipeline.Outside
+} fails { std.sys.IoError, model.Problem, script.engine.Failure } {
+    let stand = net.grpc.call.peer.Stand.open(.{}, .{})?
+    defer stand.release()
+    let hub = request.grpc.Hub.new(1)
+    defer hub.release()
+    let kit = runner.pipeline.Kit.new()?
+    defer kit.release()
+    let schema = Shared.new(test_schema()?)
+    defer schema.release()
+    job.request.url = job.request.url.replace("PORT", "${stand.port}")
+    for v in mut job.context.environment.variables { v.value = v.value.replace("PORT", "${stand.port}") }
+    for i in 0..deeds.len() {
+        if deeds[i] is .SayJob(orig) {
+            let sj = orig.clone()
+            sj.request.url = sj.request.url.replace("PORT", "${stand.port}")
+            for v in mut sj.context.environment.variables { v.value = v.value.replace("PORT", "${stand.port}") }
+            deeds[i] = .SayJob(move sj)
+        }
+    }
+    let (served, worked, report) = scope {
+        let peer = fork { stand.serve()? }
+        let worker = fork { run_grpc_worker(hub)? }
+        let expect = fork { kit.serve() }
+        let report = execute_one(kit, hub, schema, move job, trusted, move deeds)
+        kit.stop()
+        expect.join_ok()
+        hub.stop()
+        let worked = worker.join()
+        stand.stop()
+        (peer.join(), move worked, move report)
+    }
+    served?
+    worked?
+    report.seen = stand.seen()
+    report
+}
+
+priv fn printed_of(r: Report) -> Vec<str> { if r.review is .Some(rev) { rev.outcome.printed.clone() } else { [] } }
+
+priv fn tests_of(r: Report) -> Vec<model.contract.TestResult> { if r.review is .Some(rev) { rev.outcome.tests.clone() } else { [] } }
+
+priv fn changes_of(r: Report) -> Vec<model.contract.VarChange> { if r.review is .Some(rev) { rev.outcome.changes.clone() } else { [] } }
+
+priv fn problems_of(r: Report) -> Vec<str> { if r.review is .Some(rev) { rev.problems.clone() } else { [] } }
+
+priv fn var_value(changes: Vec<model.contract.VarChange>, name: str) -> Option<str> {
+    let found: Option<str> = .None
+    for c in changes {
+        if c.name == name {
+            found = match c.value {
+                .Some(.Plain(v)) => .Some(v.clone())
+                .Some(.Unsaved(s)) => .Some(s.open().to_owned())
+                _ => .None
+            }
+        }
+    }
+    found
+}

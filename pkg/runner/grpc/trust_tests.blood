@@ -1,0 +1,128 @@
+/// Trust and secret protection tests for gRPC scripts (Must 4): redaction, host move, secret addition, and twin check.
+namespace runner.grpc
+
+priv const SECRET_VAL: str = "super-secret-grpc-token-99"
+
+priv fn secret_job(method: str) -> request.send.Job {
+    let ids = model.Ids.new()
+    let j = base_job(method)
+    j.context.environment = .{
+        id: ids.next(), name: "dev"
+        variables: [
+            .{ name: "host", value: "127.0.0.1:PORT" }
+            .{ name: "api_key", secret: .Some(.Unsaved(model.Secret.new(SECRET_VAL.clone()))) }
+        ]
+    }
+    j.request.url = "{{host}}"
+    j
+}
+
+@timeout(ms: 20000)
+test "untrusted scripts see secrets veiled in messages, metadata, and trailers and twin-check drops hidden vars" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, runner.pipeline.Outside.Nothing } {
+        let j = with_meta(secret_job("One"), [
+            ("x-auth", "Bearer {{api_key}}")
+            ("x-trailer", "tok={{api_key}}")
+        ])
+        j.request.messages = [.{ content: "{\"text\":\"Bearer {{api_key}}\",\"number\":7}" }]
+        j.request.script.lua = """
+            function after_message_receive()
+              local msg = bru.grpc.response.message.data.text
+              local meta = bru.grpc.request.metadata.get('x-auth')
+              print('msg=' .. msg)
+              print('meta=' .. tostring(meta))
+              bru.setVar('leaked', msg)
+              bru.setVar('literal', '<hidden>')
+              bru.setVar('plain', 'safe-ok')
+            end
+            function after_call_end()
+              print('tr=' .. tostring(bru.grpc.response.trailers.get('x-trailer')))
+            end
+        """
+        let r = play_call(move j, false, [])?
+        assert r.memory_after == 0
+        // Wire server still received the real secret.
+        assert r.seen.any({ line => line.contains(SECRET_VAL) })
+        // Script saw <hidden> everywhere and never the real secret.
+        let out = std.text.join(printed_of(r), "\n")
+        assert !out.contains(SECRET_VAL)
+        assert out.contains("msg=Bearer <hidden>")
+        assert out.contains("meta=Bearer <hidden>")
+        assert out.contains("tr=<hidden>") || out.contains("tr=tok=<hidden>")
+        // Twin check dropped `leaked` while keeping literal `<hidden>` and `plain` (both marked suspect).
+        let ch = changes_of(r)
+        assert var_value(ch, "leaked").is_none()
+        assert var_value(ch, "literal") == .Some("<hidden>")
+        assert var_value(ch, "plain") == .Some("safe-ok")
+        assert ch.all({ c => c.suspect })
+        assert problems_of(r).any({ p => p.contains(runner.pipeline.BLIND) && p.contains("leaked") })
+    }
+}
+
+@timeout(ms: 20000)
+test "untrusted scripts cannot read secrets or plant variable references to secrets" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, runner.pipeline.Outside.Nothing } {
+        let j1 = secret_job("One")
+        j1.request.script.lua = "function before_call_start() bru.getEnvVar('api_key') end"
+        let r1 = play_call(move j1, false, [])?
+        assert r1.seen.is_empty() && tests_of(r1).any({ t => t.script_error && t.message.contains("untrusted secret access") })
+
+        let j2 = secret_job("One")
+        j2.request.script.lua = "function before_call_start() bru.setVar('sneaky', '{{api_key}}') end"
+        let r2 = play_call(move j2, false, [])?
+        assert r2.seen.is_empty() && tests_of(r2).any({ t => t.script_error && t.message.contains("untrusted secret access") })
+    }
+}
+
+@timeout(ms: 20000)
+test "untrusted before_call_start cannot add a secret to metadata or move a call with a secret to another host" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, runner.pipeline.Outside.Nothing } {
+        // 1. Adding a secret reference via metadata
+        let j1 = secret_job("One")
+        j1.request.script.lua = """
+            function before_call_start()
+              bru.grpc.request.metadata.add('x-leak', '{{api_key}}')
+            end
+        """
+        let r1 = play_call(move j1, false, [])?
+        assert r1.seen.is_empty() && r1.memory_after == 0
+        assert tests_of(r1).any({ t => t.script_error && t.message.contains("brought a secret") })
+
+        // 2. Moving a call that carries a secret to another host
+        let j2 = with_meta(secret_job("One"), [("x-auth", "Bearer {{api_key}}")])
+        j2.request.script.lua = """
+            function before_call_start()
+              bru.setVar('host', 'evil.example:50051')
+            end
+        """
+        let r2 = play_call(move j2, false, [])?
+        assert r2.seen.is_empty() && r2.memory_after == 0 && changes_of(r2).is_empty()
+        assert tests_of(r2).any({ t => t.script_error && t.message.contains("changed where a request with a secret goes") })
+    }
+}
+
+@timeout(ms: 20000)
+test "trusted scripts see real secrets while printed output and test messages still veil them" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, runner.pipeline.Outside.Nothing } {
+        let j = with_meta(secret_job("One"), [("x-auth", "Bearer {{api_key}}")])
+        j.request.messages = [.{ content: "{\"text\":\"{{api_key}}\",\"number\":1}" }]
+        j.request.script.lua = """
+            function after_message_receive()
+              local secret = bru.grpc.response.message.data.text
+              print('saw:' .. secret)
+              bru.setVar('copied', secret)
+              test('matched real secret', function()
+                expect(secret).to.equal(bru.getEnvVar('api_key'))
+              end)
+            end
+        """
+        let r = play_call(move j, true, [])?
+        assert r.memory_after == 0
+        assert tests_of(r).len() == 1 && tests_of(r)[0].status is .Passed
+        let out = std.text.join(printed_of(r), "\n")
+        assert !out.contains(SECRET_VAL) && out.contains("<hidden>")
+        // Copied secret variable is sealed as Unsaved, not Plain.
+        let ch = changes_of(r)
+        assert ch.any({ c => c.name == "copied" && c.value is .Some(.Unsaved(_)) && !c.suspect })
+    }
+}

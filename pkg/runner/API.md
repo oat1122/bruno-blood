@@ -194,6 +194,30 @@ Apple M4, release, 2026-12-31 · `QUEUE_WAIT=600 tools/queue.sh alone tools/bloo
 
 `Outside.platform(op: model.contract.Primitive) -> Option<Vec<u8>>` delegates to `model.contract.ScriptCrypto.apply(op)`. The app and CLI install `mac.tls.Scripts` with `mac.tls.Cc` and `std.sys.Random`. Tests without platform access can use `model.contract.ScriptCrypto.Off`. The per-run `CollectionFiles` layer implements `script.api.libs.Source.read(path)` and `platform(op)`.
 
+## `runner.grpc` สคริปต์ของ gRPC
+
+ล้อมการเรียก gRPC หนึ่งสายด้วยฮุคสี่ช่วง (`before_call_start`, `before_message_send`, `after_message_receive`, `after_call_end`) ครบทั้งระดับ collection, โฟลเดอร์ และ request ตามลำดับของ HTTP (`before_*` จากนอกเข้าใน; `after_*` จากในออกนอกเมื่อเป็น `Sandwich` และจากนอกเข้าในเมื่อเป็น `Sequential`) รันบน worker เสมอ
+
+```blood
+pub fn runner.grpc.has_scripts(job: request.send.Job) -> bool
+pub fn runner.grpc.channel() -> (Handle, Port)
+pub fn runner.grpc.run(
+    kit: runner.pipeline.Kit, move job: request.send.Job, move schema: Shared<net.grpc.schema.Book>,
+    visit: runner.pipeline.Visit, move port: Port, post: |move News| -> ()
+) needs { request.grpc.Calls, runner.pipeline.Outside, std.sys.Clock, std.tasks.Tasks }
+```
+
+- ชนิดหลัก: `enum News { Event(request.grpc.Event), Reviewed { review: runner.batch.Review, timeline: model.contract.Timeline } }`, `enum SayError { Script(str), Wire(request.grpc.Refusal), MissingSecret(Vec<str>), Closed }`, `struct Handle` (`say`, `say_json`, `finish`, `cancel`, `stop`, `abort`, `share`, `release`), `struct Board` (`new`, `put`, `get`, `remove`, `cancel`, `stop`, `release`) สำหรับหน้าต่างที่ไม่เก็บค่า linear ไว้ใน `State`
+- **ไม่มีค่าใช้จ่ายเมื่อไม่มีสคริปต์**: เมื่อ `has_scripts(job)` เป็นเท็จ (หรือไฟล์มีแต่สคริปต์ HTTP) `run` เปิดสายตรงผ่าน `request.grpc.Calls` โดยไม่สร้าง VM หรือ `Review`
+- **การพังและขอบเขตของแต่ละฮุค**:
+  - `before_call_start` พัง → หยุดการเรียกก่อนเปิดสาย ไม่รัน `after_call_end`
+  - `before_message_send` พัง → หยุดเฉพาะข้อความนั้นด้วยข้อความ `Message N: ...` (สำหรับ unary/server-stream สายไม่ถูกเปิดและไม่รัน `after_call_end`; สำหรับ client/bidi stream สายยังเปิดอยู่เพื่อส่งข้อความถัดไปได้)
+  - `after_message_receive` พัง → รายงาน `Message N: ...` ใน `Review` แล้วรับข้อความถัดไปต่อจนจบสาย
+  - `after_call_end` รันหนึ่งครั้งเสมอสำหรับทุกสายที่เปิดแล้ว ไม่ว่าจะจบปกติ (`Ended`), เกิดข้อผิดพลาด (`Failed` → `statusCode = 2`), หรือผู้ใช้กดยกเลิก (`Handle.cancel()` → `statusCode = 1`, `statusText = "Cancelled"`) ยกเว้นการหยุดทั้งระบบ (`visit.stop` / `Handle.abort()`)
+- **สถานะ VM ต่อสายและหน่วยความจำ**: ใช้ `script.engine.Session` หนึ่ง VM ต่อสายและระดับ (เปิดเมื่อฮุคแรกของระดับนั้นทำงาน และปิดคืนหน่วยความจำทันทีเมื่อสายจบ) เพื่อลดต้นทุนต่อข้อความในสตรีม 100,000 ข้อความให้ต่ำกว่า 25 µs/ข้อความ หน่วยความจำทั้งหมดถูกนับใน `kit.memory` (`script.engine.Memory`) ตลอดอายุสายและเก็บกวาดเป็นระยะ ส่วนประวัติข้อความใน `bru.grpc.*.messages` ถูกจำกัดไว้ที่ `4,096` ข้อความ / `16 MiB` ต่อฝั่ง และช่องรับงานของ worker จำกัดคิวเพื่อทำ backpressure
+- **ความน่าเชื่อถือและค่าลับ**: เหมือน HTTP ทุกประการ เมื่อ `trusted: false` สคริปต์เห็นข้อความ metadata, trailers และ statusText ที่ซ่อนค่าลับเป็น `<hidden>` (JSON ยังถูกต้อง), อ่าน/ปลูกตัวแปรลับไม่ได้, เพิ่มค่าลับลงใน metadata หรือข้อความไม่ได้, ย้ายสายที่มีค่าลับไป host/scheme/port อื่นไม่ได้ (`runner.pipeline.grpc_reach` / `grpc_misuse`), และตัวแปรที่คัดลอก `<hidden>` จากส่วนที่ถูกปิดจะถูกทิ้งด้วย twin check พร้อมข้อความ `runner.pipeline.BLIND` ส่วนงานทดสอบความเร็ว 100,000 ข้อความรันแบบ release ด้วย:
+  `QUEUE_WAIT=600 tools/queue.sh alone tools/blood.sh test --release --show-output --tag slow pkg/runner/grpc/speed_tests.blood`
+
 ## `runner.load.stats` สถิติของการยิงโหลด
 
 ```blood

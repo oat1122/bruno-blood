@@ -84,9 +84,23 @@ The review of the spike found these. The engine cannot see them.
 | D4 `false` | `expect(res.json()).to.have.property("flag", false)` passes for `{"flag":false}` |
 | D7 names | `bru.setVar("", 1)` fails |
 
-## Not here
+## Long-lived VMs (`script.engine.Session`)
 
-A Lua function cannot be called after its script has ended, because the VM is gone. `req.onFail(fn)` and the hooks of gRPC need that.
+`req.onFail(fn)` uses `run_keeping` / `resume` (`Parked`), while gRPC stream hooks keep one live VM per call and level via `script.engine.Session` so high-rate streams avoid cloning the template on every message while staying counted in `script.engine.Memory`.
+
+```blood
+pub linear struct script.engine.Session
+pub fn script.engine.compile_for(name: str, source: str, how: Run) -> Script fails { Failure }
+pub fn Session.open(template: Template, script: Script, how: Run) -> Session from {}
+    needs { Host } fails { Failure }
+pub fn Session.step(mut s: Session, trigger: Script, how: Run) needs { Host } fails { Failure }
+pub fn Session.size(s: Session) -> u64
+pub fn Session.close(move s: Session, memory: Memory)
+```
+
+- `Session.open` clones `template`, reserves its bytes in `how.memory`, executes the top-level `script` once, and freezes the VM into portable owned state while keeping its live bytes reserved in `how.memory`.
+- `Session.step` thaws the VM, takes over its reservation under `how.stop` and `how.limits`, executes a pre-compiled trigger inside the live VM, collects garbage, and freezes back while updating the reservation in `how.memory`. Passing a fresh `Run` (e.g., `visit.stop` after user cancel) automatically switches the stop flag for `after_call_end`.
+- Call `Session.close(move s, memory)` to return all reserved bytes to `memory` and drop the VM.
 
 ## script.value
 
@@ -306,6 +320,37 @@ pub const script.api.net.UNTRUSTED: str                                // part o
 - `run` gets the `Run` of the caller. Start the scripts of the inner request with `how.inside()`, so that they share its limits.
 - A script reads at most 16 MiB of an answer and sends at most 16 MiB (`MAX_SENT`), because it has 128 MB for everything. `read` counts what the script holds. Files are counted by whoever sends, with everything between the parts. An error says how large the answer was. JSON of more than 1 MiB is decoded when the script first reads `data`.
 - The two Lua libraries load when a script first uses them. A script that uses neither pays for one metatable.
+
+## script.api.grpc
+
+Exposes `bru.grpc.request`, `bru.grpc.response`, `GrpcMetadataList`, and `GrpcMessageList`, and overrides `bru.runRequest` to fail with `'bru.runRequest is not supported in gRPC scripts'`. Install after `script.value.module()`, `script.api.bru.module()`, and `script.api.net.module()` in gRPC VMs (without `req`/`res`).
+
+```blood
+pub const MAX_MESSAGES: u64 = 4096
+pub const MAX_MESSAGE_BYTES: u64 = 16_777_216
+pub service Mask default Mask.Open { fn screen(json: str) -> (str, bool) }
+pub struct Message { data: str, timestamp: u64 = 0 }
+pub fn Message.new(move data: str, timestamp: u64 = 0) -> Message
+pub struct Request { url, method, method_type, auth_mode, proto_path, name, metadata, sent, pending }
+pub fn Request.new() -> Request
+pub struct Response { status_code, status_text, duration, metadata, trailers, received, current }
+pub struct State { phase, request, response, saw_hidden, metadata_changed }
+pub fn State.new(move request: Request = Request {}) -> State
+pub fn State.push_sent(mut s: State, move msg: Message)
+pub fn State.push_received(mut s: State, move msg: Message)
+pub fn State.clear_masks(mut s: State)
+pub fn module() -> script.engine.Module
+pub fn library() -> Library fails { script.engine.Failure }
+pub layer Grpc(state: view std.sync.Mutex<State>, lib: view Library): script.engine.Host
+    needs { script.engine.Host, Mask }
+pub fn method_type(kind: model.GrpcKind) -> str
+pub fn auth_mode(mode: model.AuthMode) -> str
+```
+
+- `bru.grpc.request.metadata` is writable (`add`, `upsert`, `remove`, `clear`) only while `state.phase is .BeforeCallStart`; later hooks raise a read-only error. `add(key, value)` and `add({ key = ..., value = ... })` are both supported, matching Bruno's case-insensitive casing rules.
+- `bru.grpc.response` is `nil` during `before_call_start` and `before_message_send`, and available in `after_message_receive` and `after_call_end`. `statusCode`, `statusText`, and `duration` are `nil` until `after_call_end`.
+- `bru.grpc.request.messages` and `bru.grpc.response.messages` are read-only 1-based `GrpcMessageList` views (`get(i)` defaults to `1`, `idx(i)`, `all()`, `count()`, `find`, `filter`, `each`, `map`, `reduce`, `toJSON`). History is bounded by `MAX_MESSAGES` (4,096) and `MAX_MESSAGE_BYTES` (16 MiB) per direction.
+- `Mask.screen` runs lazily outside the `State` mutex on first read of each message, allowing untrusted scripts to see valid veiled JSON without paying masking costs for unread messages.
 
 ## script.ported
 

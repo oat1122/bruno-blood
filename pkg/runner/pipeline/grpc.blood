@@ -1,0 +1,262 @@
+/// Bridge exposing `runner.pipeline` compilation, masking, trust, and host layers to `runner.grpc`.
+namespace runner.pipeline
+
+/// One collection, folder, or request script file that defines at least one gRPC hook.
+pub struct GrpcLevel {
+    pub file: str
+    pub text: str
+    pub has: [bool; 4]
+    pub readable: bool
+    pub large: bool
+    pub opaque: bool
+    pub writes: bool
+}
+
+/// All gRPC script levels for a call and warnings about idle or JavaScript files.
+pub struct GrpcLevels {
+    pub all: Vec<GrpcLevel> = []
+    pub problems: Vec<str> = []
+}
+
+/// Shared secret-redaction state for a single gRPC call. Must be closed with `into_veil`.
+pub struct GrpcShade { priv cover: std.sync.Mutex<Cover>, priv deeds: Deeds }
+
+/// Shared budget and timeline log for `bru.sendRequest` inside a gRPC call. Must be consumed with `grpc_exchanges`.
+pub struct GrpcTally { priv tally: Tally, priv chain: Vec<str> }
+
+/// Initial script state and cover computed once before `before_call_start`.
+pub struct GrpcSetup {
+    pub state: script.api.http.State
+    pub cover: GrpcCover
+    pub clock: Clock
+    pub private: bool
+}
+
+/// Unboxed cover returned by `grpc_setup` before wrapping into `GrpcShade`.
+pub struct GrpcCover { priv cover: Cover }
+
+/// Everything a gRPC hook invocation shares with `runner.pipeline` layers.
+@derive(Copy)
+pub struct GrpcEnv {
+    pub kit: view Kit
+    pub state: view std.sync.Mutex<script.api.http.State>
+    pub grpc: view std.sync.Mutex<script.api.grpc.State>
+    pub rows: view std.sync.Mutex<Vec<model.contract.TestResult>>
+    pub shade: view GrpcShade
+    pub base: view std.sync.Mutex<Vec<request.send.Job>>
+    pub tally: Option<view GrpcTally> = .None
+    pub visit: Visit
+    pub clock: Clock
+}
+
+pub const GRPC_OTHER_MARK: str = OTHER_MARK
+
+/// True when neither request, folders, nor collection carry any Lua or JavaScript script.
+pub fn grpc_silent(job: request.send.Job) -> bool { silent(job) }
+
+/// Collect the gRPC hook levels in collection-to-request order plus any idle or JS warnings.
+pub fn grpc_levels(kit: Kit, job: request.send.Job, path: str, stop: Option<view std.sync.Atomic<bool>> = .None) -> GrpcLevels {
+    let out = GrpcLevels {}
+    let foreign = false
+    for i in 0..job.context.folders.len() + 2 {
+        let s = script_at(job, i)
+        if s.lua.is_empty() {
+            foreign = foreign || !s.javascript.is_empty()
+            continue
+        }
+        let facts = facts_in(kit.shelf, s.lua, stop)
+        if has_grpc(facts) {
+            out.all.push(GrpcLevel {
+                file: file_at(job, path, i), text: s.lua.clone(), has: facts.grpc, readable: facts.readable
+                large: facts.touched.ported || facts.touched.libraries, opaque: facts.touched.opaque
+                writes: !facts.touched.writes.is_empty() || facts.touched.opaque
+            })
+        } else if facts.idle {
+            out.problems.push("สคริปต์ ${file_at(job, path, i)} ไม่มีฟังก์ชัน before_call_start, before_message_send, after_message_receive หรือ after_call_end จึงไม่ได้รัน")
+        }
+    }
+    if foreign { out.problems.push("สคริปต์เดิมเป็น JavaScript ยังไม่ได้แปลงเป็น Lua จึงไม่ได้รัน") }
+    out
+}
+
+/// Build the initial `script.api.http.State`, secret cover, and clock for a gRPC call.
+pub fn grpc_setup(kit: Kit, mut job: request.send.Job, v: Visit, levels: GrpcLevels) -> GrpcSetup needs { Outside } {
+    let state = script.api.http.State.new(context_of(job, v))
+    let clock = clock_of(kit, v.time)
+    set_clock(mut state.context, clock)
+    if v.trusted && !job.layers.any({ l => l.level is .Oauth2 }) && needs_oauth2_grpc(job, levels) {
+        if load_oauth2_layer(job.context.root, v.stop) is .Some(layer) {
+            state.context.layers.push(layer.clone())
+            job.layers.push(move layer)
+        }
+    }
+    let private = state.context.layers.any({ l => l.level is .Process && l.variables.any({ row => row.secret.is_some() }) })
+    let has_oauth = state.context.layers.any({ l => l.level is .Oauth2 })
+    let plain = request.grpc.plain(job)
+    let reads = if private || has_oauth { process_reads(plain.clone(), access(kit, job)) } else { [] }
+    let cover = GrpcCover { cover: cover_of(secrets_of(plain, state.context.layers, reads)) }
+    GrpcSetup { state, cover, clock, private }
+}
+
+priv fn needs_oauth2_grpc(job: request.send.Job, levels: GrpcLevels) -> bool {
+    levels.all.any({ l => l.text.contains("$$oauth2.") || l.text.contains("Oauth2Credential") || l.text.contains("oauth2") || l.text.contains("_G") })
+        || request.send.has_oauth_ref(request.grpc.plain(job))
+}
+
+/// Trim unread secret process env vars from the outgoing gRPC job, matching HTTP.
+pub fn grpc_trim(mut job: request.send.Job) {
+    let needs = runner.plan.inspect(request.grpc.plain(job), runner.plan.Access {})
+    trim(mut job, needs)
+}
+
+pub fn GrpcShade.new(move c: GrpcCover) -> GrpcShade {
+    GrpcShade {
+        cover: std.sync.Mutex.new(move c.cover)
+        deeds: Deeds { begun: std.sync.Atomic.new(false), done: std.sync.Atomic.new(false), wrote: std.sync.Atomic.new(false) }
+    }
+}
+
+pub fn GrpcShade.veil(s: GrpcShade) -> Option<request.send.Veil> from {} { s.cover.with { c => c.veil.clone() } }
+
+pub fn GrpcShade.blindfold(s: GrpcShade) -> Option<request.send.Veil> from {} {
+    s.cover.with { c => if c.veil is .Some(v) { Option.Some(v.with_base64()) } else { Option<request.send.Veil>.None } }
+}
+
+pub fn GrpcShade.into_veil(move s: GrpcShade) -> Option<request.send.Veil> {
+    let GrpcShade { cover, .. } = move s
+    let Cover { veil, .. } = std.sync.Mutex.into_inner(move cover)
+    move veil
+}
+
+pub fn grpc_tally(path: str) -> GrpcTally { GrpcTally { tally: tally_of(Spent {}), chain: [path.clone()] } }
+
+pub fn grpc_exchanges(move t: GrpcTally) -> Vec<model.contract.Exchange> {
+    let GrpcTally { tally, .. } = move t
+    let (_, rows) = settle_up(move tally)
+    move rows
+}
+
+/// Run config for one gRPC VM attached to `kit.memory` and `stop`.
+pub fn grpc_run(kit: Kit, stop: view std.sync.Atomic<bool>, nested: bool) -> script.engine.Run from { kit, stop } {
+    let limits: script.engine.Limits = if nested { .{ native: NESTED } } else { .{} }
+    script.engine.Run.new(stop, kit.memory, limits)
+}
+
+/// Acquire a working share from `kit.space` while hooks actively run. Returns 0 if stopped.
+pub fn grpc_take_share(kit: Kit, levels: Vec<GrpcLevel>, stop: std.sync.Atomic<bool>) -> u64 {
+    let texts = 0u64
+    for level in levels { texts += level.text.len() }
+    let share = std.num.min(2 + (texts * 104) / 1_048_576, LARGEST)
+    if wait_turn(kit, share, stop) { share } else { 0 }
+}
+
+pub fn grpc_give_share(kit: Kit, share: u64) { if share > 0 { kit.space.release(share) } }
+
+priv fn shade_of(s: GrpcShade, stop: view std.sync.Atomic<bool>) -> Shade from { s, stop } {
+    Shade { cover: s.cover, heard: .None, stop }
+}
+
+/// Open one persistent `Session` for `level` and run its top-level chunk once to bind hooks.
+pub fn grpc_open(env: GrpcEnv, level: GrpcLevel, phase: u64, how: script.engine.Run)
+    -> script.engine.Session from {} needs { script.api.grpc.Mask, Outside, std.tasks.Tasks } fails { script.engine.Failure } {
+    let program = grpc_program_in(env.kit.shelf, level.text, how)?
+    let ready = program.with { s => s.clone() }
+    program.release()
+    let shade = shade_of(env.shade, env.visit.stop)
+    let desk: Option<Desk> = if env.tally is .Some(t) { .Some(Desk { base: env.base, visit: env.visit, nest: .{ chain: t.chain, tally: t.tally } }) } else { .None }
+    let scene = Scene { kit: env.kit, phase: 0, stage: OTHERS[phase], state: env.state, rows: env.rows, deeds: env.shade.deeds, shade, clock: env.clock, desk }
+    let file = if level.large { level.file.clone() } else { "" }
+    open_in(scene, env.grpc, move ready, level.large, move file, how)?
+}
+
+/// Release a gRPC `Session` and return its reserved bytes to `kit.memory`.
+pub fn grpc_close_session(kit: Kit, move session: script.engine.Session) { session.close(kit.memory) }
+
+priv fn open_in(scene: Scene, grpc: view std.sync.Mutex<script.api.grpc.State>, move ready: script.engine.Script, large: bool, move file: str, how: script.engine.Run)
+    -> script.engine.Session from {} needs { script.api.grpc.Mask, Outside, std.tasks.Tasks } fails { script.engine.Failure } {
+    let kit = scene.kit
+    let filler = script.api.bru.Interpolation { fill: fill }
+    let inputs = script.ported.Inputs { now: never, random: never }
+    let template: view script.engine.Template = if large { kit.grpc.ported } else { kit.grpc.plain }
+    provide {
+        script.engine.Host.Nothing, script.value.Json(kit.json), script.api.http.Http(scene.state, kit.http)
+        script.api.bru.Bru(scene.state, filler), script.api.grpc.Grpc(grpc, kit.grpc.grpc)
+        script.expect.Tests(kit.expect, scene.rows, scene.stage), CollectionFiles(scene)
+        script.api.libs.Runtime(kit.libs, move file, how), script.ported.Runtime(kit.js, inputs)
+        Errand(scene), script.api.net.Net(scene.state, kit.net), Stage(scene)
+    } {
+        script.engine.Session.open(template, ready, how)?
+    }
+}
+
+/// Invoke one bound gRPC hook (`phase` 0..3) inside an already-open `Session`.
+pub fn grpc_step(env: GrpcEnv, level: GrpcLevel, phase: u64, mut session: script.engine.Session, how: script.engine.Run)
+    needs { script.api.grpc.Mask, Outside, std.tasks.Tasks } fails { script.engine.Failure } {
+    let shade = shade_of(env.shade, env.visit.stop)
+    let desk: Option<Desk> = if env.tally is .Some(t) { .Some(Desk { base: env.base, visit: env.visit, nest: .{ chain: t.chain, tally: t.tally } }) } else { .None }
+    let scene = Scene { kit: env.kit, phase: 0, stage: OTHERS[phase], state: env.state, rows: env.rows, deeds: env.shade.deeds, shade, clock: env.clock, desk }
+    let file = if level.large { level.file.clone() } else { "" }
+    step_in(scene, env.grpc, phase, mut session, move file, how)?
+}
+
+priv fn step_in(scene: Scene, grpc: view std.sync.Mutex<script.api.grpc.State>, phase: u64, mut session: script.engine.Session, move file: str, how: script.engine.Run)
+    needs { script.api.grpc.Mask, Outside, std.tasks.Tasks } fails { script.engine.Failure } {
+    let kit = scene.kit
+    let filler = script.api.bru.Interpolation { fill: fill }
+    let inputs = script.ported.Inputs { now: never, random: never }
+    provide {
+        script.engine.Host.Nothing, script.value.Json(kit.json), script.api.http.Http(scene.state, kit.http)
+        script.api.bru.Bru(scene.state, filler), script.api.grpc.Grpc(grpc, kit.grpc.grpc)
+        script.expect.Tests(kit.expect, scene.rows, scene.stage), CollectionFiles(scene)
+        script.api.libs.Runtime(kit.libs, move file, how), script.ported.Runtime(kit.js, inputs)
+        Errand(scene), script.api.net.Net(scene.state, kit.net), Stage(scene)
+    } {
+        session.step(kit.grpc.triggers[phase], how)?
+    }
+}
+
+/// Format a gRPC script failure with masked source context and file/line mapping.
+pub fn grpc_explained(move f: script.engine.Failure, level: GrpcLevel, top_level: bool, shade: GrpcShade, stop: view std.sync.Atomic<bool>) -> model.contract.ScriptError from {} {
+    let s = Shade { cover: shade.cover, heard: .None, stop }
+    if top_level { leave_out(mut f.calls, 1) }
+    let last = line_at(level.text, level.text.len())
+    place_in(mut f.at, level.file, last)
+    for call in mut f.calls { place_in(mut call, level.file, last) }
+    let end = f.message.floor_char_boundary(std.num.min(f.message.len(), LONGEST))
+    let cut = end < f.message.len()
+    f.message = shaded(s, f.message[..end].clone(), cut)
+    if cut { f.message.push(CUT) }
+    let code = shaded(s, level.text, false)
+    let source: Option<str> = if line_at(code, code.len()) == last { .Some(move code) } else { .None }
+    let message = script.trace.text(f, { name => if name == level.file { source.clone() } else { .None } })
+    .{ message, file: f.at.script.clone(), line: f.at.line }
+}
+
+/// Seal or suspect-tag changes, learn newly opened secrets, and apply OAuth 2.0 resets.
+pub fn grpc_settle(mut state: script.api.http.State, shade: GrpcShade, stop: view std.sync.Atomic<bool>, root: str) -> Vec<str> from {} needs { Outside } {
+    let s = Shade { cover: shade.cover, heard: .None, stop }
+    shade.cover.with { mut c => c.written = 0 }
+    learn(s, state)
+    if state.context.trusted { close(mut state.outcome.changes, s) }
+    else { for change in mut state.outcome.changes { change.suspect = true } }
+    apply_oauth2_resets(mut state, root, stop)
+}
+
+pub fn grpc_strip_oauth2(mut layers: Vec<model.contract.VarLayer>, resets: Vec<str>) { strip_oauth2_from(mut layers, resets) }
+
+/// Re-mask all printed lines, tests, errors, and problem notices with all secrets learned during the call.
+pub fn grpc_conceal(mut outcome: model.contract.ScriptOutcome, mut problems: Vec<str>, shade: GrpcShade, stop: view std.sync.Atomic<bool>) {
+    let s = Shade { cover: shade.cover, heard: .None, stop }
+    conceal(mut outcome, s)
+    for why in mut problems { why = shaded_again(s, why) }
+}
+
+pub fn grpc_shade(shade: GrpcShade, stop: view std.sync.Atomic<bool>, text: str) -> str from {} {
+    shaded(Shade { cover: shade.cover, heard: .None, stop }, text, false)
+}
+
+pub fn grpc_has_secret(layers: Vec<model.contract.VarLayer>) -> bool { has_secret(layers) }
+
+pub fn grpc_signs_in(job: request.send.Job) -> bool { signs_in(job) }
+
+pub fn grpc_is_blind(c: model.contract.VarChange) -> bool { is_blind(c) }

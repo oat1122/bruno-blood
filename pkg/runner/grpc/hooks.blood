@@ -1,0 +1,150 @@
+/// Persistent per-level VM slots and ordered hook execution (`before_*` inward; `after_*` by collection flow).
+namespace runner.grpc
+
+/// Result of running one hook phase across all participating levels.
+priv struct PhaseResult {
+    outcome: model.contract.ScriptOutcome
+    secrets: Vec<model.Secret> = []
+    resets: Vec<str> = []
+    cancelled: bool = false
+    error_text: Option<str> = .None
+}
+
+/// Persistent per-level VM storage indexed by level without wrapping `Session` in `Option`.
+priv linear struct Slots {
+    sessions: Vec<script.engine.Session>
+    index: Vec<Option<u64>>
+}
+
+priv fn new_slots(count: u64) -> Slots {
+    Slots { sessions: Vec.new_linear<script.engine.Session>(), index: [Option<u64>.None for _ in 0..count] }
+}
+
+/// Close all live `Session` VMs so their bytes return to `kit.memory`.
+priv fn close_slots(kit: runner.pipeline.Kit, move slots: Slots) {
+    let Slots { sessions, .. } = move slots
+    sessions.drain_with { move s => runner.pipeline.grpc_close_session(kit, move s) }
+}
+
+/// Execute hook `phase` (0..3) across levels in HTTP order, using persistent VMs in `slots`.
+/// When `held_share` is true, the caller already holds `kit.space` (used across a batch of received messages).
+priv fn run_phase(
+    env: runner.pipeline.GrpcEnv, levels: Vec<runner.pipeline.GrpcLevel>,
+    flow: model.ScriptFlow, phase: u64, msg_num: u64, root: str,
+    veil: Option<request.send.Veil>, how: script.engine.Run, held_share: bool,
+    mut slots: Slots, mut lost: Vec<str>
+) -> PhaseResult needs { runner.pipeline.Outside, std.tasks.Tasks } {
+    if !levels.any({ l => l.has[phase] }) { return PhaseResult { outcome: .{} } }
+    let share = if held_share { 0u64 } else {
+        let got = runner.pipeline.grpc_take_share(env.kit, levels, env.visit.stop)
+        if got == 0 { return PhaseResult { outcome: .{}, cancelled: true } }
+        got
+    }
+    defer runner.pipeline.grpc_give_share(env.kit, share)
+    let trusted = env.visit.trusted
+    let may_write = !trusted && veil.is_some() && levels.any({ l => l.has[phase] && l.writes })
+    let before_http: Option<script.api.http.State> = if may_write { .Some(env.state.with { s => s.clone() }) } else { .None }
+    let opened_before = env.state.with { mut s =>
+        s.context.phase = phase_of(phase)
+        s.secrets.len()
+    }
+    env.grpc.with { mut g => g.phase = phase_of(phase) }
+    let (cancelled, err_opt) = if !trusted {
+        if veil is .Some(v) {
+            run_masked(env, levels, flow, phase, v, how, mut slots)
+        } else {
+            run_open(env, levels, flow, phase, how, mut slots)
+        }
+    } else {
+        run_open(env, levels, flow, phase, how, mut slots)
+    }
+    let rows = env.rows.with { mut r => if r.is_empty() { [] } else { std.mem.take(mut r) } }
+    // Fast path for hooks that neither wrote variables, printed, tested, nor failed (common in high-rate streams).
+    let quiet = !cancelled && err_opt.is_none() && rows.is_empty() && env.state.with { s =>
+        s.outcome.changes.is_empty() && s.outcome.tests.is_empty() && s.outcome.printed.is_empty()
+            && s.oauth2_resets.is_empty() && s.outcome.next is .Following && !s.outcome.stop && !s.outcome.skip
+            && s.secrets.len() == opened_before
+    }
+    if quiet { return PhaseResult { outcome: .{} } }
+    let state_snap = env.state.with { mut s =>
+        s.outcome.tests.append_move(move rows)
+        s.clone()
+    }
+    let resets = runner.pipeline.grpc_settle(mut state_snap, env.shade, env.visit.stop, root)
+    let new_secrets = [state_snap.secrets[i].clone() for i in opened_before..state_snap.secrets.len()]
+    let made = std.mem.replace(mut state_snap.outcome, model.contract.ScriptOutcome {})
+    let error_text: Option<str> = .None
+    if move err_opt is .Some(err) {
+        error_text = .Some(record_error(mut made, phase, msg_num, err))
+    }
+    if !trusted && !cancelled {
+        if veil is .Some(v) && before_http is .Some(bh) && made.changes.any({ c => runner.pipeline.grpc_is_blind(c) }) {
+            let grpc_snap = env.grpc.with { g => g.clone() }
+            filter_blind(env.kit, levels, flow, phase, env.visit, env.clock, env.base, env.tally, env.shade, v, bh.clone(), grpc_snap, mut made, mut lost)
+            env.state.with { mut s =>
+                s.context.layers = bh.context.layers.clone()
+                runner.batch.set(mut s.context.layers, made.changes)
+            }
+        }
+    }
+    env.state.with { mut s =>
+        s.outcome = model.contract.ScriptOutcome {}
+        s.clears = []
+        s.oauth2_resets = []
+        if !resets.is_empty() { runner.pipeline.grpc_strip_oauth2(mut s.context.layers, resets) }
+    }
+    PhaseResult { outcome: move made, secrets: move new_secrets, resets: move resets, cancelled, error_text }
+}
+
+priv fn run_open(
+    env: runner.pipeline.GrpcEnv, levels: Vec<runner.pipeline.GrpcLevel>,
+    flow: model.ScriptFlow, phase: u64, how: script.engine.Run, mut slots: Slots
+) -> (bool, Option<model.contract.ScriptError>) needs { runner.pipeline.Outside, std.tasks.Tasks } {
+    provide { script.api.grpc.Mask.Open } {
+        run_levels(env, levels, flow, phase, how, mut slots)
+    }
+}
+
+priv fn run_masked(
+    env: runner.pipeline.GrpcEnv, levels: Vec<runner.pipeline.GrpcLevel>,
+    flow: model.ScriptFlow, phase: u64, veil: request.send.Veil, how: script.engine.Run, mut slots: Slots
+) -> (bool, Option<model.contract.ScriptError>) needs { runner.pipeline.Outside, std.tasks.Tasks } {
+    provide { Screen(veil, env.visit.stop) } {
+        run_levels(env, levels, flow, phase, how, mut slots)
+    }
+}
+
+priv fn run_levels(
+    env: runner.pipeline.GrpcEnv, levels: Vec<runner.pipeline.GrpcLevel>,
+    flow: model.ScriptFlow, phase: u64, how: script.engine.Run, mut slots: Slots
+) -> (bool, Option<model.contract.ScriptError>) needs { script.api.grpc.Mask, runner.pipeline.Outside, std.tasks.Tasks } {
+    let count = levels.len()
+    let inward = phase <= 1 || flow is .Sequential
+    for i in 0..count {
+        let idx = if inward { i } else { count - 1 - i }
+        if !levels[idx].has[phase] { continue }
+        let pos = match slots.index[idx] {
+            .Some(existing) => existing
+            .None => match try runner.pipeline.grpc_open(env, levels[idx], phase, how) {
+                .Ok(fresh) => {
+                    let at = slots.sessions.len()
+                    slots.sessions.push(move fresh)
+                    slots.index[idx] = .Some(at)
+                    at
+                }
+                .Err(f) => {
+                    let cancelled = f.kind is .Cancelled
+                    let err: Option<model.contract.ScriptError> = if cancelled { .None } else { .Some(runner.pipeline.grpc_explained(move f, levels[idx], true, env.shade, env.visit.stop)) }
+                    return (cancelled, move err)
+                }
+            }
+        }
+        let stepped = try runner.pipeline.grpc_step(env, levels[idx], phase, mut slots.sessions[pos], how)
+        if move stepped is .Err(f) {
+            let cancelled = f.kind is .Cancelled
+            let err: Option<model.contract.ScriptError> = if cancelled { .None } else { .Some(runner.pipeline.grpc_explained(move f, levels[idx], false, env.shade, env.visit.stop)) }
+            return (cancelled, move err)
+        }
+    }
+    (false, .None)
+}

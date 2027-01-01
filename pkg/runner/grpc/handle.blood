@@ -1,0 +1,223 @@
+/// Cross-thread control handle and board for driving a scripted gRPC call.
+namespace runner.grpc
+
+/// Why a streaming message was refused before or during transmission.
+@derive(Eq, Show)
+pub enum SayError {
+    /// `before_message_send` failed (includes `Message N: ...`); the stream stays open.
+    Script(str)
+    /// The underlying gRPC stream refused the message.
+    Wire(request.grpc.Refusal)
+    /// A secret referenced by the message has no value.
+    MissingSecret(Vec<str>)
+    /// The call is already closed or cancelled.
+    Closed
+}
+
+/// Events emitted by `runner.grpc.run` in strict call and message order.
+pub enum News {
+    /// Wire event (or synthetic `Failed`/`Cancelled` when a script stops the call before open).
+    Event(request.grpc.Event)
+    /// Aggregated tests, printed lines, variable changes, problems, and script-sent exchanges.
+    Reviewed { review: runner.batch.Review, timeline: model.contract.Timeline }
+}
+
+priv enum Command {
+    Say { id: u64, job: Option<request.send.Job>, json: str }
+    Finish { id: u64 }
+    Wire(request.grpc.Event)
+    WireDone
+    Cancel
+}
+
+priv struct Gate {
+    wire: Option<model.contract.SendId> = .None
+    cancelled: bool = false
+    aborted: bool = false
+    closed: bool = false
+    next_cmd: u64 = 0
+    say_done: Vec<(u64, Result<(), SayError>)> = []
+    finish_done: Vec<(u64, bool)> = []
+}
+
+/// Thread-safe handle for sending messages, half-closing, or cancelling a running gRPC call.
+pub struct Handle {
+    priv gate: Shared<std.sync.Mutex<Gate>>
+    priv call_stop: Shared<std.sync.Atomic<bool>>
+    priv inbox: std.sync.Sink<Command>
+    priv done_rx: std.sync.Receiver<()>
+    priv done_tx: std.sync.Sink<()>
+}
+
+/// Worker-side endpoint consumed by `runner.grpc.run`.
+pub struct Port {
+    priv gate: Shared<std.sync.Mutex<Gate>>
+    priv call_stop: Shared<std.sync.Atomic<bool>>
+    priv inbox: std.sync.Channel<Command>
+    priv done: std.sync.Channel<()>
+}
+
+/// Fast zero-cost check: false when neither request, folders, nor collection carry any script.
+pub fn has_scripts(job: request.send.Job) -> bool { !runner.pipeline.grpc_silent(job) }
+
+/// Create a paired `(Handle, Port)` for one gRPC call.
+pub fn channel() -> (Handle, Port) {
+    let gate = Shared.new_mutex(Gate {})
+    let call_stop = Shared.new_atomic(false)
+    let inbox = std.sync.Channel.new<Command>(32)
+    let sink = inbox.sink()
+    let done = std.sync.Channel.new<()>(1)
+    let done_tx = done.sink()
+    let done_rx = done.with_receiver { r => r.share() }
+    let handle = Handle {
+        gate: gate.share(), call_stop: call_stop.share(), inbox: move sink
+        done_rx: move done_rx, done_tx: move done_tx
+    }
+    let port = Port { gate: move gate, call_stop: move call_stop, inbox: move inbox, done: move done }
+    (move handle, move port)
+}
+
+pub fn Handle.share(h: Handle) -> Handle {
+    Handle {
+        gate: h.gate.share(), call_stop: h.call_stop.share(), inbox: h.inbox.share()
+        done_rx: h.done_rx.share(), done_tx: h.done_tx.share()
+    }
+}
+
+pub fn Handle.release(move h: Handle) {
+    let Handle { gate, call_stop, inbox, done_rx, done_tx } = move h
+    Shared.release_mutex(move gate)
+    Shared.release_atomic(move call_stop)
+    inbox.release()
+    done_rx.release()
+    done_tx.release()
+}
+
+/// Queue a client/bidi streaming message from `job.request.messages[0]` (expanding variables with script changes).
+pub fn Handle.say(h: Handle, move job: request.send.Job) -> Result<(), SayError> { send_say(h, .Some(move job), "") }
+
+/// Queue a pre-expanded JSON message on a client/bidi stream.
+pub fn Handle.say_json(h: Handle, move json: str) -> Result<(), SayError> { send_say(h, .None, move json) }
+
+priv fn send_say(h: Handle, move job: Option<request.send.Job>, move json: str) -> Result<(), SayError> {
+    let id = Shared.with_mutex(h.gate) { mut g =>
+        if g.closed || g.cancelled { return 0u64 }
+        g.next_cmd += 1
+        g.next_cmd
+    }
+    if id == 0 { return .Err(.Closed) }
+    if h.inbox.send(.Say { id, job: move job, json: move json }) is .Err(_) { return .Err(.Closed) }
+    wait_say(h, id)
+}
+
+priv fn wait_say(h: Handle, id: u64) -> Result<(), SayError> {
+    loop {
+        let found = Shared.with_mutex(h.gate) { mut g =>
+            if g.say_done.find_index({ row => row.0 == id }) is .Some(i) {
+                let .Some((_, res)) = g.say_done.try_remove(i) else { return Option.Some(Result<(), SayError>.Err(.Closed)) }
+                return .Some(move res)
+            }
+            if g.closed { return .Some(.Err(.Closed)) }
+            Option<Result<(), SayError>>.None
+        }
+        if move found is .Some(res) { return move res }
+        if (try h.done_rx.recv()) is .Err(_) { return .Err(.Closed) }
+        // Wake any sibling waiter whose command completed in the same batch.
+        let more = Shared.with_mutex(h.gate) { g => !g.say_done.is_empty() || !g.finish_done.is_empty() }
+        if more { let _ = h.done_tx.try_send(()) }
+    }
+}
+
+/// Half-close the client side of a streaming call.
+pub fn Handle.finish(h: Handle) -> bool {
+    let id = Shared.with_mutex(h.gate) { mut g =>
+        if g.closed || g.cancelled { return 0u64 }
+        g.next_cmd += 1
+        g.next_cmd
+    }
+    if id == 0 { return false }
+    if h.inbox.send(.Finish { id }) is .Err(_) { return false }
+    loop {
+        let found = Shared.with_mutex(h.gate) { mut g =>
+            if g.finish_done.find_index({ row => row.0 == id }) is .Some(i) {
+                let .Some((_, ok)) = g.finish_done.try_remove(i) else { return Option.Some(false) }
+                return .Some(ok)
+            }
+            if g.closed { return .Some(false) }
+            Option<bool>.None
+        }
+        if found is .Some(ok) { return ok }
+        if (try h.done_rx.recv()) is .Err(_) { return false }
+    }
+}
+
+/// Cancel the active call (interrupts mid-call hooks and wire immediately; `after_call_end` still runs once).
+pub fn Handle.cancel(h: Handle) needs { request.grpc.Calls } {
+    h.call_stop.with { flag => flag.store(true, .Release) }
+    let wire = Shared.with_mutex(h.gate) { mut g => g.cancelled = true; g.wire }
+    if wire is .Some(id) { request.grpc.Calls.cancel(id) }
+    let _ = h.inbox.try_send(.Cancel)
+}
+
+/// Cancel the active call without needing `Calls` directly (the call worker cancels the wire on wakeup).
+pub fn Handle.stop(h: Handle) {
+    h.call_stop.with { flag => flag.store(true, .Release) }
+    Shared.with_mutex(h.gate) { mut g => g.cancelled = true }
+    let _ = h.inbox.try_send(.Cancel)
+}
+
+/// Hard-abort the call and skip `after_call_end` (for shutdown).
+pub fn Handle.abort(h: Handle) {
+    h.call_stop.with { flag => flag.store(true, .Release) }
+    Shared.with_mutex(h.gate) { mut g => g.cancelled = true; g.aborted = true }
+    let _ = h.inbox.try_send(.Cancel)
+}
+
+/// Non-linear-friendly registry mapping numeric call IDs to live `Handle`s for callers whose state cannot hold linear handles.
+pub struct Board {
+    priv entries: std.sync.Mutex<Vec<(u64, Handle)>>
+}
+
+pub fn Board.new() -> Board { Board { entries: std.sync.Mutex.new(Vec.new_linear<(u64, Handle)>()) } }
+
+pub fn Board.put(b: Board, id: u64, move handle: Handle) {
+    let old = b.entries.with { mut list =>
+        if list.find_index({ row => row.0 == id }) is .Some(i) {
+            let replaced = list.try_remove(i)
+            list.push((id, move handle))
+            move replaced
+        } else {
+            list.push((id, move handle))
+            Option<(u64, Handle)>.None
+        }
+    }
+    if move old is .Some((_, h)) { h.release() }
+}
+
+pub fn Board.get(b: Board, id: u64) -> Option<Handle> {
+    b.entries.with { list =>
+        for row in list { if row.0 == id { return .Some(row.1.share()) } }
+        .None
+    }
+}
+
+pub fn Board.remove(b: Board, id: u64) {
+    let old: Option<(u64, Handle)> = b.entries.with { mut list =>
+        if list.find_index({ row => row.0 == id }) is .Some(i) { list.try_remove(i) } else { Option<(u64, Handle)>.None }
+    }
+    if move old is .Some((_, h)) { h.release() }
+}
+
+pub fn Board.cancel(b: Board, id: u64) needs { request.grpc.Calls } {
+    if b.get(id) is .Some(h) { h.cancel(); h.release() }
+}
+
+pub fn Board.stop(b: Board, id: u64) {
+    if b.get(id) is .Some(h) { h.stop(); h.release() }
+}
+
+pub fn Board.release(move b: Board) {
+    let Board { entries } = move b
+    let list = std.sync.Mutex.into_inner(move entries)
+    list.drain_with { move row => row.1.release() }
+}

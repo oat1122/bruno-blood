@@ -1,0 +1,82 @@
+/// Long-lived Lua VM for a call whose hooks run many times (such as gRPC streams).
+/// Stored as a portable `lua.Frozen` between steps so it carries no borrows while its live
+/// footprint stays continuously reserved in `script.engine.Memory`.
+namespace script.engine
+
+/// One live VM per call and level. Close with `Session.close(move s, memory)` to return its reserved bytes.
+pub linear struct Session {
+    priv vm: Option<lua.Frozen>
+    priv name: str
+    priv held: u64 = 0
+}
+
+/// Compile a script using the stop flag and shared memory pool of `how`.
+pub fn compile_for(name: str, source: str, how: Run) -> Script fails { Failure } {
+    compile(name, source, .Some(how.stop), .Some(how.memory))?
+}
+
+/// Clone `template`, reserve its bytes in `how.memory`, run top-level `script` once, and keep the VM's bytes reserved.
+pub fn Session.open(template: Template, script: Script, how: Run) -> Session from {}
+    needs { Host } fails { Failure } {
+    if how.depth > MAX_INSIDE { fail limit("scripts run each other more than $MAX_INSIDE deep", script.name) }
+    if how.stopped() { fail cancelled(script.name) }
+    let pool: view lua.Pool = how.memory.pool
+    pool.reserve(template.size) catch { e => fail limit(e.message, script.name) }
+    let vm = copy_of(template, how.limits)
+    vm.watch(how.stop, pool, .None, .Some(template.size)) catch { e => fail limit(e.message, script.name) }
+    let ran = provide { Bridge(how) } { try vm.run_traced(script.chunk, false) }
+    if move ran is .Err(f) {
+        vm.unwatch()
+        fail failure_of(move f, script.name)
+    }
+    vm.collect()
+    let held = vm.size()
+    let frozen = vm.freeze()
+    pool.reserve(held) catch { e => fail limit(e.message, script.name) }
+    Session { vm: .Some(move frozen), name: script.name.clone(), held }
+}
+
+/// Run a compiled hook trigger inside the live VM under `how.stop` and `how.limits`, keeping its memory counted in `how.memory`.
+pub fn Session.step(mut s: Session, trigger: Script, how: Run) needs { Host } fails { Failure } {
+    if how.depth > MAX_INSIDE { fail limit("scripts run each other more than $MAX_INSIDE deep", s.name) }
+    if how.stopped() { fail cancelled(s.name) }
+    let .Some(frozen) = s.vm.take() else { fail limit("session already closed", s.name) }
+    let vm = frozen.thaw()
+    let pool: view lua.Pool = how.memory.pool
+    let prior = s.held
+    s.held = 0
+    vm.set_limits(vm_limits(how.limits))
+    let watched = if prior > 0 { try vm.watch(how.stop, pool, .None, .Some(prior)) } else { try vm.watch(how.stop, pool) }
+    if move watched is .Err(e) {
+        s.vm = .Some(vm.freeze())
+        fail limit(e.message, s.name)
+    }
+    let ran = provide { Bridge(how) } { try vm.run_traced(trigger.chunk, false) }
+    vm.collect()
+    let held = vm.size()
+    let back = vm.freeze()
+    let kept = try pool.reserve(held)
+    if kept is .Ok(_) { s.held = held }
+    s.vm = .Some(move back)
+    if move ran is .Err(f) { fail failure_of(move f, s.name) }
+    if move kept is .Err(e) { fail limit(e.message, s.name) }
+}
+
+/// Bytes currently reserved for this session in `Memory`.
+pub fn Session.size(s: Session) -> u64 { s.held }
+
+/// Release all reserved bytes back to `memory` and drop the VM.
+pub fn Session.close(move s: Session, memory: Memory) {
+    let Session { vm, held, .. } = move s
+    if held == 0 { return }
+    if move vm is .Some(frozen) {
+        let v = frozen.thaw()
+        let stop = std.sync.Atomic.new(false)
+        let _ = try v.watch(stop, memory.pool, .None, .Some(held))
+        v.unwatch()
+    }
+}
+
+priv fn cancelled(script: str) -> Failure {
+    Failure { kind: .Cancelled, message: "script cancelled", at: Place { script: script.clone(), line: 0 }, calls: [] }
+}

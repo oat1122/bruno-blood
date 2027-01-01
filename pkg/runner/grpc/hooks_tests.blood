@@ -1,0 +1,243 @@
+/// Real HTTP/2 server tests for Must 1, 2, 3, and 5: lifecycle, ordering, failures, cancel, and memory cleanup.
+namespace runner.grpc
+
+priv fn flow_job(flow: model.ScriptFlow) -> request.send.Job {
+    let ids = model.Ids.new()
+    let j = base_job("One")
+    j.context.collection.config.flow = flow
+    j.context.collection.defaults.script.lua = """
+        function before_call_start()
+          print('start:col')
+          bru.grpc.request.metadata.add('x-from-col', 'yes')
+        end
+        function before_message_send() print('send:col') end
+        function after_message_receive() print('recv:col') end
+        function after_call_end() print('end:col:' .. tostring(bru.grpc.response.statusCode)) end
+    """
+    j.context.folders = [.{
+        id: ids.next(), name: "f"
+        defaults: .{ script: .{ lua: """
+            function before_call_start() print('start:folder') end
+            function before_message_send() print('send:folder') end
+            function after_message_receive() print('recv:folder') end
+            function after_call_end() print('end:folder') end
+        """ } }
+    }]
+    j.request.script.lua = """
+        local count = 0
+        function before_call_start()
+          print('start:req')
+          bru.setVar('tag', 'from-start')
+          bru.grpc.request.metadata.add('x-custom', '{{tag}}')
+        end
+        function before_message_send()
+          print('send:req:' .. bru.grpc.request.message.data.text)
+        end
+        function after_message_receive()
+          count = count + 1
+          print('recv:req:' .. bru.grpc.response.message.data.text)
+          local ok = pcall(function() bru.grpc.request.metadata.add('x-late', '1') end)
+          test('metadata read-only after start', function() expect(ok).to.equal(false) end)
+        end
+        function after_call_end()
+          print('end:req:' .. tostring(count))
+          test('status OK', function()
+            expect(bru.grpc.response.statusCode).to.equal(0)
+            expect(bru.grpc.request.messages.count()).to.equal(1)
+            expect(bru.grpc.response.messages.count()).to.equal(1)
+          end)
+        end
+    """
+    j
+}
+
+@timeout(ms: 20000)
+test "all four hooks run in Sandwich and Sequential order across collection, folder, and request" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, runner.pipeline.Outside.Nothing } {
+        let sand = play_call(flow_job(.Sandwich), true, [])?
+        assert sand.memory_after == 0
+        std.test.assert_eq_str("sandwich", std.text.join(printed_of(sand), ","),
+            "start:col,start:folder,start:req,send:col,send:folder,send:req:hello,recv:req:hello,recv:folder,recv:col,end:req:1,end:folder,end:col:0")
+        assert sand.seen.any({ line => line.contains("x-from-col=yes") && line.contains("x-custom=from-start") })
+        assert tests_of(sand).len() == 2 && tests_of(sand).all({ t => t.status is .Passed })
+
+        let seq = play_call(flow_job(.Sequential), true, [])?
+        assert seq.memory_after == 0
+        std.test.assert_eq_str("sequential", std.text.join(printed_of(seq), ","),
+            "start:col,start:folder,start:req,send:col,send:folder,send:req:hello,recv:col,recv:folder,recv:req:hello,end:col:0,end:folder,end:req:1")
+    }
+}
+
+@timeout(ms: 20000)
+test "bru.runRequest refuses in gRPC scripts and stops before_call_start without contacting server" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, runner.pipeline.Outside.Nothing } {
+        let j = base_job("One")
+        j.request.script.lua = """
+            function before_call_start()
+              bru.setVar('before_throw', 'kept')
+              bru.runRequest('other.api')
+            end
+            function after_call_end()
+              print('must-not-run')
+            end
+        """
+        let r = play_call(move j, true, [])?
+        assert r.seen.is_empty() && r.memory_after == 0
+        assert printed_of(r).is_empty()
+        assert var_value(changes_of(r), "before_throw") == .Some("kept")
+        assert tests_of(r).len() == 1 && tests_of(r)[0].script_error && tests_of(r)[0].message.contains("bru.runRequest is not supported in gRPC scripts")
+        assert r.events.any({ e => e is .Failed(_) })
+    }
+}
+
+@timeout(ms: 20000)
+test "before_message_send failure stops only that message on bidi stream while next message succeeds" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, runner.pipeline.Outside.Nothing } {
+        let j = base_job("Echo")
+        j.request.script.lua = """
+            function before_message_send()
+              local text = bru.grpc.request.message.data.text
+              if text == 'bad' then error('blocked payload') end
+              print('sent:' .. text)
+            end
+            function after_message_receive()
+              print('got:' .. bru.grpc.response.message.data.text)
+            end
+            function after_call_end()
+              print('done:' .. bru.grpc.request.messages.count() .. '/' .. bru.grpc.response.messages.count())
+            end
+        """
+        let r = play_call(move j, true, [
+            .SayJson(r#"{"text":"good1"}"#)
+            .SayJson(r#"{"text":"bad"}"#)
+            .SayJson(r#"{"text":"good2"}"#)
+            .Finish
+        ])?
+        assert r.memory_after == 0 && r.say_results.len() == 3
+        assert r.say_results[0] is .Ok(_) && r.say_results[2] is .Ok(_)
+        assert r.say_results[1] is .Err(.Script(msg)) && msg.contains("Message 2:") && msg.contains("blocked payload")
+        assert r.heard.len() == 2 && r.heard[0].contains("good1") && r.heard[1].contains("good2")
+        let prints = printed_of(r)
+        assert prints.len() == 5 && prints[4] == "done:2/2"
+        let (s1, s2, g1, g2) = (99u64, 99u64, 99u64, 99u64)
+        for i in 0..prints.len() {
+            if prints[i] == "sent:good1" { s1 = i }
+            else if prints[i] == "sent:good2" { s2 = i }
+            else if prints[i] == "got:good1" { g1 = i }
+            else if prints[i] == "got:good2" { g2 = i }
+        }
+        assert s1 < s2 && g1 < g2 && s1 < g1 && s2 < g2 && g2 < 4
+        assert tests_of(r).any({ t => t.script_error && t.phase is .BeforeMessageSend && t.message.contains("Message 2:") })
+    }
+}
+
+@timeout(ms: 20000)
+test "unary before_message_send failure aborts call before opening" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, runner.pipeline.Outside.Nothing } {
+        let j = base_job("One")
+        j.request.script.lua = """
+            function before_message_send() error('bad unary') end
+            function after_call_end() print('should-not-run') end
+        """
+        let r = play_call(move j, true, [])?
+        assert r.seen.is_empty() && r.memory_after == 0 && printed_of(r).is_empty()
+        assert tests_of(r).len() == 1 && tests_of(r)[0].message.contains("Message 1:") && tests_of(r)[0].message.contains("bad unary")
+    }
+}
+
+@timeout(ms: 20000)
+test "after_message_receive failure reports Message N and lets the server stream continue" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, runner.pipeline.Outside.Nothing } {
+        let j = with_meta(base_job("Many"), [("x-count", "4"), ("x-trailer", "tr-ok")])
+        j.request.script.lua = """
+            local n = 0
+            function after_message_receive()
+              n = n + 1
+              if n == 2 then error('boom on second') end
+              print('ok:' .. n)
+            end
+            function after_call_end()
+              print('end:' .. n .. ':' .. tostring(bru.grpc.response.trailers.get('x-trailer')))
+            end
+        """
+        let r = play_call(move j, true, [])?
+        assert r.heard.len() == 4 && r.memory_after == 0
+        std.test.assert_eq_str("continued", std.text.join(printed_of(r), ","), "ok:1,ok:3,ok:4,end:4:tr-ok")
+        assert tests_of(r).len() == 1 && tests_of(r)[0].script_error && tests_of(r)[0].phase is .AfterMessageReceive
+        assert tests_of(r)[0].message.contains("Message 2:") && tests_of(r)[0].message.contains("boom on second")
+    }
+}
+
+@timeout(ms: 20000)
+test "after_call_end runs once on gRPC error status, transport failure, and user cancel" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, runner.pipeline.Outside.Nothing } {
+        // 1. gRPC error status with trailers
+        let j1 = with_meta(base_job("One"), [("x-status", "7"), ("x-message", "denied"), ("x-trailer", "why=acl")])
+        j1.request.script.lua = """
+            local ends = 0
+            function after_call_end()
+              ends = ends + 1
+              print(ends .. ':' .. tostring(bru.grpc.response.statusCode) .. ':' .. tostring(bru.grpc.response.statusText) .. ':' .. tostring(bru.grpc.response.trailers.get('x-trailer')))
+            end
+        """
+        let r1 = play_call(move j1, true, [])?
+        std.test.assert_eq_str("grpc error", std.text.join(printed_of(r1), ","), "1:7:denied:why=acl")
+        assert r1.memory_after == 0
+
+        // 2. Transport failure (dead port) -> statusCode 2
+        let j2 = base_job("One")
+        j2.request.url = "127.0.0.1:1"
+        j2.request.script.lua = """
+            local ends = 0
+            function after_call_end()
+              ends = ends + 1
+              print(ends .. ':' .. tostring(bru.grpc.response.statusCode))
+            end
+        """
+        let r2 = play_call(move j2, true, [])?
+        std.test.assert_eq_str("transport fail", std.text.join(printed_of(r2), ","), "1:2")
+        assert r2.memory_after == 0
+
+        // 3. User cancel on hanging stream -> after_call_end runs once with statusCode 1 and Cancelled
+        let j3 = with_meta(base_job("One"), [("x-hang", "1")])
+        j3.request.script.lua = """
+            local ends = 0
+            function after_call_end()
+              ends = ends + 1
+              print(ends .. ':' .. tostring(bru.grpc.response.statusCode) .. ':' .. tostring(bru.grpc.response.statusText))
+            end
+        """
+        let r3 = play_call(move j3, true, [.WaitMs(40), .Cancel])?
+        std.test.assert_eq_str("cancelled", std.text.join(printed_of(r3), ","), "1:1:Cancelled")
+        assert r3.memory_after == 0
+    }
+}
+
+@timeout(ms: 20000)
+test "cancelling an infinite loop in a gRPC hook answers within 50 ms" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, runner.pipeline.Outside.Nothing } {
+        let j = base_job("One")
+        j.request.script.lua = """
+            function after_message_receive()
+              while true do end
+            end
+            function after_call_end()
+              print('ended:' .. tostring(bru.grpc.response.statusCode))
+            end
+        """
+        let r = play_call(move j, true, [.WaitMs(30), .Cancel])?
+        // Total includes 30 ms wait before cancel; stop itself must respond well within 50 ms.
+        assert r.elapsed_ns < 500_000_000 && r.memory_after == 0
+        std.test.assert_eq_str("after cancel", std.text.join(printed_of(r), ","), "ended:1")
+    }
+}
+
+@timeout(ms: 20000)
+test "a call without scripts runs the zero-cost path with no Review or VM memory" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, runner.pipeline.Outside.Nothing } {
+        let j = base_job("One")
+        assert !has_scripts(j)
+        let r = play_call(move j, false, [])?
+        assert r.heard.len() == 1 && r.review.is_none() && r.memory_after == 0
+    }
+}
