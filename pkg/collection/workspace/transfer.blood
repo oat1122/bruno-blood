@@ -1,0 +1,156 @@
+namespace collection.workspace
+
+/// Outcome of moving or copying a collection into a workspace folder.
+@derive(Eq, Show)
+pub struct Transfer {
+    folder: str
+    notes: Vec<str> = []
+}
+
+/// Whether `folder` is already located inside `root`.
+pub fn is_inside(root: str, folder: str) -> bool {
+    if root.is_empty() || folder.is_empty() { return false }
+    let clean_root = place_of(root, ".")
+    let clean_folder = place_of(folder, ".")
+    clean_folder == clean_root || clean_folder.starts_with("$clean_root/")
+}
+
+/// Moves the collection folder at `folder` into `<root>/collections/` and updates `workspace.api`.
+/// Rolls back the move if updating `workspace.api` fails, and migrates Keychain secrets to the new path.
+pub fn move_into(root: str, folder: str) -> Transfer
+    needs { model.contract.Files, model.contract.Secrets } fails { collection.edit.Error } {
+    validate_transfer(root, folder, true)?
+    let target_parent = ensure_collections_dir(root)?
+    let display = collection_name(folder)
+    let moved = collection.edit.move_into(folder, target_parent)?
+    if (try update_moved_entry(root, folder, moved, display)) is .Err(e) {
+        let old_parent = std.path.parent(folder) ?? ""
+        if !old_parent.is_empty() { let _ = try collection.edit.move_into(moved, old_parent) }
+        fail e
+    }
+    let notes: Vec<str> = []
+    if (try store.secret.move_folder(folder, moved)) is .Err(_) {
+        notes.push("ย้ายไฟล์แล้ว แต่ย้ายค่าลับใน Keychain ไม่สำเร็จ กรุณาใส่รหัสใหม่อีกครั้ง")
+    }
+    Transfer { folder: moved, notes }
+}
+
+/// Copies the collection folder at `folder` into `<root>/collections/` and enlists the copy in `workspace.api`.
+/// The original folder is untouched; hidden files, `.git`, `.env`, `node_modules` and symlinks are skipped.
+pub fn copy_into(root: str, folder: str) -> Transfer
+    needs { model.contract.Files, model.contract.Secrets } fails { collection.edit.Error } {
+    validate_transfer(root, folder, false)?
+    let target_parent = ensure_collections_dir(root)?
+    let display = collection_name(folder)
+    let dest = unique_folder(target_parent, std.path.file_name(folder) ?? display)?
+    let notes: Vec<str> = []
+    let made = false
+    try {
+        model.contract.Files.make_folder(dest)?
+        made = true
+        copy_tree(folder, dest, mut notes)?
+    } catch {
+        e => {
+            if made { let _ = try collection.edit.delete(dest) }
+            fail collection.edit.Error.Disk(e)
+        }
+    }
+    if (try enlist(root, display, dest, "")) is .Err(e) {
+        let _ = try collection.edit.delete(dest)
+        fail e
+    }
+    if copy_folder_secrets(folder, dest) is .Some(warning) { notes.push(warning) }
+    Transfer { folder: dest, notes }
+}
+
+priv fn validate_transfer(root: str, folder: str, refuse_inside: bool) needs { model.contract.Files } fails { collection.edit.Error } {
+    if !is_one(root) { fail .Refused("โฟลเดอร์ปลายทางไม่ใช่ workspace") }
+    if !is_file("$folder/collection.api") { fail .Refused("โฟลเดอร์ต้นทางไม่ใช่ collection (ไม่พบ collection.api)") }
+    if is_inside(folder, root) { fail .Refused("ย้ายหรือคัดลอกโฟลเดอร์เข้าไปในตัวเองไม่ได้") }
+    if refuse_inside && is_inside("$root/collections", folder) { fail .Refused("collection นี้อยู่ใน workspace แล้ว") }
+}
+
+priv fn ensure_collections_dir(root: str) -> str needs { model.contract.Files } fails { collection.edit.Error } {
+    let dir = "$root/collections"
+    let exists = (try model.contract.Files.info(dir)) is .Ok(.Some(info)) && info.kind is .Folder
+    if !exists {
+        try { model.contract.Files.make_folder(dir)? } catch { e => fail .Disk(e) }
+    }
+    dir
+}
+
+priv fn collection_name(folder: str) -> str needs { model.contract.Files } {
+    if (try collection.open.load("$folder/collection.api", mut model.Ids.new())) is .Ok(r) {
+        if r.document is .Collection(c) && !c.name.trim().is_empty() { return c.name.trim().clone() }
+    }
+    std.path.file_name(folder) ?? "Collection"
+}
+
+priv fn update_moved_entry(root: str, old_folder: str, new_folder: str, name: str) needs { model.contract.Files } fails { collection.edit.Error } {
+    let rel = path_from(root, new_folder)
+    change(root) { mut w =>
+        let found = false
+        for link in mut w.collections {
+            if place_of(root, link.path) == old_folder {
+                link.path = rel.clone()
+                if link.name.is_empty() { link.name = name.clone() }
+                found = true
+            }
+        }
+        if !found && !w.collections.any({ link => place_of(root, link.path) == new_folder }) {
+            w.collections.push(.{ name: name.clone(), path: rel.clone() })
+        }
+    }?
+}
+
+priv fn unique_folder(parent: str, base_raw: str) -> str needs { model.contract.Files } fails { collection.edit.Error } {
+    let base = collection.edit.file_name(base_raw)
+    let candidate = "$parent/$base"
+    let n = 2u64
+    while (try model.contract.Files.info(candidate)) is .Ok(.Some(_)) {
+        if n > 9999 { fail .Refused("หาชื่อโฟลเดอร์ว่างใน workspace ไม่ได้") }
+        candidate = "$parent/$base-$n"
+        n += 1
+    }
+    candidate
+}
+
+priv fn copy_tree(src: str, dst: str, mut notes: Vec<str>) needs { model.contract.Files } fails { model.contract.FileError } {
+    let entries = model.contract.Files.list(src)?
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    for info in entries {
+        let from = "$src/${info.name}"
+        let to = "$dst/${info.name}"
+        if info.name.starts_with(".") || info.name == "node_modules" {
+            if info.name == ".env" { notes.push("ไม่ได้คัดลอกไฟล์ .env เข้า workspace") }
+            continue
+        }
+        if info.kind is .Folder {
+            model.contract.Files.make_folder(to)?
+            copy_tree(from, to, mut notes)?
+        } else if info.kind is .File {
+            let bytes = model.contract.Files.read(from)?
+            model.contract.Files.create(to, bytes)?
+        } else {
+            notes.push("ข้ามลิงก์หรือไฟล์พิเศษ: ${info.name}")
+        }
+    }
+}
+
+priv fn copy_folder_secrets(from: str, to: str) -> Option<str> needs { model.contract.Secrets } {
+    let .Ok(keys) = try model.contract.Secrets.keys(from) else {
+        return .Some("คัดลอกไฟล์แล้ว แต่อ่านค่าลับจาก Keychain ไม่ได้ กรุณาใส่รหัสในสำเนาอีกครั้ง")
+    }
+    for key in keys {
+        let .Ok(found) = try model.contract.Secrets.get(key) else {
+            return .Some("คัดลอกไฟล์แล้ว แต่คัดลอกค่าลับบางรายการไม่สำเร็จ กรุณาตรวจรหัสในสำเนา")
+        }
+        if found is .Some(secret) {
+            let dest_key = model.contract.SecretKey { folder: to.clone(), ..key.clone() }
+            if (try model.contract.Secrets.put(dest_key, secret.clone())) is .Err(_) {
+                return .Some("คัดลอกไฟล์แล้ว แต่เก็บค่าลับใน Keychain ไม่สำเร็จ กรุณาใส่รหัสในสำเนาอีกครั้ง")
+            }
+        }
+    }
+    .None
+}

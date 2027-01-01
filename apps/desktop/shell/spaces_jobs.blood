@@ -1,0 +1,143 @@
+// Deferred host panels, transfers, workspace ZIP export, and Finder drag-and-drop handling.
+namespace desktop.shell
+
+priv fn request_export_workspace_zip(mut s: State, mut c: ui.Cmds<Msg>) {
+    if s.workspace.root.is_empty() {
+        c.send(.Notice(.Show(.Error("ยังไม่ได้เปิด workspace"))))
+        return
+    }
+    if dirty(s) || s.spaces.docs_dirty() || unread(s).any({ id => !is_scratch(s, id) }) || is_writing(s) {
+        c.send(.Notice(.Show(.Error("ยังมีงานหรือเอกสารที่ไม่ได้บันทึก ให้บันทึกก่อนแล้วส่งออก ZIP อีกครั้ง"))))
+        return
+    }
+    s.spaces.exporting_zip = true
+}
+
+priv fn start_transfer(mut s: State, root: str, folder: str, copy: bool, mut c: ui.Cmds<Msg>) {
+    if root.is_empty() || folder.is_empty() || is_opening(s, mut c) { return }
+    if !copy && folder == s.workspace.folder && (dirty(s) || unread(s).any({ id => !is_scratch(s, id) })) {
+        c.send(.Notice(.Show(.Error("กรุณาบันทึกการแก้ไขใน collection นี้ก่อนย้ายเข้า workspace"))))
+        return
+    }
+    write(mut s, .Transfer { root: root.clone(), folder: folder.clone(), copy })
+}
+
+priv fn space_jobs(mut s: State) needs { Folders, desktop.response.SavePanel } {
+    if std.mem.take(mut s.reveal_folder) is .Some(folder) { Folders.reveal(folder) }
+    if std.mem.take(mut s.spaces.picking_create) {
+        if Folders.into("เลือกโฟลเดอร์ที่จะสร้าง workspace ใหม่") is .Some(root) {
+            s.pending_workspace_root = root.clone()
+            write(mut s, .Join { folder: root.clone(), home: s.sync_home.clone(), what: .Begin(root) })
+        }
+    }
+    if std.mem.take(mut s.spaces.picking_open) {
+        if Folders.choose(.Open) is .Some(root) {
+            s.pending_workspace_root = root.clone()
+            s.pending.push(.OpenWorkspace(root))
+        }
+    }
+    if std.mem.take(mut s.spaces.picking_import) {
+        if Folders.choose(.Import) is .Some(path) {
+            give_way(mut s)
+            import_from(mut s, path)
+        }
+    }
+    if std.mem.take(mut s.spaces.picking_transfer) is .Some(copy) {
+        if Folders.choose(.Open) is .Some(folder) {
+            write(mut s, .Transfer { root: s.workspace.root.clone(), folder, copy })
+        }
+    }
+    if std.mem.take(mut s.spaces.exporting_zip) && !s.workspace.root.is_empty() {
+        let name = if s.workspace.workspace.name.is_empty() { std.path.file_name(s.workspace.root) ?? "workspace" } else { s.workspace.workspace.name.clone() }
+        let file = "${collection.edit.file_name(name)}.zip"
+        if desktop.response.SavePanel.choose(file) is .Some(to) {
+            s.pending.push(.WorkspaceZip { root: s.workspace.root.clone(), to })
+        }
+    }
+}
+
+priv fn transferred_done(mut s: State, root: str, from: str, copy: bool, move result: Result<collection.workspace.Transfer, str>, mut c: ui.Cmds<Msg>) {
+    match move result {
+        .Err(why) => c.send(.Notice(.Show(.Error(why))))
+        .Ok(done) => {
+            if !copy { s.session.relocate_recent(from, done.folder) }
+            if root == s.workspace.root {
+                if !s.workspace.folder.is_empty() && !copy && from == s.workspace.folder {
+                    go_to(mut s, done.folder.clone(), mut c)
+                } else {
+                    s.stale = true
+                    if s.spaces.mode is .Overview { s.pending.push(.WorkspaceStats(root.clone())) }
+                }
+            }
+            let verb = if copy { "คัดลอก collection เข้า workspace แล้ว" } else { "ย้าย collection เข้า workspace แล้ว" }
+            c.send(.Notice(.Show(.Success(verb))))
+            if !done.notes.is_empty() {
+                show_notes(mut s, [desktop.notice.Note { place: done.folder.clone(), text: n.clone() } for n in done.notes], mut c)
+            }
+        }
+    }
+}
+
+priv fn workspace_opened_done(mut s: State, root: str, move result: Result<desktop.catalog.Around, str>, mut c: ui.Cmds<Msg>) {
+    let _ = root
+    match move result {
+        .Err(why) => c.send(.Notice(.Show(.Error(why))))
+        .Ok(around) => {
+            s.session.remember_workspace(around.folder, around.workspace.name, "")
+            if around.members.find({ m => m.there }) is .Some(first) {
+                s.pending_workspace_root = ""
+                go_to(mut s, first.folder, mut c)
+            } else {
+                workspace_seen(mut s, around)
+                open_workspace_overview(mut s, mut c)
+            }
+        }
+    }
+}
+
+priv fn record_loaded_workspace(mut s: State) {
+    if !s.workspace.root.is_empty() {
+        s.session.remember_workspace(s.workspace.root, s.workspace.workspace.name, s.workspace.folder)
+        s.spaces.sort = collection.workspace.MemberSort.from_code(s.session.workspace_sort(s.workspace.root))
+    }
+    let pending = std.mem.take(mut s.pending_open_path)
+    if pending.is_empty() { return }
+    if s.tree.items.find_index({ item => item.path == pending || desktop.catalog.file_path(item) == pending }) is .Some(i) {
+        let id = s.tree.items[i].id
+        desktop.sidebar.reveal(mut s.tree, id, side_height(s.session.height.to_f32()))
+        open_tab(mut s, id)
+    }
+}
+
+/// Handles files or folders dropped onto the window from Finder.
+priv fn dropped_paths(mut s: State, move paths: Vec<str>, mut c: ui.Cmds<Msg>) {
+    let clean: Vec<str> = [p.trim().clone() for p in paths if !p.trim().is_empty()]
+    if clean.is_empty() { return }
+    if s.exchange.phase is .Many {
+        let number = s.ids.next().number()
+        s.exchange.batch.number = number
+        s.exchange.batch.error = ""
+        s.pending.push(.Inspect { number, paths: clean })
+        return
+    }
+    if !is_clear(s) { return }
+    s.pending.push(.InspectDrop(clean))
+}
+
+priv fn dropped_inspected(mut s: State, move picks: Vec<collection.exchange.source.Pick>, mut c: ui.Cmds<Msg>) {
+    if picks.is_empty() { return }
+    if picks.len() == 1 {
+        let p = picks[0].clone()
+        if p.kind is .Collection { go_to(mut s, p.path, mut c); return }
+        if p.kind is .OwnWorkspace { switch_workspace(mut s, p.path, mut c); return }
+        if p.kind is .Unknown(_) {
+            c.send(.Notice(.Show(.Error("เปิดรายการที่ลากมาไม่ได้ · ไม่ใช่ collection, workspace หรือไฟล์ที่รองรับ"))))
+            return
+        }
+    }
+    exchange_event(mut s, .Import, mut c)
+    if !(s.exchange.phase is .Many) { return }
+    let number = s.ids.next().number()
+    s.exchange.batch.number = number
+    s.pending.push(.Inspect { number, paths: [p.path.clone() for p in picks] })
+}
