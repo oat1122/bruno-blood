@@ -1,0 +1,156 @@
+namespace convert.js.lua
+
+priv fn body_text(p: script.js.Program, mut w: Writer, ids: [script.js.StmtId]) -> str from {} {
+    let level = w.scopes.len() - 1
+    let forward = false
+    for id in ids {
+        if p.stmt(id).kind is .Function { .. } { forward = true }
+    }
+    for id in ids {
+        match p.stmt(id).kind {
+            .Declare { kind, items } => {
+                for d in items {
+                    register_pattern(p, mut w, d.target, Declaration { name: "", fixed: kind == .Const,
+                        loose: kind == .Var, level: if kind == .Var { w.frame } else { level } })
+                }
+            }
+            .Function { function } => {
+                if function.view().name is .Some(n) {
+                    reserve(mut w, Declaration { name: n.text.clone(), level: w.frame, loose: true })
+                }
+            }
+            .Class { class } => {
+                if class.view().name is .Some(n) {
+                    reserve(mut w, Declaration { name: n.text.clone(), level, forward: true })
+                }
+            }
+            _ => {}
+        }
+    }
+    let text = ""
+    if forward {
+        for id in ids { if p.stmt(id).kind is .Function { .. } { line(mut text, statement(p, mut w, id)) } }
+    }
+    for id in ids {
+        if !(p.stmt(id).kind is .Function { .. }) { line(mut text, statement(p, mut w, id)) }
+    }
+    text
+}
+
+priv fn scoped(p: script.js.Program, mut w: Writer, ids: [script.js.StmtId]) -> str from {} {
+    w.scopes.push(new_scope())
+    let text = body_text(p, mut w, ids)
+    exit_scope(mut w, text)
+}
+
+priv fn branch(p: script.js.Program, mut w: Writer, id: script.js.StmtId) -> str from {} {
+    if p.stmt(id).kind is .Block { body } && p.before(id).is_empty() && p.behind(id).is_empty() && !w.inside.contains(id) {
+        return scoped(p, mut w, body)
+    }
+    statement(p, mut w, id)
+}
+
+priv fn statement(p: script.js.Program, mut w: Writer, id: script.js.StmtId) -> str from {} {
+    let place = p.stmt(id).place
+    let text = ""
+    for c in p.before(id) { line(mut text, comment(slice(w.source, c.place))) }
+    let outer = std.mem.replace(mut w.problem, .None)
+    let n = w.issues.len()
+    let pending = w.flush
+    let returns = w.returns
+    w.depth += 1
+    let s = if w.depth > 80 { unsupported(mut w, "statement nesting exceeds Lua limit", "depth") } else {
+        statement_code(p, mut w, id, "")
+    }
+    w.depth -= 1
+    if w.partial && w.problem.is_none() && s.contains("\x02") {
+        let parts = s.split("\x02")
+        let _ = unsupported(mut w, parts[2], parts[1])
+    }
+    let current = std.mem.replace(mut w.problem, .None)
+    if current is .Some(problem) {
+        w.issues.truncate(n)
+        w.flush = pending
+        w.returns = returns
+        let raw = slice(w.source, place)
+        let row = line_at(w.lines, place.at)
+        line(mut text, commented(raw))
+        line(mut text, "js.missing(${quote(problem.reason)})\x01$n")
+        w.issues.push(Issue { kind: problem.kind.clone(), reason: problem.reason.clone(), js_line: row, lua_line: 0, source: raw })
+    } else {
+        if w.inside.get_view(id) is .Some(parts) {
+            for pos in parts { line(mut text, comment(slice(w.source, pos))) }
+        }
+        line(mut text, s)
+    }
+    w.problem = move outer
+    for c in p.behind(id) {
+        if !text.is_empty() && line_at(w.lines, c.place.at) == line_at(w.lines, place.end) && !text.contains("\x01") {
+            text.push(" ${comment(slice(w.source, c.place))}")
+        } else { line(mut text, comment(slice(w.source, c.place))) }
+    }
+    text
+}
+
+priv fn statement_code(p: script.js.Program, mut w: Writer, id: script.js.StmtId, label: str) -> str from {} {
+    match p.stmt(id).kind {
+        .Empty => ""
+        .Expr { value } => effect(p, mut w, value)
+        .Declare { kind, items } => declarations(p, mut w, kind, items)
+        .Function { function } => {
+            let f = function.view()
+            let .Some(n) = f.name else { return unsupported(mut w, "unnamed function declaration") }
+            let here = starts_here(mut w, n.text, .Var)
+            if here { mark_declared(mut w, n.text) }
+            let v = function_code(p, mut w, f, n.text)
+            let name = set_binding(mut w, n.text, v).text
+            if here && v.lua.starts_with("function(") { return "local function $name${v.lua[8..v.lua.len()]}" }
+            "${if here { "local $name\n" } else { "" }}$name = ${v.lua}"
+        }
+        .Class { class } => {
+            let .Some(n) = class.view().name else { return unsupported(mut w, "unnamed class declaration") }
+            let v = class_code(p, mut w, class.view())
+            let name = set_binding(mut w, n.text, v).text
+            "$name = ${v.lua}"
+        }
+        .Block { body } => block("do", scoped(p, mut w, body))
+        .If { when, then, otherwise } => {
+            let cond = truth(expr(p, mut w, when))
+            let yes = guarded(p, mut w, then)
+            if otherwise is .Some(no) {
+                let other = guarded(p, mut w, no)
+                return "${block("if $cond then", yes, "else")}\n${indent(other)}\nend"
+            }
+            block("if $cond then", yes)
+        }
+        .Return { value } => {
+            if w.frame == 0 { w.returns = true }
+            if w.flow.unused && w.flow.protected == 0 {
+                w.waits = w.flow.waits
+                let text = if value is .Some(x) { effect(p, mut w, x) } else { "" }
+                w.waits = false
+                line(mut text, IDLE_RETURN)
+                return text
+            }
+            let returns = w.flow.returns
+            let v = if value is .Some(x) { result_text(expr(p, mut w, x), returns) } else if returns == .Condition { "false" } else { "nil" }
+            returning(if w.flow.protected > 0 { "\"return\", $v" } else { v })
+        }
+        .Throw { value } => "error(${expr(p, mut w, value).lua})"
+        .Try { attempt } => try_code(p, mut w, attempt.view())
+        .Break { label: target } => jump(mut w, target, .Stop)
+        .Continue { label: target } => jump(mut w, target, .Next)
+        .Label { name, body } => labelled(p, mut w, body, name.text)
+        .For { .. } | .ForIn { .. } | .ForOf { .. } | .While { .. } | .DoWhile { .. } | .Switch { .. } =>
+            loop_code(p, mut w, id, label)
+        .With { .. } => unsupported(mut w, "with changes name lookup")
+        .Import { .. } | .Export { .. } => unsupported(mut w, "ES modules need a loader", "module")
+        .Debugger => unsupported(mut w, "debugger has no Lua hook")
+    }
+}
+
+priv fn guarded(p: script.js.Program, mut w: Writer, id: script.js.StmtId) -> str {
+    w.scopes.push(new_scope())
+    let body = branch(p, mut w, id)
+    exit_scope(mut w,body)
+}

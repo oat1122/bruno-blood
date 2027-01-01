@@ -1,0 +1,147 @@
+/// Where the machine of Blood is stricter than real servers are, and what a server may cost.
+namespace net.h2
+
+/// `204` with `content-length: 0`, in every way a server can write it.
+priv fn no_content() -> Vec<std.bytes.Bytes> fails { std.Malformed } {
+    let out: Vec<std.bytes.Bytes> = []
+    let names = ["89", "3fe10189", "2089", "0803323034", "1803323034", "0882101a", "0e03323034"
+        "00073a73746174757303323034", "1085b8848d36a303323034", "0085b8848d36a382101a", "203fe1010803323034"
+        "4803323034", "4e82101a", "40073a73746174757303323034", "4085b8848d36a382101a"]
+    for start in names {
+        let block = std.bytes.Bytes.new()
+        block.push_bytes(hex(start)?)
+        put_field(mut block, "content-length", "0")
+        put_field(mut block, "x-after", "1")
+        out.push(move block)
+    }
+    out
+}
+
+test "a 204 that announces an empty body reaches the person, however it is written and cut" {
+    let wrong: Vec<str> = []
+    for block in no_content()? {
+        for (flags, cut) in [(5u8, 0u64), (13, 0), (45, 0), (1, 1), (1, 2), (1, 5)] {
+            let s = ready(limits(), b"")
+            let id = s.start(9, asked("GET", "/"), true)?
+            let body = std.bytes.Bytes.new()
+            if flags & 8 != 0 { body.push_byte(3) }
+            if flags & 32 != 0 { body.push_bytes([0, 0, 0, 0, 200]) }
+            let v = block.view_of()
+            let peer = std.bytes.Bytes.new()
+            if cut > 0 {
+                put_frame(mut peer, 1, flags, id, v[0..cut])
+                put_frame(mut peer, 9, 4, id, v[cut..v.len()])
+            } else {
+                body.push_bytes(v)
+                if flags & 8 != 0 { body.push_bytes([0, 0, 0]) }
+                put_frame(mut peer, 1, flags, id, body.view_of())
+            }
+            let all = heard_all(mut s, peer)
+            if all.len() != 1 || all[0] != "9 head 204 :status=204|content-length=0|x-after=1| end" {
+                wrong.push("$flags $cut ${std.enc.hex_str(v)}: ${std.text.join(all, "; ")}")
+            }
+        }
+    }
+    assert std.text.join(wrong, "\n") == ""
+}
+
+test "a 204 that does have a body loses its stream only" {
+    let s = ready(limits(), b"")
+    let a = s.start(1, asked("GET", "/a"), true)?
+    let b = s.start(2, asked("GET", "/b"), true)?
+    let peer = std.bytes.Bytes.new()
+    put_frame(mut peer, 1, 4, a, [0x89u8])
+    put_frame(mut peer, 0, 1, a, "no")
+    put_frame(mut peer, 1, 4, b, [0x88u8])
+    put_frame(mut peer, 0, 1, b, "yes")
+    assert heard_all(mut s, peer) == ["1 head 204 :status=204|", "1 over Fault.Length", "2 head 200 :status=200|", "2 body yes end"]
+}
+
+test "600 PINGs while an answer is awaited end nothing, and each is answered" {
+    let s = ready(limits(), b"")
+    let id = s.start(1, asked("GET", "/slow"), true)?
+    s.out.clear()
+    let peer = std.bytes.Bytes.new()
+    for _ in 0u64..600 { put_frame(mut peer, 6, 0, 0, b"12345678") }
+    put_frame(mut peer, 1, 5, id, [0x88u8])
+    assert heard_all(mut s, peer) == ["1 head 200 :status=200| end"]
+    assert s.out.len() == 600 * 17
+}
+
+test "the window updates that follow an upload of 10 MiB end nothing" {
+    // SETTINGS_INITIAL_WINDOW_SIZE of 32 MiB, then the same again for the line.
+    let s = ready(limits(), hex("000402000000")?)
+    let peer = std.bytes.Bytes.new()
+    put_number(mut peer, 8, 0, 33554432)
+    assert heard_all(mut s, peer).is_empty()
+    let id = s.start(1, asked("POST", "/up"), false)?
+    let part = Vec.filled<u8>(1048576, 'u')
+    for i in 0u64..10 {
+        assert s.credit(id) >= part.len() && s.push(id, part, i == 9)
+        s.out.clear()
+    }
+    peer.clear()
+    // One update for every 1 KiB read, for the stream and for the line.
+    for _ in 0u64..10240 {
+        put_number(mut peer, 8, 0, 1024)
+        put_number(mut peer, 8, id, 1024)
+    }
+    put_frame(mut peer, 1, 5, id, [0x88u8])
+    assert heard_all(mut s, peer) == ["1 head 200 :status=200| end"]
+}
+
+test "a bad header ends its own request and leaves the others and the table alone" {
+    let s = ready(limits(), b"")
+    let ids: Vec<u32> = []
+    for i in 1u64..7 { ids.push(s.start(i, asked("GET", "/$i"), true)?) }
+    let peer = std.bytes.Bytes.new()
+    for (i, name, value) in [(0u64, "Upper", "1"), (1, "connection", "close"), (2, "content-length", "5"), (3, "x-space", " 1"), (4, ":status", "200")] {
+        let block = std.bytes.Bytes.new()
+        block.push_byte(0x88)
+        put_field(mut block, name, value)
+        put_frame(mut peer, 1, 5, ids[i], block.view_of())
+    }
+    put_frame(mut peer, 1, 5, ids[5], [0x88u8])
+    assert heard_all(mut s, peer) == ["1 over Fault.Header", "2 over Fault.Header", "3 over Fault.Header", "4 over Fault.Header", "5 over Fault.Header", "6 head 200 :status=200| end"]
+}
+
+test "header lists, CONTINUATION, empty DATA and silly frames have an end" {
+    let big = ready(limits(), b"")
+    let id = big.start(1, asked("GET", "/"), true)?
+    let other = big.start(2, asked("GET", "/"), true)?
+    // A field in the table of 4,000 bytes, named again and again: small on the wire, large in memory.
+    let block = std.bytes.Bytes.new()
+    block.push_byte(0x88)
+    block.push_bytes([0x40u8, 1, 'x', 0x7f, 0xa1, 0x1e])
+    block.push_bytes(Vec.filled<u8>(4000, 'v'))
+    for _ in 0u64..100 { block.push_byte(0xbe) }
+    let peer = std.bytes.Bytes.new()
+    put_frame(mut peer, 1, 5, id, block.view_of())
+    put_frame(mut peer, 1, 5, other, [0x88u8])
+    assert heard_all(mut big, peer) == ["1 over Fault.HeadersTooLarge", "2 head 200 :status=200| end"]
+
+    let flood = ready(limits(), b"")
+    let first = flood.start(1, asked("GET", "/"), true)?
+    let more = std.bytes.Bytes.new()
+    put_frame(mut more, 1, 1, first, [0x88u8])
+    for _ in 0u64..100 { put_frame(mut more, 9, 0, first, b"") }
+    assert heard_all(mut flood, more) == ["failed 11"]
+
+    for kind in [0u8, 2, 6, 200] {
+        let s = ready(limits(), b"")
+        let one = s.start(1, asked("GET", "/"), true)?
+        let start = std.bytes.Bytes.new()
+        put_frame(mut start, 1, 4, one, [0x88u8])
+        assert heard_all(mut s, start) == ["1 head 200 :status=200|"]
+        let silly = std.bytes.Bytes.new()
+        let body: Vec<u8> = if kind == 0 { [] } else if kind == 2 { [0, 0, 0, 0, 1] } else { [1, 2, 3, 4, 5, 6, 7, 8] }
+        for _ in 0u64..1000 { put_frame(mut silly, kind, 0, if kind == 6 { 0u32 } else { one }, body) }
+        let end = ""
+        for _ in 0u64..101 {
+            let all = heard_all(mut s, silly)
+            s.out.clear()
+            if all.len() > 0 { end = all[0].clone(); break }
+        }
+        assert end == "failed 11"
+    }
+}

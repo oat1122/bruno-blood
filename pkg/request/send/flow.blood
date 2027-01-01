@@ -1,0 +1,197 @@
+namespace request.send
+
+/// Does a whole send. Gives its timeline and its last event; the others were reported on the way.
+priv fn whole(mut c: net.h1.Client, post: Post, id: u64, job: Job) -> (model.contract.Timeline, model.contract.SendEvent) needs {
+    net.r#loop.Transport, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks
+    model.contract.Secrets, model.contract.Keys, request.cookie.Cookies
+} {
+    if job.aim is .SignOut { return (model.contract.Timeline {}, signed_out(post, id, job)) }
+    let began = std.perf.now_ns()
+    leave(post.hub, post.desk)
+    let unresolved: Vec<model.contract.Unresolved> = []
+    let made = if job.aim is .SignIn { try depart(token_only(job)) } else { try depart_with(job, mut unresolved) }
+    return_to(post.hub, post.desk)
+    let nothing = model.contract.Timing { total: std.perf.now_ns() - began }
+    if stopped(post) { return (model.contract.Timeline {}, .Cancelled { timing: nothing }) }
+    let trip = match move made {
+        .Ok(ready) => move ready
+        .Err(failure) => return (model.contract.Timeline { unresolved }, .Failed { failure, timing: nothing })
+    }
+    let leg = Leg { post, id, job }
+    let furnished = try furnish(mut trip, post.hub.home, job.context.root)
+    if furnished is .Ok(_) { furnished = try admit(mut c, mut trip, leg) }
+    if move furnished is .Err(failure) {
+        let timing = model.contract.Timing { total: std.perf.now_ns() - began }
+        let why = masked_failure(trip.mask, failure)
+        return (model.contract.Timeline { unresolved, ..timeline_so_far(post.hub, post.desk) }, if why.kind is .Cancelled { .Cancelled { timing } } else { .Failed { failure: why, timing } })
+    }
+    if !(job.aim is .Send) {
+        let timing = model.contract.Timing { total: std.perf.now_ns() - began }
+        return (timeline_so_far(post.hub, post.desk), .Finished { timing, wire_size: 0, trailers: [] })
+    }
+    if request.prepare.effective(job.request, job.context).mode is .Oauth2 { began = std.perf.now_ns() }
+    loop {
+        let done = visit(mut c, mut trip, leg)
+        if done.failure is .None && done.turn is .Go(to) && done.head is .Some(head) && trip.trail is .Some(trail) {
+            let next = trail.clone()
+            next.follow(mut trip.request, head, to)
+            trip.trail = .Some(move next)
+            trip.hops += 1
+            continue
+        }
+        trip.timing.total = std.perf.now_ns() - began
+        done.failure = done.failure.clone().map { move f => masked_failure(trip.mask, f) }
+        if job.snapshot.is_some() { hold_reply(leg, move trip.mask, mut done) }
+        else if job.attended || job.own_question { post.hub.board.with { mut b => store_veil(mut b, id, Veil { mask: move trip.mask }) } }
+        unresolved.append_move(move trip.scope.unresolved)
+        return (model.contract.Timeline { unresolved, ..timeline_so_far(post.hub, post.desk) }, finale(move done, trip.timing))
+    }
+}
+
+/// What stays the same during a whole send.
+@derive(Copy)
+priv struct Leg { post: Post, id: u64, job: view Job }
+
+/// Asks one address, and once more with a sign-in if the server wants one and there is one.
+priv fn visit(mut c: net.h1.Client, mut trip: Trip, leg: Leg) -> Passage needs {
+    net.r#loop.Transport, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks
+    model.contract.Secrets, model.contract.Keys, request.cookie.Cookies
+} {
+    let auth = request.prepare.effective(leg.job.request, leg.job.context)
+    let home = request.redirect.same_site(trip.request.url, trip.origin)
+    if trip.account.is_some() && home {
+        return ntlm_visit(mut c, mut trip, leg)
+    }
+    let sign_in = auth.mode is .Digest && (home || leg.job.request.settings.forward_auth) && signs_in(trip, auth.digest)
+    let cause = if trip.hops == 0 { model.contract.Cause.Request } else { model.contract.Cause.Redirect }
+    let started = std.time.wall_ns() / 1_000_000
+    let done = ask(mut c, mut trip, .{ leg, sign_in })
+    let signed = done.challenged && done.failure is .None && done.head is .Some(head) && sign(mut trip, auth.digest, head)
+    if done.challenged && done.failure is .None && !signed { replay(leg.post, mut done) }
+    note(mut trip, leg.post, done, .{ cause, started })
+    if !signed { return done }
+    started = std.time.wall_ns() / 1_000_000
+    done = ask(mut c, mut trip, .{ leg })
+    note(mut trip, leg.post, done, .{ cause: .SignIn, started })
+    trip.request.headers.retain { h => !std.text.eq_ignore_ascii_case(h.name, "authorization") }
+    done
+}
+
+@derive(Copy)
+priv struct Question { leg: Leg, sign_in: bool = false, ntlm: Option<view Round> = .None }
+
+/// One exchange with the certificate and the cookies its address gets.
+priv fn ask(mut c: net.h1.Client, mut trip: Trip, q: Question) -> Passage needs {
+    net.r#loop.Transport, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks
+    model.contract.Secrets, model.contract.Keys, request.cookie.Cookies
+} {
+    let (leg, sign_in) = (q.leg, q.sign_in)
+    let url = trip.request.url.clone()
+    let options = trip.options.clone()
+    if !request.redirect.same_site(url, trip.origin) {
+        options.certificate = .None
+        options.passphrase = model.Secret.new("")
+    }
+    let certificates = leg.job.context.collection.config.certificates
+    let offered: Result<(), model.contract.Failure> = .Ok(())
+    if !certificates.is_empty() {
+        let choice = Choice { url, root: leg.job.context.root, certificates }
+        leave(leg.post.hub, leg.post.desk)
+        offered = try redirected_keys(mut trip, leg)
+        if offered is .Ok(_) { offered = try offer(mut options, choice, mut trip.scope) }
+        return_to(leg.post.hub, leg.post.desk)
+    }
+    if offered is .Ok(_) { offered = try choose_proxy(mut c, mut trip, .{ leg, url }, mut options) }
+    if stopped(leg.post) { return Passage { url, failure: .Some(explain(.Cancelled, .Prepare)) } }
+    learn(mut trip.mask, trip.scope)
+    if move offered is .Err(failure) { return Passage { url, failure: .Some(failure) } }
+    trip.request.options = move options
+    let jar = if !leg.job.send_cookies { "" }
+        else if leg.job.snapshot is .Some(key) { request.cookie.Cookies.offer(key, url) }
+        else { request.cookie.Cookies.header(url) }
+    let headers = with_cookies(trip.request.headers, jar, trip.hops == 0)
+    let all = leg.job.snapshot.is_some()
+    learn_cookies(mut trip.mask, headers, all)
+    let trail: Option<view request.redirect.Trail> = if trip.trail is .Some(t) { .Some(t) } else { .None }
+    let made = try signature(trip, leg, headers)
+    if made is .Err(failure) { return Passage { url, failure: .Some(failure.clone()) } }
+    let done = match move made {
+        .Ok(.Some(signed)) => with_seal(mut c, leg, Step { request: trip.request, headers, id: leg.id, trail, sign_in, lasting: leg.job.attended, most: leg.job.most_sent }, move signed)
+        _ => {
+            let step = Step { request: trip.request, headers, id: leg.id, trail, sign_in, lasting: leg.job.attended, most: leg.job.most_sent }
+            if q.ntlm is .Some(round) && trip.account is .Some(account) { ntlm_exchange(mut c, leg.post, .{ step, round, account }) }
+            else { exchange(mut c, leg.post, step) }
+        }
+    }
+    if leg.job.store_cookies && done.head is .Some(head) {
+        let lines = [h.value.clone() for h in head.headers if std.text.eq_ignore_ascii_case(h.name, "set-cookie")]
+        if !lines.is_empty() {
+            if leg.job.snapshot is .Some(key) { request.cookie.Cookies.record(key, url, lines) }
+            else { request.cookie.Cookies.keep(url, lines) }
+        }
+    }
+    if done.head is .Some(head) { learn_cookies(mut trip.mask, head.headers, all) }
+    learn_cookies(mut trip.mask, done.trailers, all)
+    done
+}
+
+/// An exchange of the signed request. Redirects still go by the one that was not signed, whose address stays the same.
+priv fn with_seal(mut c: net.h1.Client, leg: Leg, plain: Step, move signed: request.auth.sign.Signed) -> Passage
+    needs { net.r#loop.Transport, std.sys.Net, std.sys.Poll, std.sys.Fs, std.tasks.Tasks } {
+    let request.auth.sign.Signed { headers, url, body } = move signed
+    if url is .None && body is .None { return exchange(mut c, leg.post, Step { headers, ..plain }) }
+    let whole = plain.request.to_owned()
+    if move url is .Some(address) { whole.url = move address }
+    let sent = body.clone()
+    if move body is .Some(data) { whole.body = .Whole(.Bytes(move data)) }
+    let done = exchange(mut c, leg.post, Step { request: whole, before: .Some(plain.request), headers, ..plain })
+    done.swapped = move sent
+    done
+}
+
+/// After a redirect the jar alone decides, because the person wrote a cookie for the first address.
+priv fn with_cookies(headers: Vec<model.contract.Header>, jar: str, first: bool) -> Vec<model.contract.Header> {
+    let out = headers.clone()
+    if jar.is_empty() { return out }
+    for h in mut out {
+        if !std.text.eq_ignore_ascii_case(h.name, "cookie") { continue }
+        h.value = if first { request.cookie.join(h.value, jar) } else { jar.clone() }
+        return out
+    }
+    out.push(.{ name: "Cookie", value: jar.clone() })
+    out
+}
+
+/// Adds the answer to a Digest challenge. False when this sender cannot give one.
+priv fn sign(mut trip: Trip, login: model.Login, head: model.contract.ResponseHead) -> bool needs { std.sys.Random } {
+    let config = request.auth.basic.Digest { login: login.clone(), scope: trip.scope.clone() }
+    (try request.auth.basic.digest(mut trip.request, head, mut config)) is .Ok(true)
+}
+
+/// Whether a Digest challenge can be answered, tried with one that says next to nothing. The answer with the challenge
+/// is not shown then, and only the start of its body is kept.
+priv fn signs_in(trip: Trip, login: model.Login) -> bool needs { std.sys.Random } {
+    let small = model.contract.WireRequest { method: .Get, url: trip.request.url.clone(), headers: trip.request.headers.clone() }
+    let head = model.contract.ResponseHead { status: 401, headers: [.{ name: "WWW-Authenticate", value: "Digest realm=\"r\", nonce=\"n\"" }] }
+    let config = request.auth.basic.Digest { login: login.clone(), scope: trip.scope.clone() }
+    (try request.auth.basic.digest(mut small, head, mut config)) is .Ok(true)
+}
+
+/// Shows an answer that was held back because this Mac gave no random numbers for the sign-in.
+priv fn replay(post: Post, mut done: Passage) {
+    if done.size > done.body.len() {
+        done.failure = .Some(refuse("The sign-in could not be made."))
+        return
+    }
+    if done.head is .Some(head) { tell(post, .Headers(head.clone())) }
+    let body = std.mem.take(mut done.body)
+    if !body.is_empty() { tell(post, .Body(move body)) }
+}
+
+priv fn finale(move done: Passage, timing: model.contract.Timing) -> model.contract.SendEvent {
+    match move done.failure {
+        .Some(failure) if failure.kind is .Cancelled => .Cancelled { timing }
+        .Some(failure) => .Failed { failure, timing }
+        .None => .Finished { timing, wire_size: done.wire_size, trailers: move done.trailers }
+    }
+}

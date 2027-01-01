@@ -1,0 +1,160 @@
+namespace request.cookie
+
+/// At most this many cookies of all sites together.
+priv const JAR_LIMIT: u64 = 3300
+
+/// The whole jar, with the cookies of each site apart, so that no other site has to be looked through. An ordered map
+/// cannot be slowed down by the names a server chooses.
+struct Shelves {
+    sites: std.BTreeMap<str, Vec<Cookie>> = std.BTreeMap.new()
+    count: u64 = 0
+    priv position: u64 = 0
+    priv last: u64 = 0
+    priv views: Vec<Branch> = []
+    /// Grows with every change, so that who keeps the cookies can see that there was one.
+    revision: u64 = 0
+    /// What was deleted before `bring`, by site. None after it.
+    priv ended: Option<std.BTreeMap<str, Vec<str>>> = .Some(std.BTreeMap.new())
+}
+
+priv fn site_of(host: str) -> str {
+    let all = endings(host)
+    all[all.len() - 1].clone()
+}
+
+fn Shelves.take(mut s: Shelves, site: str) -> Vec<Cookie> {
+    let shelf = s.sites.remove(site) ?? { return [] }
+    s.count -= shelf.len()
+    shelf
+}
+
+fn Shelves.give(mut s: Shelves, move site: str, move shelf: Vec<Cookie>) {
+    if shelf.is_empty() { return }
+    s.count += shelf.len()
+    s.sites.insert(move site, move shelf)
+}
+
+/// Takes the `Set-Cookie` lines of an answer from `from`.
+fn Shelves.keep(mut s: Shelves, from: Place, lines: Vec<str>, now: i64) {
+    s.install(received(from.clone(), lines, now), now)
+}
+
+priv struct Receipt { from: Place, at: i64, cookies: Vec<Cookie>, relative: Vec<u64> }
+
+priv fn received(move from: Place, lines: Vec<str>, at: i64) -> Receipt {
+    let cookies: Vec<Cookie> = []
+    let relative: Vec<u64> = []
+    for text in lines {
+        let .Some((c, timed)) = allowed(from, text, at) else { continue }
+        if timed { relative.push(cookies.len()) }
+        cookies.push(move c)
+    }
+    Receipt { from, at, cookies, relative }
+}
+
+priv fn renewal(rows: Vec<Cookie>, fresh: Cookie, now: i64) -> bool {
+    if expired(fresh, now) { return false }
+    let .Some(i) = rows.find_index({ c => same(c, fresh) }) else { return false }
+    let old = rows[i]
+    fresh == Cookie { created: fresh.created, used: fresh.used, position: fresh.position, ..old.clone() }
+}
+
+fn Shelves.install(mut s: Shelves, answer: Receipt, now: i64) {
+    if answer.cookies.is_empty() { return }
+    s.revision += 1
+    let from = answer.from
+    let places = endings(from.host)
+    let site = places[places.len() - 1].clone()
+    if !s.views.is_empty() && !(from.trusted && answer.cookies.len() == 1 && s.sites.get_view(site) is .Some(old)
+        && renewal(old, answer.cookies[0], now)) { preserve(mut s, site) }
+    let shelf = s.take(site)
+    // Without TLS none is added to these, and none of them replaced.
+    let secured: Vec<Cookie> = []
+    if !from.trusted {
+        secured = [c.clone() for c in shelf if c.secure]
+        for p in places { if s.sites.get_view(p) is .Some(more) { secured.append_cloned(more) } }
+    }
+    for c in answer.cookies {
+        let cookie = c.clone()
+        cookie.created = now
+        if secured.any({ c => guards(c, cookie, now) }) { continue }
+        s.position += 1
+        cookie.position = s.position
+        if expired(cookie, now) { s.end(site, place_of(cookie)) }
+        put(mut shelf, move cookie, now)
+        if shelf.len() >= 2 * SITE_LIMIT { forget(mut shelf, SITE_LIMIT, now) }
+    }
+    s.give(move site, move shelf)
+    s.fit(places[places.len() - 1], now)
+}
+
+fn Shelves.put(mut s: Shelves, cookie: Cookie, now: i64) {
+    let site = site_of(cookie.domain)
+    s.revision += 1
+    preserve(mut s, site)
+    let shelf = s.take(site)
+    s.position += 1
+    put(mut shelf, Cookie { position: s.position, ..cookie.clone() }, now)
+    s.give(site.clone(), move shelf)
+    s.fit(site, now)
+}
+
+/// Removes what is too much, of `site` and then of all.
+fn Shelves.fit(mut s: Shelves, site: str, now: i64) {
+    if s.sites.get_view(site) is .Some(shelf) && shelf.len() > SITE_LIMIT { s.drop(site, shelf.len() - SITE_LIMIT, now) }
+    if s.count <= JAR_LIMIT { return }
+    let all: Vec<(Rank, str)> = []
+    s.sites.for_each({ name, shelf => for c in shelf { all.push((rank(c, now), name.clone())) } })
+    all.sort_by { (a: (Rank, str), b: (Rank, str)) -> std.Ordering => std.Ord.cmp(a, b) }
+    for (_, name) in all[..s.count - JAR_LIMIT] { s.drop(name, 1, now) }
+}
+
+priv fn Shelves.drop(mut s: Shelves, site: str, count: u64, now: i64) {
+    preserve(mut s, site)
+    let shelf = s.take(site)
+    forget(mut shelf, count, now)
+    s.give(site.clone(), move shelf)
+}
+
+fn Shelves.line(mut s: Shelves, to: Place, now: i64) -> str {
+    let places = endings(to.host)
+    let (out, parts) = ("", 0u64)
+    for site in places {
+        let shelf = s.take(site)
+        // One that ran out still says that the one kept from an earlier run is not wanted.
+        let found = if s.views.is_empty() && s.ended.is_none() { line(mut shelf, to, now) } else { matching(mut shelf, to, now) }
+        s.give(site.clone(), move shelf)
+        if found.is_empty() { continue }
+        out = move found
+        parts += 1
+    }
+    if parts < 2 { return out }
+    let all: Vec<Cookie> = []
+    for site in places { if s.sites.get_view(site) is .Some(shelf) { all.append_cloned(shelf) } }
+    line(mut all, to, now)
+}
+
+/// Every cookie that has not expired, the oldest first, with when it was last used.
+fn Shelves.aged(s: Shelves, now: i64) -> Vec<Cookie> {
+    let out: Vec<Cookie> = []
+    s.sites.for_each({ _, shelf => for c in shelf { if !expired(c, now) { out.push(c.clone()) } } })
+    out.sort_by_key({ c => (c.created, c.position) })
+    for c in mut out { c.position = 0 }
+    out
+}
+
+fn Shelves.all(s: Shelves, now: i64) -> Vec<Cookie> {
+    let out = s.aged(now)
+    for c in mut out { c.used = 0 }
+    out
+}
+
+/// Keeps the cookies of the site of `domain` for which `stays` holds.
+fn Shelves.retain(mut s: Shelves, domain: str, stays: Cookie -> bool) {
+    s.revision += 1
+    let site = site_of(domain)
+    preserve(mut s, site)
+    let shelf = s.take(site)
+    shelf.retain { c => stays(c) }
+    s.give(move site, move shelf)
+}

@@ -1,0 +1,157 @@
+namespace collection.git
+
+/// Local configuration key, non-sample hook or submodule declaration.
+@derive(Show, Eq)
+pub enum Risk { Setting(str), Hook(str), Submodules }
+
+/// Opaque. Equal as long as a write or a transfer would run the same programs with the same settings.
+@derive(Eq)
+pub struct Seal { priv sum: str }
+
+/// What the repository brings along to run, read at one moment.
+pub struct Programs { risks: Vec<Risk>, seal: Seal }
+
+priv fn keys(repo: Repo) -> Vec<str> needs { Git } fails { Problem } {
+    listed(repo, ["config", "--includes", "--name-only", "-z", "--list"])?
+}
+
+/// Each entry is a key, and after a line break its value.
+priv fn entries(repo: Repo, scope: str) -> Vec<str> needs { Git } fails { Problem } {
+    listed(repo, ["config", "--includes", "-z", "--list", scope.clone()])?
+}
+
+/// What the repository says for itself, not the person or the computer.
+priv fn own_entries(repo: Repo) -> Vec<str> needs { Git } fails { Problem } {
+    let own = entries(repo, "--local")?
+    if own.any({ entry => key_of(entry) == "extensions.worktreeconfig" }) { own.append_move(entries(repo, "--worktree")?) }
+    own
+}
+
+priv fn listed(repo: Repo, move args: Vec<str>) -> Vec<str> needs { Git } fails { Problem } {
+    let s = full(run(base(repo.root), move args)?)?
+    if s.len() > 524288 { fail cut_problem() }
+    s.split("\0")
+}
+
+priv fn dangerous(key: str) -> bool {
+    let s = std.text.ascii_lower_str(key)
+    for exact in ["core.fsmonitor", "core.sshcommand", "core.hookspath", "core.askpass", "core.editor", "core.pager",
+        "core.gitproxy", "core.attributesfile", "core.alternaterefscommand", "sequence.editor", "diff.external", "interactive.difffilter",
+        "gc.recentobjectshook", "gpg.ssh.defaultkeycommand", "extensions.worktreeconfig"] {
+        if s == exact { return true }
+    }
+    if s.starts_with("hook.") || s.starts_with("alias.") || s.starts_with("submodule.") || s.starts_with("pager.") || s.starts_with("filter.") { return true }
+    if s.starts_with("diff.") && (s.ends_with(".command") || s.ends_with(".textconv")) { return true }
+    if s.starts_with("remote.") {
+        for field in [".uploadpack", ".receivepack", ".vcs", ".proxy", ".proxyauthmethod", ".mirror"] {
+            if s.ends_with(field) { return true }
+        }
+    }
+    if s.starts_with("url.") || s.starts_with("protocol.") || s.ends_with(".mergeoptions") { return true }
+    s.starts_with("merge.") && s.ends_with(".driver") || s.starts_with("credential") && s.ends_with(".helper")
+        || s.starts_with("gpg") && s.ends_with(".program") || s.starts_with("include") && s.ends_with(".path")
+}
+
+/// The names of what `programs` finds.
+pub fn risks(repo: Repo) -> Vec<Risk> needs { Git, std.sys.Fs } fails { Problem } { programs(repo)?.risks }
+
+/// Inspect settings, hooks and the scripts that settings name, without running any of them.
+pub fn programs(repo: Repo) -> Programs needs { Git, std.sys.Fs } fails { Problem } {
+    let list: Vec<Risk> = []
+    let sum = std.crypto.Sha256.new()
+    let local = own_entries(repo)?
+    let hooks = git_path(repo.root, "hooks")?
+    try {
+        for entry in local {
+            let key = key_of(entry)
+            if !dangerous(key) { continue }
+            list.push(.Setting(redact(key)))
+            sum.update("$entry\0")
+            let value = entry[key.len()..].trim()
+            // Git takes the program that signs as one path, whatever is in it.
+            add_script(mut sum, repo, value)?
+            for word in words_of(value) { if word != value { add_script(mut sum, repo, word)? } }
+        }
+        if std.sys.Fs.exists("${repo.root}/.gitmodules")? { list.push(.Submodules); sum.update(".gitmodules\0") }
+        for hook in ["applypatch-msg", "pre-applypatch", "post-applypatch", "pre-commit", "pre-merge-commit",
+            "prepare-commit-msg", "commit-msg", "post-commit", "pre-rebase", "post-checkout", "post-merge", "pre-push",
+            "pre-receive", "update", "proc-receive", "post-receive", "post-update", "reference-transaction",
+            "push-to-checkout", "pre-auto-gc", "post-rewrite", "sendemail-validate", "fsmonitor-watchman",
+            "p4-changelist", "p4-prepare-changelist", "p4-post-changelist", "p4-pre-submit", "post-index-change"] {
+            if !std.sys.Fs.exists("$hooks/$hook")? { continue }
+            list.push(.Hook(hook.clone()))
+            add_file(mut sum, "$hooks/$hook")?
+        }
+    } catch { std.sys.IoError { .. } => fail io_problem() }
+    Programs { risks: list, seal: Seal { sum: std.enc.hex_str(sum.finish()) } }
+}
+
+/// Git as it is while the repository would run nothing but what a person agreed to. It looks again before every command that writes.
+pub layer Agreed(repo: Repo, seal: Option<Seal>): Git needs { Git, std.sys.Fs } {
+    fn run(call: Invocation, transfer: Transfer) -> Output fails { Problem } {
+        if !call.reading {
+            let now = programs(repo)?
+            if !now.risks.is_empty() && !(seal is .Some(agreed) && agreed == now.seal) { fail outdated() }
+        }
+        Git.run(call, transfer)?
+    }
+}
+
+priv fn key_of(entry: str) -> str { entry[..std.bytes.find_byte(entry, 0, entry.len(), 10)].clone() }
+
+/// The words of a command as a shell reads them. Git puts an exclamation mark before some.
+priv fn words_of(command: str) -> Vec<str> {
+    let (out, word, quote, at): (Vec<str>, str, u8, u64) = ([], "", 0, if command.starts_with("!") { 1 } else { 0 })
+    while at < command.len() {
+        let b = command.byte(at)
+        let end = at + 1
+        if quote == 0 && b <= 32 { if !word.is_empty() { out.push(std.mem.take(mut word)) } }
+        else if quote == 0 && (b == 34 || b == 39) { quote = b }
+        else if quote != 0 && b == quote { quote = 0 }
+        else {
+            if b == 92 && quote != 39 && end < command.len() { at = end; end += 1 }
+            while !command.is_char_boundary(end) { end += 1 }
+            word.push(command[at..end])
+        }
+        at = end
+    }
+    if !word.is_empty() { out.push(move word) }
+    out
+}
+
+/// A word of a setting may be the path of a script, from the root of the repository.
+priv fn add_script(mut sum: std.crypto.Sha256, repo: Repo, name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !name.contains("/") { return }
+    let path = if name.starts_with("/") { name.clone() } else { "${repo.root}/$name" }
+    if (try std.sys.Fs.exists(path)) == .Ok(true) { add_file(mut sum, path)? }
+}
+
+/// Where the file really is, whether it can run, and what is in it. For one that nobody writes by hand its state has to do.
+priv fn add_file(mut sum: std.crypto.Sha256, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let place = std.sys.Fs.resolve(path)?
+    sum.update("$path\0$place\0")
+    if !std.sys.Fs.exists(place)? { return }
+    let there = std.sys.Fs.stat(place)?
+    if !(there.kind is .File) { return }
+    sum.update("${there.mode} ${there.len}\0")
+    if there.len > 8_388_608 { sum.update("$there\0") } else { sum.update(std.sys.Fs.read_regular_bounded_nofollow(place, 8_388_608)?.view_of()) }
+}
+
+priv fn inspect_files(repo: Repo) -> Invocation needs { Git } fails { Problem } {
+    let call = readonly(repo.root)
+    let size = 0u64
+    for key in keys(repo)? {
+        if !key.starts_with("filter.") { continue }
+        let pair = key.rsplit_once(".") catch { _ => fail malformed() }
+        if !pair.before.starts_with("filter.") { continue }
+        let field = pair.after
+        if field == "clean" || field == "smudge" || field == "process" || field == "required" {
+            if key.contains("=") || key.contains("\n") { fail malformed() }
+            size += key.len() + 12
+            if size > 32768 { fail cut_problem() }
+            call.args.push("-c")
+            call.args.push(if field == "required" { "$key=false" } else { "$key=" })
+        }
+    }
+    call
+}

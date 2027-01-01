@@ -1,0 +1,141 @@
+/// Cancels from two sides at once, a stop in the middle, and hubs that come and go.
+namespace request.send
+
+/// Answers as the path says: a way that goes on, a challenge, a trickle, another site or silence.
+priv fn odd(listener: std.os.Fd, over: std.sync.Atomic<bool>) needs { std.sys.Net, std.sys.Clock } {
+    let port = std.sys.Net.local_port(listener) ?? 0
+    while !raised(over) {
+        let .Ok(fd) = try std.sys.Net.accept_nonblocking(listener) else {
+            nap(1)
+            continue
+        }
+        defer std.sys.Net.close_quiet(move fd)
+        let turn = 0u64
+        while !raised(over) {
+            let .Some(request) = hear_soon(fd, over) else { break }
+            let text = std.text.from_utf8_lossy(request)
+            let kind = text.byte(std.bytes.find_byte(text, 0, text.len(), 47) + 1)
+            turn += 1
+            let sent = if kind == 114 {
+                try std.sys.Net.send(fd, "HTTP/1.1 307 Temporary Redirect\r\nLocation: /r$turn\r\nSet-Cookie: n=$turn\r\nContent-Length: 0\r\n\r\n")
+            } else if kind == 100 && !text.contains("Authorization: Digest") {
+                try std.sys.Net.send(fd, "HTTP/1.1 401 Unauthorized\r\n${CHALLENGE}Content-Length: 4\r\n\r\nwho?")
+            } else if kind == 99 {
+                try std.sys.Net.send(fd, "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://localhost:$port/r\r\nContent-Length: 0\r\n\r\n")
+            } else if kind == 115 {
+                for _ in 0u64..20 {
+                    if raised(over) { break }
+                    nap(2)
+                    let _ = try std.sys.Net.send(fd, "")
+                }
+                try std.sys.Net.send(fd, OK)
+            } else if kind == 122 { nap(50); break } else { try std.sys.Net.send(fd, OK) }
+            if sent is .Err(_) { break }
+        }
+    }
+}
+
+/// When a send was cancelled first, 0 as long as it is not.
+priv fn cancel_both(hub: Hub, id: model.contract.SendId, since: std.sync.Atomic<u64>) {
+    let _ = since.compare_exchange(0, std.perf.now_ns(), .AcqRel, .Acquire)
+    cancel_on(hub, id)
+}
+
+/// Follows a send to its end. Gives how often it ended and how long that took after its cancel.
+priv fn watched(hub: Hub, id: model.contract.SendId, since: std.sync.Atomic<u64>) -> (u64, u64) {
+    let rest = follow(hub, id)
+    let now = std.perf.now_ns()
+    let from = since.load(.Acquire)
+    let ends = if !rest.is_empty() && last(rest).is_last() && next_on(hub, id) is .None { endings(rest) } else { 99u64 }
+    (ends, if from == 0 || now < from { 0u64 } else { now - from })
+}
+
+priv fn crossfire(seed: u64, count: u64, workers: u64, stop_after: Option<i64>) -> (u64, u64, u64) needs {
+    std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.tasks.Tasks
+    model.contract.Secrets, request.cookie.Cookies
+} fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let port = std.sys.Net.local_port(listener)?
+    let over = std.sync.Atomic.new(false)
+    let hub = Hub.new(workers)
+    defer hub.release()
+    let since: Vec<std.sync.Atomic<u64>> = [std.sync.Atomic.new(0u64) for _ in 0u64..count]
+    let wrong = 0u64
+    let slowest = 0u64
+    let clean = 0u64
+    let ids: Vec<model.contract.SendId> = []
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        tasks.push(fork { resolve(hub) })
+        for _ in 0u64..workers + 4 { tasks.push(fork { odd(listener, over) }) }
+        for _ in 0u64..workers { tasks.push(fork { staff(hub) }) }
+        let rng = std.rand.seeded(seed)
+        let kinds: [str; 6] = ["r", "d", "c", "s", "z", "a"]
+        for i in 0u64..count {
+            let one = model.Request { url: "http://127.0.0.1:$port/${kinds[rng.next() % 6]}$i" }
+            one.auth = model.Auth { mode: .Digest, digest: .{ username: "ann", password: .Plain("made-up-pass") } }
+            ids.push(begin_on(hub, "$i", .Whole(Job { request: one })))
+        }
+        let readers = [fork { watched(hub, ids[i], since[i]) } for i in 0u64..count]
+        let one = fork { fire(hub, ids, since, seed + 1000) }
+        let two = fork { fire(hub, ids, since, seed + 1000) }
+        if stop_after is .Some(ms) {
+            nap(ms)
+            hub.stop()
+        }
+        one.join_ok()
+        two.join_ok()
+        for reader in move readers {
+            let (ends, took) = reader.join_ok()
+            if ends != 1 { wrong += 1 }
+            slowest = std.num.max(slowest, took)
+        }
+        hub.stop()
+        over.store(true, .Release)
+        tasks.drain_with { move t => t.join_ok() }
+        clean = hub.board.with { mut b => b.orders.len() + b.inboxes.len() + b.alarms.len() + b.desks.count({ d => d.running != 0 }) }
+    }
+    (wrong, slowest / 1_000_000, clean)
+}
+
+/// Cancels every send at some moment. Two of these with the same seed meet at every send.
+priv fn fire(hub: Hub, ids: Vec<model.contract.SendId>, since: Vec<std.sync.Atomic<u64>>, seed: u64) needs { std.sys.Clock } {
+    let rng = std.rand.seeded(seed)
+    let left = [i for i in 0u64..ids.len()]
+    while !left.is_empty() {
+        let i = left[rng.next() % left.len()]
+        left.retain { x => x != i }
+        nap((rng.next() % 3).to_i64())
+        cancel_both(hub, ids[i], since[i])
+    }
+}
+
+@timeout(ms: 120000)
+test "a hundred whole sends, each cancelled from two sides, end once and soon" (seed: u64) {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let (wrong, slowest, rest) = crossfire(seed, 100, 8, .None)?
+        assert wrong == 0 && rest == 0
+        assert slowest < 50
+    }
+}
+
+@timeout(ms: 120000)
+test "a stop between the cancels ends every send once" (seed: u64) {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let (wrong, slowest, rest) = crossfire(seed + 50, 100, 8, .Some((seed * 9).to_i64()))?
+        assert wrong == 0 && rest == 0
+        assert slowest < 50
+    }
+}
+
+@timeout(ms: 120000)
+test "hubs that end while they are cancelled leave nothing behind" (seed: u64) {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        for round in 0u64..40 {
+            let (wrong, _, rest) = crossfire(seed * 100 + round, 6, 2, .Some((round % 6).to_i64()))?
+            assert wrong == 0 && rest == 0
+        }
+    }
+}

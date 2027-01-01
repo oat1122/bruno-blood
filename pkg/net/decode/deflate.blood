@@ -1,0 +1,64 @@
+namespace net.decode
+
+// Only the gzip frontend exposes Blood's incremental DEFLATE engine. Supply its framing
+// locally and verify the original zlib Adler-32 separately.
+priv struct Deflate {
+    gzip: std.compress.gzip.Decoder
+    started: bool = false
+    zlib: bool = false
+    /// The first two bytes until both are there, then the last four, which are the checksum of a zlib stream.
+    tail: Vec<u8> = []
+    crc: u32 = 0
+    adler: u32 = 1
+}
+
+priv fn feed_deflate(mut s: Stage, mut d: Deflate, next: [u8], mut out: Vec<u8>) fails { Error } {
+    let feed: Vec<u8> = []
+    if !s.more {
+        s.at += next.len
+        d.tail.push_bytes(next)
+        if !d.started {
+            if d.tail.len() < 2 { return }
+            begin_deflate(mut d, mut feed)?
+        }
+        let ready = if d.zlib { d.tail.len().saturating_sub(4) } else { d.tail.len() }
+        feed.push_bytes(d.tail.view_of()[..ready])
+        d.tail = d.tail.view_of()[ready..].to_vec()
+    }
+    let _ = inflate(mut d.gzip, feed, mut out)?
+    s.more = out.len() == STEP
+    count_in(mut d, out)
+}
+
+priv fn count_in(mut d: Deflate, out: [u8]) {
+    if d.zlib { d.adler = std.compress.deflate.adler32_from(d.adler, out) }
+    d.crc = std.hash.crc32_from(d.crc, out)
+}
+
+/// Tell zlib from raw DEFLATE by the first two bytes, and start a gzip stream around either.
+priv fn begin_deflate(mut d: Deflate, mut feed: Vec<u8>) fails { Error } {
+    let cmf = d.tail[0]
+    d.started = true
+    d.zlib = (cmf & 15) == 8 && cmf < 128 && std.bytes.load_u16_be(d.tail, 0) % 31 == 0
+    if d.zlib && (d.tail[1] & 32) != 0 { fail .Unsupported }
+    feed.push_bytes([31u8, 139, 8, 0, 0, 0, 0, 0, 0, 255])
+    if d.zlib { d.tail = d.tail.view_of()[2..].to_vec() }
+}
+
+priv fn finish_deflate(mut d: Deflate, mut out: Vec<u8>) -> bool fails { Error } {
+    if !d.started || d.gzip.members() != 0 { fail .Invalid }
+    // The step that gave the last bytes keeps an error to itself: too much is told before a sum that cannot be right then.
+    let _ = inflate(mut d.gzip, "", mut out)?
+    if !out.is_empty() {
+        count_in(mut d, out)
+        return false
+    }
+    if d.zlib && (d.tail.len() != 4 || std.bytes.load_u32_be(d.tail, 0) != d.adler) { fail .Invalid }
+    let trailer = std.bytes.Bytes.new()
+    trailer.push_u32_le(d.crc)
+    trailer.push_u32_le(d.gzip.bytes_out().to_u32())
+    let _ = inflate(mut d.gzip, trailer, mut out)?
+    let done = finish_gzip(mut d.gzip, mut out)?
+    if !done || d.gzip.members() != 1 || !out.is_empty() { fail .Invalid }
+    true
+}

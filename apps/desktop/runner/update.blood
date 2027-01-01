@@ -1,0 +1,233 @@
+namespace desktop.runner
+
+/// What the window has to do about a result.
+pub enum After {
+    None
+    /// Ask the person for these values before anything is sent.
+    Ask(Vec<str>)
+    /// Variables that the answers gave.
+    Keep(Vec<model.contract.VarChange>)
+}
+
+/// Applies a message and tells the window what is left to do.
+pub fn on(mut s: State, move msg: Msg) -> Action {
+    match move msg {
+        .Close => {
+            // The results so far stay on the page, so no run is lost with one key.
+            if s.phase is .Running { halt(mut s); return .None }
+            if s.phase is .Stopping { return .None }
+            give_up(mut s)
+            s.open = false
+            return .Close
+        }
+        .Back => s.stop = widget.form.Stop {}
+        .Typed { which, change } => {
+            type_in(mut s, which, change)
+            s.problem = ""
+            if which is .Include | .Exclude { return relist(mut s) }
+        }
+        .Turn(which) => {
+            s.problem = ""
+            match which {
+                .Deep => { s.deep = !s.deep; return relist(mut s) }
+                .Serial => s.serial = !s.serial
+                .Bail => s.bail = !s.bail
+            }
+        }
+        .Start => {
+            if !(s.phase is .Idle) || s.listing { return .None }
+            match read(s) {
+                .Err(rule) => s.problem = rule
+                .Ok(options) => {
+                    if has_unseen(s) {
+                        clear(mut s)
+                        s.problem = "มี request เพิ่มจากรอบที่แล้ว ดูรายการก่อนแล้วกดรันอีกครั้ง"
+                        return .None
+                    }
+                    s.options = options
+                    s.problem = ""
+                    s.phase = .Preparing
+                    return .Start
+                }
+            }
+        }
+        .Halt => { if s.phase is .Running { halt(mut s) } else if s.phase is .Preparing { give_up(mut s) } }
+        .Choose => { if s.phase is .Idle { clear(mut s); return .List } }
+        .Every(on) => {
+            s.problem = ""
+            for item in s.items { let _ = if on { s.off.remove(item.id) } else { s.off.insert(item.id) } }
+        }
+        .Filter(filter) => {
+            s.filter = filter
+            sift(mut s)
+            s.current = .None
+            s.offset = 0.0
+            s.following = false
+        }
+        .Scroll { dy, height } => {
+            s.offset = std.num.clamp(offset(s, height) + dy, 0.0, limit(s, height))
+            s.following = false
+        }
+        .Pick { row, height } => pick(mut s, row, height)
+        .Key { key, height } => return navigate(mut s, key, height)
+        .Read(turn) => s.turn = turn
+        .Open => return open(s)
+    }
+    .None
+}
+
+/// Results on the page stay, because they are about what was sent.
+priv fn relist(mut s: State) -> Action {
+    s.late = true
+    if s.phase is .Idle { .List } else { .None }
+}
+
+/// Whether results hide a request that would go out for the first time.
+priv fn has_unseen(s: State) -> bool {
+    !is_choosing(s) && s.items.any({ item => !s.off.contains(item.id) && !s.shown.contains(item.id) })
+}
+
+priv fn type_in(mut s: State, which: Input, change: ui.FieldChange) {
+    let _ = match which {
+        .Rounds => s.rounds.apply_change(change)
+        .Delay => s.delay.apply_change(change)
+        .Crowd => s.crowd.apply_change(change)
+        .Include => s.include.apply_change(change)
+        .Exclude => s.exclude.apply_change(change)
+    }
+}
+
+priv fn halt(mut s: State) {
+    s.phase = .Stopping
+    s.pending.push(.Halt(s.run))
+}
+
+/// Takes back what was prepared but not sent.
+priv fn give_up(mut s: State) {
+    s.phase = .Idle
+    s.suite = .None
+    s.run = 0
+}
+
+/// Works out the list on the worker.
+pub fn list(mut s: State, run: u64, move items: Vec<model.Item>) {
+    s.run = run
+    s.late = true
+    s.pending.push(.List { run, items: move items, selection: s.scope() })
+}
+
+/// Reads the files on the worker. Of `source` only the requests that the list has go out.
+pub fn prepare(mut s: State, run: u64, move source: Source) {
+    s.run = run
+    s.trusted = source.trusted
+    s.options.layers = source.layers.clone()
+    s.options.suspects = source.suspects.clone()
+    let chosen = Set.new<model.Id>()
+    for item in s.items { if !s.off.contains(item.id) { let _ = chosen.insert(item.id) } }
+    source.items.retain { item => item.kind is .Folder || chosen.contains(item.id) }
+    s.pending.push(.Load { run, source: move source, selection: s.scope() })
+}
+
+/// Nothing was sent, for this reason.
+pub fn refuse(mut s: State, problem: str) {
+    give_up(mut s)
+    s.problem = problem.clone()
+}
+
+/// Goes on with the values that the person gave.
+pub fn answer_with(mut s: State, move values: Vec<model.Variable>) {
+    if !(s.phase is .Preparing) { return }
+    s.options.layers.push(.{ level: .Prompt, variables: move values })
+    launch(mut s)
+}
+
+priv fn launch(mut s: State) {
+    let .Some(suite) = std.mem.take(mut s.suite) else { return }
+    clear(mut s)
+    s.shown = Set.new()
+    for item in s.items { let _ = s.shown.insert(item.id) }
+    s.sent = [item_in(suite, i) for i in 0..suite.entries.len()]
+    s.phase = .Running
+    s.following = true
+    s.rows = [Row {} for _ in 0..suite.entries.len() * s.options.rounds.to_u64()]
+    s.pending.push(.Fire { run: s.run, suite: move suite, options: std.mem.replace(mut s.options, runner.batch.Options {}), trusted: s.trusted })
+}
+
+/// Takes in what a worker found, unless it belongs to work that was given up or is over.
+pub fn finish(mut s: State, move done: Done) -> After {
+    match move done {
+        .Listed { run, items } => {
+            if run != s.run || !(s.phase is .Idle) { return .None }
+            s.run = 0
+            s.listing = false
+            s.late = false
+            take_items(mut s, move items)
+        }
+        .Loaded { run, suite, names } => {
+            if run != s.run || !(s.phase is .Preparing) { return .None }
+            if suite.entries.is_empty() { refuse(mut s, "ไม่มี request ให้รัน"); return .None }
+            s.suite = .Some(move suite)
+            if !names.is_empty() { return .Ask(move names) }
+            launch(mut s)
+        }
+        .Progress { run, now, steps } => {
+            if run != s.run || !s.is_running() { return .None }
+            s.now = now
+            for step in move steps { advance(mut s, move step) }
+            if !(s.filter is .All) { sift(mut s) }
+        }
+        .Ended { run, now, total, changes } => {
+            if run != s.run || !s.is_running() { return .None }
+            s.now = now
+            s.total = .Some(move total)
+            s.phase = .Idle
+            s.run = 0
+            if s.following { show_trouble(mut s) }
+            return .Keep(move changes)
+        }
+    }
+    .None
+}
+
+priv fn item_in(suite: runner.plan.Suite, i: u64) -> Item {
+    let e = suite.entries[i]
+    Item { id: e.request.id, name: e.request.name.clone(), method: e.request.method.clone(), kind: e.request.kind, folder: above(e.path) }
+}
+
+/// `auth/token` of `auth/token/refresh.api`
+priv fn above(path: str) -> str {
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) != '/' { end -= 1 }
+    path[..end.saturating_sub(1)].clone()
+}
+
+/// What was left out stays out, even after a tag had taken it off the list. The current row stays on its request.
+priv fn take_items(mut s: State, move items: Vec<Item>) {
+    if is_choosing(s) && s.current is .Some(line) {
+        let id = s.items[line].id
+        s.current = items.find_index { item => item.id == id }
+    }
+    s.items = move items
+}
+
+priv fn advance(mut s: State, move step: Step) {
+    if step.row >= s.rows.len() { return }
+    let i = step.row
+    match move step.what {
+        .Waiting(why) => {
+            // The answer is here, but the ones before it are not.
+            if why is .Ordered { s.rows[i].took = step.now - s.rows[i].start }
+            s.rows[i].mark = .Waiting(why)
+        }
+        .Running => { s.rows[i].mark = .Running; s.rows[i].start = step.now; s.rows[i].took = 0 }
+        .Over(row) => {
+            let (start, took) = (s.rows[i].start, s.rows[i].took)
+            let sent = s.rows[i].mark is .Running | .Waiting(.Ordered)
+            s.rows[i] = move row
+            if s.told == .Some(i) { s.told = .None }
+            if !sent || s.rows[i].mark is .Skipped { return }
+            s.rows[i].start = start
+            s.rows[i].took = if took > 0 { took } else { step.now - start }
+        }
+    }
+}

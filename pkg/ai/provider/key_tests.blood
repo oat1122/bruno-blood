@@ -1,0 +1,122 @@
+namespace ai.provider
+
+test "the key goes into one header and comes out nowhere, whatever the server says" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let half = KEY[..9].clone()
+        let rest = KEY[9..].clone()
+        let echo = named([
+            "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"$KEY\",\"signature\":\"$KEY\"}}"
+            "{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"It is $half\"}}"
+            "{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"$rest and $KEY.\"}}"
+            "{\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"$KEY\",\"name\":\"$KEY\",\"input\":{}}}"
+            "{\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"a\\\":\\\"$KEY\\\"}\"}}"
+            r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"}}"#, r#"{"type":"message_stop"}"#
+        ])
+        let (told, heard) = talk_with(.Messages, [[.Say(STREAM.clone()), .Say(echo[..300].clone()), .Pause(20), .Say(echo[300..].clone())]])?
+        assert text_of(told) == "It is <hidden> and <hidden>."
+        assert !"$told".contains(KEY) && !reply_of(told).raw.contains(KEY)
+        assert heard[0].contains("x-api-key: $KEY\r\n") && heard[0].split(KEY).len() == 2
+        assert heard[0].contains("anthropic-version: 2026-10-21\r\n") && !heard[0].contains("Authorization")
+
+        let body = "{\"error\":{\"message\":\"Bad key $KEY\",\"code\":\"invalid_api_key\"}}"
+        let (no_answer, asked) = talk_with(.ChatCompletions, [no("401 Unauthorized", "", body)])?
+        assert failure_of(no_answer) == .Some(.{ kind: .KeyRefused, detail: "Bad key <hidden>", status: 401 })
+        assert asked[0].contains("Authorization: Bearer $KEY\r\n") && asked[0].split(KEY).len() == 2
+        assert asked[0].starts_with("POST /v1/chat/completions HTTP/1.1\r\n")
+    }
+}
+
+test "a key is found only for its provider at its scheme, host and port" {
+    provide { model.contract.Secrets.Fake } {
+        keep_key(anthropic(), KEY.clone())?
+        assert key_for(anthropic())?.open() == KEY
+        assert (try key_for(openai())) is .Err(Failure { kind: .NoKey, .. })
+        let mine = Endpoint { id: "a", name: "Mine", base: "https://api.example.com/v1" }
+        keep_key(compatible(mine)?, "other-key-123456")?
+        for base in ["http://localhost/v1", "https://api.example.com:8443/v1", "https://api.example.org/v1", "https://api.anthropic.com/v1"] {
+            let edited = compatible(.{ base: base.clone(), ..mine.clone() })?
+            assert !has_key(edited)?
+            assert (try key_for(edited)) is .Err(Failure { kind: .NoKey, .. })
+        }
+        // The same place under another name, and another path at the same place.
+        assert !has_key(compatible(.{ id: "anthropic", ..mine.clone() })?)?
+        assert has_key(compatible(.{ base: "https://API.example.com:443/v2/", ..mine.clone() })?)?
+        forget_key(anthropic())?
+        assert !has_key(anthropic())?
+    }
+}
+
+test "the key is refused where it would travel in the clear" {
+    for base in ["http://example.com/v1", "http://127.example.com", "http://192.168.1.5:11434/v1", "http://localhost.example.com"] {
+        assert (try compatible(.{ id: "a", name: "A", base: base.clone() })) is .Err(Failure { kind: .Insecure, .. })
+        assert compatible(.{ id: "a", name: "A", base: base.clone(), keyed: false })?.place.near == false
+    }
+    for base in ["http://localhost:11434/v1", "http://127.0.0.1:1234", "http://127.9.9.9", "http://[::1]:8080/v1"] {
+        assert compatible(.{ id: "a", name: "A", base: base.clone() })?.place.near
+    }
+    for base in ["", "ftp://localhost", "https://user:pw@example.com", "https://example.com/?a=1", "https://example.com/#x", "example.com"] {
+        assert (try compatible(.{ id: "a", name: "A", base: base.clone() })) is .Err(Failure { kind: .Address, .. })
+    }
+}
+
+test "an endpoint without a key gets none" {
+    provide { model.contract.Secrets.Fake } {
+        let p = compatible(.{ id: "a", name: "A", base: "http://localhost:1/v1/", keyed: false })?
+        keep_key(p, KEY.clone())?
+        let request = request_to(p, "/models", .None, key_for(p)?, .{})
+        assert request.url == "http://localhost:1/v1/models" && !request.headers.any({ h => h.value.contains(KEY) })
+    }
+}
+
+test "certificates are checked and nothing near goes through a proxy" {
+    let loose = model.contract.WireOptions { verify_tls: false, proxy: .Through("http://proxy:8080"), timeout_ms: 5 }
+    let far = request_to(anthropic(), "/messages", .Some("{}"), model.Secret.new(KEY.clone()), loose)
+    assert far.options.verify_tls && far.options.proxy == .Through("http://proxy:8080") && far.options.timeout_ms == 0
+    assert far.url == "https://api.anthropic.com/v1/messages"
+    let near = request_to(compatible(.{ id: "a", name: "A", base: "http://localhost:1" })?, "/models", .None, model.Secret.new(KEY.clone()), loose)
+    assert near.options.proxy is .Direct
+}
+
+test "a key that cannot be one is not kept" {
+    provide { model.contract.Secrets.Fake } {
+        for bad in ["", "  ", "two words", "line\r\nHost: evil", "คีย์", "ollama", " 1234567 "] { assert (try keep_key(anthropic(), bad.clone())) is .Err(Failure { kind: .KeyRefused, .. }) }
+        keep_key(anthropic(), " $KEY\n")?
+        assert key_for(anthropic())?.open() == KEY
+        // One that was put there by hand or by an older version.
+        model.contract.Secrets.put(slot_of(anthropic()), model.Secret.new("ollama"))?
+        assert (try key_for(anthropic())) is .Err(Failure { kind: .KeyRefused, .. })
+    }
+}
+
+test "the shortest key is hidden like any other" {
+    provide { model.contract.Secrets.Fake } {
+        keep_key(openai(), "lmstudio")?
+        let key = key_for(openai())?
+        let s = sieve_for(key)
+        assert sift(mut s, std.bytes.of_str("an lmstudio lm"), true) == "an <hidden> lm"
+        assert covered(cover_of(key), "Bad lmstudio") == "Bad <hidden>"
+        assert covered(cover_of(model.Secret.new("")), "Bad lmstudio") == "Bad lmstudio"
+    }
+}
+
+test "the sieve finds a key however it is cut" {
+    let text = "test-test-key-012$KEY and test-key-0123456789-abcdeX $KEY"
+    let wanted = "test-test-key-012<hidden> and test-key-0123456789-abcdeX <hidden>"
+    for a in 0..text.len() {
+        for b in a..text.len() {
+            let s = sieve_for(model.Secret.new(KEY.clone()))
+            let data = std.bytes.of_str(text)
+            let out = "${sift(mut s, data.view_of()[..a], false)}${sift(mut s, data.view_of()[a..b], false)}${sift(mut s, data.view_of()[b..], true)}"
+            if out != wanted { std.test.fail_msg("$a $b: $out") }
+        }
+    }
+    let none = sieve_for(model.Secret.new(""))
+    assert sift(mut none, std.bytes.of_str("ollama o"), false) == "ollama o"
+}
+
+test "a locked Keychain is told" {
+    provide { model.contract.Secrets.Fake } {
+        model.contract.SecretsControl.fail_next(.Locked)
+        assert (try key_for(anthropic())) is .Err(Failure { kind: .Keychain, .. })
+    }
+}

@@ -1,0 +1,151 @@
+/// Every order in which a window, its readers and the workers can meet at the hub, up to a bound: no send is left
+/// without an end, and none has two.
+namespace request.send
+
+@derive(Copy)
+priv enum Move {
+    Send(u64)
+    Cancel(u64)
+    Stop
+    /// One step of the reader of a send.
+    Read(u64)
+    /// One step of a worker without a send.
+    Look(u64)
+    /// One step of a worker with a send: what it does when there is a choice.
+    Work { desk: u64, how: How }
+}
+
+@derive(Copy, Eq)
+priv enum How { Go, Finish, Break, Obey }
+
+@derive(Copy, Eq, Show)
+priv enum Rest { Awake, Asleep, Done }
+
+/// `seen` has a letter for each event; `due` is what it has to be in the end once the send was cancelled in time.
+priv struct Reader { rest: Rest = .Awake, seen: str = "", due: Option<str> = .None, cancelled: bool = false }
+
+@derive(Copy)
+priv struct Hand { rest: Rest = .Awake, id: u64 = 0, step: u64 = 0 }
+
+priv linear struct World { hub: Hub, readers: Vec<Reader>, hands: Vec<Hand>, stopped: bool }
+
+/// How much is walked through. `full` adds bodies and workers that break off. `late` readers start when the workers
+/// are done.
+@derive(Copy)
+priv struct Bound { sends: u64, desks: u64, places: u64 = 1, full: bool = false, late: bool = false }
+
+priv fn new_world(bound: Bound) -> World {
+    World { hub: Hub.new(bound.desks), readers: [], hands: [Hand {} for _ in 0u64..bound.desks], stopped: false }
+}
+
+priv fn end_world(move w: World) {
+    let World { hub, .. } = move w
+    hub.release()
+}
+
+priv fn letter(event: model.contract.SendEvent) -> str {
+    match event {
+        .Started { .. } => "s"
+        .Body(_) => "b"
+        .Finished { .. } => "F"
+        .Failed { .. } => "X"
+        .Cancelled { .. } => "C"
+        _ => "?"
+    }
+}
+
+priv fn bell_of(w: World, i: u64) -> bool {
+    w.hub.board.with { mut b => inbox_of(b, i + 1) is .Some(at) && (b.inboxes[at].bell.len() > 0 || b.inboxes[at].bell.is_closed()) }
+}
+
+priv fn can(w: World, bound: Bound, act: Move) -> bool {
+    match act {
+        .Send(_) => w.readers.len() < bound.sends
+        .Cancel(i) => i < w.readers.len() && !w.readers[i].cancelled
+        .Stop => !w.stopped
+        .Read(i) => i < w.readers.len() && (w.readers[i].rest is .Awake || w.readers[i].rest is .Asleep && bell_of(w, i))
+        .Look(d) => w.hands[d].id == 0
+            && (w.hands[d].rest is .Awake || w.hands[d].rest is .Asleep && (w.hub.bells[d].len() > 0 || w.hub.bells[d].is_closed()))
+        .Work { desk, how } => w.hands[desk].id != 0 && match w.hands[desk].step {
+            0 | 3 => how is .Go
+            1 if how is .Go => bound.full
+            _ => how is .Finish || how is .Break && bound.full || how is .Obey && w.hub.stops[desk].load(.Acquire)
+        }
+    }
+}
+
+/// What a cancel promises: nothing that was not read yet comes any more, only `Cancelled`.
+priv fn promise(mut w: World, i: u64) {
+    let open = w.hub.board.with { mut b => inbox_of(b, i + 1) is .Some(at) && !b.inboxes[at].ended }
+    if open && w.readers[i].due is .None { w.readers[i].due = .Some("${w.readers[i].seen}C") }
+}
+
+priv fn act_on(mut w: World, act: Move) needs { std.r#test.Asserts } {
+    match act {
+        .Send(place) => {
+            let _ = begin_on(w.hub, "$place", .Exchange(model.contract.WireRequest { url: "" }))
+            w.readers.push(Reader { due: if w.stopped { .Some("C") } else { .None } })
+        }
+        .Cancel(i) => {
+            promise(mut w, i)
+            w.readers[i].cancelled = true
+            cancel_on(w.hub, model.contract.SendId.from_number(i + 1))
+        }
+        .Stop => {
+            for i in 0u64..w.readers.len() { promise(mut w, i) }
+            w.stopped = true
+            w.hub.stop()
+        }
+        .Read(i) => read_step(mut w, i)
+        .Look(d) => look_step(mut w, d)
+        .Work { desk, how } => work_step(mut w, desk, how)
+    }
+}
+
+priv fn read_step(mut w: World, i: u64) needs { std.r#test.Asserts } {
+    if w.readers[i].rest is .Asleep {
+        w.hub.board.with { mut b => if inbox_of(b, i + 1) is .Some(at) { let _ = b.inboxes[at].bell.try_recv() } }
+        w.readers[i].rest = .Awake
+        return
+    }
+    let taken = w.hub.board.with { mut b => take(mut b, i + 1) }
+    match move taken {
+        .Event(event) => {
+            w.readers[i].seen.push(letter(event))
+            if event is .Finished { .. } { assert w.hub.board.with { mut b => b.ended.any({ e => e.0 == i + 1 }) } }
+        }
+        .Wait(bell) => {
+            bell.release()
+            w.readers[i].rest = .Asleep
+        }
+        .Gone => { w.readers[i].rest = .Done }
+    }
+}
+
+priv fn look_step(mut w: World, d: u64) {
+    if w.hands[d].rest is .Asleep {
+        let _ = w.hub.bells[d].try_recv()
+        w.hands[d].rest = .Awake
+        return
+    }
+    match look(w.hub, d) {
+        .Run(order) => { w.hands[d] = Hand { id: order.id } }
+        .Wait => { w.hands[d].rest = .Asleep }
+        .Leave => { w.hands[d].rest = .Done }
+    }
+}
+
+priv fn work_step(mut w: World, d: u64, how: How) {
+    let id = w.hands[d].id
+    let timing = model.contract.Timing {}
+    if w.hands[d].step == 3 {
+        free(w.hub, d)
+        w.hands[d] = Hand {}
+        return
+    }
+    if w.hands[d].step == 0 { report(w.hub, id, .Started { at: 0 }) }
+    else if how is .Go { report(w.hub, id, .Body([1u8])) }
+    else if how is .Finish { finish(w.hub, id, model.contract.Timeline {}, .Finished { timing, wire_size: 0, trailers: [] }) }
+    else if how is .Obey { report(w.hub, id, .Cancelled { timing }) }
+    w.hands[d].step = if how is .Go { w.hands[d].step + 1 } else { 3u64 }
+}

@@ -1,0 +1,140 @@
+namespace desktop.runner
+
+priv struct Shuffle {
+    disk: Vec<model.Item>
+    replies: Vec<Done> = []
+    serial: u64 = 1
+    visible: Vec<model.Id> = []
+    allowed: Vec<model.Id> = []
+    starts: u64 = 0
+    ends: u64 = 0
+}
+
+priv fn relayed(mut s: State, mut m: Shuffle) needs { model.contract.Files, model.contract.Secrets, std.r#test.Asserts } {
+    if s.wants_list() {
+        m.serial += 1
+        list(mut s, m.serial, m.disk.clone())
+    }
+    assert !s.wants_list()
+    if s.open && s.rows.is_empty() { m.visible = [r.id for r in s.items] }
+    for job in move jobs(mut s) {
+        assert s.open
+        match move job {
+            .Fire { run, suite, .. } => {
+                assert s.phase is .Running && s.run == run
+                assert m.starts == m.ends
+                m.starts += 1
+                for e in suite.entries {
+                    assert m.allowed.contains(e.request.id)
+                    assert m.visible.contains(e.request.id)
+                }
+                m.replies.push(.Progress { run, now: 1, steps: [.{ row: 0, now: 1, what: .Over(.{ mark: .Passed, size: run }) }] })
+                m.replies.push(.Ended { run, now: 2, total: .{ elapsed: run }, changes: [] })
+            }
+            .Halt(run) => { assert s.phase is .Stopping && s.run == run }
+            other => if answer(move other) is .Some(reply) { m.replies.push(move reply) }
+        }
+    }
+    if !s.open { assert s.run == 0 && s.phase is .Idle && m.starts == m.ends }
+}
+
+priv fn deliver(mut s: State, mut m: Shuffle, index: u64) needs { std.r#test.Asserts } {
+    let done = m.replies.remove(index) ?? { assert false; return }
+    let last = s.run
+    let old = [r.id for r in s.items]
+    let valid = done is .Listed { run, .. } && s.phase is .Idle && run == last
+    let _ = finish(mut s, move done)
+    if !valid { assert old == [r.id for r in s.items] }
+    if s.total is .Some(t) && m.starts != m.ends && s.phase is .Idle {
+        assert t.elapsed == last
+        m.ends += 1
+    }
+    for row in s.rows { if row.size > 0 { assert row.size == if s.total is .Some(t) { t.elapsed } else { s.run } } }
+}
+
+priv fn shuffle_control(mut s: State, mut m: Shuffle, n: u64) {
+    let action = match n {
+        0 | 1 | 2 => on(mut s, .Start)
+        3 => on(mut s, .Halt)
+        4 => on(mut s, .Close)
+        5 => on(mut s, .Choose)
+        6 => enter(mut s, .Exclude, "write")
+        7 => enter(mut s, .Exclude, " ")
+        8 => on(mut s, .Turn(.Deep))
+        9 => on(mut s, .Key { key: .End, height: 90.0 })
+        10 => on(mut s, .Key { key: .Enter, height: 90.0 })
+        11 => on(mut s, .Pick { row: 1, height: 90.0 })
+        12 => on(mut s, .Filter(.Passed))
+        _ => on(mut s, .Key { key: .Space, height: 90.0 })
+    }
+    if action is .List { m.serial += 1; list(mut s, m.serial, m.disk.clone()) }
+    if action is .Start {
+        m.allowed = [r.id for r in s.items if !s.off.contains(r.id)]
+        m.serial += 1
+        prepare(mut s, m.serial, .{ items: m.disk.clone(), context: .{ root: "/demo" } })
+    }
+}
+
+test "random late lists and results drain and every fire was visible before Start" (seed: u64) {
+    provide { model.contract.Files.Fake, model.contract.Secrets.Fake } {
+        let rng = std.rand.seeded(seed)
+        let pool = [model.Item { id: r.id, name: r.name.clone(), path: "${r.name}.api", kind: .Request(.Http),
+            tags: if r.name == "r1" { ["write"] } else { [] } } for r in items(6)]
+        for r in pool { model.contract.FilesControl.put("/demo/${r.path}", "http 1\nname: ${r.name}\nmethod: POST\nurl: http://localhost/${r.name}\n") }
+        let s = initial()
+        let m = Shuffle { disk: pool.clone() }
+        for _ in 0..2048 {
+            let n = rng.below(27)
+            if n >= 17 && !m.replies.is_empty() {
+                let i = rng.below(m.replies.len())
+                deliver(mut s, mut m, i)
+            } else if !s.open {
+                begin(mut s, model.Id.none(), "demo")
+                m.serial += 1
+                list(mut s, m.serial, m.disk.clone())
+            } else if n >= 14 && n <= 16 {
+                m.disk = pool.slice(0, 1 + rng.below(pool.len()))
+                if n == 16 { m.disk.reverse() }
+                outdate(mut s)
+            } else { shuffle_control(mut s, mut m, n % 14) }
+            relayed(mut s, mut m)
+        }
+        for _ in 0..m.replies.len() + 10 {
+            if s.open { let _ = on(mut s, .Close) }
+            relayed(mut s, mut m)
+            if m.replies.is_empty() { break }
+            deliver(mut s, mut m, 0)
+        }
+        assert !s.open && m.starts > 0 && m.starts == m.ends && m.replies.is_empty()
+        assert !s.wants_list() && jobs(mut s).is_empty()
+    }
+}
+
+test "reordering or removing the keyboard row cannot make Enter toggle another request" {
+    let s = listed(5)
+    let _ = on(mut s, .Key { key: .End, height: 84.0 })
+    let last = s.items[4].id
+    let reordered = items(5)
+    reordered.reverse()
+    for n in 2..4 {
+        outdate(mut s)
+        list(mut s, n, [])
+        let _ = finish(mut s, .Listed { run: n, items: if n == 2 { reordered.clone() } else { items(2) } })
+        let _ = on(mut s, .Key { key: .Enter, height: 84.0 })
+        if n == 2 { assert s.current == .Some(0) && !s.sends(last) }
+        assert s.items.all({ item => item.id == last || s.sends(item.id) })
+    }
+}
+
+test "the per host limit accepts both endpoints and explains every refusal" {
+    for number in ["0", "1", "16", "17", "999999999999999999999999"] {
+        let s = listed(17)
+        let _ = enter(mut s, .Crowd, number)
+        let action = on(mut s, .Start)
+        if number == "1" || number == "16" {
+            assert action is .Start && "${s.options.per_host}" == number
+        } else {
+            assert action is .None && s.problem.contains("16") && s.phase is .Idle && jobs(mut s).is_empty()
+        }
+    }
+}

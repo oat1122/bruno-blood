@@ -1,0 +1,120 @@
+/// What a request is said to read, against what really changes when a variable does.
+namespace runner.plan
+
+priv struct Dice { rng: std.rand.Rng }
+
+priv fn piece(mut d: Dice) -> str {
+    let i = d.rng.below(4)
+    match d.rng.below(10) {
+        0 => "{{v$i}}"
+        1 => "a{{v$i}}-{{v${(i + 1) % 4}}}"
+        2 => "{{alias$i}}"
+        3 => "{{deep$i}}"
+        4 => "{{o${i % 2}.k}}"
+        5 => "{{o${i % 2}.list[0]}}"
+        _ => "x$i"
+    }
+}
+
+priv fn some_rows(mut d: Dice, most: u64) -> Vec<model.Pair> {
+    let out: Vec<model.Pair> = []
+    for _ in 0..d.rng.below(most + 1) {
+        out.push(.{ name: "n${piece(mut d)}", value: piece(mut d), enabled: d.rng.below(5) != 0, bare: d.rng.below(6) == 0 })
+    }
+    out
+}
+
+priv fn sign_in(mut d: Dice) -> model.Auth {
+    let text = piece(mut d)
+    let name = piece(mut d)
+    match d.rng.below(8) {
+        0 => .{ mode: .Basic, basic: .{ username: name, password: .Plain(text) } }
+        1 => .{ mode: .Bearer, bearer: .Plain(text) }
+        2 => .{ mode: .ApiKey, api_key: .{ name: "k$name", value: .Plain(text) } }
+        3 => .{ mode: .ApiKey, api_key: .{ name: "k$name", value: .Plain(text), place: .Query } }
+        4 => .{ mode: .Wsse, wsse: .{ username: name, password: .Plain(text) } }
+        5 => .{ mode: .None }
+        _ => .{}
+    }
+}
+
+priv fn content(mut d: Dice) -> model.Body {
+    let text = piece(mut d)
+    let more = piece(mut d)
+    match d.rng.below(8) {
+        0 => .{ mode: .Json, json: "{\"a\":\"$text\",\"b\":$more}" }
+        1 => .{ mode: .Text, text }
+        2 => .{ mode: .Xml, xml: "<a>$text</a>" }
+        3 => .{ mode: .Form, form: some_rows(mut d, 3) }
+        4 => .{ mode: .Multipart, parts: [
+            .{ name: "p$text", value: .Text(more), content_type: piece(mut d) }, .{ name: "f", value: .Files(["${piece(mut d)}.txt"]) }
+        ] }
+        5 => .{ mode: .Graphql, graphql: .{ query: "{ a(x: \"$text\") }", variables: "{\"v\":\"$more\"}" } }
+        6 => .{ mode: .File, files: [.{ path: "$text.bin", selected: true, content_type: more }] }
+        _ => .{}
+    }
+}
+
+priv fn any_job(mut d: Dice) -> request.send.Job {
+    let host = if d.rng.below(5) == 0 { piece(mut d) } else { "a" }
+    let r = model.Request {
+        url: "http://h$host.test/a/${piece(mut d)}/:id", path_params: [.{ name: "id", value: piece(mut d) }]
+        query_params: some_rows(mut d, 2), headers: some_rows(mut d, 2), auth: sign_in(mut d), body: content(mut d)
+    }
+    let ctx = request.prepare.Context {
+        root: "/c", collection: .{ defaults: .{ headers: some_rows(mut d, 1), auth: sign_in(mut d) } }
+        folders: [
+            .{ defaults: .{ headers: some_rows(mut d, 1), auth: sign_in(mut d) } }, .{ defaults: .{ headers: some_rows(mut d, 1) } }
+        ]
+    }
+    for i in 0u64..4 {
+        for v in [
+            model.Variable { name: "alias$i", value: if d.rng.below(4) == 0 { "fixed" } else { "{{v$i}}" } }
+            .{ name: "deep$i", value: "x{{alias$i}}", enabled: d.rng.below(6) != 0 }
+        ] {
+            match d.rng.below(4) {
+                0 => ctx.collection.defaults.pre_vars.push(v.clone())
+                1 => ctx.environment.variables.push(v.clone())
+                2 => ctx.folders[0].defaults.pre_vars.push(v.clone())
+                _ => r.pre_vars.push(v.clone())
+            }
+        }
+    }
+    let outside = [model.Variable { name: "v$i", value: "a$i" } for i in 0u64..4]
+    for i in 0u64..2 { outside.push(.{ name: "o$i", value: "{\"k\":\"b$i\",\"list\":[\"c$i\"]}", data_type: .Object }) }
+    request.send.Job { request: move r, context: move ctx, layers: [.{ level: .Runtime, variables: move outside }] }
+}
+
+priv fn shape(job: request.send.Job) -> Option<model.contract.WireRequest> {
+    let scope = request.vars.Scope { layers: job.layers.clone() }
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        match try request.prepare.wire(job.request, job.context, mut scope) {
+            .Ok(w) => .Some(w)
+            .Err(_) => .None
+        }
+    }
+}
+
+test "whatever a variable changes in what is sent, the request waits for the one that sets it" {
+    let d = Dice { rng: std.rand.seeded(20261230) }
+    let changed = 0u64
+    let missed = ""
+    for round in 0u64..1500 {
+        let job = any_job(mut d)
+        let sent = shape(job)
+        for i in 0u64..6 {
+            let name = job.layers[0].variables[i].name.clone()
+            let absent = job.clone()
+            let _ = absent.layers[0].variables.try_remove(i)
+            let other = job.clone()
+            other.layers[0].variables[i].value = if i < 4 { "zz9" } else { "{\"k\":\"zz9\",\"list\":[\"zz8\"]}" }
+            for before in [absent, other] {
+                if shape(before) == sent { continue }
+                changed += 1
+                if !inspect(before, Access {}).waits_for(Access { writes: [name.clone()] }) { missed = "round $round: $name" }
+            }
+        }
+    }
+    std.test.assert_eq_str("missed", missed, "")
+    assert dbg(changed) > 5000
+}

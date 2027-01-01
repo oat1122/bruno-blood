@@ -1,0 +1,149 @@
+// Scripts that send requests, run others and work with cookies, against a server on localhost.
+namespace runner.pipeline
+
+priv fn place_file(path: str, text: str) needs { model.contract.FilesControl } { model.contract.FilesControl.put("/made/up/$path", text) }
+
+/// A saved `GET` of `path` with a script beside it.
+priv fn place_request(t: Town, name: str, path: str, lua: str = "") needs { model.contract.FilesControl } {
+    place_file("$name.api", "http 1\nname: $name\nurl: http://127.0.0.1:${t.port}$path\n")
+    if !lua.is_empty() { place_file("$name.lua", lua) }
+}
+
+/// As the app sends one request, with everything within reach of its scripts.
+priv fn reach_with(t: Town, move j: request.send.Job, v: Visit) -> Sent
+    needs { model.contract.Files, request.cookie.Cookies, std.tasks.Tasks, std.sys.Clock } {
+    provide { request.send.Sends.Live(t.hub), model.contract.ScriptCrypto.Off, Outside.Live } { send_with(t, move j, v) }
+}
+
+priv fn reach_out(t: Town, move j: request.send.Job, trusted: bool = true) -> Sent
+    needs { model.contract.Files, request.cookie.Cookies, std.tasks.Tasks, std.sys.Clock } {
+    let stop = std.sync.Atomic.new(false)
+    reach_with(t, move j, .{ path: "outer/inner/get.api", stop, time: now(), trusted })
+}
+
+/// What a script printed, and why it broke if it did.
+priv fn said_of(s: Sent) -> str {
+    let out = printed(s)
+    if s.review.outcome.error is .Some(e) { out.push(" !${e.message}") }
+    out
+}
+
+/// Cause, method, address and status of all that went over the network.
+priv fn sent_of(s: Sent) -> str {
+    let out: Vec<str> = []
+    for e in s.result.timeline.exchanges {
+        let from = match e.cause { .Script(phase) => "${std.text.show(phase)} ", _ => "" }
+        out.push("$from${e.sent.method.text()} /${std.text.join(e.sent.url.split("/")[3..].to_vec(), "/")} ${if e.head is .Some(h) { "${h.status}" } else { "-" }}")
+    }
+    std.text.join(out, "\n")
+}
+
+@timeout(ms: 30000)
+test "sendRequest goes out before the next line, in every phase, and is told in the timeline" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, model.contract.Files.Fake, request.cookie.Cookies.Memory } {
+        town(2) { t =>
+            let at = "http://127.0.0.1:${t.port}"
+            let code = "function pre_request() local r = bru.sendRequest({ url = '$at/login', method = 'POST', data = { a = 1 } }) req.setHeader('X-Token', r.data.token) end
+function post_response() bru.sendRequest('$at/after') end
+function tests() bru.sendRequest('$at/status/404', function(err, r) print(err.status, err.response.status, r) end) end"
+            let s = reach_out(t, job(t, code))
+            std.test.assert_eq_str("said", said_of(s), "404\t404\tnil")
+            std.test.assert_eq_str("sent", sent_of(s), "ScriptPhase.PreRequest POST /login 200\nGET /echo 200\nScriptPhase.PostResponse GET /after 200\nScriptPhase.Tests GET /status/404 404")
+            let rows = heard(t)
+            assert rows.len() == 4 && rows[0].contains("{\"a\":1}") && rows[1].contains("X-Token: made-up-1\r\n") && !rows[2].contains("X-Token")
+            let e = s.result.timeline.exchanges[0]
+            assert std.text.from_utf8_lossy(e.body).contains("made-up-1") && e.body_size == e.body.len()
+        }?
+    }
+}
+
+@timeout(ms: 30000)
+test "without trust a script sends nothing, runs nothing and sees no cookie, and says how to allow it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, model.contract.Files.Fake, request.cookie.Cookies.Memory } {
+        town(2) { t =>
+            let at = "http://127.0.0.1:${t.port}"
+            request.cookie.Cookies.keep("$at/", ["sid=made-up-cookie-1; Path=/"])
+            place_request(t, "other", "/other")
+            for code in ["bru.sendRequest('$at/a')", "bru.runRequest('other')", "print(bru.cookies.get('sid'))", "bru.cookies.jar().clear()", "bru.cookies.add({ key = 'x', value = '1' })"] {
+                let s = reach_out(t, job(t, "function pre_request() $code end"), false)
+                assert heard(t).is_empty() && s.result.timeline.exchanges.is_empty() && !printed(s).contains("made-up")
+                assert s.result.outcome is .Failed(f) && f.kind is .InvalidRequest
+                assert code.contains("sendRequest") || said_of(s).contains("untrusted network access") && said_of(s).contains("--trust")
+                // Somebody who catches it still sees nothing.
+                let caught = reach_out(t, job(t, "function pre_request() local ok, e = pcall(function() $code end) print(ok, type(e) == 'table' and e.message or e) end"), false)
+                assert printed(caught).starts_with("false\t") && printed(caught).contains("untrusted network access")
+                assert heard(t).len() == 1
+            }
+            assert request.cookie.Cookies.header("$at/") == "sid=made-up-cookie-1"
+        }?
+    }
+}
+
+@timeout(ms: 30000)
+test "what a script sends has no templates, keeps the variables and settings out, and uses the jar" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, model.contract.Files.Fake, request.cookie.Cookies.Memory } {
+        town(2) { t =>
+            let at = "http://127.0.0.1:${t.port}"
+            let j = job(t, "function pre_request() bru.sendRequest('$at/session/a') local r = bru.sendRequest({ url = '$at/b?q={{place}}', method = 'POST', headers = { X = '{{place}}' }, data = '{{place}}{{' }) print(r.data.body) end")
+            j.context.collection.defaults.headers = [.{ name: "X-All", value: "1" }]
+            let s = reach_out(t, move j)
+            std.test.assert_eq_str("said", said_of(s), "{{place}}{{")
+            let rows = heard(t)
+            assert rows.len() == 3 && !rows[1].contains("X-All") && rows[2].contains("X-All: 1")
+            assert rows[1].contains("X: {{place}}\r\n") && rows[1].contains("/b?q=%7B%7Bplace%7D%7D ") && rows[1].contains("Cookie: sid=cookie-of-a\r\n")
+            assert rows[2].contains("Cookie: sid=cookie-of-a\r\n")
+        }?
+    }
+}
+
+@timeout(ms: 30000)
+test "secrets are hidden in what a script sent, also for a request that is not sent" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, model.contract.Files.Fake, request.cookie.Cookies.Memory } {
+        town(2) { t =>
+            let at = "http://127.0.0.1:${t.port}"
+            for end in ["", "bru.runner.skipRequest()", "error('no')"] {
+                let code = "function pre_request() local k = bru.getVar('key') local r = bru.sendRequest({ url = '$at/mirror?k=' .. k, headers = { ['X-Key'] = k } }) print(r.text) $end end"
+                let s = reach_out(t, secret_job(t, code, KEY))
+                let first = s.result.timeline.exchanges[0]
+                let all = "${std.text.show(first.sent)} ${std.text.show(first.head)} ${std.text.from_utf8_lossy(first.body)} ${shown_of(s)}"
+                assert heard(t)[0].contains(KEY) && first.cause is .Script(.PreRequest)
+                std.test.assert_eq_str(end, leak(all, KEY), "")
+                assert all.contains("<hidden>")
+            }
+        }?
+    }
+}
+
+@timeout(ms: 30000)
+test "one request may send a hundred, and a loop is told so" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, model.contract.Files.Fake, request.cookie.Cookies.Memory } {
+        town(2) { t =>
+            let code = "function pre_request() for i = 1, 60 do bru.sendRequest('http://127.0.0.1:${t.port}/n') end end
+function tests() for i = 1, 60 do local ok, e = pcall(bru.sendRequest, 'http://127.0.0.1:${t.port}/n') if not ok then print(i, e.message) return end end end"
+            let s = reach_out(t, job(t, code))
+            std.test.assert_eq_str("said", said_of(s), "41\tThe scripts of one request can send 100 requests. This is one more.")
+            assert heard(t).len() == 101 && s.result.timeline.exchanges.len() == 101
+        }?
+    }
+}
+
+/// Two hours and a half ahead of UTC in the summer of 2026, and three and a half behind otherwise.
+priv layer Island: std.sys.Clock needs { std.sys.Clock } {
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        let ms = t.ns / 1_000_000
+        if ms >= 1774746000000 && ms < 1792890000000 { 9000 } else { -12600 }
+    }
+    ..
+}
+
+@timeout(ms: 30000)
+test "dates of js count in the zone of the Mac on both sides of UTC, with its summer time" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, model.contract.Files.Fake, request.cookie.Cookies.Memory } {
+        town(1) { t =>
+            let code = "function tests() local js = require('js') for _, at in ipairs({ 1767225600000, 1782864000000 }) do local d = js.Date(at) print(js.method(d, 'getHours'), js.method(d, 'getMinutes'), js.method(d, 'getDate'), js.method(d, 'getTimezoneOffset')) end end"
+            let s = provide { Island } { reach_out(t, job(t, code), false) }
+            std.test.assert_eq_str("said", said_of(s), "20\t30\t31\t210\n2\t30\t1\t-150")
+            assert reach_out(t, job(t, "function tests() print(1) end")).review.outcome.error.is_none()
+        }?
+    }
+}

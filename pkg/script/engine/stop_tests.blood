@@ -1,0 +1,105 @@
+// What a script still does after it was told to stop. How soon it ends: `cancel_tests.blood`.
+namespace script.engine
+
+priv fn count_late(stop: std.sync.Atomic<bool>, extra: std.sync.Atomic<u64>) {
+    if raised(stop) { let _ = extra.fetch_add(1, .Relaxed) }
+}
+
+priv layer Signals(stop: view std.sync.Atomic<bool>, extra: view std.sync.Atomic<u64>): Host needs { Host } {
+    fn call(_c: Call, _args: [lua.Value]) -> Vec<lua.Value> {
+        count_late(stop, extra)
+        []
+    }
+    fn print(_line: str, _at: Place) {
+        count_late(stop, extra)
+        raise(stop)
+    }
+    fn module(_name: str, _at: Place) -> Option<Script> {
+        count_late(stop, extra)
+        .None
+    }
+    ..
+}
+
+priv fn signal_during_print(source: str, limits: Limits = Limits {}) -> str fails { Failure } {
+    let modules: [Module; 1] = [Module { name: "host", functions: ["call"] }]
+    let template = Template.new(modules, 11)?
+    let compiled = compile("stop.lua", source)?
+    let stop = std.sync.Atomic.new(false)
+    let extra = std.sync.Atomic.new(0u64)
+    let memory = Memory.new()
+    let result = provide { Host.Nothing, Signals(stop, extra) } {
+        try { run(template, compiled, Run.new(stop, memory, limits))? }
+    }
+    let end = match result {
+        .Ok(_) => "end",
+        .Err(f) => told(f),
+    }
+    "$end / ${extra.load(.Acquire)} late callbacks / ${memory.used()} bytes"
+}
+
+test "stopping in print prevents the next print and normal return" {
+    assert signal_during_print("print('stop')\nprint('late')")? ==
+        "Cancelled stop.lua:1: script cancelled / 0 late callbacks / 0 bytes"
+}
+
+test "no require callback after the host cancels" {
+    assert signal_during_print("print('stop')\nrequire('late')")? ==
+        "Cancelled stop.lua:1: script cancelled / 0 late callbacks / 0 bytes"
+}
+
+test "cancellation inside a tostring hook stops the outer print" {
+    let src = "local function show()\n print('stop')\n return 'late'\nend\nprint(setmetatable({}, {__tostring=show}))"
+    assert signal_during_print(src)? ==
+        "Cancelled stop.lua:2: script cancelled < stop.lua:5 / 0 late callbacks / 0 bytes"
+}
+
+test "native operations observe a stop even under nested protected calls" {
+    let operations: Vec<str> = [
+        "while true do end",
+        "s:find(('a*'):rep(8)..'b')",
+        "string.rep('ab',120000)",
+        "table.concat(t,',')",
+        "table.sort(t)",
+        "string.format('%q',s)",
+        "string.gsub(s,'a',function() while true do end end)",
+        "local a=setmetatable({}, {__index=function() while true do end end}) return a.key",
+    ]
+    let setup = "local s=('a'):rep(90000) local t={} for i=1,5000 do t[i]=5001-i end "
+    for op in operations {
+        let src = "$setup print('stop') pcall(pcall,function() $op end) print('late')"
+        let result = signal_during_print(src, Limits { steps: 500_000 })?
+        assert result.starts_with("Cancelled stop.lua:1: script cancelled")
+        assert result.ends_with(" / 0 late callbacks / 0 bytes")
+    }
+}
+
+test "nothing of the host is called after a stop inside a function that Lua calls" {
+    let callers: [str; 6] = [
+        "local t = setmetatable({}, { __index = function() STOP end }) local x = t.a",
+        "setmetatable({}, { __newindex = function() STOP end }).a = 1",
+        "table.sort({ 3, 2, 1 }, function() STOP end)",
+        "string.gsub('aaa', 'a', function() STOP end)",
+        "xpcall(function() error('x') end, function() STOP end)",
+        "for _ in function() STOP end do end",
+    ]
+    let late: [str; 3] = ["print('late')", "require('late')", "host.call('late')"]
+    for i in 0..callers.len() {
+        for j in 0..late.len() {
+            let source = "${callers[i].replace("STOP", "print('stop') pcall(function() ${late[j]} end)")} ${late[j]}"
+            let result = signal_during_print(source)?
+            assert "$source => ${result.starts_with("Cancelled stop.lua:1: script cancelled")}" == "$source => true"
+            assert "$source => ${result.ends_with(" / 0 late callbacks / 0 bytes")}" == "$source => true"
+        }
+    }
+}
+
+test "a pre-cancelled run of a large compiled chunk releases its pool" {
+    let source = "return '${"z".repeat(MAX_TEXT - 9)}'"
+    let script = compile("large.lua", source)?
+    let template = Template.new([], 9)?
+    let pool = Memory.new()
+    let stop = std.sync.Atomic.new(true)
+    assert alone(template, script, Run.new(stop, pool)) == "Cancelled large.lua: script cancelled"
+    assert pool.used() == 0
+}

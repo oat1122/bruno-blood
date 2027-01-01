@@ -1,0 +1,165 @@
+/// The lines of a load run: when one more is made, who goes on which, and how one ends.
+namespace net.h2.load
+
+/// A place for a line. It is used again once its line is closed.
+priv struct Lane {
+    line: net.h2.Line
+    open: bool = false
+    up: bool = false
+    /// Whether this is the second address of the host.
+    second: bool = false
+    began: u64 = 0
+    /// Shots whose bodies are not out yet. One that is on no line any more is dropped in passing.
+    loads: Vec<u64> = []
+    /// The turn in which the server last said something.
+    last: u64 = 0
+}
+
+/// Notes how many lines are open, when there never were so many.
+priv fn count_lines(mut c: Crowd, load: Load) {
+    let open = c.lanes.count({ l => l.open && l.up })
+    if open <= c.report.lines { return }
+    if load.lines is .Some(all) { add(all, open - c.report.lines) }
+    c.report.lines = open
+}
+
+priv fn add(all: std.sync.Atomic<u64>, more: u64) { let _ = all.fetch_add(more, .Relaxed) }
+
+/// Lets go who can, and makes lines for the others.
+priv fn place(mut c: Crowd, mut io: net.r#loop.Connections, load: Load, now: u64) needs { net.r#loop.Transport } {
+    while !c.held.is_empty() {
+        let k = emptiest(c, load) ?? break
+        let i = c.held.pop_front() ?? break
+        set_off(mut c, load, k, i)
+    }
+    while !c.held.is_empty() && c.starting < load.plan.batch && usable(c) < wanted(c, load) {
+        if !dial(mut c, mut io, load, now) { return }
+    }
+}
+
+/// Lines that take requests, now or once they are made.
+priv fn usable(c: Crowd) -> u64 { c.lanes.count({ l => l.open && !l.line.mute && !l.line.session.leaving }) }
+
+/// The line with the fewest requests among those that take one more.
+priv fn emptiest(c: Crowd, load: Load) -> Option<u64> {
+    let most = if load.streams > 0 { load.streams } else { SHARED }
+    let best: Option<u64> = .None
+    let least = most
+    for k in 0u64..c.lanes.len() {
+        if !c.lanes[k].open || !c.lanes[k].up { continue }
+        let active = c.lanes[k].line.session.active()
+        if active < least && c.lanes[k].line.session.room() > 0 && !c.lanes[k].line.mute {
+            best = .Some(k)
+            least = active
+        }
+    }
+    best
+}
+
+/// Lines for all requests at once. Until a server has said how many it takes on one, the first line has to do.
+priv fn wanted(c: Crowd, load: Load) -> u64 {
+    let share = if load.streams > 0 { load.streams } else { SHARED }
+    let known = load.streams > 0
+    for l in c.lanes {
+        if !l.open || !l.line.session.settled() { continue }
+        known = true
+        if l.line.session.most() > 0 { share = std.num.min(share, l.line.session.most()) }
+    }
+    if known { (load.plan.connections + share - 1) / share } else { 1 }
+}
+
+/// Starts a request on a line.
+priv fn set_off(mut c: Crowd, load: Load, k: u64, i: u64) {
+    let own = !c.shots[i].own.is_empty()
+    let order = if own { read_back(c.shots[i].own, load.secure) ?? return done(mut c, i, .Some(.InvalidRequest)) }
+        else { Order { fields: c.order.fields.clone(), from: c.order.from, to: c.order.to, expect: c.order.expect } }
+    let Order { fields, from, to, expect } = move order
+    match try c.lanes[k].line.session.start(i, move fields, from == to) {
+        .Ok(stream) => {
+            c.shots[i].line = c.lanes[k].line.id.raw
+            c.shots[i].stream = stream
+            c.shots[i].at = from
+            c.shots[i].to = to
+            c.shots[i].tries += 1
+            c.shots[i].asks = if expect { c.turn + net.h2.ASKED } else { 0 }
+            if from < to { c.lanes[k].loads.push(i) }
+        }
+        // The line takes nobody any more, and nobody saw the request.
+        .Err(.Disconnected) => {
+            c.lanes[k].line.session.leaving = true
+            c.held.push_front(i)
+        }
+        .Err(_) => done(mut c, i, .Some(.InvalidRequest))
+    }
+}
+
+/// Starts one more line. False when that did not work.
+priv fn dial(mut c: Crowd, mut io: net.r#loop.Connections, load: Load, now: u64) -> bool needs { net.r#loop.Transport } {
+    let k = c.lanes.find_index({ l => !l.open }) ?? c.lanes.len()
+    if k >= io.capacity() { return false }
+    let lane = Lane { line: net.h2.Line.open(fresh(mut c, k)), open: true, began: now, last: now }
+    if k == c.lanes.len() { c.lanes.push(move lane) } else { c.lanes[k] = move lane }
+    c.report.dials += 1
+    c.starting += 1
+    if net.r#loop.Transport.start(mut io, c.lanes[k].line.id) || other_door(mut c, mut io, load, k) { return true }
+    lose(mut c, mut io, load, k, .Unreachable)
+    false
+}
+
+priv fn fresh(mut c: Crowd, k: u64) -> std.sys.Token {
+    c.generation += 65536
+    std.sys.Token { raw: c.generation + k }
+}
+
+/// Tries the second address of the host.
+priv fn other_door(mut c: Crowd, mut io: net.r#loop.Connections, load: Load, k: u64) -> bool needs { net.r#loop.Transport } {
+    let .Some(other) = load.plan.fallback else { return false }
+    if c.lanes[k].second || short(mut c, load) { return false }
+    net.r#loop.Transport.close(mut io, c.lanes[k].line.id)
+    c.lanes[k].second = true
+    c.lanes[k].line.id = fresh(mut c, k)
+    let first = io.target
+    io.target = other
+    let on = net.r#loop.Transport.start(mut io, c.lanes[k].line.id)
+    io.target = first
+    on
+}
+
+/// Whether this Mac has no socket left.
+priv fn short(mut c: Crowd, load: Load) -> bool {
+    if load.plan.schedule is .Some(p) && p.socket_errors is .Some(errors) && errors.try_recv() is .Ok(e) { c.fatal = .Some(e) }
+    c.fatal is .Some(_)
+}
+
+/// Closes a line. Everybody on it fails, and whoever waited for it when it was still being made.
+priv fn lose(mut c: Crowd, mut io: net.r#loop.Connections, load: Load, k: u64, kind: model.contract.FailureKind) needs { net.r#loop.Transport } {
+    let reason = kind
+    if load.plan.schedule is .Some(p) && p.tls is .Some(report) {
+        let (why, fatal) = net.pool.tls_failure(report)
+        if fatal is .Some(_) { c.fatal = move fatal }
+        if why is .Some(known) { reason = known }
+    }
+    if short(mut c, load) { return }
+    for i in c.lanes[k].line.session.abandon() { done(mut c, i, .Some(reason)) }
+    if !c.lanes[k].up {
+        c.starting -= 1
+        let left = if load.streams > 0 { load.streams } else { SHARED }
+        for _ in 0u64..left {
+            let i = c.held.pop_front() ?? break
+            done(mut c, i, .Some(reason))
+        }
+    }
+    net.r#loop.Transport.close(mut io, c.lanes[k].line.id)
+    c.lanes[k].open = false
+}
+
+/// Closes what is still open.
+priv fn close_all(mut c: Crowd, mut io: net.r#loop.Connections) needs { net.r#loop.Transport } {
+    let lines: Vec<net.h2.Line> = []
+    let lanes = std.mem.take(mut c.lanes)
+    for lane in move lanes {
+        let Lane { line, open, up, .. } = move lane
+        if up && open { lines.push(move line) } else if open { net.r#loop.Transport.close(mut io, line.id) }
+    }
+    net.h2.part(mut io, move lines)
+}

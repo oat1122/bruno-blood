@@ -1,0 +1,124 @@
+namespace runner.pipeline
+
+/// Everything that the scripts of an app share. Make one, share it by view with every thread, and run `serve` on a task.
+pub struct Kit {
+    priv plain: script.engine.Template
+    /// Adds the library loader and jsHost for scripts that may use them.
+    priv ported: script.engine.Template
+    priv json: script.engine.Script
+    priv http: script.api.http.Libraries
+    priv expect: script.expect.Library
+    priv js: script.ported.Library
+    priv libs: script.api.libs.Library
+    priv net: script.api.net.Library
+    /// What tells a program which of its functions it was started for.
+    priv phases: [script.engine.Script; 3]
+    priv memory: script.engine.Memory
+    priv space: std.sync.Semaphore
+    /// Whoever waits for room keeps the others behind it, so that one that needs much gets it too.
+    priv door: std.sync.Semaphore
+    priv shelf: std.sync.Mutex<Shelf>
+    priv seed: u64
+    priv runs: std.sync.Atomic<u64>
+}
+
+/// The globals that scripts have. One more module is a line here, and its layer in `start`.
+priv fn modules() -> Vec<script.engine.Module> {
+    let http = script.api.http.modules()
+    [script.value.module(), http[0].clone(), http[1].clone(), script.api.bru.module(), script.api.net.module(), script.expect.module(), caller()]
+}
+
+/// The last call in every program, see `program`.
+priv fn caller() -> script.engine.Module {
+    .{ name: "__phase", functions: [], lua: r#"
+local load, kind, pick = require, type, select
+return function(...)
+  local run = pick(load('runner.phase'), ...)
+  if kind(run) == 'function' then run() end
+end
+"# }
+}
+
+/// This takes some milliseconds. It fails when this Mac gives no random numbers, which the tables of the scripts need.
+pub fn Kit.new() -> Kit needs { std.sys.Random } fails { script.engine.Failure } {
+    let raw = std.sys.Random.bytes(8) ?? { fail script.engine.refusal("This Mac gave no random numbers.") }
+    let seed = std.bytes.load_u64_le(raw, 0)
+    let all = modules()
+    let plain = script.engine.Template.new(all, seed)?
+    all.push(script.api.libs.module())
+    all.push(script.ported.module())
+    Kit {
+        plain, ported: script.engine.Template.new(all, seed)?, json: script.value.library()?
+        http: script.api.http.Libraries.new()?, expect: script.expect.library()?, js: script.ported.library()?
+        net: script.api.net.library()?, libs: script.api.libs.library()?
+        phases: [script.engine.compile("", "return 1")?, script.engine.compile("", "return 2")?, script.engine.compile("", "return 3")?]
+        memory: script.engine.Memory.new(MEGABYTES * 1_048_576), space: std.sync.Semaphore.new(MEGABYTES)
+        door: std.sync.Semaphore.new(1), shelf: open_shelf(seed), seed, runs: std.sync.Atomic.new(0u64)
+    }
+}
+
+/// Searches for patterns on behalf of all scripts, until `stop`.
+pub fn Kit.serve(kit: Kit) { kit.expect.serve() }
+
+/// Lets `serve` return. Scripts that look for a pattern after that fail.
+pub fn Kit.stop(kit: Kit) { kit.expect.stop() }
+
+/// Frees everything, after `serve` and all scripts have returned.
+pub fn Kit.release(move kit: Kit) {
+    let Kit { expect, shelf, .. } = move kit
+    let Shelf { books, .. } = std.sync.Mutex.into_inner(move shelf)
+    discard(move books)
+    expect.release()
+}
+
+/// Megabytes for all scripts that run side by side. A script waits until its share is free.
+priv const MEGABYTES: u64 = 448
+
+/// As much as one script can use, with the copies it works on.
+priv const LARGEST: u64 = 160
+
+/// The share of the scripts of one request. JSON takes about 30 times its size once it is a table, and reading a script a
+/// hundred times. No script may have more than 128.
+priv fn share_of(levels: Vec<Level>, bodies: u64) -> u64 {
+    let texts = 0u64
+    for level in levels { texts += level.text.len() }
+    std.num.min(2 + (std.num.min(bodies, 16_777_216) * 32 + texts * 104) / 1_048_576, LARGEST)
+}
+
+priv fn raised(flag: std.sync.Atomic<bool>) -> bool { flag.load(.Acquire) }
+
+/// False when the scripts were stopped before their turn came. Afterwards give the share back.
+priv fn wait_turn(kit: Kit, share: u64, stop: std.sync.Atomic<bool>) -> bool {
+    if !wait_for(kit.door, 1, stop) { return false }
+    defer kit.door.release(1)
+    wait_for(kit.space, share, stop)
+}
+
+priv fn wait_for(room: std.sync.Semaphore, count: u64, stop: std.sync.Atomic<bool>) -> bool {
+    while !raised(stop) && !std.tasks.scope_cancelled() {
+        if room.acquire_timeout(count, std.time.millis(5)) { return true }
+    }
+    false
+}
+
+priv fn take_share(kit: Kit, n: Notes, stop: std.sync.Atomic<bool>) -> bool {
+    let share = n.held.load(.Relaxed)
+    share == 0 || wait_turn(kit, share, stop)
+}
+
+priv fn give_back(kit: Kit, n: Notes) { kit.space.release(n.held.load(.Relaxed)) }
+
+/// Waits until no other script runs, for one that found too little memory because of its neighbours. The phase keeps all of it
+/// to its end.
+priv fn alone(act: Act, held: std.sync.Atomic<u64>) -> bool {
+    act.kit.space.release(held.swap(0, .Relaxed))
+    if !wait_turn(act.kit, MEGABYTES, act.shade.stop) { return false }
+    held.store(MEGABYTES, .Relaxed)
+    true
+}
+
+/// One inside of another has no share of its own to give back.
+priv fn can_grow(held: std.sync.Atomic<u64>) -> bool {
+    let share = held.load(.Relaxed)
+    share > 0 && share < MEGABYTES
+}

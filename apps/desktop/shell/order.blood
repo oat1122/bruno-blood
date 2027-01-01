@@ -1,0 +1,230 @@
+// What the person asks for while the disk is at work. It is done in the order it was asked for, with what the window held then.
+namespace desktop.shell
+
+/// What a tab held when the person asked to save it.
+priv struct Draft { id: model.Id, file: collection.format.Document, lua: str, edits: u64 }
+
+priv enum Wish {
+    Save(Draft)
+    Send { from: Run, job: request.send.Job }
+    Change(desktop.catalog.Change)
+    /// For the shelf at this place.
+    Environments { which: u64, edits: Vec<desktop.catalog.EnvironmentEdit> }
+    /// Something that Git does to the files.
+    Git(desktop.git.Order)
+    /// Reading or turning the scripts of the collection.
+    Scripts(desktop.scripts.Task)
+    /// An event of the page that runs a folder, from Start on.
+    Run(desktop.runner.Msg)
+    /// The page with program code wants its sample.
+    Code
+    Leave(Known)
+}
+
+/// What the window held unsaved when the person asked to quit, and so has agreed to lose.
+priv struct Known {
+    revision: u64
+    drafts: Vec<str>
+    environments: Vec<desktop.catalog.EnvironmentEdit>
+    cookie: str
+    mocks: bool
+}
+
+priv fn known(s: State) -> Known {
+    .{ revision: s.revision, drafts: drafts(s), environments: s.environments.unsaved(), cookie: desktop.cookie.unsaved(s.cookies), mocks: desktop.mock.is_stuck(s.mocks) }
+}
+
+/// Whether something was made since then that would be lost too.
+priv fn has_newer(s: State, was: Known) -> bool {
+    s.revision != was.revision || drafts(s).any({ text => !was.drafts.contains(text) })
+        || s.environments.unsaved().any({ edit => !was.environments.any({ old => old == edit }) })
+        || desktop.mock.is_stuck(s.mocks) && !was.mocks
+        || !(desktop.cookie.unsaved(s.cookies) == "" || desktop.cookie.unsaved(s.cookies) == was.cookie)
+}
+
+priv fn draft_of(doc: Document) -> Draft {
+    Draft { id: doc.editor.document.id, file: contents(doc), lua: doc.editor.document.script.lua.clone(), edits: doc.edits }
+}
+
+/// Gives a worker something that writes files or secrets of the collection.
+priv fn write(mut s: State, move job: Job) {
+    s.writing += 1
+    s.pending.push(move job)
+}
+
+/// Whether the disk and the Keychain may be between two states that belong together, now or before the next thing is done.
+priv fn is_writing(s: State) -> bool { s.writing != 0 || !s.wishes.is_empty() }
+
+/// Whether the files of a tab can be written now. Files are saved beside each other, but each only once at a time.
+priv fn is_free(s: State, id: model.Id) -> bool {
+    !s.changing && !s.documents.any({ doc => doc.saving && doc.editor.document.id == id })
+}
+
+/// Whether the person asked to save the tab and it is not under way yet.
+priv fn waits_to_save(s: State, id: model.Id) -> bool { s.wishes.any({ wish => wish is .Save(draft) && draft.id == id }) }
+
+/// Puts a save behind what was asked for before it. Of several saves of one file the last counts, but whatever stands
+/// between them, such as a send or a copy, is meant for the one before it.
+priv fn save_in_turn(mut s: State, move draft: Draft) {
+    let at = s.wishes.len()
+    while at > 0 {
+        at -= 1
+        let .Save(before) = s.wishes[at] else { break }
+        if before.id == draft.id { let _ = try s.wishes.remove(at) }
+    }
+    s.wishes.push(.Save(move draft))
+}
+
+/// Does what waited, as far as the disk allows.
+priv fn go_on(mut s: State, mut c: ui.Cmds<Msg>) {
+    while is_next_due(s) {
+        let wish = s.wishes.remove(0) catch { std.NotFound {} => return }
+        grant(mut s, move wish, mut c)
+    }
+    if !s.wishes.is_empty() || s.changing { return }
+    // Nobody asked for the saves that are left, so the clock decides again: there may be newer edits by now, or a question on screen.
+    let late = false
+    for doc in mut s.documents { if doc.held { doc.held = false; doc.quiet = false; late = true } }
+    if late && s.save_at.is_none() { s.save_at = .Some(s.now) }
+}
+
+priv fn is_next_due(s: State) -> bool {
+    if s.wishes.is_empty() { return false }
+    if s.wishes[0] is .Save(draft) { return is_free(s, draft.id) }
+    s.writing == 0 && !(s.keeping != 0 && s.wishes[0] is .Leave(_))
+}
+
+priv fn grant(mut s: State, move wish: Wish, mut c: ui.Cmds<Msg>) {
+    match move wish {
+        .Save(draft) => {
+            let (id, edits) = (draft.id, draft.edits)
+            if document(s, id) is .Some(i) { s.documents[i].again = false; s.documents[i].held = false }
+            let problem = write_out(mut s, move draft)
+            if !problem.is_empty() { saved(mut s, id, edits, [], 0, problem, mut c) }
+        }
+        .Send { from, job } => {
+            // What was saved meanwhile was asked for before this, so it is meant.
+            job.context.collection = s.workspace.collection.clone()
+            job.context.environment = environment_now(s, job.context.environment)
+            job.layers = outer_layers(s, job.context.environment, from.shared)
+            runner.batch.take_in(mut job, changes_in(s, job.context.environment.id, from.shared))
+            // The time spent waiting is not the server's.
+            if running(s, from).is_some() { await_reply(mut s, from.tab, job) }
+            look_up(mut s, Run { since: s.ids.next().number(), ..from }, move job)
+        }
+        .Change(what) => begin_change(mut s, what)
+        .Environments { which, edits } => write_environments(mut s, which, edits)
+        .Git(next) => hand_over(mut s, move next)
+        .Scripts(task) => take_scripts(mut s, move task)
+        .Run(msg) => runner_event(mut s, move msg, mut c)
+        .Code => if s.code.open { make_code(mut s) }
+        .Leave(was) => if keeps_mocks(mut s) { s.wishes.push(.Leave(was)) } else if has_newer(s, was) { guard_close(mut s, .Quit, mut c) } else { quit_after_terminal(mut s, mut c) }
+    }
+}
+
+/// Quits when everything that was asked for before is on disk and in the Keychain.
+priv fn leave(mut s: State, mut c: ui.Cmds<Msg>) {
+    desktop.mock.keep_all(mut s.mocks)
+    mock_tasks(mut s)
+    if !is_writing(s) && s.keeping == 0 { quit_after_terminal(mut s, mut c); return }
+    if !take_back(mut s) { desktop.git.halt(mut s.git) }
+    stay(mut s)
+    s.wishes.push(.Leave(known(s)))
+}
+
+priv fn stay(mut s: State) { s.wishes.retain { wish => !(wish is .Leave(_)) } }
+
+/// Whether an event of the page that runs a folder has to wait: Start for what is being written, and what follows for Start.
+priv fn waits_to_run(s: State, msg: desktop.runner.Msg) -> bool {
+    s.wishes.any({ wish => wish is .Run(_) }) || msg is .Start && is_writing(s)
+}
+
+/// Forgets the waiting saves of a tab that hold nothing newer than `edits`.
+priv fn forget_saves(mut s: State, id: model.Id, edits: u64) {
+    s.wishes.retain { wish => !(wish is .Save(draft) && draft.id == id && draft.edits <= edits) }
+    if waits_to_save(s, id) { return }
+    if document(s, id) is .Some(i) { s.documents[i].again = false; s.documents[i].held = false }
+}
+
+/// The person gave up every edit, so no save that waits may still write one.
+priv fn give_up(mut s: State) {
+    s.save_at = .None
+    s.wishes.retain { wish => !(wish is .Save(_)) }
+    for doc in mut s.documents {
+        doc.held = false
+        doc.again = false
+        doc.closing = .None
+        let_go(mut doc)
+    }
+}
+
+/// The person gave up what the tab holds now.
+priv fn let_go(mut doc: Document) {
+    doc.given_up = .Some(doc.edits)
+    doc.given_up_drafts = doc.editor.unread()
+}
+
+/// Whether nothing was typed since the person gave up what the tab held.
+priv fn is_let_go(doc: Document) -> bool {
+    doc.given_up == .Some(doc.edits) && doc.editor.unread().all({ text => doc.given_up_drafts.contains(text) })
+}
+
+/// Whether another folder that takes the place of this one now would take work with it that nobody gave up.
+priv fn has_new_work(s: State) -> bool {
+    s.revision != s.load_revision || s.environments.is_dirty() || drafts(s).any({ text => !s.load_unread.contains(text) })
+        || s.wishes.any({ wish => wish is .Save(_) | .Change(_) | .Environments { .. } | .Git(_) })
+}
+
+/// The Keychain has something else now under the names of `old`. What still waits means what it had when it was asked for.
+priv fn give_back(mut s: State, old: Vec<collection.format.NewSecret>) {
+    if old.is_empty() { return }
+    for wish in move std.mem.take(mut s.wishes) {
+        s.wishes.push(match move wish {
+            .Save(draft) => {
+                collection.format.give_back(mut draft.file, old)
+                .Save(move draft)
+            }
+            .Send { from, job } => {
+                let file: collection.format.Document = .Request(job.request.clone())
+                collection.format.give_back(mut file, old)
+                if move file is .Request(r) { job.request = move r }
+                .Send { from, job: move job }
+            }
+            other => move other
+        })
+    }
+}
+
+/// Waiting saves follow the tree like their tabs: `id` got a name there, and any of them may have another place.
+priv fn follow_tree(mut s: State, id: model.Id) {
+    for wish in move std.mem.take(mut s.wishes) {
+        s.wishes.push(match move wish {
+            .Save(draft) => {
+                if document(s, draft.id) is .Some(i) { draft.file = placed(move draft.file, s.documents[i].editor.document, draft.id == id) }
+                .Save(move draft)
+            }
+            other => move other
+        })
+    }
+}
+
+priv fn placed(move file: collection.format.Document, now: model.Request, named: bool) -> collection.format.Document {
+    match move file {
+        .Request(r) => {
+            r.seq = now.seq
+            if named { r.name = now.name.clone() }
+            .Request(move r)
+        }
+        .Folder(f) => {
+            f.seq = now.seq
+            if named { f.name = now.name.clone() }
+            .Folder(move f)
+        }
+        .App(a) => {
+            a.seq = now.seq
+            if named { a.name = now.name.clone() }
+            .App(move a)
+        }
+        other => move other
+    }
+}

@@ -1,0 +1,114 @@
+namespace runner.batch
+
+/// One cancellation handle for the coordinator and its readers.
+pub struct Stop {
+    priv raised: std.sync.Atomic<bool>
+    priv space: std.sync.Semaphore
+    priv keychain: std.sync.Mutex<Vec<std.sync.Channel<Result<model.Secret, model.contract.Failure>>>>
+    priv inbox: std.sync.Channel<Message>
+    /// The values of cookies that an answer left alone. See `proof.blood`.
+    priv proof: std.sync.Mutex<std.SecureMap<str, str>>
+}
+
+/// Create a fresh cancellation handle.
+pub fn Stop.new() -> Stop {
+    Stop {
+        raised: std.sync.Atomic.new(false), space: std.sync.Semaphore.new(SCRATCH), inbox: std.sync.Channel.new<Message>(0)
+        keychain: std.sync.Mutex.new(Vec.new_linear<std.sync.Channel<Result<model.Secret, model.contract.Failure>>>())
+        proof: std.sync.Mutex.new(dictionary<str>())
+    }
+}
+
+/// Release the handle after the run and all callers finish.
+pub fn Stop.release(move stop: Stop) {
+    let Stop { inbox, keychain, proof, .. } = move stop
+    let _ = proof.into_inner()
+    keychain.into_inner().drain_with { move reply => reply.release() }
+    inbox.release()
+}
+
+/// Wake the coordinator and ask it to cancel every active send.
+pub fn Stop.cancel(stop: Stop) {
+    stop.raised.store(true, .Release)
+    stop.keychain.with { replies => replies.for_each { reply => reply.close() } }
+    let _ = stop.inbox.try_send(.Stop)
+}
+
+/// Whether a caller has requested cancellation.
+pub fn Stop.requested(stop: Stop) -> bool { stop.raised.load(.Acquire) }
+
+priv enum Message {
+    Stop
+    Key { index: u64, value: Result<model.Secret, model.contract.Failure> }
+    Sent { index: u64, id: model.contract.SendId }
+    Collected { item: Box<Attempt>, time: Interval }
+}
+
+@derive(Copy)
+priv struct Interval { start: u64 = 0, finish: u64 = 0 }
+
+priv struct Clock {
+    start: std.sync.Atomic<u64>
+    duration: std.sync.Atomic<u64>
+}
+
+// The hub can queue a send. Measure its worker interval, excluding time in that queue.
+priv layer Timed(clock: Clock): request.send.Sends needs { request.send.Sends } {
+    fn send(move job: request.send.Job) -> model.contract.SendId { request.send.Sends.send(move job) }
+    fn cancel(id: model.contract.SendId) { request.send.Sends.cancel(id) }
+    fn timeline(id: model.contract.SendId) -> model.contract.Timeline { request.send.Sends.timeline(id) }
+    fn next(id: model.contract.SendId) -> Option<model.contract.SendEvent> {
+        let event = request.send.Sends.next(id)
+        match event {
+            .Some(.Started { at }) => clock.start.store(at, .Release)
+            .Some(.Finished { timing, .. }) => clock.duration.store(timing.total, .Release)
+            .Some(.Failed { timing, .. }) => clock.duration.store(timing.total, .Release)
+            .Some(.Cancelled { timing }) => clock.duration.store(timing.total, .Release)
+            _ => {}
+        }
+        move event
+    }
+}
+
+/// Without an `id` the scripts of the request come first.
+priv enum Parcel { Lookup(u64), Send { id: Option<model.contract.SendId>, item: Box<Attempt> } }
+
+@derive(Copy)
+priv struct Workers { run: Run, work: view std.sync.Channel<Parcel> }
+
+priv fn measure(clock: Clock, request_id: model.Id, id: model.contract.SendId) -> model.contract.SendResult needs { request.send.Sends } {
+    provide { Timed(clock) } { request.send.collect(request_id, id) }
+}
+
+priv fn watch(run: Run, work: std.sync.Channel<Parcel>) needs {
+    request.send.Sends, request.cookie.Cookies, runner.pipeline.Outside, std.tasks.Tasks
+} {
+    let stop = run.stop
+    while (try work.recv()) is .Ok(parcel) {
+        if parcel is .Lookup(index) {
+            let value = read_reply(stop, index)
+            let _ = stop.inbox.send(.Key { index, value: move value })
+            continue
+        }
+        let .Send { id: given, item } = move parcel else { continue }
+        let a = item.take()
+        let sent = if given.is_some() { given } else { play(mut a, run) }
+        let .Some(id) = sent else {
+            item.set(move a)
+            let _ = stop.inbox.send(.Collected { item: move item, time: Interval {} })
+            continue
+        }
+        let clock = Clock { start: std.sync.Atomic.new(0u64), duration: std.sync.Atomic.new(0u64) }
+        let result = measure(clock, a.at.request, id)
+        let start = clock.start.load(.Acquire)
+        let time = Interval { start, finish: start.saturating_add(clock.duration.load(.Acquire)) }
+        a.veil = request.send.Sends.take_reply(id, mut result)
+        if a.scripted { complete(mut a, mut result, run) }
+        else if a.needs.access.checks_only { check_reply(mut a, mut result, run) }
+        // An earlier exchange can show what only a later one made known as a secret.
+        if result.timeline.exchanges.len() > 1 && a.veil is .Some(veil) { result.timeline = hidden(std.mem.replace(mut result.timeline, .{}), veil) }
+        a.result = .Some(move result)
+        item.set(move a)
+        let _ = stop.inbox.send(.Collected { item: move item, time })
+    }
+}

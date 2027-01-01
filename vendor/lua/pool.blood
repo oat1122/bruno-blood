@@ -1,0 +1,152 @@
+/// What VMs share while they run: memory, and in one tree of runs also steps and printed bytes.
+/// A VM takes its part before it uses it, so no two ever spend the same.
+namespace lua
+
+pub struct Pool {
+    priv used: std.sync.Atomic<u64>
+    priv max: u64
+    /// Steps and printed bytes that are left.
+    priv steps: std.sync.Atomic<u64>
+    priv printed: std.sync.Atomic<u64>
+    /// `ENDED_BY_STOP` or `ENDED_BY_LIMIT` once nothing that shares this may go on.
+    priv ended_by: std.sync.Atomic<u64>
+    /// Blocks above 2 MB, see `Large`, and how many smaller ones are spare, by class from
+    /// `PAGED_CLASS`. None in a `Pool.tree`.
+    priv large: Vec<std.sync.Atomic<u64>>
+    priv paged: Vec<std.sync.Atomic<u64>>
+    priv owners: std.sync.Atomic<u64>
+}
+
+priv const ENDED_BY_STOP: u64 = 1
+priv const ENDED_BY_LIMIT: u64 = 2
+
+/// Construct a `Pool` of `max_bytes`, for any VMs that run at the same time.
+pub fn Pool.new(max_bytes: u64) -> Pool {
+    let pool = Pool.tree(Limits { max_mem_bytes: max_bytes, max_steps: std.u64.MAX })
+    pool.large = Vec.zeroed_atomic_u64(std.num.min(max_bytes / LARGE_BLOCK * 2 + 16, 4096))
+    pool.paged = Vec.zeroed_atomic_u64(CLASSES - PAGED_CLASS)
+    pool
+}
+
+/// For a script and those that it runs inside itself: `limits` holds for all of them together.
+pub fn Pool.tree(limits: Limits) -> Pool {
+    Pool {
+        used: std.sync.Atomic.new(0u64),
+        max: limits.max_mem_bytes,
+        steps: std.sync.Atomic.new(limits.max_steps),
+        printed: std.sync.Atomic.new(limits.max_output_bytes),
+        ended_by: std.sync.Atomic.new(0u64),
+        large: [],
+        paged: [],
+        owners: std.sync.Atomic.new(0u64),
+    }
+}
+
+/// How much memory is taken now.
+pub fn Pool.used(p: Pool) -> u64 {
+    p.used.load(.Acquire)
+}
+
+/// Stop everything that shares `p`, because one of its scripts failed with a limit or was cancelled.
+pub fn Pool.end(p: Pool, kind: ErrorKind) {
+    let why: u64 = if kind is .Cancelled { ENDED_BY_STOP } else { ENDED_BY_LIMIT }
+    let _ = p.ended_by.compare_exchange(0u64, why, .AcqRel, .Acquire)
+}
+
+/// Whether `Pool.end` was called: a host function that waits should give up.
+pub fn Pool.ended(p: Pool) -> bool { why_ended(p) != 0 }
+
+/// Take `bytes` from `p` and `tree` for a copy that is made next. `Vm.watch` takes over what was
+/// reserved.
+pub fn Pool.reserve(p: Pool, bytes: u64, tree: Option<view Pool> = .None) fails { Error } {
+    take_memory(p, tree, bytes) catch { e => fail Error { kind: e.kind, message: e.msg } }
+}
+
+/// Up to `most` of what is left, or nothing when that is less than `least`.
+priv fn draw(left: std.sync.Atomic<u64>, least: u64, most: u64) -> u64 {
+    let seen: u64 = left.load(.Relaxed)
+    loop {
+        if seen < least { return 0 }
+        let got: u64 = std.num.min(seen, most)
+        let (now, won) = left.compare_exchange(seen, seen - got, .Relaxed, .Relaxed)
+        if won { return got }
+        seen = now
+    }
+}
+
+priv fn add_back(left: std.sync.Atomic<u64>, n: u64) {
+    let _ = left.fetch_add(n, .Relaxed)
+}
+
+/// Take `bytes` from both, or fail and take nothing.
+priv fn take_memory(pool: Pool, tree: Option<view Pool>, bytes: u64) fails { LuaErr } {
+    if tree is .Some(t) && !take(t, bytes) { fail limit_err(memory_text()) }
+    if take(pool, bytes) { return }
+    if tree is .Some(t) { give(t, bytes) }
+    fail limit_err(shared_memory_text())
+}
+
+priv fn give_memory(pool: Pool, tree: Option<view Pool>, bytes: u64) {
+    if tree is .Some(t) { give(t, bytes) }
+    give(pool, bytes)
+}
+
+priv fn take(p: Pool, bytes: u64) -> bool {
+    let seen: u64 = p.used.load(.Acquire)
+    loop {
+        if bytes > std.u64.saturating_sub(p.max, seen) { return false }
+        let (now, won) = p.used.compare_exchange(seen, seen + bytes, .AcqRel, .Acquire)
+        if won { return true }
+        seen = now
+    }
+}
+
+priv fn give(p: Pool, bytes: u64) {
+    let _ = p.used.fetch_sub(bytes, .AcqRel)
+}
+
+/// What a script may take at once without leaving too little for the others.
+priv fn stride(pool: Pool, tree: Option<view Pool>) -> u64 {
+    let most: u64 = std.num.min(POOL_STRIDE, left_in(pool) / 8)
+    if tree is .Some(t) { std.num.min(most, left_in(t) / 8) } else { most }
+}
+
+priv fn left_in(p: Pool) -> u64 { std.u64.saturating_sub(p.max, p.used.load(.Relaxed)) }
+
+priv fn memory_text() -> str { "script exceeded maximum memory limit" }
+
+/// What a failure says when the memory of `Pool.new` is used up.
+pub fn shared_memory_text() -> str {
+    "scripts running together exceeded the memory limit they share"
+}
+
+priv fn stop_err() -> LuaErr {
+    LuaErr { kind: .Cancelled, msg: "script cancelled" }
+}
+
+priv fn flag_raised(flag: std.sync.Atomic<bool>) -> bool {
+    flag.load(.Acquire)
+}
+
+/// Whether the script must stop: its flag is up, or the task it runs in was cancelled.
+priv fn stop_wanted(stop: Option<view std.sync.Atomic<bool>>) -> bool {
+    if stop is .Some(flag) { flag_raised(flag) || std.tasks.scope_cancelled() } else { false }
+}
+
+priv fn why_ended(p: Pool) -> u64 { p.ended_by.load(.Acquire) }
+
+/// Fails when the script must stop, or when another one of its `tree` ended them all.
+priv fn poll(stop: Option<view std.sync.Atomic<bool>>, tree: Option<view Pool>) fails { LuaErr } {
+    if stop_wanted(stop) { fail stop_err() }
+    let .Some(t) = tree else { return }
+    let why: u64 = why_ended(t)
+    if why == ENDED_BY_STOP { fail stop_err() }
+    if why == ENDED_BY_LIMIT { fail limit_err("another script of the same run exceeded a limit") }
+}
+
+/// At least `n` more steps, from the `own` that the VM may still take and from `tree`; or none.
+priv fn draw_steps(tree: Option<view Pool>, own: u64, n: u64) -> u64 {
+    if n > own { return 0 }
+    let most: u64 = std.num.min(std.num.max(n, POLL_STEPS), own)
+    if tree is .Some(t) { draw(t.steps, n, most) } else { most }
+}

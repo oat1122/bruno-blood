@@ -1,0 +1,100 @@
+namespace desktop.response
+
+/// Work for a worker, which borrows nothing.
+pub enum Job {
+    Inspect(Inspection)
+    External(Preview)
+    Prepare { tab: model.Id, turn: u64, bytes: Vec<u8>, content_type: str }
+    Save { path: str, bytes: Vec<u8> }
+}
+
+/// Something to save, as it was when the person asked for it.
+priv struct Saving { name: str, bytes: Vec<u8> }
+
+/// The result of a job, for `finish`.
+pub enum Done {
+    Read(Inspection)
+    Written(str)
+    Prepared { tab: model.Id, turn: u64, ready: desktop.response.body.Ready }
+    Saved { path: str, problem: str }
+}
+
+/// Small bodies are ready in the same turn. Large ones, those that grow large when they are laid out, and pictures never
+/// hold up the window.
+priv fn finish_body(mut s: State, i: u64) {
+    s.replies[i].reading = preference(s, s.replies[i].tab)
+    let bytes = std.mem.take(mut s.replies[i].arrived).into_vec()
+    let content_type = s.replies[i].header("content-type")
+    if bytes.len() <= desktop.response.body.SMALL && !(desktop.response.body.kind_of(bytes, content_type) is .Image) {
+        let ready = desktop.response.body.prepare_in(move bytes, content_type, desktop.response.body.SMALL)
+        if ready.note != .TooLarge {
+            s.replies[i].body.show(move ready)
+            s.replies[i].stage = .Done
+            return
+        }
+        bytes = (move ready).into_raw()
+    }
+    s.replies[i].stage = .Preparing
+    s.pending.push(.Prepare { tab: s.replies[i].tab, turn: s.replies[i].turn, bytes, content_type })
+}
+
+/// Work that waits for a worker. Ask for it once every turn, on the UI thread, because it may ask where to save.
+pub fn jobs(mut s: State) -> Vec<Job> needs { SavePanel } {
+    schedule(mut s)
+    for path in move std.mem.take(mut s.launches) { SavePanel.open_file(path) }
+    for next in move std.mem.take(mut s.saves) {
+        let Saving { name, bytes } = move next
+        if SavePanel.choose(name) is .Some(path) { s.pending.push(.Save { path, bytes }) }
+    }
+    std.mem.take(mut s.pending)
+}
+
+/// Runs on a worker.
+pub fn perform(move job: Job) -> Done needs { model.contract.Files, desktop.response.body.Pictures } {
+    match move job {
+        .Inspect(work) => inspect(move work, std.sync.Atomic.new(false))
+        .External(_) => .Written("")
+        .Prepare { tab, turn, bytes, content_type } => {
+            let ready = desktop.response.body.prepare(move bytes, content_type)
+            if ready.kind is .Image { ready.picture = desktop.response.body.Pictures.decode(ready.bytes) }
+            .Prepared { tab, turn, ready }
+        }
+        .Save { path, bytes } => {
+            let problem = try { model.contract.Files.write(path, bytes)?; "" } catch {
+                model.contract.FileError { kind, .. } => match kind {
+                    .Denied => "ไม่มีสิทธิ์เขียนที่นี่"
+                    .NoSpace => "ดิสก์เต็ม"
+                    .NotFound => "ไม่มีโฟลเดอร์นี้แล้ว"
+                    _ => "เขียนไฟล์ไม่ได้"
+                }
+            }
+            .Saved { path, problem }
+        }
+    }
+}
+
+/// Takes the result back on the UI thread, and returns what to tell the person. A result for an answer that is gone
+/// is dropped.
+pub fn finish(mut s: State, move done: Done) -> Option<widget.control.Notice> {
+    match move done {
+        .Read(work) => complete(mut s, move work)
+        .Written(path) => {
+            if path.is_empty() { return .Some(.Error("สร้างไฟล์ชั่วคราวไม่ได้")) }
+            s.launches.push(move path)
+            .None
+        }
+        .Prepared { tab, turn, ready } => {
+            if s.find_live(tab) is .Some(at) && s.streams[at].stream.turn == turn { desktop.response.stream.receive(mut s.streams[at].stream, move ready); return .None }
+            let .Some(i) = s.find(tab) else { return .None }
+            if s.replies[i].flow.on && s.replies[i].flow.list.turn == turn { desktop.response.stream.receive(mut s.replies[i].flow.list, move ready); return .None }
+            if s.replies[i].turn != turn { return .None }
+            s.replies[i].body.show(move ready)
+            s.replies[i].stage = .Done
+            .None
+        }
+        .Saved { path, problem } => {
+            let name = (std.path.file_name(path) ?? "")
+            if problem.is_empty() { .Some(.Success("บันทึก $name แล้ว")) } else { .Some(.Error("บันทึก $name ไม่ได้: $problem")) }
+        }
+    }
+}

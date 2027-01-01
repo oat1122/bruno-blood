@@ -1,0 +1,94 @@
+namespace net.websocket
+
+priv struct Compression {
+    reset: bool = false
+    window: u64 = 32768
+    send_window: u64 = 32768
+    history: Vec<u8> = []
+}
+
+priv fn parameters(value: str) -> Compression fails { model.contract.Failure } {
+    let parts = value.split(";")
+    let invalid = protocol_error("พารามิเตอร์ permessage-deflate ไม่ถูกต้อง")
+    if parts.is_empty() || parts[0].trim() != "permessage-deflate" { fail invalid }
+    let c = Compression {}
+    let seen: Vec<str> = []
+    for part in parts[1..] {
+        let pair = part.split("=")
+        if pair.is_empty() { fail invalid }
+        let name = pair[0].trim()
+        if seen.contains(name) { fail invalid }
+        seen.push(name.clone())
+        match name {
+            "server_no_context_takeover" | "client_no_context_takeover" => {
+                if pair.len() != 1 { fail invalid }
+                if name == "server_no_context_takeover" { c.reset = true }
+            }
+            "server_max_window_bits" | "client_max_window_bits" => {
+                if pair.len() != 2 { fail invalid }
+                let raw = pair[1].trim()
+                let bits = std.num.parse_u64(raw) ?? fail invalid
+                if bits < 8 || bits > 15 || raw != "$bits" { fail invalid }
+                if name == "server_max_window_bits" { c.window = 1u64 << bits } else { c.send_window = 1u64 << bits }
+            }
+            _ => { fail invalid }
+        }
+    }
+    c
+}
+
+priv fn negotiated(head: model.contract.ResponseHead) -> Option<Compression> fails { model.contract.Failure } {
+    let result: Option<Compression> = .None
+    for h in head.headers {
+        if !std.text.eq_ignore_ascii_case(h.name, "sec-websocket-extensions") { continue }
+        if result.is_some() { fail protocol_error("เซิร์ฟเวอร์เลือกส่วนขยายซ้ำ") }
+        result = .Some(parameters(h.value)?)
+    }
+    result
+}
+
+priv fn unpack_message(mut c: Compression, bytes: [u8], limit: u64) -> Vec<u8> fails { WsError } {
+    let n = c.history.len()
+    let stream = std.bytes.Bytes.with_capacity(n + bytes.len + 14)
+    // A stored block primes Blood's raw inflater with only the negotiated history.
+    if n > 0 {
+        stream.push_byte(0)
+        stream.push_u16_le(n.to_u16())
+        stream.push_u16_le((65535 - n).to_u16())
+        stream.push_bytes(c.history)
+    }
+    stream.push_bytes(bytes)
+    stream.push_bytes(b"\x00\x00\xff\xff\x01\x00\x00\xff\xff")
+    let result = try {
+        std.compress.deflate.inflate_consumed(stream.view_of(), .{ max_out: n + limit }, c.window)?
+    } catch {
+        std.compress.deflate.Error.OutputTooLarge => fail WsError.TooLarge { len: limit + 1, max: limit }
+        _ => fail WsError.MalformedFrame
+    }
+    // RFC 7692 also allows BFINAL followed by a byte-aligned empty block.
+    if result.consumed != stream.len() &&
+        !(result.consumed + 10 == stream.len() && !bytes.is_empty() && bytes[bytes.len - 1] == 0) { fail .MalformedFrame }
+    let data = move result.bytes
+    if !c.reset { c.history = data.view_of()[data.len().saturating_sub(c.window)..].to_vec() }
+    if n > 0 {
+        data.copy_within(0, n, data.len() - n)
+        data.truncate(data.len() - n)
+    }
+    data
+}
+
+priv fn send_message(mut ws: WsClient, message: Message, key: [u8; 4]) {
+    let opcode = if message is .Text(_) { WS_OPCODE_TEXT } else { WS_OPCODE_BINARY }
+    let bytes: [u8] = match message { .Text(text) => text, .Binary(data) => data }
+    if ws.compression is .Some(c) && (c.send_window == 32768 || bytes.len <= c.send_window) {
+        let packed = std.compress.deflate.deflate(bytes)
+        if packed.len() + 1 < bytes.len {
+            packed.push(0)
+            let start = ws.tx.len()
+            ws_encode_into_vec(mut ws.tx, true, opcode, packed, .Some(key))
+            ws.tx[start] = ws.tx[start] | 64
+            return
+        }
+    }
+    ws_encode_into_vec(mut ws.tx, true, opcode, bytes, .Some(key))
+}

@@ -1,0 +1,129 @@
+// The texts of scripts that were read. What a text tells is worked out when a request is planned, and its program when it
+// runs for the first time.
+namespace runner.pipeline
+
+/// When there are more, all make room. Those still in use come back with their next run.
+priv const TEXTS: u64 = 4096
+priv const BYTES: u64 = 16_777_216
+
+priv struct Shelf { places: std.SecureMap<str, u64>, books: Vec<Book>, bytes: u64 = 0 }
+
+priv struct Book { facts: Facts, program: Program }
+
+priv enum Program {
+    Unread
+    /// Somebody reads it right now.
+    Reading
+    Ready(Shared<script.engine.Script>)
+    Broken(script.engine.Failure)
+}
+
+priv fn open_shelf(seed: u64) -> std.sync.Mutex<Shelf> {
+    let key = [0u8; 16]
+    std.bytes.store_u64_le_slice(mut key, 0, seed)
+    std.bytes.store_u64_le_slice(mut key, 8, std.hash.wyhash([], seed))
+    std.sync.Mutex.new(Shelf { places: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(key)), books: Vec.new_linear<Book>() })
+}
+
+priv fn discard(move books: Vec<Book>) {
+    books.drain_with { move book =>
+        let Book { program, .. } = move book
+        drop(move program)
+    }
+}
+
+/// Once `stop` is raised, it may say less than there is to know.
+priv fn facts_in(shelf: std.sync.Mutex<Shelf>, text: str, stop: Option<view std.sync.Atomic<bool>> = .None) -> Facts {
+    let known = shelf.with { s => if s.places.get_view(text) is .Some(i) { Option.Some(s.books[i].facts.clone()) } else { Option<Facts>.None } }
+    if move known is .Some(facts) { return facts }
+    let facts = facts_of(text, stop)
+    if over(stop) { return facts }
+    discard(shelf.with { mut s => shelve(mut s, text, facts) })
+    facts
+}
+
+/// Returns what had to go, to be freed outside of the lock.
+priv fn shelve(mut s: Shelf, text: str, facts: Facts) -> Vec<Book> {
+    let gone = Vec.new_linear<Book>()
+    if s.places.get_view(text) is .Some(_) { return move gone }
+    if s.books.len() >= TEXTS || s.bytes + text.len() > BYTES {
+        std.mem.swap(mut gone, mut s.books)
+        s.places.clear()
+        s.bytes = 0
+    }
+    s.places.insert(text.clone(), s.books.len())
+    s.books.push(Book { facts: facts.clone(), program: .Unread })
+    s.bytes += text.len()
+    move gone
+}
+
+/// The program of a text, read by one thread while the others that want it wait. Release it after the run.
+priv fn program_in(shelf: std.sync.Mutex<Shelf>, text: str, how: script.engine.Run) -> Shared<script.engine.Script>
+    needs { std.tasks.Tasks } fails { script.engine.Failure } {
+    loop {
+        match shelf.with({ mut s => claim(mut s, text) }) {
+            .Ready(program) => return move program
+            .Broken(failure) => fail failure
+            .Unread => break
+            .Reading => pause(how)?
+        }
+    }
+    match try read(text, facts_in(shelf, text), how) {
+        .Ok(program) => {
+            let mine = Shared.new(move program)
+            drop(shelf.with { mut s => finish(mut s, text, .Ready(mine.share())) })
+            move mine
+        }
+        .Err(failure) => {
+            // A stop, or no memory left, says nothing about the text.
+            let lasting = failure.kind is .Syntax
+            drop(shelf.with { mut s => finish(mut s, text, if lasting { .Broken(failure.clone()) } else { .Unread }) })
+            fail failure
+        }
+    }
+}
+
+priv fn drop(move program: Program) { if move program is .Ready(script) { script.release() } }
+
+/// Whoever is told `Unread` reads the text and says `finish`.
+priv fn claim(mut s: Shelf, text: str) -> Program {
+    let .Some(i) = s.places.get_cloned(text) else { return .Unread }
+    match s.books[i].program {
+        .Ready(program) => return .Ready(program.share())
+        .Broken(failure) => return .Broken(failure.clone())
+        .Reading => return .Reading
+        .Unread => {}
+    }
+    drop(std.mem.replace(mut s.books[i].program, .Reading))
+    .Unread
+}
+
+/// Returns what is left over, to be freed outside of the lock.
+priv fn finish(mut s: Shelf, text: str, move program: Program) -> Program {
+    let .Some(i) = s.places.get_cloned(text) else { return move program }
+    if s.books[i].program is .Reading { std.mem.swap(mut program, mut s.books[i].program) }
+    move program
+}
+
+/// Failures name this file until `explained` puts in the real one, because the same text can be in many.
+priv const FILE: str = "script.lua"
+
+priv fn read(text: str, f: Facts, how: script.engine.Run) -> script.engine.Script fails { script.engine.Failure } {
+    script.api.http.compile(FILE, program(text, f), how) catch {
+        failure => {
+            // Without the call the VM speaks only of what the person wrote.
+            if failure.kind is .Syntax && (try script.api.http.compile(FILE, text, how)) is .Err(own) && own.kind is .Syntax { fail own }
+            fail failure
+        }
+    }
+}
+
+priv fn halted() -> script.engine.Failure {
+    let failure = script.engine.refusal("script cancelled")
+    failure.kind = .Cancelled
+    failure
+}
+
+priv fn pause(how: script.engine.Run) needs { std.tasks.Tasks } fails { script.engine.Failure } {
+    if how.stopped() || (try std.tasks.sleep(std.time.millis(2))) is .Err(_) { fail halted() }
+}

@@ -1,0 +1,60 @@
+namespace cli.load
+
+// Answers the first `good` requests and then keeps every connection open without a word.
+priv fn freezing(listener: std.os.Fd, done: std.sync.Atomic<bool>, good: u64) needs { std.sys.Net, std.sys.Clock } {
+    let guests: Vec<i32> = []
+    let answered = 0u64
+    let data = std.bytes.Bytes.with_capacity(4096)
+    while !done.load(.Acquire) {
+        if (try std.sys.Net.accept_nonblocking(listener)) is .Ok(fd) { guests.push(std.os.into_raw(move fd)) }
+        for raw in guests {
+            let fd = std.os.from_raw(raw)
+            data.clear()
+            if answered < good && (try std.sys.Net.recv_upto(fd, mut data, 2048)) is .Ok(n) && n > 0 {
+                let _ = try std.sys.Net.send(fd, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                answered += 1
+            }
+            let _ = std.os.into_raw(move fd)
+        }
+        std.sys.Clock.sleep(std.time.nanos(100_000))
+    }
+    for raw in guests { std.sys.Net.close_quiet(move std.os.from_raw(raw)) }
+}
+
+priv fn verdict(good: u64) -> (u8, model.contract.LoadResult, str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs, std.tasks.Tasks }
+    fails { runner.load.engine.Error, std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let p = runner.load.engine.fixed(.{ url: "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/" })?
+    let consent = p.destination().consent("")?
+    let limits = Limits { p95: .Some(500_000_000), p99: .Some(500_000_000), max_failures: .Some(0.0) }
+    let a = Args { file: "x.api", options: .{ connections: 5, duration_ns: 1_000_000_000 }, limits }
+    let stop = std.sync.Atomic.new(false)
+    let done = std.sync.Atomic.new(false)
+    scope {
+        let server = fork { freezing(listener, done, good) }
+        let kick = fork { () }
+        let result = provide { net.r#loop.Tcp } { try runner.load.engine.run(p, consent, .{ options: a.options, stop }) }
+        done.store(true, .Release)
+        kick.join_ok()
+        server.join_ok()
+        let r = result?
+        provide { std.sys.Stdio.Capture } {
+            let code = output(p, a, r)
+            (code, r, std.sys.Stdio.Capture.stdout_text() ?? "")
+        }
+    }
+}
+
+@timeout(ms: 8000)
+test "a server that freezes after its first answers does not pass a limit on latency and on failures" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (none, _, _) = verdict(0)?
+        assert none == 1
+        let (code, r, text) = verdict(3)?
+        assert r.requests == 3 && r.failures == 0
+        std.test.assert_eq("exit code, 5 connections waited a second in vain\n$text", code, 1u8)
+    }
+}

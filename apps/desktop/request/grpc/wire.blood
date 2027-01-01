@@ -1,0 +1,82 @@
+namespace desktop.request.grpc
+
+/// Work sent to the single writer, so a half-close cannot overtake a message.
+pub enum Write { Say(model.contract.SendId, request.send.Job), Finish(model.contract.SendId) }
+
+/// One reader drains one call, including after cancellation.
+pub struct Read {
+    id: model.contract.SendId
+    source: Option<str>
+    veil: request.send.Veil
+    /// The server that is asked for its services, without secrets.
+    address: str = ""
+}
+
+/// What the window receives from the reader or writer.
+pub enum News { Schema(Result<Schema, str>), Event(request.grpc.Event, i64), Wrote(str), Asked(model.contract.Exchange) }
+
+/// Open without waiting for the connection, or ask for the services.
+pub fn open(move job: request.send.Job, move book: Option<net.grpc.schema.Book>, move source: str) -> Read needs { request.grpc.Calls } {
+    let veil = veil_of(job)
+    if move book is .Some(b) { return Read { id: request.grpc.Calls.open(move job, Shared.new(move b)), source: .None, veil } }
+    let scope = request.vars.Scope { layers: request.prepare.visible(job.request, job.context, job.layers) }
+    let address = veil.text(scope.render(job.request.url.clone(), .Text))
+    Read { address, id: request.grpc.Calls.learn(move job), source: .Some(move source), veil }
+}
+
+priv fn veil_of(job: request.send.Job) -> request.send.Veil { request.send.Veil.new(values_of(job)) }
+
+priv fn values_of(job: request.send.Job) -> Vec<model.Secret> {
+    let values = job.private_values.clone()
+    for pair in job.secrets { values.push(pair.1.clone()) }
+    for layer in request.send.levels(job) {
+        for v in layer.variables {
+            if v.secret is .Some(.Unsaved(value)) { values.push(value.clone()) }
+            if v.secret is .Some(.Plain(text)) { values.push(model.Secret.new(text.clone())) }
+        }
+    }
+    values
+}
+
+/// Encode off the window thread.
+pub fn write(move work: Write) -> News needs { request.grpc.Calls } {
+    if work is .Finish(call) { let _ = request.grpc.Calls.finish(call); return .Wrote("") }
+    let .Say(id, job) = move work else { return .Wrote("") }
+    let .Some(m) = job.request.messages.get_view(0) else { return .Wrote("เลือกข้อความก่อนส่ง") }
+    let (json, missing) = request.grpc.worded(job, m)
+    if !missing.is_empty() { return .Wrote("ยังไม่ได้ส่ง · ไม่มีค่าลับ ${std.text.join(missing, ", ")}") }
+    match request.grpc.Calls.say(id, move json) {
+        .Ok(_) => .Wrote("")
+        .Err(.Invalid(reason)) => .Wrote(veil_of(job).text(reason))
+        .Err(.Full) => .Wrote("คิวเต็ม กรุณาส่งใหม่")
+        .Err(.TooLarge) => .Wrote("ข้อความใหญ่เกิน 64 MiB")
+        .Err(.Closed) => .Wrote("จบการส่งแล้ว")
+    }
+}
+
+/// Apply backpressure before posting more events to the window.
+pub fn listen(line: Read, backlog: || -> u64, post: |move News| -> ()) needs { request.grpc.Calls, std.sys.Clock } {
+    if line.source is .Some(key) {
+        let asked = model.contract.Exchange { started: std.time.wall_ns() / 1_000_000, sent: .{ method: .Post, url: line.address.clone() } }
+        let begun = std.perf.now_ns()
+        let found = request.grpc.Calls.learned(line.id)
+        asked.timing.total = std.perf.now_ns() - begun
+        if found is .Err(e) { asked.failure = .Some(model.contract.Failure { kind: e.kind, phase: e.phase }) }
+        post(.Asked(move asked))
+        match move found {
+            .Ok(book) => post(.Schema(.Ok(index(key.clone(), move book))))
+            .Err(e) => post(.Schema(.Err(line.veil.text(e.detail))))
+        }
+        return
+    }
+    let ahead = std.time.wall_ns() - std.perf.now_ns().to_i64()
+    while request.grpc.Calls.next(line.id) is .Some(event) {
+        match move event {
+          .Batch(items) => {
+            while backlog() > 2 && !request.grpc.Calls.is_over(line.id) { std.sys.Clock.sleep(std.time.millis(8)) }
+            post(.Event(.Batch(screened(line.veil, move items)), ahead))
+          }
+          other => post(.Event(move other, ahead))
+        }
+    }
+}

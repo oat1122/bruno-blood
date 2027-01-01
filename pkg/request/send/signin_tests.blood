@@ -1,0 +1,147 @@
+namespace request.send
+
+priv fn secret_variable(name: str) -> model.Variable { model.Variable { name: name.clone(), secret: .Some(.Stored(name.clone())) } }
+
+priv fn shown(r: model.contract.SendResult) -> str { "${r.timeline}" }
+
+priv const CHALLENGE: str = "WWW-Authenticate: Basic realm=\"b\"\r\nWWW-Authenticate: Digest realm=\"r\", nonce=\"n\", qop=\"auth\"\r\n"
+
+priv fn digest_for(s: Stage, path: str) -> model.Request {
+    let out = asking(s, path)
+    out.auth = model.Auth { mode: .Digest, digest: .{ username: "ann", password: .Unsaved(model.Secret.new("made-up-pass")) } }
+    out
+}
+
+test "a digest challenge is answered once and only the last answer is shown" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let script = Script { connections: [[reply("401 Unauthorized", CHALLENGE, "who?"), reply("200 OK", "", "in")]] }
+        let heard = stage(1, script, { s =>
+            let (events, timeline) = whole_events(s, Job { request: digest_for(s, "/safe") })
+            assert body_of(events) == "in" && events.count({ e => e is .Headers(_) }) == 1 && endings(events) == 1
+            assert timeline.exchanges.len() == 2 && timeline.exchanges[1].cause is .SignIn
+            assert timeline.exchanges[0].body == std.bytes.of_str("who?")
+            assert timeline.exchanges[1].sent.headers.any { h => h.name == "Authorization" && h.value == "Digest <hidden>" }
+        })?
+        assert !heard[0].contains("Authorization") && heard[1].contains("Authorization: Digest username=\"ann\", realm=\"r\"")
+        assert !heard[1].contains("made-up-pass")
+    }
+}
+
+test "a second challenge is the answer, and so is one that cannot be answered" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let odd = "WWW-Authenticate: Digest realm=\"r\", nonce=\"n\", algorithm=SHA-512-256\r\n"
+        let script = Script { connections: [[
+            reply("401 Unauthorized", CHALLENGE, "one"), reply("401 Unauthorized", CHALLENGE, "two"), reply("401 Unauthorized", odd, "three")
+        ]] }
+        let heard = stage(1, script, { s =>
+            let twice = whole_send(s, Job { request: digest_for(s, "/") })
+            assert answer_of(twice).head.status == 401 && answer_of(twice).body == std.bytes.of_str("two")
+            let (events, timeline) = whole_events(s, Job { request: digest_for(s, "/") })
+            assert body_of(events) == "three" && events.count({ e => e is .Headers(_) }) == 1
+            assert timeline.exchanges.len() == 1 && timeline.exchanges[0].body.is_empty()
+        })?
+        assert heard.len() == 3
+    }
+}
+
+test "the strongest digest a server offers is answered, also when it shares its line with other sign-ins" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let weak = "WWW-Authenticate: Digest realm=\"old\", nonce=\"o\"\r\n"
+        let many = "WWW-Authenticate: Negotiate, Digest realm=\"far\", nonce=\"f\", qop=\"auth\", algorithm=SHA-256, Digest realm=\"r, s\", nonce=\"n\", qop=\"auth\", Basic realm=\"b\"\r\n"
+        let script = Script { connections: [[reply("401 Unauthorized", "$weak$many", ""), reply("200 OK", "", "in")]] }
+        let heard = stage(1, script, { s =>
+            assert answer_of(whole_send(s, Job { request: digest_for(s, "/") })).body == std.bytes.of_str("in")
+        })?
+        assert heard[1].contains("Authorization: Digest username=\"ann\", realm=\"r, s\", nonce=\"n\"") && heard[1].contains("qop=auth")
+    }
+}
+
+test "the address that is signed is the one that is sent, down to the last question mark" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        for (path, target) in [("/a?", "/a?"), ("", "/"), ("?", "/?"), ("?x=1", "/?x=1"), ("/a?x=1&y", "/a?x=1&y"), ("/a%20b?q=%26#end", "/a%20b?q=%26")] {
+            let script = Script { connections: [[reply("401 Unauthorized", CHALLENGE, ""), reply("200 OK", "", "")]] }
+            let heard = stage(1, script, { s =>
+                let one = digest_for(s, path)
+                one.settings.encode_url = false
+                assert answer_of(whole_send(s, Job { request: one })).head.status == 200
+            })?
+            for request in heard { assert request.starts_with("GET $target HTTP/1.1\r\n") }
+            assert quoted_part(heard[1], "uri") == target
+        }
+    }
+}
+
+test "a digest sign-in is made new for the next address of the same site" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let script = Script { connections: [[
+            reply("401 Unauthorized", CHALLENGE, ""), reply("302 Found", "Location: /b\r\n", "")
+            reply("401 Unauthorized", CHALLENGE, ""), reply("200 OK", "", "in")
+        ]] }
+        let heard = stage(1, script, { s =>
+            assert answer_of(whole_send(s, Job { request: digest_for(s, "/a") })).head.status == 200
+        })?
+        assert heard[1].contains("uri=\"/a\"") && !heard[2].contains("Authorization") && heard[3].contains("uri=\"/b\"")
+    }
+}
+
+test "secrets come from the store, only when they are used, and never show up in the timeline" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        model.contract.Secrets.put(.{ folder: "/c", environment: "local", name: "token" }, model.Secret.new("made up/t?ken"))?
+        model.contract.Secrets.put(.{ folder: "/c", name: "login" }, model.Secret.new("made-up-login"))?
+        let heard = stage(1, Script { connections: [[reply("200 OK", "X-Echo: made up/t?ken\r\n", "ok"), reply("200 OK", "", "ok")]] }, { s =>
+            let context = request.prepare.Context {
+                root: "/c", environment: model.Environment { name: "local", variables: [secret_variable("token"), secret_variable("unused")] }
+            }
+            let first = asking(s, "/{{token}}?q={{token}}")
+            first.method = .Post
+            first.auth = model.Auth { mode: .Basic, basic: .{ username: "ann", password: .Stored("login") } }
+            first.headers = [model.Pair { name: "X-Copy", value: "a {{token}} b" }]
+            first.body = model.Body { mode: .Json, json: "{\"t\": \"{{token}}\"}" }
+            let done = whole_send(s, Job { request: first, context: context.clone() })
+            assert answer_of(done).head.status == 200
+            let text = shown(done)
+            assert !text.contains("made up/t?ken") && !text.contains("made%20up") && !text.contains("made-up-login")
+            assert text.contains("<hidden>") && !text.contains(std.enc.base64_str("ann:made-up-login", .Standard))
+            assert answer_of(whole_send(s, Job { request: asking(s, "/plain"), context })).head.status == 200
+        })?
+        assert heard[0].contains("X-Copy: a made up/t?ken b") && heard[0].contains("{\"t\": \"made up/t?ken\"}")
+    }
+}
+
+test "a secret without a value stops the send and is named" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let heard = stage(1, Script { connections: [] }, { s =>
+            let context = request.prepare.Context { environment: model.Environment { name: "local", variables: [secret_variable("token")] } }
+            let first = failure_of(whole_send(s, Job { request: asking(s, "/{{token}}"), context }))
+            assert first.kind is .MissingSecret && first.detail.contains("token")
+            let second = asking(s, "/")
+            second.auth = model.Auth { mode: .Bearer, bearer: .Stored("api") }
+            assert failure_of(whole_send(s, Job { request: second.clone() })).kind is .MissingSecret
+            model.contract.SecretsControl.fail_next(.Locked)
+            assert failure_of(whole_send(s, Job { request: second })).detail.contains("locked")
+        })?
+        assert heard.is_empty()
+    }
+}
+
+test "what is not built yet says so with its work item" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let heard = stage(1, Script { connections: [] }, { s =>
+            for (mode, code) in [(model.AuthMode.Ntlm, "B14")] {
+                let one = asking(s, "/")
+                one.auth.mode = mode
+                assert failure_of(whole_send(s, Job { request: one })).detail.starts_with(code)
+            }
+            for (kind, code) in [(model.RequestKind.Grpc, "B20"), (.WebSocket, "B21")] {
+                let one = asking(s, "/")
+                one.kind = kind
+                assert failure_of(whole_send(s, Job { request: one })).detail.starts_with(code)
+            }
+            let context = request.prepare.Context {}
+            context.collection.config.proxy = model.Proxy { mode: .Custom, host: "" }
+            let blocked = failure_of(whole_send(s, Job { request: asking(s, "/"), context }))
+            assert blocked.kind is .Proxy && blocked.detail.contains("no host")
+        })?
+        assert heard.is_empty()
+    }
+}

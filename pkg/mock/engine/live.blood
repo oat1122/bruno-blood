@@ -1,0 +1,79 @@
+namespace mock.engine
+
+/// A bound loopback port. Keep it alive through the serving scope.
+pub struct Live {
+    port: u16
+    priv listener: std.os.Fd
+    priv poll: std.sync.Mutex<std.sys.Poller>
+    priv wake: std.sys.Waker
+    priv server: std.sync.Mutex<Server>
+    priv stopping: std.sync.Atomic<bool>
+    priv log: std.sync.Channel<Entry>
+}
+
+/// Bind failures distinguish an occupied port from other OS errors.
+@derive(Show)
+pub enum StartError { Taken { port: u16, next: Option<u16> }, Io(std.sys.IoError) }
+
+priv fn listen(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.listen(std.sys.SocketAddr.localhost(port), .{})?
+}
+
+priv fn next_port(port: u16) -> Option<u16> needs { std.sys.Net } {
+    for n in port.to_u64() + 1..65536 {
+        let fd = listen(n.to_u16()) ?? continue
+        std.sys.Net.close_quiet(move fd)
+        return .Some(n.to_u16())
+    }
+    .None
+}
+
+/// Binds immediately. Call serve once on a scoped worker.
+pub fn start(move server: Server) -> Live needs { std.sys.Net, std.sys.Poll } fails { StartError } {
+    let port = server.port
+    let listener = listen(port) catch {
+        e => {
+            if e.kind == std.sys.io_of(std.os.EADDRINUSE, "").kind { fail .Taken { port, next: next_port(port) } }
+            fail .Io(e)
+        }
+    }
+    errdefer std.sys.Net.close_quiet(move listener)
+    try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        let bound = std.sys.Net.local_port(listener)?
+        let poll = std.sys.Poll.open()?
+        errdefer { std.sys.Poll.close(mut poll) ?? () }
+        std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: ACCEPT }, std.sys.Interest.of(.Readable))?
+        let wake = poll.waker(std.sys.WAKE_TOKEN)?
+        Live { port: bound, listener, poll: std.sync.Mutex.new(move poll), wake,
+            server: std.sync.Mutex.new(move server), stopping: std.sync.Atomic.new(false), log: std.sync.Channel.new(500) }
+    } catch { e => fail .Io(e) }
+}
+
+/// Publishes a whole edited snapshot. The listening port stays fixed.
+pub fn Live.change(live: Live, server: Server) {
+    live.server.with { mut active => active = server.clone() }
+}
+
+/// Runs until stop. Returns the poll error if the loop cannot continue.
+pub fn Live.serve(live: Live) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let result = live.poll.with { mut p => try dispatch(mut p, live) }
+    result?
+}
+
+/// Wakes even an idle listener and cancels pending responses.
+pub fn Live.stop(live: Live) {
+    live.stopping.store(true, .Release)
+    live.wake.wake()
+}
+
+/// Closes the listener after the worker has joined, or if it was never started.
+pub fn Live.release(move live: Live) needs { std.sys.Net, std.sys.Poll } {
+    let poll = std.sync.Mutex.into_inner(move live.poll)
+    std.sys.Poll.close(mut poll) ?? ()
+    live.wake.release()
+    std.sys.Net.close_quiet(move live.listener)
+    live.log.release()
+    let _ = std.sync.Mutex.into_inner(move live.server)
+    let _ = std.sync.Atomic.into_inner(move live.stopping)
+}

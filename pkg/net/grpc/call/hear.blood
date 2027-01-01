@@ -1,0 +1,75 @@
+/// The side of the server: what a read brought, sorted to the calls it belongs to.
+namespace net.grpc.call
+
+/// Goes over bytes that just came in through `net.h2.Line.fill`.
+pub fn Road.hear(mut r: Road, rx: [u8]) {
+    let at: u64 = 0
+    while r.line.session.next(rx, mut at) is .Some(event) { sort(mut r, rx, move event) }
+}
+
+/// The connection is gone. Every call on it ends.
+pub fn Road.fall(mut r: Road) {
+    r.line.session.leaving = true
+    for owner in r.line.session.abandon() { stop(mut r, owner, .Lost) }
+    // Those that wait for room never began.
+    for i in 0u64..r.calls.len() {
+        if r.calls[i].stream == 0 && r.calls[i].over.is_none() { r.calls[i].again = .Some(.Unseen(0)) }
+        else if r.calls[i].over.is_none() && r.calls[i].again.is_none() { r.calls[i].over = .Some(status_of(.Lost)) }
+    }
+}
+
+priv fn sort(mut r: Road, rx: [u8], move event: net.h2.Event) {
+    match move event {
+        .Interim { .. } | .Leaving { .. } => {}
+        .Head { owner, status, fields, end } => begin_answer(mut r, owner, status, fields, end)
+        .Body { owner, start, stop: to, end } => take_in(mut r, owner, rx[start..to], end)
+        .Piece { owner, bytes, end } => take_in(mut r, owner, bytes.view_of(), end)
+        .Trailers { owner, fields } => {
+            let .Some(i) = r.calls.find_index({ c => c.owner == owner }) else { return }
+            let status = status_in(fields)
+            if status is .None {
+                status = .Some(if r.calls[i].answer == .Page { not_grpc(r.calls[i]) } else { Status { trailers: pairs_of(fields), ..silent() } })
+            }
+            r.calls[i].over = move status
+        }
+        .Over { owner, end } => stop(mut r, owner, end)
+        .Failed { code } => {
+            for owner in r.line.session.abandon() { stop(mut r, owner, if r.line.session.is_old() { .Foreign } else { .Failed(code) }) }
+        }
+    }
+}
+
+priv fn begin_answer(mut r: Road, owner: u64, status: u16, fields: Vec<http.H2Field>, end: bool) {
+    let .Some(i) = r.calls.find_index({ c => c.owner == owner }) else { return }
+    r.calls[i].whole = false
+    r.calls[i].http = status
+    let known = if end { status_in(fields) } else { Option<Status>.None }
+    let grpc = status == 200 && is_grpc(value_of(fields, "content-type") ?? "")
+    r.calls[i].answer = if grpc { .Grpc } else { .Page }
+    r.calls[i].encoding = value_of(fields, "grpc-encoding") ?? ""
+    if known is .None { r.calls[i].head = .Some(Head { status, metadata: pairs_of(fields) }) }
+    if end { r.calls[i].over = if known.is_some() { move known } else if grpc { .Some(silent()) } else { .Some(not_grpc(r.calls[i])) } }
+    else if !grpc { r.calls[i].page_until = std.perf.now_ns() + PAGE_TIME }
+}
+
+priv fn silent() -> Status { made_up(UNKNOWN, "The server ended the call without a gRPC status.") }
+
+priv fn take_in(mut r: Road, owner: u64, bytes: [u8], end: bool) {
+    let .Some(i) = r.calls.find_index({ c => c.owner == owner }) else { return }
+    if r.calls[i].answer == .Grpc { add(mut r.calls[i].pile, bytes) }
+    else {
+        let room = PAGE - r.calls[i].page.len()
+        r.calls[i].page.push_bytes(bytes[0..std.num.min(room, bytes.len())])
+        r.line.session.release(r.calls[i].stream, bytes.len())
+        if !end && r.calls[i].page.len() >= PAGE { return close_page(mut r, i) }
+    }
+    if end { r.calls[i].over = .Some(if r.calls[i].answer == .Grpc { silent() } else { not_grpc(r.calls[i]) }) }
+}
+
+/// A call ended without an answer that is complete. When nobody looked at it, it may begin again.
+priv fn stop(mut r: Road, owner: u64, end: net.h2.End) {
+    let .Some(i) = r.calls.find_index({ c => c.owner == owner }) else { return }
+    if r.calls[i].over.is_some() { return }
+    if end.unhandled() && !end.wants_old() && r.calls[i].whole { r.calls[i].again = .Some(end) }
+    else { r.calls[i].over = .Some(status_of(end)) }
+}

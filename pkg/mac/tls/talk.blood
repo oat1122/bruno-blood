@@ -1,0 +1,142 @@
+/// The talk with a proxy before it passes bytes on. It happens inside Network.framework, in a protocol of our own below
+/// the TLS of the target, on a queue of the framework: nothing here allocates Blood memory or waits.
+namespace mac.tls
+
+/// How long the body of a refusal is waited for when nothing says where it ends.
+priv const GRACE_MS: u64 = 1000
+
+priv fn say(framer: u64, talk: u64, part: u64) needs { Nw, Atom } {
+    Nw.write_output(framer, word(talk, T_PARTS + part * 16), word(talk, T_PARTS + part * 16 + 8))
+}
+
+/// The proxy, or TLS with it, is there: the first thing is said.
+@c_fn("mac_tls_tunnel")
+priv fn on_tunnel(block: u64, framer: u64) -> i32 needs { Nw, Atom } {
+    let cell = cell_of(block)
+    let now = std.perf.now_ns()
+    if word(cell, REACHED_AT) == 0 { set(cell, REACHED_AT, now) }
+    // Answered by `on_torn`: until then the memory of the talk may be touched.
+    expect_answer(cell)
+    Nw.on_input(framer, cell + ON_INPUT)
+    Nw.on_wake(framer, cell + ON_WAKE)
+    Nw.on_cleanup(framer, cell + ON_TORN)
+    say(framer, word(cell, TALK), 0)
+    // nw_framer_start_result_will_mark_ready
+    2
+}
+
+@c_fn("mac_tls_input")
+priv fn on_input(block: u64, framer: u64) -> u64 needs { Nw, Atom } {
+    let cell = cell_of(block)
+    let talk = word(cell, TALK)
+    while word(talk, T_VERDICT) == TALKING {
+        let had = word(talk, T_LENGTH)
+        if !Nw.parse_input(framer, 1, REPLY_ROOM - had, talk + T_REPLY + had, cell + ON_PARSED) { return 0 }
+        let parts = take(talk, T_SAY)
+        if parts >= 4 { say(framer, talk, parts / 4) }
+        if parts > 0 { say(framer, talk, parts % 4) }
+        settle(cell, framer)
+        if word(talk, T_LENGTH) == had { return 0 }
+    }
+    0
+}
+
+/// Lets the target's TLS begin, or ends the connection, once the proxy has decided.
+priv fn settle(cell: u64, framer: u64) needs { Nw, Atom } {
+    let talk = word(cell, TALK)
+    match word(talk, T_VERDICT) {
+        TALKING => if word(talk, T_PROTOCOL) < 2 && word(talk, T_STAGE) == 1 { Nw.wake_in(framer, GRACE_MS) }
+        OPENED => {
+            set(cell, OPENED_AT, std.perf.now_ns())
+            Nw.pass_input(framer)
+            Nw.pass_output(framer)
+            Nw.mark_ready(framer)
+        }
+        // ECONNREFUSED; the worker reads the talk instead
+        _ => Nw.mark_failed(framer, 61)
+    }
+}
+
+/// Gets what `parse_input` copied behind the reply so far. Answers how much of it was for us.
+@c_fn("mac_tls_parsed")
+priv fn on_parsed(block: u64, _data: u64, count: u64, last: bool) -> u64 {
+    provide { std.Unsafe } {
+        provide { Atom, Call, Ours } {
+            let talk = word(cell_of(block), TALK)
+            let had = word(talk, T_LENGTH)
+            if count == 0 {
+                if last { set(talk, T_VERDICT, LEFT_US) }
+                return 0
+            }
+            set(talk, T_LENGTH, had + count)
+            let used = Call.hear(Ours.hear().raw(), talk, talk + T_REPLY, had + count)
+            if used == had + count && last && word(talk, T_VERDICT) == TALKING { set(talk, T_VERDICT, LEFT_US) }
+            std.num.max(used, had) - had
+        }
+    }
+}
+
+/// Goes on with the talk. Answers how many bytes of `reply` belong to it.
+@c_fn("mac_tls_hear")
+priv fn hear(talk: u64, reply: [u8]) -> u64 needs { Atom } {
+    let shake = shake_of(talk)
+    let parts: u64 = 0
+    loop {
+        match shake.advance(reply) {
+            .Send(part) => { parts = parts * 4 + part.to_u64(); continue }
+            .More => {
+                keep_shake(talk, shake)
+                set(talk, T_SAY, parts)
+                if reply.len >= REPLY_ROOM { set(talk, T_VERDICT, TURNED_DOWN) }
+                return reply.len
+            }
+            .Open(size) => {
+                keep_shake(talk, shake)
+                set(talk, T_VERDICT, OPENED)
+                return size
+            }
+            .Refused => {
+                keep_shake(talk, shake)
+                set(talk, T_VERDICT, TURNED_DOWN)
+                return reply.len
+            }
+        }
+    }
+}
+
+/// The body of a refusal did not end in time: what came is enough.
+@c_fn("mac_tls_wake")
+priv fn on_wake(block: u64, framer: u64) needs { Nw, Atom } {
+    let cell = cell_of(block)
+    let talk = word(cell, TALK)
+    if word(talk, T_VERDICT) != TALKING { return }
+    set(talk, T_VERDICT, TURNED_DOWN)
+    settle(cell, framer)
+}
+
+/// The framework has taken the protocol down.
+@c_fn("mac_tls_torn")
+priv fn on_torn(block: u64, _framer: u64) needs { Atom, Heap } {
+    let cell = cell_of(block)
+    answered(cell, word(cell, LANE))
+}
+
+/// Judges the certificate of an https proxy.
+@c_fn("mac_tls_verify_proxy")
+priv fn on_verify_proxy(block: u64, _metadata: u64, reference: u64, complete: u64) {
+    provide { std.Unsafe } {
+        provide { Sec, Cf, Atom, Call } {
+            let cell = cell_of(block)
+            let good = word(cell, LEFT) == 0 && (word(cell, ACCEPT_ALL) != 0 || judge(cell, reference, .{ policy: PROXY_POLICY, refusal: PROXY_REFUSAL }))
+            Call.verdict(invoke_of(complete), complete, good)
+        }
+    }
+}
+
+/// The certificate of the person is for the target, so a proxy that asks for one gets none.
+@c_fn("mac_tls_challenge_proxy")
+priv fn on_challenge_proxy(_block: u64, _metadata: u64, complete: u64) {
+    provide { std.Unsafe } {
+        provide { Atom, Call } { Call.answer(invoke_of(complete), complete, 0) }
+    }
+}

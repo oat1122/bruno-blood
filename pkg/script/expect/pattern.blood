@@ -1,0 +1,144 @@
+namespace script.expect
+
+/// What one search may take once its turn has come, and all those of a script together.
+priv const SEARCH: u64 = 250_000_000
+priv const SEARCHES: u64 = 1_000_000_000
+/// A turn that has not come by then never will, because nobody runs `Library.serve`.
+priv const TURN: u64 = 60_000_000_000
+
+priv enum Reply {
+    Begun
+    Found(bool)
+    Broken(str)
+}
+
+priv struct Job {
+    input: str
+    pattern: str
+    reply: std.sync.Sink<Reply>
+}
+
+priv fn dispose(move job: Job) { job.reply.release() }
+
+/// Match off the script thread so cancellation never waits for a backtracking search.
+pub fn Library.serve(lib: Library) {
+    loop {
+        let job = lib.inbox.recv() ?? return
+        respond(move job)
+    }
+}
+
+priv fn respond(move job: Job) {
+    defer dispose(move job)
+    // The script that asked was stopped while it waited.
+    if job.reply.try_send(.Begun) is .Err(_) { return }
+    let _ = job.reply.try_send(looked(job.pattern, job.input))
+}
+
+/// A pattern of a script and the text for it, in the words of the engine.
+priv struct Question {
+    pattern: str
+    input: str
+    /// Whether the search surely ends before anybody can want to stop it.
+    brief: bool
+}
+
+/// `/a.c/i` or only `a.c`, read as JavaScript does.
+priv fn question(raw: str, input: str) -> Question fails { script.engine.Failure } {
+    let (body, flags) = parted(raw)?
+    let read = script.ported.pattern.translated(std.bytes.of_str(body), flags) catch { e => fail unread(body, e) }
+    let own = script.ported.pattern.subject(std.bytes.of_str(input), flags) catch { e => fail unread(body, e) }
+    Question { pattern: if flags.contains("y") { "\\A${read.text}" } else { read.text }, brief: read.simple && own.len() <= 4096, input: own }
+}
+
+priv fn unread(pattern: str, why: script.ported.pattern.Unread) -> script.engine.Failure {
+    match why {
+        .Wrong(_) => script.engine.refusal("รูปแบบ $pattern เขียนไม่ถูก")
+        .Strange(reason) => script.engine.refusal("รูปแบบ $pattern ใช้ที่นี่ไม่ได้: $reason")
+    }
+}
+
+/// The answer of the engine that the checks of a request use as well.
+priv fn looked(pattern: str, input: str) -> Reply from {} {
+    let head = model.contract.ResponseHead { status: 200 }
+    let known = script.check.Known { answer: script.check.answer(head, "", 0, input) }
+    let rows: Vec<model.Assertion> = [.{ expression: "res.url", operator: .Matches, value: "/$pattern/" }]
+    let got = script.check.run(rows, known, { move text => script.check.Filled { text } })
+    let r = got[0]
+    if r.message.is_empty() { .Found(r.status is .Passed) } else { .Broken(r.message.clone()) }
+}
+
+/// Whether `match` finds the pattern in a text. Nothing where the pattern is broken.
+pub fn finds(raw: str, input: str) -> Option<bool> {
+    let q = question(raw, input) catch { script.engine.Failure { .. } => return .None }
+    if looked(q.pattern, q.input) is .Found(yes) { .Some(yes) } else { .None }
+}
+
+/// Close the queue before joining workers.
+pub fn Library.stop(lib: Library) { lib.inbox.close() }
+
+/// Free the queue after the workers return.
+pub fn Library.release(move lib: Library) { lib.inbox.close_drain(dispose) }
+
+/// The pattern without its slashes, and its flags.
+priv fn parted(raw: str) -> (str, str) fails { script.engine.Failure } {
+    if !raw.starts_with("/") { return (raw.clone(), "") }
+    let end = raw.len()
+    while end > 1 && raw.byte(end - 1) != '/' { end -= 1 }
+    if end == 1 { return (raw.clone(), "") }
+    let seen = ""
+    for i in end..raw.len() {
+        let b = raw.byte(i)
+        if !std.text.is_ascii_alpha(b) { fail script.engine.refusal("invalid regular expression flag") }
+        let f = raw[i..i + 1]
+        if seen.contains(f) || !"gimsuyd".contains(f) { fail script.engine.refusal("invalid regular expression flag '$f'") }
+        seen.push(f)
+    }
+    (raw[1..end - 1].clone(), seen)
+}
+
+/// `took` is what the search itself needed, without the wait for its turn.
+priv fn search(lib: Library, run: script.engine.Run, args: [lua.Value], mut took: u64) -> Vec<lua.Value> fails { script.engine.Failure } {
+    let input = args[1].to_str() ?? fail script.engine.refusal("match expects UTF-8 text")
+    let raw = args[2].to_str() ?? fail script.engine.refusal("match expects a pattern")
+    let q = question(raw, input)?
+    if q.brief {
+        let start = std.perf.now_ns()
+        let answer = looked(q.pattern, q.input)
+        took = std.perf.now_ns() - start
+        return match answer {
+            .Found(found) => [.Bool(found)]
+            .Broken(message) => fail script.engine.refusal(message)
+            .Begun => []
+        }
+    }
+    let reply = std.sync.Channel.new<Reply>(2)
+    defer reply.release()
+    let job = Job { input: q.input, pattern: q.pattern, reply: reply.sink() }
+    match lib.inbox.try_send(move job) {
+        .Ok(_) => (),
+        .Err(.Full { item }) | .Err(.Closed { item }) => { dispose(move item); fail exhausted() },
+    }
+    let from = std.perf.now_ns()
+    let limit = TURN
+    let begun = false
+    while !run.stopped() && std.perf.now_ns() - from < limit {
+        match reply.recv_timeout(2_000_000) {
+            .Ok(.Begun) => { from = std.perf.now_ns(); limit = SEARCH; begun = true },
+            .Ok(.Found(found)) => { took = std.perf.now_ns() - from; return [.Bool(found)] },
+            .Ok(.Broken(message)) => { took = std.perf.now_ns() - from; fail script.engine.refusal(message) },
+            .Err(.Closed) => break,
+            .Err(.Timeout) => continue,
+        }
+    }
+    if begun { took = std.perf.now_ns() - from }
+    let failure = exhausted()
+    if run.stopped() { failure.kind = .Cancelled }
+    fail failure
+}
+
+priv fn exhausted() -> script.engine.Failure {
+    let failure = script.engine.refusal("regular expression budget exceeded")
+    failure.kind = .Limit
+    failure
+}

@@ -1,0 +1,78 @@
+namespace request.auth.oauth2
+
+priv fn head_with(status: u16, kind: str) -> model.contract.ResponseHead {
+    model.contract.ResponseHead { status, headers: [.{ name: "content-type", value: kind.clone() }] }
+}
+
+priv fn some_token(move fields: Vec<Field>) -> Token { Token { fields, asked_at: 1_000_000 } }
+
+test "an answer in JSON or as a form becomes a token" {
+    let p = plan(config(.ClientCredentials), mut some_scope())?
+    let json = "{\"access_token\":\"a\\\"b\",\"expires_in\":3600,\"refresh_token\":\"r\",\"more\":{\"x\":[1]},\"none\":null}"
+    let t = answered(p, head_with(200, "application/json"), json, 5)?
+    assert t.get("access_token") == "a\"b" && t.get("expires_in") == "3600" && t.get("more") == "{\"x\":[1]}"
+    assert t.asked_at == 5 && !t.fields.any({ f => f.name == "none" })
+    let form = answered(p, head_with(201, "application/x-www-form-urlencoded; charset=utf-8"), "access_token=a%2Bb&token_type=bearer", 5)?
+    assert form.get("access_token") == "a+b"
+}
+
+test "an answer without a token says why" {
+    let p = plan(config(.ClientCredentials), mut some_scope())?
+    let cases = [
+        (400u16, "{\"error\":\"invalid_client\",\"error_description\":\"who are you\"}", Cause.Refused, "invalid_client: who are you")
+        (200u16, "{\"error\":\"nope\",\"access_token\":\"a\"}", Cause.Refused, "nope")
+        (503u16, "<html>", Cause.Refused, "503"), (200u16, "<html>", Cause.Answer, "access_token"), (200u16, "[]", Cause.Answer, "access_token")
+        (200u16, "{\"access_token\":null}", Cause.Answer, "access_token"), (307u16, "", Cause.Answer, "another address")
+    ]
+    for one in cases {
+        let .Err(no) = try answered(p, head_with(one.0, "text/html"), one.1, 5) else { assert false; return }
+        assert no.cause == one.2 && no.detail.contains(one.3)
+    }
+    p.source = .IdToken
+    assert (try answered(p, head_with(200, ""), "{\"access_token\":\"a\"}", 5)) is .Err(_)
+}
+
+test "a renewal keeps the refresh token unless the server gives a new one" {
+    let old = some_token([field("access_token", "a"), field("refresh_token", "r")])
+    assert renewed(some_token([field("access_token", "b")]), old).get("refresh_token") == "r"
+    assert renewed(some_token([field("access_token", "b"), field("refresh_token", "s")]), old).get("refresh_token") == "s"
+}
+
+test "a token is old when its time is over" {
+    let t = some_token([field("access_token", "a"), field("expires_in", "10")])
+    assert t.is_fresh(1_009_999) && !t.is_fresh(1_010_000)
+    for forever in ["", "soon", "nan", "-1", "1e300"] {
+        assert some_token([field("access_token", "a"), field("expires_in", forever)]).is_fresh(9_000_000_000_000)
+    }
+    assert !some_token([field("expires_in", "0")]).is_fresh(1_000_000)
+}
+
+test "the choice follows the two switches" {
+    let p = plan(config(.ClientCredentials), mut some_scope())?
+    let old = some_token([field("access_token", "a"), field("refresh_token", "r"), field("expires_in", "1")])
+    let plain = some_token([field("access_token", "a"), field("expires_in", "1")])
+    let late = 2_000_000i64
+    assert choose(p, .Some(old.clone()), 1_000_000) is .Use(_)
+    assert choose(p, .Some(old.clone()), late) is .Fetch && choose(p, .None, late) is .Fetch
+    p.auto_refresh = true
+    assert choose(p, .Some(old.clone()), late) is .Refresh(_) && choose(p, .Some(plain.clone()), late) is .Fetch
+    assert after_refresh(p, old) is .Fetch
+    p.auto_fetch = false
+    assert choose(p, .None, late) is .Bare && choose(p, .Some(plain.clone()), late) is .Use(_) && after_refresh(p, old) is .Use(_)
+    p.source = .IdToken
+    assert choose(p, .Some(plain.clone()), 1_000_000) is .Bare
+}
+
+test "a token survives the Keychain, and anything else is not a token" {
+    let t = some_token([field("access_token", "ก\"\\\n"), field("expires_in", "3600")])
+    let .Some(back) = Token.unpack(t.pack()) else { assert false; return }
+    assert back.asked_at == t.asked_at && back.fields.len() == 2 && back.get("access_token") == "ก\"\\\n"
+    for text in ["", "x", "[]", "{\"asked_at\":1}", "{\"asked_at\":1,\"fields\":{}}", "{\"fields\":{\"access_token\":\"a\"}}"] {
+        assert Token.unpack(model.Secret.new(text.clone())) is .None
+    }
+}
+
+test "only what is secret in a token is called secret" {
+    let t = some_token([field("access_token", "a"), field("token_type", "Bearer"), field("id_token", "i"), field("refresh_token", "")])
+    assert t.secrets() == [model.Secret.new("a"), model.Secret.new("i")]
+}

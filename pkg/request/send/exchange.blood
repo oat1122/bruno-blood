@@ -1,0 +1,144 @@
+namespace request.send
+
+/// One exchange to make on this worker.
+@derive(Copy)
+priv struct Step {
+    request: view model.contract.WireRequest
+    /// The request before a signature went into its address or its body.
+    before: Option<view model.contract.WireRequest> = .None
+    /// The headers of the request with the cookies of the moment.
+    headers: view Vec<model.contract.Header>
+    id: u64
+    /// Decides which answers lead to another address; without it every answer is shown.
+    trail: Option<view request.redirect.Trail> = .None
+    /// Whether a Digest challenge will be answered.
+    sign_in: bool = false
+    ntlm: Option<view NtlmLeg> = .None
+    /// Keeps the exchange from whoever reads the send.
+    quiet: bool = false
+    /// Somebody watches: an event stream has no time limit once it has begun.
+    lasting: bool = false
+    /// The longest body that may go out.
+    most: u64 = std.u64.MAX
+}
+
+/// How one exchange went.
+priv struct Passage {
+    url: str = ""
+    /// The headers as they were written, or as asked for when nothing was.
+    asked: Vec<model.contract.Header> = []
+    asked_size: u64 = 0
+    /// The body that a signature went into, in place of the one of the request.
+    swapped: Option<Vec<u8>> = .None
+    head: Option<model.contract.ResponseHead> = .None
+    turn: request.redirect.Turn = .Stay
+    challenged: bool = false
+    probe: bool = false
+    unsent: bool = false
+    /// Only of an answer nobody has been shown.
+    body: Vec<u8> = []
+    size: u64 = 0
+    wire_size: u64 = 0
+    trailers: Vec<model.contract.Header> = []
+    failure: Option<model.contract.Failure> = .None
+    timing: model.contract.Timing = model.contract.Timing {}
+    log: Vec<model.contract.LogLine> = []
+}
+
+priv fn exchange(mut c: net.h1.Client, post: Post, step: Step) -> Passage
+    needs { net.r#loop.Transport, std.sys.Net, std.sys.Poll, std.sys.Fs, std.tasks.Tasks } {
+    let began = std.perf.now_ns()
+    let out = Passage { url: step.request.url.clone(), asked: step.headers.to_owned() }
+    post.trace.with { mut t => begin(mut t, step.id, step.quiet) }
+    if (try pass(mut c, post, step, mut out)) is .Err(failure) { out.failure = .Some(failure) }
+    out.timing.total = std.perf.now_ns() - began
+    out
+}
+
+priv fn pass(mut c: net.h1.Client, post: Post, step: Step, mut out: Passage)
+    needs { net.r#loop.Transport, std.sys.Net, std.sys.Poll, std.sys.Fs, std.tasks.Tasks } fails { model.contract.Failure } {
+    let to = address(step.request.url, step.request.options)?
+    if step.ntlm is .Some(auth) { ntlm_key(mut to.key, auth.identity) }
+    let way = way_of(post.hub, step.request.options, to)?
+    out.url = to.text.clone()
+    let body = if step.request.body is .Whole(.Bytes(_)) { Load {} } else { load(step.request.body)? }
+    let memory: [u8] = if step.request.body is .Whole(.Bytes(data)) { data }
+        else if body.pieces.len() == 1 && body.pieces[0] is .Bytes(data) { data } else { "" }
+    out.asked_size = if body.from_disk { body.size } else { memory.len }
+    if out.asked_size > step.most {
+        fail model.contract.Failure { kind: .InvalidRequest, detail: "The body has ${out.asked_size} bytes, more than the ${step.most / 1_048_576} MB that this request may send." }
+    }
+    let length = "${out.asked_size}"
+    let login = if step.ntlm.is_some() || to.login.is_empty() { "" } else { "Basic ${std.enc.base64_str(to.login, .Standard)}" }
+    let headers = lines(step.headers, login)
+    let whole_address = to.via is .Some(v) && !v.tunnel
+    let host = to.text[std.bytes.find(to.text, 0, to.text.len(), "://") + 3..].clone()
+    host = host[..std.bytes.find_byte(host, 0, host.len(), 47)].clone()
+    let pass_word = if to.via is .Some(v) && whole_address { v.server.authorization() } else { "" }
+    if whole_address && !has(step.headers, "host") { headers.insert(0, .{ name: "Host", value: host }) ?? {} }
+    if !pass_word.is_empty() && !has(step.headers, "proxy-authorization") {
+        headers.push(net.h1.Header { name: "Proxy-Authorization", value: pass_word })
+    }
+    if body.from_disk && !has(step.headers, "transfer-encoding") && !has(step.headers, "content-length") {
+        headers.push(net.h1.Header { name: "Content-Length", value: length })
+    }
+    let limit = if step.request.options.timeout_ms == 0 { std.u64.MAX }
+        else { step.request.options.timeout_ms.saturating_mul(1_000_000) }
+    let request = net.h1.Request {
+        key: to.key.clone(), via: to.via.clone(), method: step.request.method.text().to_owned(), target: to.target.clone(), headers
+        body: if body.from_disk { .Chunks } else if step.request.body is .Empty { .Empty } else { .Memory(memory) }
+        connect_ns: std.u64.MAX, timeout_ns: limit, lasting: step.lasting
+    }
+    let options = step.request.options.clone()
+    if whole_address {
+        // The certificate of the person is for the target, not for the proxy.
+        options.certificate = .None
+        options.passphrase = model.Secret.new("")
+    }
+    post.trace.with { mut t =>
+        t.phase = .Resolve
+        t.body = out.asked_size
+        t.secure = to.key.scheme == .Https || (to.via is .Some(v) && v.tunnel)
+        if to.via is .Some(v) { t.proxy = v.server.text() }
+        t.tunnel = !whole_address
+    }
+    let heard = std.sync.Mutex.new(Answer { quiet: step.quiet })
+    let deadline = std.u64.checked_add(std.perf.now_ns(), limit) ?? std.u64.MAX
+    let (outcome, unread) = carry_out(mut c, post, Outgoing { request, body, step, heard, deadline }, options, way)
+    let end = std.perf.now_ns()
+    let answer = std.sync.Mutex.into_inner(move heard)
+    if outcome.fault is .None { close_body(mut answer, post, if answer.lasting { std.u64.MAX } else { deadline }, outcome.bytes) }
+    if answer.charset is .Some(name) && !aside(answer) && !answer.body.is_empty() {
+        tell(post, .Body(transcode(std.mem.take(mut answer.body), name)))
+    }
+    out.failure = verdict(post, outcome, answer.failure, unread).map { move f => by_proxy(to.via, f) }
+    if outcome.fault is .Some(.Upload) && end >= deadline && !stopped(post) {
+        out.failure = .Some(explain(.Timeout, .Send))
+    }
+    if out.failure is .None && to.via is .Some(v) && whole_address && answer.head.status == 407 {
+        out.failure = .Some(.{ kind: .Proxy, phase: .Receive, detail: net.proxy.unknown(v.server) })
+    }
+    describe(post, request)
+    measured(mut out, post, outcome, end)
+    if outcome.mixed {
+        out.log.push(.{ at: out.timing.total, kind: .Info, text: "พบทั้ง Content-Length และ Transfer-Encoding จึงอ่านแบบ chunked และปิดการเชื่อมต่อ" })
+    }
+    out.unsent = outcome.accepted == 0
+    out.head = if answer.complete { .Some(move answer.head) } else { .None }
+    out.turn = move answer.turn
+    out.challenged = answer.challenged
+    out.body = move answer.body
+    out.size = answer.size
+    out.trailers = move answer.trailers
+}
+
+/// The `login` of the address counts only when nothing else signs the request in.
+pub fn lines(headers: Vec<model.contract.Header>, login: str) -> Vec<net.h1.Header> {
+    let out = [net.h1.Header { name: h.name, value: h.value } for h in headers]
+    if !login.is_empty() && !has(headers, "authorization") { out.push(net.h1.Header { name: "Authorization", value: login }) }
+    out
+}
+
+priv fn has(headers: Vec<model.contract.Header>, name: str) -> bool {
+    headers.any { h => std.text.eq_ignore_ascii_case(h.name, name) }
+}

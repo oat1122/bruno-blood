@@ -1,0 +1,100 @@
+namespace mac.tls
+
+priv const TLS12: u16 = 0x0303
+priv const TLS13: u16 = 0x0304
+
+/// The host without the brackets of an IPv6 address and without a closing dot.
+priv fn bare(host: str) -> str {
+    let from: u64 = if host.starts_with("[") { 1 } else { 0 }
+    let to = if host.ends_with("]") || host.ends_with(".") { host.len() - 1 } else { host.len() }
+    if from < to { host[from..to].clone() } else { host.clone() }
+}
+
+priv fn is_address(host: str) -> bool { host.contains(":") || (try std.sys.SocketAddr.parse_ip(host, 1)) is .Ok(_) }
+
+/// The address as an endpoint, so that the framework has no name to look up.
+priv fn endpoint(target: std.sys.SocketAddr) -> u64 needs { Nw } {
+    let raw: Vec<u8> = []
+    match target {
+        .V4 { ip, port } => {
+            // struct sockaddr_in: length, AF_INET, port, address, padding
+            raw.append_move([16, 2, (port / 256).to_u8(), (port % 256).to_u8()])
+            for b in ip.octets() { raw.push(b) }
+            for _ in 0u64..8 { raw.push(0) }
+        }
+        .V6 { ip, port, scope_id } => {
+            // struct sockaddr_in6: length, AF_INET6, port, flow, address, scope in the order of this machine
+            raw.append_move([28, 30, (port / 256).to_u8(), (port % 256).to_u8(), 0, 0, 0, 0])
+            for b in ip.octets() { raw.push(b) }
+            for shift in [0u32, 8, 16, 24] { raw.push((scope_id >> shift & 255).to_u8()) }
+        }
+    }
+    Nw.address(raw)
+}
+
+/// The blocks that judge a certificate and answer the wish for one.
+@derive(Copy)
+priv struct Judges { verify: u64, challenge: u64 }
+
+/// The protocols the server may choose from, the one we like best first.
+@derive(Copy)
+priv struct Offer { h2: bool = false, h1: bool = true }
+
+priv fn offer_of(options: model.contract.WireOptions) -> Offer {
+    match options.version {
+        .Http2 => .{ h2: true, h1: false }
+        .Auto | .Inherit => .{ h2: options.offer_h2 }
+        .Http1 => .{}
+    }
+}
+
+priv fn tls_options(host: str, queue: u64, judges: Judges, offer: Offer) -> u64 needs { Nw, Sec, Atom } {
+    let options = Nw.tls_options()
+    let sec = Nw.tls_sec_options(options)
+    defer Sec.release(sec)
+    Sec.min_version(sec, TLS12)
+    Sec.max_version(sec, TLS13)
+    if offer.h2 { Sec.alpn(sec, c"h2") }
+    if offer.h1 { Sec.alpn(sec, c"http/1.1") }
+    Sec.tickets(sec, true)
+    if !is_address(host) {
+        provide { std.mem.Arena } {
+            if (try std.ffi.CStr.from_str(host)) is .Ok(name) { Sec.server_name(sec, name) }
+        }
+    }
+    Sec.verify_with(sec, judges.verify, queue)
+    Sec.challenge_with(sec, judges.challenge, queue)
+    options
+}
+
+/// What lies above TCP. An empty host means no TLS there.
+@derive(Copy)
+priv struct Layers { proxy: view str, tunnel: bool, host: view str, offer: Offer }
+
+/// TCP, then the protocol that notes when TCP is up, then TLS. With a tunnel: TCP, TLS with an https proxy, the talk with
+/// the proxy, TLS with the target. The endpoint is final: no proxy of the system is asked first.
+priv fn stack(cell: u64, realm: Realm, layers_of: Layers, queue: u64) -> u64 needs { Nw, Sec, Atom } {
+    let parameters = Nw.parameters()
+    Nw.direct(parameters, true)
+    Nw.use_context(parameters, realm.context)
+    let layers = Nw.copy_stack(parameters)
+    defer Nw.release(layers)
+    let tcp = Nw.tcp_options()
+    defer Nw.release(tcp)
+    Nw.no_delay(tcp, true)
+    Nw.transport(layers, tcp)
+    if !layers_of.tunnel || !layers_of.proxy.is_empty() { put(layers, Nw.framer_options(word(cell, FRAMER))) }
+    if !layers_of.proxy.is_empty() {
+        put(layers, tls_options(layers_of.proxy, queue, .{ verify: cell + ON_VERIFY_PROXY, challenge: cell + ON_CHALLENGE_PROXY }, .{}))
+    }
+    if layers_of.tunnel { put(layers, Nw.framer_options(word(cell, TUNNEL_FRAMER))) }
+    if !layers_of.host.is_empty() {
+        put(layers, tls_options(layers_of.host, queue, .{ verify: cell + ON_VERIFY, challenge: cell + ON_CHALLENGE }, layers_of.offer))
+    }
+    parameters
+}
+
+priv fn put(layers: u64, options: u64) needs { Nw } {
+    Nw.above(layers, options)
+    Nw.release(options)
+}

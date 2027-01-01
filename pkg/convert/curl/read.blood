@@ -1,0 +1,151 @@
+namespace convert.curl
+
+/// The request that a cURL command sends, and the options that a request has no place for.
+pub struct Read {
+    request: model.Request
+    lost: Vec<str>
+}
+
+/// What the options said, before it is known what they mean together.
+priv struct Call {
+    method: str = ""
+    url: str = ""
+    headers: Vec<model.Pair> = []
+    dropped: Vec<str> = []
+    data: Vec<Piece> = []
+    json: bool = false
+    parts: Vec<model.Part> = []
+    upload: str = ""
+    query: Vec<str> = []
+    user: Option<str> = .None
+    bearer: str = ""
+    aws: str = ""
+    get: bool = false
+    head: bool = false
+    mode: model.AuthMode = .Basic
+    settings: model.Settings = model.Settings {}
+    lost: Vec<str> = []
+}
+
+/// Whether `text` starts like a cURL command, perhaps with the prompt of the shell in front.
+pub fn is_command(text: str) -> bool {
+    let rest = past_prompt(text)
+    rest.starts_with("curl") && rest.len() > 4 && (is_blank(rest.byte(4)) || rest.starts_with("curl.exe "))
+}
+
+/// `None` when it is no cURL command, or when it has no address.
+pub fn read(text: str) -> Option<Read> {
+    if !is_command(text) { return .None }
+    let all = words_of(past_prompt(text))
+    let call = Call {}
+    let at: u64 = 1
+    while at < all.len() {
+        let word = all[at].clone()
+        at += 1
+        if word.starts_with("--") {
+            let meaning = long(word[2..])
+            if meaning is .Next { break }
+            let value = ""
+            if takes_value(meaning) {
+                if at == all.len() { break }
+                value = all[at].clone()
+                at += 1
+            }
+            take(mut call, meaning, word, value)
+        } else if word.starts_with("-") && word.len() > 1 {
+            // Several letters in one word; the first that has a value gets the rest of it.
+            let i: u64 = 1
+            while i < word.len() {
+                let letter = word.byte(i)
+                let option = if std.text.is_ascii_alnum(letter) { "-${word[i..i + 1]}" } else { "" }
+                i += 1
+                let meaning = short(letter)
+                if meaning is .Next { return finish(move call) }
+                let value = ""
+                if takes_value(meaning) {
+                    if i < word.len() && word.is_char_boundary(i) { value = word[i..].clone() }
+                    else if at < all.len() { value = all[at].clone(); at += 1 }
+                    else { return finish(move call) }
+                    i = word.len()
+                }
+                take(mut call, meaning, option, value)
+            }
+        } else { take(mut call, .Url, "", word) }
+    }
+    finish(move call)
+}
+
+priv fn past_prompt(text: str) -> view str from { text } {
+    let rest = std.text.trim_view(text)
+    for prompt in ["$ ", "% ", "# "] { if rest.starts_with(prompt) { return std.text.trim_start_view(rest[2..]) } }
+    rest
+}
+
+priv fn take(mut call: Call, meaning: Meaning, option: str, value: str) {
+    match meaning {
+        .Method => call.method = value.clone()
+        .Url => if call.url.is_empty() { call.url = value.clone() } else { call.lost.push("URL ที่สอง") }
+        .Header => add_header(mut call, value)
+        .Agent => add_header(mut call, "User-Agent:$value")
+        .Referer => add_header(mut call, "Referer: ${value.replace(";auto", "")}")
+        .Cookie => if value.contains("=") { add_cookie(mut call, value) } else { call.lost.push(option.clone()) }
+        .Range => add_header(mut call, "Range: bytes=$value")
+        .Data => call.data.push(if value.starts_with("@") { .File(value[1..].clone()) } else { .Text(value.clone()) })
+        .Raw => call.data.push(.Text(value.clone()))
+        .Encoded => if encoded(value) is .Some(text) { call.data.push(.Text(move text)) } else { call.lost.push(option.clone()) }
+        .Json => {
+            call.json = true
+            call.data.push(if value.starts_with("@") { .File(value[1..].clone()) } else { .Text(value.clone()) })
+        }
+        .Form => if part(value) is .Some(p) { call.parts.push(move p) } else { call.lost.push(option.clone()) }
+        .FormText => if (try std.text.split_once(value, "=")) is .Ok(p) { call.parts.push(.{ name: p.before.clone(), value: .Text(p.after.clone()) }) }
+        .Upload => call.upload = value.clone()
+        .Query => if encoded(value) is .Some(text) { call.query.push(move text) } else { call.lost.push(option.clone()) }
+        .User => call.user = .Some(value.clone())
+        .Bearer => call.bearer = value.clone()
+        .Aws => { call.aws = value.clone(); call.mode = .AwsV4 }
+        .MaxTime => if (try std.num.parse_f64(value)) is .Ok(seconds) && seconds > 0.0 && seconds < 1e9 { call.settings.timeout = .Millis((seconds * 1000.0).to_u64()) }
+        .MaxRedirects => {
+            let limit: Option<u64> = try std.num.parse_u64(value)
+            if limit is .Some(n) { call.settings.max_redirects = std.num.min(n, 1000).to_u32() }
+        }
+        .Get => call.get = true
+        .Head => call.head = true
+        .Digest => call.mode = .Digest
+        .Ntlm => call.mode = .Ntlm
+        .Lost | .LostSwitch => if !call.lost.contains(option) { call.lost.push(option.clone()) }
+        .Skip | .Switch | .Next => {}
+    }
+}
+
+priv fn finish(move call: Call) -> Option<Read> {
+    if call.url.is_empty() { return .None }
+    let r = model.Request {}
+    r.auth = sign_in(mut call)
+    r.settings = call.settings.clone()
+    r.settings.omit_headers = call.dropped.clone()
+    if call.get {
+        for piece in call.data { match piece { .Text(text) => call.query.push(text.clone()), .File(_) => call.lost.push("-d @") } }
+        call.data = []
+    }
+    r.url = address(call.url, call.query)
+    let has_body = !call.data.is_empty() || !call.parts.is_empty()
+    r.method = if !call.method.is_empty() { model.Method.from_text(call.method) }
+        else if call.head { .Head }
+        else if !call.upload.is_empty() { .Put }
+        else if has_body { .Post }
+        else { .Get }
+    r.body = body(mut call)
+    r.headers = move call.headers
+    .Some(Read { request: move r, lost: move call.lost })
+}
+
+/// cURL itself takes `http` when nothing is said.
+priv fn address(url: str, query: Vec<str>) -> str {
+    let out = if url.contains("://") || url.starts_with("{{") { url.clone() } else { "http://$url" }
+    if query.is_empty() { return out }
+    let hash = convert.find_open(out, 0, out.len(), ['#'])
+    let before = out[..hash].clone()
+    let sep = if convert.find_open(before, 0, before.len(), ['?']) == before.len() { "?" } else if before.ends_with("?") || before.ends_with("&") { "" } else { "&" }
+    "$before$sep${std.text.join(query, "&")}${out[hash..]}"
+}

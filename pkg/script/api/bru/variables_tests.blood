@@ -1,0 +1,117 @@
+namespace script.api.bru
+
+test "empty variable name" {
+    let f = fixture()?
+    let s = empty()
+    provide { std.tasks.PoolTasks } {
+        assert script_text(f, mut s, "bru.setVar('',1)")? == "run.lua:1: Creating a variable without specifying a name is not allowed."
+        assert s.outcome.changes.is_empty()
+    }
+}
+
+test "Bruno setters, getters and deletion at every writable level" {
+    let f = fixture()?
+    let s = empty()
+    s.context.environment = "Local"
+    s.context.global_environment = "Shared"
+    provide { std.tasks.PoolTasks } {
+        assert script_text(f, mut s, r#"
+for _,scope in ipairs({'','Env','GlobalEnv','Collection'}) do
+  local key=scope..'Var'
+  local set,get,has,del=bru['set'..key],bru['get'..key],bru['has'..key],bru['delete'..key]
+  local all,clear=bru['getAll'..key..'s'],bru['deleteAll'..key..'s']
+  assert(not has('x') and get('x')==nil)
+  for _,n in ipairs({'','space here','!','[]','x\n','@','a/b','a\000b','ไทย',string.char(255)}) do
+    assert(not pcall(set,n,1))
+  end
+  set('hasOwnProperty','first') set('b.c-_1',true) set('__proto__',null) set('x',{count=2})
+  local value=get('x') value.count=3 assert(get('x').count==2) set('x',value)
+  assert(has('b.c-_1') and get('b.c-_1') and get('x').count==3 and get('__proto__')==null)
+  del('missing') del('x')
+  local t=all()
+  assert(json.encode(t)=='{"hasOwnProperty":"first","b.c-_1":true,"__proto__":null}')
+  t.hasOwnProperty='copy' assert(get('hasOwnProperty')=='first')
+  clear() clear() assert(json.encode(all())=='{}')
+end
+assert(not pcall(bru.getVar,'bad key'))
+assert(bru.getEnvName()=='Local' and bru.getEnvVar('__name__')=='Local')
+bru.deleteEnvVar('__name__') assert(bru.hasEnvVar('__name__'))
+bru.setGlobalEnvVar('__name__','ignore') bru.deleteGlobalEnvVar('__name__')
+assert(not bru.hasGlobalEnvVar('__name__') and bru.getGlobalEnvVar('__name__')==nil)
+assert(bru.getGlobalEnvName()=='Shared')
+"#)? == ""
+    }
+    assert s.outcome.changes.len() == 36 && s.clears.len() == 8
+    assert s.clears[0].start == 6 && s.clears[0].count == 3 && !s.clears[0].keep
+    assert s.clears[2].level == .Environment && s.clears[2].keep && s.clears[2].start == 15
+    assert s.outcome.changes[0].level == .Runtime && !s.outcome.changes[0].keep
+    assert s.outcome.changes[5].value == .None && s.outcome.changes[5].name == "x"
+    assert s.outcome.changes[9].level == .Environment && s.outcome.changes[9].keep
+}
+
+test "a variable that is set to nil is gone, and one that is set to null stays" {
+    let f = fixture()?
+    let s = empty()
+    provide { std.tasks.PoolTasks } {
+        assert script_text(f, mut s, r#"
+bru.setVar('a',1) bru.setVar('a',nil) bru.setEnvVar('b',nil) bru.setVar('c',null)
+assert(not bru.hasVar('a') and bru.getVar('a')==nil and bru.getEnvVar('b')==nil and bru.getVar('c')==null)
+assert(not pcall(bru.setVar,'a'))
+"#)? == ""
+    }
+    assert s.outcome.changes.len() == 3 && s.outcome.changes[1].value == .None
+}
+
+test "getVar precedence, nested template inputs and process isolation" {
+    let s = empty()
+    let f = fixture()?
+    for level in [model.contract.VarLevel.Global,.Collection,.Environment,.Folder,.Request,.Oauth2,.Runtime,.Prompt,.Process] {
+        let word = "$level"
+        s.context.layers.push(.{ level, variables: [.{ name: "x", value: word.clone() }] })
+        if level != .Process {
+            provide { std.tasks.PoolTasks } { assert script_text(f, mut s, "assert(bru.getVar('x')=='$word')")? == "" }
+        }
+    }
+    provide { std.tasks.PoolTasks } {
+        assert script_text(f, mut s, r#"
+assert(bru.getVar("x")=="VarLevel.Prompt" and bru.getFolderVar("x")=="VarLevel.Folder")
+assert(bru.getRequestVar("x")=="VarLevel.Request" and bru.getProcessEnv("x")=="VarLevel.Process")
+assert(bru.getGlobalEnvName()==nil and bru.getEnvName()==nil)
+bru.setVar('hello','a"b')
+bru.setEnvVar('greet','hi {{hello}}')
+assert(bru.getEnvVar('greet')=='hi a"b' and bru.getAllEnvVars().greet=='hi {{hello}}')
+assert(bru.interpolate('say {{hello}}')=='say a"b')
+assert(bru.interpolate({nested={'{{hello}}',null}}).nested[1]=='a"b')
+bru.setVar('loop','{{loop}}')
+assert(bru.getVar('loop')=='{{loop}}')
+"#)? == ""
+    }
+}
+
+test "unchanged digits and JSON markers between scripts" {
+    let f = fixture()?
+    let s = empty()
+    let records = r#"[9007199254740993,0.1234567890123456789,{"\u0000":1},{"\u0000":0},false,null,[],{}]"#
+    s.response = .Some(.{ head: .{ status: 200 }, body: std.bytes.of_str(records) })
+    provide { std.tasks.PoolTasks } {
+        assert script_text(f, mut s, "bru.setVar('x',res.body) bru.setVar('num',res.body[1])")? == ""
+        assert script_text(f, mut s, "assert(json.encode(bru.getVar('x'))==[=[$records]=]) assert(tostring(bru.getVar('num'))=='9007199254740993')")? == ""
+    }
+    assert s.outcome.changes[1].data_type == .Number
+}
+
+test "1 MiB value and bounded journal across overwrites" {
+    let s = empty()
+    let f = fixture()?
+    provide { std.tasks.PoolTasks } {
+        assert script_text(f, mut s, r#"
+local block=string.rep("a",1048576)
+bru.setVar("a",block)
+assert(bru.getVar("a")==block and not pcall(bru.setVar,"a",block.."b"))
+for i=2,7 do bru.setVar("a",string.rep("b",1048575)..i) end
+assert(not pcall(bru.setVar,"a",block))
+assert(bru.getVar("a"):sub(-1)=="7")
+"#)? == ""
+    }
+    assert s.outcome.changes.len() == 7
+}

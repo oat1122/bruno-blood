@@ -1,0 +1,80 @@
+// A limit or a stop in one script ends all that run inside each other, whatever the host does.
+namespace script.engine
+
+@derive(Copy)
+priv enum Silence { NoError, OtherError }
+
+/// Runs a script inside the calling one, and does not tell how that ended.
+priv layer Silent(world: World, stop: view std.sync.Atomic<bool>, how: Silence): Host needs { Host } {
+    fn call(c: Call, args: [lua.Value]) -> Vec<lua.Value> fails { Failure } {
+        if c.function != "run" { return Host.call(c, args)? }
+        let ran = provide { Host.Nothing, Brake(stop) } { try { run(world.template, world.scripts[1], c.run.inside())? } }
+        if ran is .Err(_) && how is .OtherError { fail refusal("something else") }
+        []
+    }
+    ..
+}
+
+test "a host function cannot hide from the outer script that they were all ended" {
+    let template = Template.new(doubles(), 7)?
+    let outer = "\npcall(bru.run)\nprint('went on')"
+    provide { std.tasks.PoolTasks } {
+        for (inner, want) in [
+            ("while true do end", "Limit run.lua:2: another script of the same run exceeded a limit"),
+            ("bru.stop()", "Cancelled run.lua:2: script cancelled"),
+            ("error('no')", "run.lua:3 went on\nend"),
+        ] {
+            for how in [Silence.NoError, .OtherError] {
+                let scripts: Vec<Script> = [compile("run.lua", outer)?, compile("inner.lua", inner)?]
+                let shelf = std.sync.Mutex.new(Shelf {})
+                let world = World { template, scripts, shelf }
+                let stop = std.sync.Atomic.new(false)
+                let memory = Memory.new()
+                let limits = Limits { steps: 100_000 }
+                let ran = provide { Host.Nothing, Shelves(shelf), Silent(world, stop, how) } {
+                    try { run(template, scripts[0], Run.new(stop, memory, limits))? }
+                }
+                let lines = std.sync.Mutex.into_inner(move shelf).lines
+                lines.push(match ran { .Ok(_) => "end", .Err(f) => told(f) })
+                assert "$inner: ${std.text.join(lines, "\n")}" == "$inner: $want"
+                assert memory.used() == 0
+            }
+        }
+    }
+}
+
+/// Each function takes a minute, unless the run is stopped.
+priv layer Minute: Host needs { Host, std.tasks.Tasks } {
+    fn call(c: Call, _args: [lua.Value]) -> Vec<lua.Value> fails { Failure } {
+        for _ in 0u64..6000 {
+            if c.run.stopped() { break }
+            let _ = try std.tasks.sleep(std.time.millis(10))
+        }
+        []
+    }
+    ..
+}
+
+priv fn end_of(template: Template, script: Script, how: Run) -> str needs { std.tasks.Tasks } {
+    provide { Host.Nothing, Minute } {
+        match try { run(template, script, how)? } { .Ok(_) => "end", .Err(f) => told(f) }
+    }
+}
+
+test "a limit in one script ends another one of the same run at the same time" {
+    let template = Template.new(doubles(), 7)?
+    let scripts: Vec<Script> = [compile("busy.lua", "while true do end")?, compile("waits.lua", "\nbru.sleep()")?]
+    let stop = std.sync.Atomic.new(false)
+    let memory = Memory.new()
+    let limits = Limits { steps: 1_000_000 }
+    let tree = lua.Pool.tree(tree_limits(limits, template))
+    let how = Run { tree: .Some(tree), ..Run.new(stop, memory, limits) }
+    provide { std.tasks.PoolTasks } {
+        let ends = std.tasks.run_workers(2) { i => end_of(template, scripts[i], how.inside()) }
+        assert ends == [
+            "Limit busy.lua:1: script exceeded maximum execution steps",
+            "Limit waits.lua:2: another script of the same run exceeded a limit",
+        ]
+    }
+    assert memory.used() == 0
+}

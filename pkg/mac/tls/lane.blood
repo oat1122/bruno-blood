@@ -1,0 +1,114 @@
+/// What one worker shares with the framework: a serial queue for its callbacks and a wake-up its own event
+/// queue can wait for.
+namespace mac.tls
+
+priv const WAKE_KQ: u64 = 0
+/// struct kevent, set up to fire.
+priv const WAKE_EVENT: u64 = 8
+/// Room for the event and the zero `struct timespec` of `calm`.
+priv const WAKE_GOT: u64 = 40
+priv const WAKE_NOW: u64 = 72
+priv const WAKE_BYTES: u64 = 88
+
+/// The tag of the wake-up in the worker's event queue. Connections never have it: they count up from 65536.
+priv const LANE_TOKEN: std.sys.Token = std.sys.Token { raw: 18446744073709551614 }
+
+priv struct Lane {
+    memory: u64
+    kq: i32
+    queue: u64
+    links: Vec<Link> = []
+    /// Queues of other lanes that connections taken over from them still call back on.
+    abroad: Vec<u64> = []
+    /// Cells whose connection the framework has not let go of yet, and cells ready for a new one.
+    leaving: Vec<u64> = []
+    spare: Vec<u64> = []
+    realms: Vec<Realm> = []
+    watched: bool = false
+    /// The question to a proxy script that was not answered yet; 0 = none.
+    asked: u64 = 0
+    watch: mac.proxy.Watch = mac.proxy.Watch {}
+}
+
+priv fn open_lane() -> std.sync.Mutex<Lane> needs { Disp, Heap, Atom } {
+    let memory = Heap.calloc(1, WAKE_BYTES)
+    let kq = Heap.kqueue()
+    set(memory, WAKE_KQ, kq.to_u64())
+    // struct kevent: ident 1, then EVFILT_USER with EV_ADD | EV_CLEAR; afterwards NOTE_TRIGGER
+    set(memory, WAKE_EVENT, 1)
+    set(memory, WAKE_EVENT + 8, 0x0021FFF6)
+    let _ = Heap.kevent(kq, memory + WAKE_EVENT, 1, 0, 0, 0)
+    set(memory, WAKE_EVENT + 8, 0x010000000000FFF6)
+    std.sync.Mutex.new(Lane { memory, kq, queue: Disp.queue(c"bruno.tls", 0) })
+}
+
+/// Wakes the worker of `lane`, from any thread. A connection between two workers has no lane.
+priv fn wake(lane: u64) needs { Atom, Heap } {
+    if lane == 0 { return }
+    let _ = Heap.kevent(word(lane, WAKE_KQ).to_i32(), lane + WAKE_EVENT, 1, 0, 0, 0)
+}
+
+/// Takes the wake-up back. What it announced has to be looked for after this.
+priv fn calm(lane: Lane) needs { Heap } {
+    let _ = Heap.kevent(lane.kq, 0, 0, lane.memory + WAKE_GOT, 1, lane.memory + WAKE_NOW)
+}
+
+/// Lets the worker's own event queue wake up for this lane, only while it has connections.
+priv fn listen(mut lane: Lane, mut queue: std.sys.Poller) needs { std.sys.Poll } fails { std.sys.IoError } {
+    if lane.watched { return }
+    std.sys.Poll.register(mut queue, lane.kq, LANE_TOKEN, std.sys.Interest.of(.Readable))?
+    lane.watched = true
+}
+
+priv fn ignore(mut lane: Lane, mut queue: std.sys.Poller) needs { std.sys.Poll } {
+    if !lane.watched || !lane.links.is_empty() { return }
+    std.sys.Poll.deregister(mut queue, lane.kq) ?? ()
+    lane.watched = false
+}
+
+/// Takes back the cells of connections the framework has let go of.
+priv fn sweep(mut lane: Lane) needs { Nw, Sec, Cf, Disp, Atom, Heap } {
+    let i: u64 = 0
+    while i < lane.leaving.len() {
+        let cell = lane.leaving[i]
+        if !is_over(cell) {
+            i += 1
+            continue
+        }
+        clear_cell(cell)
+        let _ = lane.leaving.try_remove(i)
+        lane.spare.push(cell)
+    }
+}
+
+priv const PATIENCE_NS: u64 = 2_000_000_000
+
+/// Ends every connection and waits until the framework has let go of all of them. If one hangs, everything a
+/// late callback could still touch stays allocated.
+priv fn close_lane(shared: std.sync.Mutex<Lane>) needs { System } {
+    shared.with { mut lane =>
+        while (try lane.links.pop()) is .Ok(link) { lane.leaving.push(hang_up(link)) }
+        for cell in lane.leaving { Nw.cut(word(cell, RAW)) }
+        let limit = std.perf.now_ns() + PATIENCE_NS
+        sweep(mut lane)
+        while !lane.leaving.is_empty() && std.perf.now_ns() < limit {
+            // struct timespec: 10 ms, so that a lost wake-up costs little
+            set(lane.memory, WAKE_NOW + 8, 10_000_000)
+            calm(lane)
+            sweep(mut lane)
+        }
+        mac.proxy.close_watch(lane.watch)
+        mac.proxy.forget(std.mem.take(mut lane.asked))
+        for realm in lane.realms { release_realm(realm) }
+        lane.realms.clear()
+        if !lane.leaving.is_empty() { return }
+        Disp.sync(lane.queue, 0, Ours.nothing())
+        Disp.release(lane.queue)
+        for queue in lane.abroad {
+            Disp.sync(queue, 0, Ours.nothing())
+            Disp.release(queue)
+        }
+        let _ = Heap.close(lane.kq)
+        Heap.free(lane.memory)
+    }
+}

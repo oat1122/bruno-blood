@@ -1,0 +1,230 @@
+namespace store.disk
+
+/// The real disk: provide it where a program or test starts, inside a `provide` that has a `Trash`.
+pub bundle Disk = { LibSystem, Renames.Mac, Volume }
+
+/// The disk on top of `Renames`. A written file is on stable storage before the call returns, and a crash at any moment
+/// leaves the old or the new content, never half of it. It keeps no plans; `Journal` does.
+pub layer Volume: model.contract.Files needs { std.sys.Fs, Trash, Renames } {
+    let roots: Shared<Mutex<Vec<Root>>> = Shared.new_mutex([])
+    let hollow: Shared<Mutex<std.SecureMap<str, bool>>> = no_files()
+    let locks: Shared<Mutex<Vec<Lock>>> = Shared.new_mutex([])
+    defer drop_locks(locks)
+
+    fn read(path: str) -> Vec<u8> fails { model.contract.FileError } {
+        let place = way(roots, path, .Above)?
+        let got = try read_at(place)
+        let empty = got is .Ok(content) && content.is_empty()
+        hollow.with_mutex { mut all => if empty { all.insert(path.clone(), true) } else if !all.is_empty() { let _ = all.remove(path) } }
+        match got { .Ok(content) => content, .Err(e) => fail refused(e, path) }
+    }
+    fn was_empty(path: str) -> bool { hollow.with_mutex { mut all => all.contains(path) } }
+    fn write(path: str, content: [u8]) fails { model.contract.FileError } {
+        let place = way(roots, path, .Above)?
+        let there = at(place, path)?
+        if there is .Some(stat) { only_file(stat, path)? }
+        // The one that is replaced can be made again or typed again, so this may wait less for the disk.
+        let mode: Option<u16> = if there is .Some(stat) { .Some(stat.mode) } else { .None }
+        try { publish_over(stage(place, mode, content, there.is_none())?, place)? } catch { e => fail refused(e, path) }
+        settle_folder(place)
+    }
+    fn create(path: str, content: [u8]) fails { model.contract.FileError } {
+        let place = way(roots, path, .None)?
+        let light = is_gathered(locks, place)
+        if !light && at(place, path)?.is_some() { fail failure(.Exists, path, "") }
+        try {
+            // Nobody looks there yet, so it need not appear whole.
+            let hidden = if light { put_down(place, content)?; place.clone() } else { stage(place, .None, content, true)? }
+            made(locks, place, hidden)
+            if light { touch(locks, place, place) } else { publish(hidden, place)? }
+        } catch { e => fail refused(e, path) }
+        settle(locks, place, place, light)
+    }
+    fn replace(path: str, was: [u8], content: [u8]) fails { model.contract.FileError } {
+        let place = way(roots, path, .None)?
+        let mode = expect(place, path, was)?
+        let ending = try {
+            let hidden = stage(place, .Some(mode), content, true)?
+            made(locks, place, hidden)
+            exchange(hidden, place, was, only_at(locks, place), content.to_vec())?
+        } catch { e => fail refused(e, path) }
+        settle(locks, place, place, false)
+        whole(ending, path)?
+    }
+    fn supersede(path: str, content: [u8]) fails { model.contract.FileError } {
+        let place = way(roots, path, .None)?
+        let there = at(place, path)?
+        let only = only_at(locks, place)
+        if there.is_some() != only.is_some() { fail failure(if there.is_some() { .Exists } else { .NotFound }, path, "") }
+        if there is .Some(stat) { only_file(stat, path)? }
+        let hidden = try { stage(place, if there is .Some(stat) { .Some(stat.mode) } else { .None }, content, true)? } catch { e => fail refused(e, path) }
+        let id = Renames.look(hidden)?.inode catch { e => fail refused(e, path) }
+        errdefer discard_own(hidden, id)
+        if there.is_some() {
+            // A volume that cannot say whether a name is free shows that here, while the old one is still at its place.
+            let free = spare(place)
+            try { Renames.place(hidden, free)? } catch { e => fail refused(e, path) }
+            hidden = free
+        }
+        made(locks, place, hidden)
+        if there.is_some() { throw_away(place, path, only)? }
+        try { Renames.place(hidden, place)? } catch {
+            e => fail if there.is_none() { refused(e, path) } else { failure(.Other, path, "the old one is in the Trash, but no new one could be made: ${e.kind.message()}") }
+        }
+        settle(locks, place, place, false)
+    }
+    fn remove(path: str, was: [u8]) fails { model.contract.FileError } {
+        let place = way(roots, path, .None)?
+        let _ = expect(place, path, was)?
+        let ending = try { take_out(place, was, only_at(locks, place))? } catch { e => fail refused(e, path) }
+        if !is_gathered(locks, place) { settle_folder(place) }
+        whole(ending, path)?
+    }
+    fn info(path: str) -> Option<model.contract.FileInfo> fails { model.contract.FileError } {
+        let place = try { way(roots, path, .Above)? } catch {
+            model.contract.FileError { kind, .. } if kind is .NotFound => return .None
+            e => fail e
+        }
+        let .Some(stat) = at(place, path)? else { return .None }
+        .Some(described(std.path.file_name(path) ?? "", stat))
+    }
+    fn list(path: str) -> Vec<model.contract.FileInfo> fails { model.contract.FileError } {
+        let place = way(roots, path, .All)?
+        if at(place, path)? is .Some(stat) && stat.kind is .Symlink { fail refused(std.sys.io_of(std.os.ELOOP, path), path) }
+        let entries = try { std.sys.Fs.list(place)? } catch { e => fail refused(e, path) }
+        let found: Vec<model.contract.FileInfo> = Vec.with_capacity(entries.len())
+        for entry in move entries {
+            // It may have gone since the folder was read.
+            if at("$place/${entry.name}", path)? is .Some(stat) { found.push(described(move entry.name, stat)) }
+        }
+        found
+    }
+    fn make_folder(path: str) fails { model.contract.FileError } {
+        let place = way(roots, path, .All)?
+        // One that is there already was not made for a plan.
+        if !(try { make_all(place)? } catch { e => fail refused(e, path) }) { return }
+        made(locks, place, place)
+        if is_gathered(locks, place) { touch(locks, place, "") }
+    }
+    fn move_to(from: str, to: str) fails { model.contract.FileError } {
+        let source = way(roots, from, .None)?
+        let target = way(roots, to, .None)?
+        if at(source, from)? is .None { fail failure(.NotFound, from, "") }
+        let begin = if is_awaited(locks, target) { target.clone() } else { source.clone() }
+        made(locks, begin, source)
+        let ending = try { take(source, target, only_at(locks, source), is_strict(locks, source))? } catch { e => fail refused(e, to) }
+        let light = is_gathered(locks, source)
+        if light { touch(locks, source, target) }
+        settle(locks, begin, target, light)
+        if (std.path.parent(source) ?? "") != (std.path.parent(target) ?? "") { settle(locks, begin, source, light) }
+        whole(ending, from)?
+    }
+    fn trash(path: str) fails { model.contract.FileError } {
+        let place = way(roots, path, .None)?
+        // The Trash follows links on the way, so this is the last look at them.
+        if at(place, path)? is .None { fail failure(.NotFound, path, "") }
+        throw_away(place, path, only_at(locks, place))?
+        settle(locks, place, place, false)
+    }
+    fn dissolve(path: str) fails { model.contract.FileError } {
+        let place = way(roots, path, .None)?
+        try { Renames.remove_folder(place)? } catch { e => fail refused(e, path) }
+        settle_folder(place)
+    }
+    fn enter(folder: str) fails { model.contract.FileError } {
+        let place = try { std.sys.Fs.resolve(folder)? } catch { e => fail refused(e, folder) }
+        // `resolve` also answers for a folder that is not there.
+        let .Some(stat) = at(place, folder)? else { fail failure(.NotFound, folder, "") }
+        if !(stat.kind is .Dir) { fail failure(.Other, folder, "this is not a folder") }
+        choose(roots, folder, Renames.spelled(place))
+    }
+    fn real_path(path: str) -> str { if root_of(roots, path) is .Some(root) { below(root, path) } else { path.clone() } }
+    /// `name` is the path of a file. Nobody else can claim it, in this window or in another.
+    fn claim(name: str) -> bool fails { model.contract.FileError } {
+        try { take_lock(locks, way(roots, name, .None)?)? } catch {
+            std.sys.IoError { path, kind } => fail refused(std.sys.io(kind, path), name)
+            model.contract.FileError { kind, path, detail } => fail failure(kind, path, detail)
+        }
+    }
+    /// Whoever has the plan deletes the file that is locked, and not what another program put in its place.
+    fn forget(name: str) fails { model.contract.FileError } {
+        let place = way(roots, name, .None)?
+        let .Some(stat) = at(place, name)? else { fail failure(.NotFound, name, "") }
+        only_file(stat, name)?
+        let ending = try { delete(place, locked_at(locks, place)?)? } catch { e => fail refused(e, name) }
+        settle_folder(place)
+        whole(ending, name)?
+    }
+    fn release(name: str) { if (try way(roots, name, .None)) is .Ok(place) { drop_lock(locks, place) } }
+    fn follow(name: str, made: Vec<model.contract.Made>, paths: Vec<str>) fails { model.contract.FileError } {
+        let plan = way(roots, name, .None)?
+        // The place of a line tells which step it is for, so there can be none behind one that should be gone.
+        with_lock(locks, plan) { mut lock => lock.due.clear() }
+        try { renew(locks, plan, made)? } catch { e => fail refused(e, name) }
+        let places: Vec<str> = []
+        for path in paths { if (try way(roots, path, .None)) is .Ok(place) { places.push(place) } else { break } }
+        with_lock(locks, plan) { mut lock =>
+            lock.due = places.clone()
+            lock.at = 0
+            lock.made = model.contract.Made {}
+            lock.full = false
+        }
+    }
+    fn done(path: str) -> model.contract.Made { if (try way(roots, path, .None)) is .Ok(place) { note(locks, place) } else { model.contract.Made {} } }
+    fn progress(name: str) -> Vec<model.contract.Made> fails { model.contract.FileError } {
+        notes_in(try { read_at(way(roots, name, .None)?)? } catch {
+            std.sys.IoError { path, kind } => fail refused(std.sys.io(kind, path), name)
+            model.contract.FileError { kind, path, detail } => fail failure(kind, path, detail)
+        })
+    }
+    fn expect(name: str, path: str, what: model.contract.FileInfo, strict: bool) {
+        let .Ok(plan) = try way(roots, name, .None) else { return }
+        let .Ok(place) = try way(roots, path, .None) else { return }
+        with_lock(locks, plan) { mut lock =>
+            lock.only.push((place.clone(), what.clone()))
+            lock.strict = strict
+        }
+    }
+    fn gather(name: str, folder: str) {
+        let .Ok(plan) = try way(roots, name, .None) else { return }
+        let .Ok(draft) = try way(roots, folder, .None) else { return }
+        with_lock(locks, plan) { mut lock => lock.draft = draft.clone() }
+        // The note that this folder is the app's has to last before it is long full of files.
+        settle_folder(draft)
+    }
+    fn secure(name: str) fails { model.contract.FileError } {
+        let plan = way(roots, name, .None)?
+        try { make_last(locks, plan)? } catch { e => fail refused(e, name) }
+    }
+}
+
+priv fn whole(ending: Ending, path: str) fails { model.contract.FileError } {
+    match ending {
+        .Done => {}
+        .Changed => fail failure(.Changed, path, "")
+        .Kept { place } => fail failure(.Other, path, "another program changed it at the same moment, and what it wrote is in $place now")
+    }
+}
+
+/// Makes the folder at `place` and those above it that are missing. Answers whether it was missing itself.
+priv fn make_all(place: str) -> bool needs { Renames } fails { std.sys.IoError } {
+    let there = try Renames.look(place)
+    if there is .Ok(stat) {
+        if !(stat.kind is .Dir) { fail std.sys.io_of(if stat.kind is .Symlink { std.os.ELOOP } else { std.os.EEXIST }, place) }
+        return false
+    }
+    if there is .Err(e) && !(e.kind is .NotFound) { fail e }
+    let _ = make_all(std.path.parent(place) ?? "/")?
+    let .Err(e) = try Renames.make_folder(place) else { return true }
+    // Another program may have made it since.
+    if !(e.kind is .Exists) { fail e }
+    false
+}
+
+/// Nobody can choose file names that slow this down, as they cannot know its key.
+priv fn no_files() -> Shared<Mutex<std.SecureMap<str, bool>>> needs { std.sys.Fs } {
+    let (_, number) = std.sys.Fs.temp_seed("")
+    let bytes = [0u8; 16]
+    for i in 0u64..8 { bytes[i] = (number >> (8 * i)).to_u8() }
+    Shared.new_mutex(std.SecureMap.with_key(std.crypto.SipKey.from_bytes(bytes)))
+}

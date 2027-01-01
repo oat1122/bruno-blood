@@ -1,0 +1,193 @@
+namespace request.send
+
+/// A send on its way from one exchange to the next.
+priv struct Trip {
+    request: model.contract.WireRequest
+    /// With the variables of every level, for what is filled in later.
+    scope: request.vars.Scope
+    mask: Mask
+    /// The transport options without a client certificate, which depends on the address.
+    options: model.contract.WireOptions
+    /// Where the send started. A sign-in is only given there, unless the person allows more.
+    origin: str
+    trail: Option<request.redirect.Trail> = .None
+    /// Signs every exchange anew.
+    signer: Option<request.auth.sign.Signer> = .None
+    account: Option<request.auth.ntlm.Account> = .None
+    hops: u64 = 0
+    timing: model.contract.Timing = model.contract.Timing {}
+    /// To be said in the log of the next exchange.
+    remark: Option<str> = .None
+}
+
+/// Fills in a request: variables, secrets, sign-in, body and headers.
+priv fn depart(job: Job) -> Trip needs { std.sys.Random, std.sys.Clock, model.contract.Secrets } fails { model.contract.Failure } {
+    depart_with(job, mut Vec.new<model.contract.Unresolved>())?
+}
+
+priv fn depart_with(job: Job, mut missing: Vec<model.contract.Unresolved>) -> Trip needs { std.sys.Random, std.sys.Clock, model.contract.Secrets } fails { model.contract.Failure } {
+    let auth = request.prepare.effective(job.request, job.context).to_owned()
+    possible(job)?
+    let scope = scope_of(job)
+    for value in sensitives(auth) { if value is .Stored(name) { fetch(mut scope, .{ folder: scope.folder.clone(), name: name.clone() })? } }
+    loop {
+        scope.unresolved.clear()
+        let made = try prepare_wire(job, auth.mode, mut scope)
+        scope.place_in = .Auth
+        let account = ntlm_account(job, auth, mut scope)
+        scope.place_in = .Settings
+        missing = std.mem.take(mut scope.unresolved)
+        if missing.len() > 1 {
+            let seen = Set.new<str>()
+            missing.retain { item => seen.insert("${item.place}:${item.name}") }
+        }
+        // A secret is only asked for when something uses it, so what was missing is fetched and filled in again.
+        let keys = std.mem.take(mut scope.lacking)
+        if !keys.is_empty() {
+            for key in keys { fetch(mut scope, key)? }
+            continue
+        }
+        let ready = match move made {
+            .Ok(ready) => move ready
+            .Err(e) => { fail unready(e) }
+        }
+        scope.layers = levels(job)
+        let signer = request.auth.sign.plan(auth, mut scope)
+        let mask = mask_of(mut scope, auth)?
+        if account is .Some(a) { protect_account(mut mask, a) }
+        else if auth.mode == .Ntlm { fail refuse("B14 NTLM needs a valid user name and resolved credentials.") }
+        for value in job.private_values { hide(mut mask, value.open().to_owned()) }
+        let own = key_of(ready, auth, mut scope)
+        conceal(mut mask, ready, own)
+        if auth.mode is .Oauth1 { hide_param(mut mask, "oauth_signature") }
+        if job.snapshot.is_some() && auth.mode is .Oauth2 {
+            mask.headers.push("cookie")
+            mask.headers.push("set-cookie")
+        }
+        own.headers.append_move(std.mem.take(mut scope.secret_headers))
+        for h in ready.headers { if written_out(scope, h.value) { own.headers.push(h.name.clone()) } }
+        let settings = job.request.settings
+        let trail: Option<request.redirect.Trail> = if settings.follow_redirects {
+            .Some(request.redirect.Trail.new(settings.max_redirects, settings.forward_auth, move own))
+        } else { .None }
+        return Trip {
+            options: ready.options.clone(), origin: ready.url.clone(), request: move ready, scope: move scope
+            mask: move mask, trail: move trail, signer: move signer, account
+        }
+    }
+}
+
+priv fn possible(job: Job) fails { model.contract.Failure } {
+    let gap = ""
+    if job.request.kind is .Grpc { gap = "B20: calling gRPC" }
+    if job.request.kind is .WebSocket { gap = "B21: opening a WebSocket" }
+    if !gap.is_empty() { fail refuse("$gap is not built yet.") }
+}
+
+/// The variables of every level, the weakest first. A sign-in with OAuth 2.0 is filled in with these.
+pub fn levels(job: Job) -> Vec<model.contract.VarLayer> {
+    let out = job.layers.clone()
+    let context = job.context
+    out.push(.{ level: .Collection, variables: context.collection.defaults.pre_vars.clone() })
+    out.push(.{ level: .Environment, name: context.environment.name.clone(), variables: context.environment.variables.clone() })
+    for f in context.folders { out.push(.{ level: .Folder, name: f.name.clone(), variables: f.defaults.pre_vars.clone() }) }
+    out.push(.{ level: .Request, variables: job.request.pre_vars.clone() })
+    out
+}
+
+priv fn unready(e: request.prepare.Error) -> model.contract.Failure {
+    match e {
+        .Address => refuse("The address is empty or cannot be read.")
+        .Header => refuse("A header has a name or a value that cannot be sent.")
+        .Graphql => refuse("The GraphQL variables are not valid JSON.")
+        .File => model.contract.Failure { kind: .MissingFile, detail: "The body needs a file, but none is chosen." }
+        .Multipart => refuse("A part of the form has a name or a type that cannot be sent.")
+        .Protocol => refuse("This kind of request is not sent over HTTP.")
+        .Auth => refuse("The sign-in is not filled in, or it cannot be used with this body.")
+        .Entropy => refuse("This Mac gave no random numbers.")
+    }
+}
+
+priv fn scope_of(job: Job) -> request.vars.Scope {
+    request.vars.Scope {
+        layers: job.layers.clone(), folder: job.context.root.clone(), workspace: job.workspace.clone()
+        secrets: job.secrets.clone(), sealed: job.sealed, unlock: opened
+    }
+}
+
+priv fn require_key(mut scope: request.vars.Scope, value: model.Sensitive) {
+    if value is .Stored(name) {
+        let key = model.contract.SecretKey { folder: scope.folder.clone(), name: name.clone() }
+        if !scope.secrets.any({ s => s.0 == key }) {
+            if !scope.lacking.contains(key) { scope.lacking.push(move key) }
+        }
+    }
+}
+
+// Offer only the first matching certificate, just as the live send does.
+priv fn certificate_inputs(mut scope: request.vars.Scope, rows: Vec<model.Certificate>, to: std.url.Url) {
+    for c in rows {
+        if !c.enabled { continue }
+        let domain = scope.render(c.domain.clone(), .Text)
+        if !scope.lacking.is_empty() { return }
+        if !covers(domain, to) { continue }
+        match c.files {
+            .Pem { cert, key } => {
+                let _ = scope.render(cert.clone(), .Text)
+                let _ = scope.render(key.clone(), .Text)
+            }
+            .Pfx(path) => { let _ = scope.render(path.clone(), .Text) }
+        }
+        require_key(mut scope, c.passphrase)
+        let _ = scope.credential(c.passphrase)
+        return
+    }
+}
+
+/// Discover the active keys and the actual destination without sending or contacting the Keychain.
+pub fn Job.inputs(job: Job) -> Inputs {
+    let scope = scope_of(job)
+    let auth = request.prepare.effective(job.request, job.context)
+    let out = Inputs {}
+    let values = sensitives(auth)
+    for value in values { require_key(mut scope, value) }
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let made = try prepare_wire(job, auth.mode, mut scope)
+        let account = ntlm_account(job, auth, mut scope)
+        if auth.mode == .Ntlm && account.is_none() && scope.lacking.is_empty() { out.invalid = true }
+        if made is .Err(.Auth) {
+            let plain = job.request.clone()
+            plain.auth.mode = .None
+            made = try request.prepare.wire(plain, job.context, mut scope)
+        }
+        let certs = job.context.collection.config.certificates
+        let proxy = job.context.collection.config.proxy
+        if !certs.is_empty() || auth.mode is .Oauth2 || proxy.mode is .Custom { scope.layers = levels(job) }
+        proxy_inputs(mut scope, proxy)
+        if auth.mode is .Oauth2 { for value in values { let _ = scope.credential(value) } }
+        if move made is .Ok(w) {
+            if (try std.url.parse(w.url)) is .Ok(url) {
+                out.host = std.text.ascii_lower_str(url.host)
+                if !certs.is_empty() && scope.lacking.is_empty() { certificate_inputs(mut scope, certs, url) }
+            }
+        } else { out.invalid = true }
+    }
+    out.uses = move scope.uses
+    if (try possible(job)) is .Ok(_) { out.lacking = move scope.lacking }
+    out
+}
+
+priv fn redirected_keys(mut trip: Trip, leg: Leg) needs { model.contract.Secrets } fails { model.contract.Failure } {
+    if trip.hops == 0 || !(leg.job.sealed || leg.job.run_keys.is_some()) { return }
+    let .Ok(url) = try std.url.parse(trip.request.url) else { return }
+    loop {
+        let probe = trip.scope.clone()
+        certificate_inputs(mut probe, leg.job.context.collection.config.certificates, url)
+        if probe.lacking.is_empty() { return }
+        for key in move probe.lacking {
+            if stopped(leg.post) { fail explain(.Cancelled, .Prepare) }
+            let value = cached_key(leg.post.hub, leg.job.run_keys, key)?
+            trip.scope.secrets.push((move key, move value))
+        }
+    }
+}

@@ -1,0 +1,122 @@
+namespace runner.batch
+
+priv fn reason(o: Options) -> Option<Reason> {
+    if o.bail { return .Some(.Bail) }
+    if o.serial { return .Some(.Serial) }
+    if o.delay_ms > 0 { return .Some(.Delay) }
+    .None
+}
+
+priv fn drive(run: Run, mut s: State) needs {
+    Steps, Reports, request.send.Sends, request.cookie.Cookies, runner.pipeline.Outside, std.tasks.Tasks
+} {
+    let work = std.sync.Channel.new<Parcel>(0)
+    defer work.release()
+    let stop = run.stop
+    scope {
+        let readers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        while s.index < s.slots.len() {
+            cancel(run, mut s)
+            if s.slots[s.index].answer.take() is .Some(item) {
+                s.bytes -= body_size(item.view())
+                let a = final_answer(item.take(), mut s, .{ run, work })
+                settle(move a, run, mut s)
+                continue
+            }
+            if !s.summary.stopped.is_empty() {
+                if s.book.slots[s.index] is .Flying { receive(run, mut s); continue }
+                let why = s.summary.stopped.clone()
+                skip(mut s, place(run, s.round, s.index), why)
+                s.index += 1
+                continue
+            }
+            fill(run, mut s, work)
+            while s.dispatched < s.queries.len() {
+                assert work.send(.Lookup(s.dispatched)) is .Ok(_)
+                s.dispatched += 1
+            }
+            let busy = s.live.len() + s.awaiting
+            assert busy > 0 || s.slots[s.index].answer.is_some() || stop.requested()
+            while readers.len() < busy { readers.push(fork { watch(run, work) }) }
+            if s.slots[s.index].answer.is_none() && busy > 0 { receive(run, mut s) }
+        }
+        work.close()
+        for reader in move readers { reader.join_ok() }
+        if stop.requested() { while stop.inbox.try_recv() is .Ok(_) {} }
+    }
+}
+
+priv fn round(run: Run, mut s: State) needs {
+    Steps, Reports, request.send.Sends, request.cookie.Cookies, runner.pipeline.Outside, std.tasks.Tasks
+} {
+    s.index = 0
+    s.first = 0
+    s.scanned = 0
+    s.waiters = 0
+    s.jumps = 0
+    s.barrier = .None
+    s.writers.clear()
+    s.slots = Vec.filled<Slot>(run.suite.entries.len(), Slot {})
+    s.book = ledger(run.suite.entries.len())
+    assert advance_run(mut s.book, .Begin)
+    if !s.summary.stopped.is_empty() { assert advance_run(mut s.book, .Stop) }
+    let base = s.summary.layers.len()
+    let row = run.options.rows.get_view(s.round.to_u64())
+    if row is .Some(values) {
+        s.summary.layers.push(.{ level: .Runtime, variables: values.to_owned() })
+        s.summary.layers.push(.{ level: .Runtime })
+    }
+    s.vars = variables(run.suite, s.summary.layers)
+    if s.summary.stopped.is_empty() {
+        for i in 0..run.suite.entries.len() {
+            if run.stop.requested() { break }
+            let prior: Option<u64> = if i > 0 { Option.Some(i - 1) } else { .None }
+            let cause = if i > 0 { lasting(s, i) } else { Cause { why: .Nothing, by: 0 } }
+            Reports.emit(.Waiting { at: place(run, s.round, i), why: .Queue, waits_for: prior, variable: "", because: cause.why, by: cause.by })
+        }
+    }
+    drive(run, mut s)
+    assert advance_run(mut s.book, .Finish)
+    compact(mut s)
+    if row.is_some() {
+        let _ = s.summary.layers.try_remove(base)
+        if s.summary.layers[base].variables.is_empty() { let _ = s.summary.layers.try_remove(base) }
+    }
+}
+
+/// Send each round with bounded concurrency and publish final results in selection order.
+pub fn run(suite: runner.plan.Suite, options: Options, stop: Stop) -> Summary needs {
+    Steps, Reports, request.send.Sends, request.cookie.Cookies, runner.pipeline.Outside, std.tasks.Tasks
+} {
+    let rounds = std.num.max(options.rounds, options.rows.len().to_u32())
+    let out = Summary {}
+    Steps.lend { tools => out = whole(.{ suite, options, stop, rounds, tools }) }
+    out
+}
+
+priv fn whole(run: Run) -> Summary needs {
+    Steps, Reports, request.send.Sends, request.cookie.Cookies, runner.pipeline.Outside, std.tasks.Tasks
+} {
+    let start = std.perf.now_ns()
+    let Run { suite, options, rounds, .. } = run
+    let run_keys: Option<request.send.RunKeys> = if suite.context.collection.config.certificates.any({ c => c.enabled }) { request.send.Sends.begin_keys() } else { .None }
+    defer { if run_keys is .Some(handle) { request.send.Sends.end_keys(handle) } }
+    let s = State { run_keys, summary: Summary { serial: reason(options), alone: options.alone.clone(), layers: options.layers.clone() }, taken: taken_in(run) }
+    let revision = request.cookie.Cookies.revision()
+    if request.cookie.Cookies.all().is_empty() { s.bare = .Some(revision) }
+    inherit(mut s, run)
+    Reports.emit(.State(.Idle))
+    Reports.emit(.State(.Running))
+    for i in 0u32..rounds {
+        s.round = i
+        round(run, mut s)
+    }
+    s.summary.changes.append_move(s.runtime_changes.values())
+    // The caller has those already, and may have a newer value by now.
+    s.summary.changes.retain { change => !options.suspects.contains(change) }
+    let count = s.summary.passed + s.summary.failed + s.summary.errors
+    if count > 0 { s.summary.overlap_percent = 100.0 * s.summary.overlapped.to_f64() / count.to_f64() }
+    s.summary.elapsed_ns = std.perf.now_ns() - start
+    Reports.emit(.State(.Done))
+    move s.summary
+}

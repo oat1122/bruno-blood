@@ -1,0 +1,155 @@
+namespace request.websocket
+
+priv fn secure_worker(hub: Hub) needs {
+    mac.tls.System, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, model.contract.Secrets, request.cookie.Cookies
+} fails { std.sys.IoError } {
+    let link = request.send.Link.new()
+    defer link.release()
+    provide { net.r#loop.Tcp, mac.tls.Tls(link.options, link.report), mac.tls.Keys } { work(hub, link)? }
+}
+
+priv fn secure_round(hub: Hub, mut server: Server, ca: str) -> Log needs {
+    mac.tls.System, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks
+    model.contract.Secrets, request.cookie.Cookies
+} fails { std.sys.IoError } {
+    let job = job_for(server.port)
+    job.request.url = "wss://127.0.0.1:${server.port}/secure"
+    job.context.options.ca_path = ca.clone()
+    job.context.options.timeout_ms = 5000
+    scope {
+        let worker = fork { secure_worker(hub)? }
+        let result = provide { Sockets.Live(hub) } {
+            let id = Sockets.open(move job)
+            let head = heard(mut server, "\r\n\r\n")
+            let reply = switching(head, "soap") ?? ""
+            if !reply.is_empty() {
+                let bytes = std.bytes.Bytes.new()
+                bytes.push_str(reply)
+                http.ws_encode_frame_into(mut bytes, true, 1, "secure", .None)
+                http.ws_encode_frame_into(mut bytes, true, 8, [3u8,232u8], .None)
+                let _ = try server.child.write_all(bytes.into_vec())
+            }
+            collect(id, .Gone)
+        }
+        hub.stop()
+        worker.join()?
+        result
+    }
+}
+
+@timeout(ms: 20000)
+test "macOS TLS upgrades an OpenSSL connection with a temporary local authority" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, std.Unsafe } {
+        provide { mac.tls.System } {
+            let dir = std.r#test.TempDir.new()?
+            defer { let _ = try dir.close() }
+            authority(dir.path(), "ca")?
+            issue(dir.path(), Leaf { name: "server" })?
+            let server = tls_server(dir.path(), "server", "-tls1_3 -alpn http/1.1")?
+            defer stop(move server)
+            let hub = Hub.new(1)
+            defer hub.release()
+            let log = secure_round(hub, mut server, dir.join("ca.pem")?)?
+            assert log.events.any { e => e is .TlsDone { protocol: "http/1.1", .. } }
+            assert log.items.any { e => e is .Heard { message: .Text("secure"), .. } }
+            assert last(log) is .Closed { code: 1000, .. }
+        }
+    }
+}
+
+priv fn stalled_tls(hub: Hub) needs {
+    mac.tls.System, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks
+    model.contract.Secrets, request.cookie.Cookies
+} fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let job = job_for(port)
+    job.request.url = "wss://127.0.0.1:$port/"
+    scope {
+        let worker = fork { secure_worker(hub)? }
+        let took = try cancel_mid_hello(hub, listener, move job)
+        hub.stop()
+        worker.join()?
+        assert took? < 50000000
+    }
+}
+
+/// Nanoseconds from the cancel until the socket says so.
+priv fn cancel_mid_hello(hub: Hub, listener: std.os.Fd, move job: request.send.Job) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
+    provide { Sockets.Live(hub) } {
+        let id = Sockets.open(move job)
+        let fd = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move fd)
+        let hello = std.bytes.Bytes.new()
+        assert std.sys.Net.recv_upto(fd, mut hello, 4096)? > 0
+        let start = std.perf.now_ns()
+        Sockets.cancel(id)
+        assert Sockets.next(id) is .Some(.Cancelled)
+        std.perf.now_ns() - start
+    }
+}
+
+@timeout(ms: 5000)
+test "cancel while macOS waits for the TLS server hello" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, std.Unsafe } {
+        provide { mac.tls.System } {
+            let hub = Hub.new(1)
+            defer hub.release()
+            stalled_tls(hub)?
+        }
+    }
+}
+
+priv fn certified(hub: Hub, mut server: Server, dir: str, offered: bool) -> Log needs {
+    mac.tls.System, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks
+    model.contract.Secrets, request.cookie.Cookies
+} fails { std.sys.IoError } {
+    let job = simple_job()
+    job.request.url = "wss://127.0.0.1:${server.port}/secure"
+    job.request.pre_vars = [.{ name: "port", value: "${server.port}" }]
+    job.context.root = dir.clone()
+    job.context.options.ca_path = "$dir/ca.pem"
+    job.context.options.timeout_ms = 5000
+    if offered { job.context.collection.config.certificates = [.{ domain: "127.0.0.1:{{port}}", files: .Pem { cert: "me.pem", key: "me.key" } }] }
+    scope {
+        let worker = fork { secure_worker(hub)? }
+        let result = provide { Sockets.Live(hub) } {
+            let id = Sockets.open(move job)
+            if offered {
+                let reply = switching(heard(mut server, "\r\n\r\n"), "") ?? ""
+                let bytes = std.bytes.of_str(reply)
+                bytes.push_bytes(plain_frame(1, "secure"))
+                bytes.push_bytes(close_frame(1000, ""))
+                if !reply.is_empty() { let _ = try server.child.write_all(bytes) }
+            }
+            gather(id)
+        }
+        hub.stop()
+        worker.join()?
+        result
+    }
+}
+
+@tag("slow")
+@timeout(ms: 30000)
+test "the client certificate of a domain with a variable signs a wss line in" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, std.Unsafe } {
+        provide { mac.tls.System } {
+            let dir = std.r#test.TempDir.new()?
+            defer { let _ = try dir.close() }
+            authority(dir.path(), "ca")?
+            issue(dir.path(), Leaf { name: "server" })?
+            issue(dir.path(), Leaf { name: "me", use: "extendedKeyUsage=clientAuth" })?
+            for offered in [true, false] {
+                let server = tls_server(dir.path(), "server", "-tls1_3 -alpn http/1.1 -Verify 2 -CAfile ca.pem -verify_return_error")?
+                defer stop(move server)
+                let hub = Hub.new(1)
+                defer hub.release()
+                let log = certified(hub, mut server, dir.path(), offered)?
+                if offered { assert last(log) is .Closed { code: 1000, .. } && count_heard(log) == 1 }
+                else { assert last(log) is .Failed(f) && f.kind is .Tls(_) }
+            }
+        }
+    }
+}

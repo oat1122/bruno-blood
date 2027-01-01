@@ -1,0 +1,130 @@
+namespace convert.bru
+
+priv fn request_kind(text: str) -> model.RequestKind {
+    match text {
+        "graphql" | "graphql-request" => .Graphql
+        "grpc" | "grpc-request" => .Grpc
+        "ws" | "websocket" | "ws-request" => .WebSocket
+        _ => .Http
+    }
+}
+
+/// Maps ordered Bruno blocks to the same model for both readers.
+pub fn decode(root: Block, kind: Kind, mut ids: model.Ids) -> Read fails { model.Problem } {
+    let w: Vec<model.Problem> = []
+    if kind == .Environment {
+        let env = environment(root, mut ids, mut w)
+        return Read { document: .Environment(env), warnings: w }
+    }
+    if kind == .Workspace { fail syntax(1, "workspace requires YAML") }
+    let meta = root.child("meta")
+    let keys = match kind {
+        .Folder => "name seq tags"
+        .Collection => "name version"
+        _ => if meta.text("type") == "app" { "name type seq tags" } else { "name type seq tags description" }
+    }
+    unknown(meta, keys, mut w)
+    let seq = model.Seq.from_text(meta.text("seq")) ?? model.Seq.none()
+    if kind == .Request && has(root, "meta") && !has(meta, "seq") { seq = model.Seq.new(1) }
+    let r = model.Request {
+        id: ids.next(), kind: request_kind(meta.text("type")), name: meta.text("name")
+        description: meta.text("description"), seq, tags: values(meta.child("tags"))
+        method: .Custom(""), docs: root.text("docs"), auth: model.Auth { mode: if kind == .Folder { .Inherit } else { .None } }
+    }
+    if kind == .Request && meta.text("type") != "app" { r.settings = settings(root, r.kind, mut w) }
+    let ctx = Context { ids: ids.clone(), warnings: move w }
+    for b in root.rows { apply_block(Entry { b, kind }, mut r, mut ctx)? }
+    if has(root, "body") { r.body.mode = .Json }
+    mark_bare(mut r.query_params, r.url)
+    ids = move ctx.ids
+    w = move ctx.warnings
+    for b in root.rows {
+        if b.key.starts_with("auth:oauth2:additional_params:") { extras(mut r.auth.oauth2, b, mut ids)? }
+    }
+    let document = finish(move r, kind, meta.text("type"))
+    Read { document, warnings: w }
+}
+
+priv fn finish(move r: model.Request, kind: Kind, tag: str) -> Document {
+    if kind == .Request {
+        if tag == "app" { return .App(model.AppFile { id: r.id, name: move r.name, seq: r.seq, tags: move r.tags, code: move r.app.code }) }
+        return .Request(move r)
+    }
+    let defaults = model.Defaults {
+        headers: move r.headers, pre_vars: move r.pre_vars, post_vars: move r.post_vars, auth: move r.auth, script: move r.script
+    }
+    if kind == .Collection {
+        .Collection(model.Collection { id: r.id, name: move r.name, defaults, docs: move r.docs })
+    } else {
+        .Folder(model.Folder { id: r.id, name: move r.name, seq: r.seq, tags: move r.tags, defaults, docs: move r.docs })
+    }
+}
+
+@derive(Copy)
+priv struct Entry { b: view Block, kind: Kind }
+priv struct Context { ids: model.Ids, warnings: Vec<model.Problem> }
+
+priv fn inherited(key: str) -> bool {
+    key == "meta" || key == "docs" || key == "headers" || key == "auth" || key.starts_with("auth:") ||
+        key == "vars:pre-request" || key == "vars:post-response" || phase(key).is_some()
+}
+
+priv fn apply_block(entry: Entry, mut r: model.Request, mut ctx: Context) fails { model.Problem } {
+    let b = entry.b
+    if entry.kind != .Request && !inherited(b.key) {
+        warn(mut ctx.warnings, b, "unsupported folder or collection block ${b.key}")
+        return
+    }
+    if phase(b.key) is .Some(p) {
+        r.script.javascript.push(model.JavaScript { phase: p, code: b.value.clone() })
+        warn(mut ctx.warnings, b, "${b.key} JavaScript not converted, tests not run")
+        return
+    }
+    match b.key {
+        "meta" | "docs" | "settings" => {}
+        "auth" => {
+            unknown(b, "mode", mut ctx.warnings)
+            if has(b, "mode") {
+                let name = b.text("mode")
+                r.auth.mode = mode(name)
+                if r.auth.mode == .None && !name.is_empty() && name != "none" { warn(mut ctx.warnings, b, "unsupported auth.mode") }
+            }
+        }
+        "headers" | "metadata" => r.headers.append_move(pairs(b, mut ctx.ids))
+        "query" | "params:query" => r.query_params.append_move(pairs(b, mut ctx.ids))
+        "params:path" => r.path_params.append_move(pairs(b, mut ctx.ids))
+        "vars:pre-request" => r.pre_vars.append_move(variables(b, mut ctx.ids, mut ctx.warnings))
+        "vars:post-response" => r.post_vars.append_move(variables(b, mut ctx.ids, mut ctx.warnings))
+        "assert" => r.assertions.append_move(assertions(b, mut ctx.ids))
+        "example" => r.examples.push(example(b, mut ctx.ids, mut ctx.warnings)?)
+        "app" => {
+            unknown(b, "enabled code", mut ctx.warnings)
+            r.app = model.App { enabled: b.text("enabled") == "true", code: b.text("code") }
+        }
+        "body:grpc" | "body:ws" => r.messages.push(message(b, mut ctx.ids, mut ctx.warnings))
+        "get" | "post" | "put" | "delete" | "patch" | "options" | "head" | "trace" | "connect" | "http" | "grpc" | "ws" => {
+            unknown(b, "url method body auth methodType protoPath", mut ctx.warnings)
+            r.url = b.text("url")
+            if b.key == "grpc" { r.grpc = rpc(b) }
+            else if b.key != "ws" {
+                r.method = model.Method.from_text(if b.key == "http" { b.text("method") } else { b.key.clone() })
+            }
+            let body = b.text("body")
+            let auth = b.text("auth")
+            r.body.mode = body_mode(body)
+            r.auth.mode = mode(auth)
+            if r.body.mode == .None && !body.is_empty() && body != "none" && body != "ws" && body != "grpc" {
+                warn(mut ctx.warnings, b, "unsupported ${b.key}.body mode")
+            }
+            if r.auth.mode == .None && !auth.is_empty() && auth != "none" {
+                warn(mut ctx.warnings, b, "unsupported ${b.key}.auth mode")
+            }
+        }
+        _ => {
+            if b.key.starts_with("auth:oauth2:additional_params:") { return }
+            if b.key.starts_with("auth:") { credentials(mut r.auth, b, mut ctx.warnings)? }
+            else if b.key == "body" || b.key.starts_with("body:") { body_fields(mut r.body, b, mut ctx.ids)? }
+            else { fail syntax(b.line, "unrecognized Bruno block") }
+        }
+    }
+}

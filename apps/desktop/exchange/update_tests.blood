@@ -1,0 +1,118 @@
+namespace desktop.exchange
+
+priv const SPEC: str = "openapi: 3.0.3\ninfo: {title: Orders, version: '1'}\npaths:\n  /orders:\n    get:\n      summary: All\n      responses: {}\n"
+priv const SHOP: str = r#"{"info":{"name":"Coffee","schema":"https://schema.getpostman.com/json/collection/v2.1.0/collection.json"},"item":[{"name":"Orders","request":{"method":"GET","url":"http://localhost"}}]}"#
+
+test "mixed selection and nested folder preview never write, invalid input does not poison neighbours" {
+    provide { model.contract.Files.Fake, model.contract.Secrets.Fake, std.tasks.PoolTasks, desktop.catalog.Catalog.Disk("/cache"), std.sys.Clock.Fixed } {
+        model.contract.FilesControl.put("/files/shop", SHOP)
+        model.contract.FilesControl.put("/files/more/api.yaml", SPEC)
+        model.contract.FilesControl.put("/files/more/bad.yaml", "openapi: 3.1.0\npaths: [")
+        model.contract.FilesControl.put("/files/more/other", "{}")
+        model.contract.Files.make_folder("/out")?
+        let rows = inspect(["/files/shop", "/missing", "/files/more"])
+        assert rows.len() == 5 && rows[0].kind is .Postman && rows[0].summary.contains("1 request")
+        assert rows[1].status is .Failed && rows[2].status is .Selected && rows[3].status is .Failed && rows[4].status is .Failed
+        assert rows[4].format == "JSON"
+        assert model.contract.Files.list("/out")?.is_empty()
+        let saved = save(move rows, .{ into: "/out", home: "/sync", options: .{} })
+        assert saved[0].status is .Saved(_) && saved[2].status is .Saved(_)
+        assert model.contract.Files.list("/out")?.len() == 2
+        assert model.contract.FilesControl.text_of("/files/shop") == .Some(SHOP)
+    }
+}
+
+test "a WSDL comes in with the schema beside its folder when the folder above was chosen" {
+    provide { model.contract.Files.Fake } {
+        model.contract.FilesControl.put("/soap/wsdl/orders.wsdl", r#"<w:definitions name="Orders" targetNamespace="urn:o" xmlns:o="urn:o" xmlns:w="http://schemas.xmlsoap.org/wsdl/" xmlns:s="http://schemas.xmlsoap.org/wsdl/soap/" xmlns:x="http://www.w3.org/2001/XMLSchema"><w:types><x:schema><x:import namespace="urn:o" schemaLocation="../xsd/types.xsd"/></x:schema></w:types><w:message name="In"><w:part name="p" element="o:Find"/></w:message><w:portType name="P"><w:operation name="Find"><w:input message="o:In"/></w:operation></w:portType><w:binding name="B" type="o:P"><s:binding transport="http://schemas.xmlsoap.org/soap/http"/><w:operation name="Find"><s:operation soapAction="urn:find"/><w:input><s:body use="literal"/></w:input></w:operation></w:binding><w:service name="Shop"><w:port name="Main" binding="o:B"><s:address location="http://localhost/soap"/></w:port></w:service></w:definitions>"#)
+        model.contract.FilesControl.put("/soap/xsd/types.xsd", r#"<x:schema targetNamespace="urn:o" elementFormDefault="qualified" xmlns:x="http://www.w3.org/2001/XMLSchema"><x:element name="Find"><x:complexType><x:sequence><x:element name="orderNumber" type="x:string"/></x:sequence></x:complexType></x:element></x:schema>"#)
+        for (chosen, whole) in [("/soap", true), ("/soap/wsdl/orders.wsdl", false)] {
+            let rows = inspect([chosen.clone()])
+            assert rows[0].format == "WSDL" && rows[0].status is .Selected && rows[0].summary.contains("1 request")
+            let .Ok(data) = move examine(rows[0], .{}) else { assert false; return }
+            let body = ""
+            for e in data.entries { if e.document is .Request(q) { body.push(q.body.xml) } }
+            if body.contains("orderNumber") != whole || rows[0].notes.is_empty() != whole {
+                std.test.fail_msg("$chosen: ${std.text.join([n.text.clone() for n in rows[0].notes], " / ")} $body")
+            }
+        }
+    }
+}
+
+test "row selections survive options, labels do not decide identity" {
+    provide { model.contract.Files.Fake } {
+        let s = initial()
+        on(mut s, .Import)
+        s.batch.rows = [downloaded(std.bytes.of_str(SPEC)), downloaded(std.bytes.of_str(SPEC))]
+        on(mut s, .Toggle(s.batch.rows[0].id))
+        on(mut s, .Settings)
+        on(mut s, .Group(.Path))
+        on(mut s, .Go)
+        assert s.phase is .Many && s.options.group is .Path
+        assert s.batch.rows[0].status is .Skipped && s.batch.rows[1].status is .Selected
+        on(mut s, .All)
+        assert s.batch.rows[0].status is .Selected
+        on(mut s, .All)
+        on(mut s, .Place)
+        assert !s.batch.placing
+    }
+}
+
+test "sharing removes both secret references and values, keeps native paths and Lua, opens the new copy" {
+    provide { model.contract.Files.Fake, model.contract.Secrets.Fake, std.tasks.PoolTasks, desktop.catalog.Catalog.Disk("/cache"), std.sys.Clock.Fixed } {
+        model.contract.FilesControl.put("/shop/collection.api", "collection 1\nname: Coffee\n")
+        model.contract.FilesControl.put("/shop/.env", "LOCAL=made-up-env\n")
+        model.contract.FilesControl.put("/shop/.git/config", "made-up-git")
+        model.contract.FilesControl.put("/shop/login.api", "http 1\nname: Login\nurl: http://localhost\n[auth.basic]\npassword: made-up-login\n[headers]\nAuthorization: Bearer made-up-token\n")
+        model.contract.FilesControl.put("/shop/login.lua", "function tests() end\n")
+        model.contract.FilesControl.put("/shop/environments/local.api", "environment 1\nname: local\n[vars]\n@secret\nprivate: made-up-secret\nhost: localhost\n")
+        model.contract.Files.make_folder("/out")?
+        let .Ok(notes) = share("/shop", "/out/test.zip") else { assert false; return }
+        assert notes.any({ n => n.place == ".env" }) && notes.any({ n => n.place == "login.api" })
+        let bytes = model.contract.Files.read("/out/test.zip")?
+        assert std.bytes.find(bytes, 0, bytes.len(), "made-up") == bytes.len()
+        let files = collection.exchange.archive.read(bytes)?
+        assert files.len() == 4 && files.any({ f => f.path == "login.lua" })
+        let rows = inspect(["/out/test.zip"])
+        assert rows[0].status is .Selected && rows[0].summary.contains("1 request")
+        let saved = save(move rows, .{ into: "/out", home: "/sync", options: .{} })
+        assert saved[0].status is .Saved(_)
+        assert model.contract.FilesControl.text_of("/out/Coffee/login.lua") == .Some("function tests() end\n")
+        assert (model.contract.FilesControl.text_of("/out/Coffee/environments/local.api") ?? "").contains("localhost")
+    }
+}
+
+test "W9 rejects an unsafe path, collision, nested ZIP and corrupt payload before a row is selectable" {
+    provide { model.contract.Files.Fake } {
+        for path in ["../outside", "/outside", "COLLECTION.API", "a\\b", "nested", "corrupt"] {
+            let w = Writer {}
+            add(mut w, "collection.api", "collection 1\nname: Shop\n")
+            add(mut w, path, if path == "nested" { "PK\u{3}\u{4}" } else { "abc" })
+            let zip = finish_zip(move w)
+            if path == "corrupt" { zip[44] = 0 }
+            let row = downloaded(move zip)
+            assert row.kind is .Zip && row.status is .Failed
+        }
+        assert model.contract.Files.info("/outside")?.is_none()
+    }
+}
+
+test "a deflated archive from another writer strips its wrapper and retains implicit subfolders" {
+    provide { model.contract.Files.Fake, model.contract.Secrets.Fake, std.tasks.PoolTasks, desktop.catalog.Catalog.Disk("/cache"), std.sys.Clock.Fixed } {
+        let zip = std.enc.base64_decode_vec("UEsDBBQAAAAIAAAAIQCyMo0gHQAAABsAAAASAAAAYm94L2NvbGxlY3Rpb24uYXBpS87PyUlNLsnMz1Mw5MpLzE21UggvSiwoSE3hAgBQSwMEFAAAAAgAAAAhAOVJ+z0oAAAAJwAAABAAAABib3gvZGVlcC9mb28uYXBpyygpKVAw5MpLzE21UnDLz+cqLcqxUsgAilrp6+fkJyfmZOQXl3ABAFBLAQIUAxQAAAAIAAAAIQCyMo0gHQAAABsAAAASAAAAAAAAAAAAAACAAQAAAABib3gvY29sbGVjdGlvbi5hcGlQSwECFAMUAAAACAAAACEA5Un7PSgAAAAnAAAAEAAAAAAAAAAAAAAAgAFNAAAAYm94L2RlZXAvZm9vLmFwaVBLBQYAAAAAAgACAH4AAACjAAAAAAA=", .Standard)?
+        let row = downloaded(move zip)
+        assert row.kind is .Zip && row.status is .Selected && row.summary.contains("1 request")
+        model.contract.Files.make_folder("/out")?
+        let saved = save([move row], .{ into: "/out", home: "", options: .{} })
+        assert saved[0].status is .Saved(_)
+        assert model.contract.FilesControl.text_of("/out/Wrapped/deep/foo.api").is_some()
+    }
+}
+
+test "an address containing credentials never produces a download job" {
+    let s = initial()
+    on(mut s, .Import)
+    s.batch.address.set("http://fake:demo@localhost/source")
+    on(mut s, .Fetch)
+    assert s.batch.fetch.is_none() && !s.batch.error.is_empty() && !s.batch.error.contains("demo")
+}

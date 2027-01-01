@@ -1,0 +1,149 @@
+namespace runner.batch
+
+priv fn candidate(run: Run, s: State, index: u64) -> Attempt needs { Steps } {
+    let at = place(run, s.round, index)
+    let input = Input { suite: run.suite, index, state: s }
+    let job = template(input)
+    let reason = run.suite.entries[index].problem.clone()
+    if job.request.kind is .Grpc { reason = "gRPC is not supported in collection runs" }
+    if job.request.kind is .WebSocket { reason = "WebSocket is not supported in collection runs" }
+    let needs = if reason.is_empty() { resolve(input, mut job) }
+        else { runner.plan.Needs { access: runner.plan.Access {} } }
+    // Without trust the pipeline also tells which of the captured values are secrets.
+    let scripted = run.tools is .Some(tools) && reason.is_empty() &&
+        (!needs.access.checks_only || !tools.rights.trusted && !needs.captures.is_empty())
+    Attempt { at, job: move job, needs: move needs, reason: move reason, scripted }
+}
+
+priv fn prepare(mut a: Attempt, run: Run, mut s: State) needs { Steps } {
+    if !a.needs.prompt.is_empty() && !a.needs.access.opaque {
+        a.reason = "Missing prompt ${a.needs.prompt}"
+        return
+    }
+    if a.scripted { return }
+    a.before = Steps.before(mut a.job, step(run, a.at))
+    script_tests(mut a.before, .PreRequest)
+    if !a.before.changes.is_empty() {
+        shadow(mut a.job, a.before.changes)
+        apply(mut a.job.layers, a.before.changes)
+    }
+    if a.before.skip { a.reason = "skipRequest" }
+    if a.before.stop { a.reason = "stopExecution" }
+    if a.needs.access.opaque {
+        a.needs = runner.plan.inspect(a.job, a.needs.access.clone())
+        if !a.needs.prompt.is_empty() { a.reason = "Missing prompt ${a.needs.prompt}" }
+    }
+    if a.before.error is .Some(err) {
+        a.result = .Some(.{ request: a.at.request, outcome: .Failed(.{ kind: .InvalidRequest, detail: err.message.clone() }) })
+    }
+}
+
+/// So many surprises (see `Host.rotations`), and a host gets one request at a time.
+priv const ENOUGH: u64 = 8
+
+priv fn full(host: Host, limit: u64, first: bool) -> bool {
+    if host.changes > 0 && !first { return true }
+    if host.rotations >= ENOUGH { return host.active > 0 || (host.pending > 0 && !first) }
+    let most = if host.rotations == 0 { 16u64 } else if host.rotations == 1 { 4 } else { 2 }
+    if host.session && !first && host.pending >= most { return true }
+    host.active >= limit
+}
+
+// When all remaining URLs have the same literal host, filling a slot needs just one plan.
+priv fn saturated(run: Run, mut s: State, capacity: u64) -> bool needs { Reports } {
+    if s.hosts.len() != 1 || s.waiters > 0 { return false }
+    let host = s.hosts.values_view()[0]
+    if !full(host, capacity, s.first == s.index) { return false }
+    let limit = if s.barrier is .Some(b) { b + 1 } else { s.slots.len() }
+    if s.scanned >= limit { return true }
+    if s.barrier.is_some() || s.writers.len() > 0 { return false }
+    let name = s.hosts.keys_view()[0]
+    for i in s.first..limit {
+        let raw = run.suite.entries[i].request.url
+        if run.stop.requested() || raw.contains("{{") { return false }
+        if i > s.first && raw == run.suite.entries[i - 1].request.url { continue }
+        let .Ok(url) = try std.url.parse(raw) else { return false }
+        if !std.text.eq_ignore_ascii_case(url.host, name) { return false }
+    }
+    for i in s.first..limit {
+        if run.stop.requested() { break }
+        if s.slots[i].gate is .New { waiting(place(run, s.round, i), .Host, host.last) }
+    }
+    s.scanned = limit
+    true
+}
+
+priv fn open_gate(mut s: State, i: u64) {
+    s.waiters -= 1
+    s.slots[i].gate = .Open
+}
+
+/// Whether one that goes alone may go. Those behind it can be on their way, when it was free to go beside others before.
+priv fn in_turn(s: State, i: u64) -> bool { i == s.index && s.live.is_empty() }
+
+priv fn choose(run: Run, mut s: State) -> Option<Attempt> needs { Steps, Reports, request.send.Sends, request.cookie.Cookies } {
+    let limit = if s.barrier is .Some(b) { b + 1 } else { s.slots.len() }
+    let capacity = std.num.clamp(run.options.per_host, 1u32, 16u32).to_u64()
+    if saturated(run, mut s, capacity) { return .None }
+    for i in s.first..limit {
+        if run.stop.requested() { break }
+        let gate = s.slots[i].gate
+        if gate is .Taken { continue }
+        if i != s.index && (at_budget(s) || !room(s.book, i)) { return .None }
+        if gate is .Host(h) && full(s.hosts.values_view()[h], capacity, i == s.index) { continue }
+        if gate is .Lookup {
+            if s.awaiting >= LOOKUPS { continue }
+            open_gate(mut s, i)
+        }
+        if gate is .Key(k) {
+            if !s.cache.any({ item => item.key == s.queries[k] }) { continue }
+            open_gate(mut s, i)
+        }
+        if gate is .Variable(j) {
+            if j >= s.index { continue }
+            open_gate(mut s, i)
+        }
+        let a = candidate(run, s, i)
+        if !a.reason.is_empty() { return .Some(move a) }
+        let cause = separate(a, s)
+        let solo = !(cause.why is .Nothing)
+        if solo {
+            barrier(mut s, run, i, cause)
+            if !in_turn(s, i) { break }
+        }
+        if blocked(mut s, run, a) { continue }
+        if !a.needs.access.opaque && !a.needs.lacking.is_empty() && a.needs.prompt.is_empty() {
+            if !unlock(mut a, run, mut s) { continue }
+            if a.result.is_some() { return .Some(move a) }
+        }
+        if !ask_ahead(mut a, run, mut s) { continue }
+        if led_away(mut a, run, s) { return .Some(move a) }
+        a.host = s.hosts.ensure_str(a.needs.host, Host {})
+        if full(s.hosts.values_view()[a.host], capacity, i == s.index) {
+            waiting(a.at, .Host, s.hosts.values_view()[a.host].last)
+            s.slots[i].gate = .Host(a.host)
+            continue
+        }
+        take_along(mut a, s.bare)
+        if !solo {
+            if doubtful(run, a) {
+                solo = true
+                barrier(mut s, run, i, .{ why: .Cookie, by: i })
+                if !in_turn(s, i) { break }
+            } else if s.barrier == .Some(i) { s.barrier = .None }
+        }
+        if s.summary.serial.is_none() && cause.why is .Clock | .Script {
+            s.summary.serial = .Some(if cause.why is .Clock { Reason.ResponseTime } else { .OpaqueStep })
+            s.culprit = i
+        }
+        a.deferred = !solo
+        prepare(mut a, run, mut s)
+        if a.needs.access.opaque && !a.scripted && a.reason.is_empty() && a.result.is_none() {
+            if !unlock(mut a, run, mut s) { continue }
+            if !a.needs.prompt.is_empty() { a.reason = "Missing prompt ${a.needs.prompt}" }
+        }
+        return .Some(move a)
+    }
+    s.scanned = if s.barrier is .Some(b) { b + 1 } else { limit }
+    .None
+}

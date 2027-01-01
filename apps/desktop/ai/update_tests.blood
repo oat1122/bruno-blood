@@ -1,0 +1,150 @@
+namespace desktop.ai
+
+priv fn enabled() -> desktop.settings.Values {
+    .{ assistant: .{ on: true, source: .Custom, base: "http://localhost:11434/v1", model: "local", keyed: false, completion: true } }
+}
+
+priv fn page(path: str) -> Page { .{ folder: "/demo", path: path.clone(), id: model.Id.none(), trusted: true } }
+
+priv fn assistant() -> State {
+    let s = initial()
+    visit(mut s, .Some(page("a.api")), enabled().assistant)
+    s.open = true
+    s.threads[s.at].draft.set("อธิบายคำขอนี้")
+    s
+}
+
+priv fn press(mut s: State, move m: Msg) -> Action {
+    let c = ui.Cmds.new<Msg>()
+    on(mut s, move m, mut c)
+}
+
+priv fn example_input() -> ai.redact.Input {
+    .{
+        request: .{ url: "http://localhost/tickets?token=secret-77", docs: "Ticket secret-77",
+            headers: [.{ name: "Authorization", value: "Bearer secret-77" }],
+            pre_vars: [.{ name: "special", secret: .Some(.Unsaved(model.Secret.new("secret-77"))) }],
+            body: .{ mode: .Json, json: r#"{"password":"secret-77","count":1}"# } }
+        learned: [model.Secret.new("captured-42")], heard: .Some(request.send.Veil.new([model.Secret.new("veil-88")]))
+        last: .Some(.{ head: .{ status: 200 }, body: std.bytes.of_str(r#"{"ticket":"secret-77","id":"answer-12"}"#) })
+    }
+}
+
+priv fn covered(text: str) needs { std.r#test.Asserts } {
+    for word in ["secret-77", "captured-42", "veil-88", "answer-12", "chain-99"] { assert !text.contains(word) }
+}
+
+priv fn ask(mut s: State, move context: Context) needs { ai.provider.Assistant, ai.provider.AssistantControl, model.contract.Secrets, std.r#test.Asserts } {
+    let settings = desktop.settings.initial(enabled())
+    let queue = std.sync.Channel.new<Work>(0)
+    defer queue.release()
+    prepare(mut s, move context)
+    dispatch(mut s, queue, settings.values)
+    let count = 0u64
+    provide { desktop.catalog.Catalog.Fake } { work(queue) { move news =>
+        receive(mut s, move news, mut settings)
+        covered(s.stream)
+        if s.phase is .Review(q) {
+            assert ai.provider.AssistantControl.questions().len() == count
+            assert preview(q) == s.paper.text()
+            covered(s.paper.text())
+            count += 1
+            let _ = press(mut s, .Send)
+            dispatch(mut s, queue, settings.values)
+        } else if !(s.phase is .Reading(_)) { queue.close() }
+    } }
+    for q in ai.provider.AssistantControl.questions() { covered(preview(q)) }
+    covered(s.display)
+    covered(s.paper.text())
+}
+
+test "every round waits for a preview and chat, history, response and code stay cleared" {
+    provide { model.contract.Secrets.Fake, ai.provider.Assistant.Fake } {
+        model.contract.Secrets.put(.{ folder: "/demo", name: "id" }, model.Secret.new("chain-99"))?
+        let s = assistant()
+        s.threads[0].draft.set("secret-77 captured-42 chain-99 veil-88")
+        ai.provider.AssistantControl.reply(["looking"], [.{ name: "read_response", id: "r", arguments: "{}" }])
+        ai.provider.AssistantControl.reply(["safe secret-", "77\n```lua\nprint(1)\n```"], [])
+        ask(mut s, .{ input: example_input() })
+        assert ai.provider.AssistantControl.questions().len() == 2
+        assert s.display.contains("safe") && s.copies.len() == 1
+        let _ = press(mut s, .Copy)
+        assert s.clipboard == .Some("print(1)\n")
+        visit(mut s, .Some(page("b.api")), enabled().assistant)
+        assert s.display.is_empty()
+        visit(mut s, .Some(page("a.api")), enabled().assistant)
+        assert s.display.contains("safe")
+    }
+}
+
+test "only a real tool call after a read can propose a file, and a stale buffer wins" {
+    provide { model.contract.Secrets.Fake, ai.provider.Assistant.Fake } {
+        let s = assistant()
+        let write = ai.provider.ToolCall { name: "write_content", id: "w", arguments: r#"{"type":"docs","content":"Updated"}"# }
+        ai.provider.AssistantControl.reply([], [.{ name: "read_content", id: "r", arguments: r#"{"type":"docs"}"# }, move write])
+        ask(mut s, .{ input: example_input() })
+        assert s.phase is .Diff(_)
+        let editor = desktop.request.http.initial(example_input().request.clone(), model.Ids.new())
+        assert editor.document.docs == "Ticket secret-77"
+        let .Apply(edit) = move press(mut s, .Accept) else { assert false; return }
+        editor.document.docs = "newer"
+        assert !apply(mut editor, edit) && editor.document.docs == "newer"
+        editor.document.docs = "Ticket secret-77"
+        assert apply(mut editor, edit) && editor.document.docs == "Updated"
+    }
+}
+
+test "a stopped approval never reaches a provider, and late callbacks do not enter a new page" {
+    provide { ai.provider.Assistant.Fake } {
+        let s = assistant()
+        let queue = std.sync.Channel.new<Work>(0)
+        defer queue.release()
+        prepare(mut s, .{ input: example_input() })
+        let old = s.serial
+        let _ = press(mut s, .Stop)
+        dispatch(mut s, queue, enabled())
+        let settings = desktop.settings.initial(enabled())
+        receive(mut s, .Answer { serial: old, event: .Ghost("late") }, mut settings)
+        assert s.ghost.is_empty() && ai.provider.AssistantControl.questions().is_empty()
+    }
+}
+
+test "API keys travel only through the worker, including forget" {
+    provide { model.contract.Secrets.Fake } {
+        let p = ai.provider.openai()
+        assert key(.{ provider: p.clone(), turn: 1, action: .Keep(model.Secret.new("only-in-fake")) })?
+        assert ai.provider.has_key(p)?
+        assert !key(.{ provider: p.clone(), turn: 2, action: .Forget })?
+        assert !ai.provider.has_key(p)?
+    }
+}
+
+test "stop during a response cancels the reader and ignores any last piece" {
+    provide { model.contract.Secrets.Fake, ai.provider.Assistant.Fake } {
+        let s = assistant()
+        let settings = desktop.settings.initial(enabled())
+        let queue = std.sync.Channel.new<Work>(0)
+        defer queue.release()
+        ai.provider.AssistantControl.reply(["first", "second"], [])
+        prepare(mut s, .{ input: example_input() })
+        dispatch(mut s, queue, settings.values)
+        let asked = s.serial
+        let stopped = false
+        provide { desktop.catalog.Catalog.Fake } {
+            work(queue) { move news =>
+                receive(mut s, move news, mut settings)
+                if s.phase is .Review(_) {
+                    let _ = press(mut s, .Send)
+                    dispatch(mut s, queue, settings.values)
+                } else if s.phase is .Reading(_) {
+                    assert s.stream == "first"
+                    let _ = press(mut s, .Stop)
+                    dispatch(mut s, queue, settings.values)
+                    stopped = true
+                } else { queue.close() }
+            }
+        }
+        receive(mut s, .Answer { serial: asked, event: .Text("late") }, mut settings)
+        assert stopped && s.phase is .Idle && s.stream.is_empty() && s.display.is_empty()
+    }
+}

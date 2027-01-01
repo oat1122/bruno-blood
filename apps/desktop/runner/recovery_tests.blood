@@ -1,0 +1,95 @@
+namespace desktop.runner
+
+// Another hub renews the token while the tab's refresh is in flight.
+priv layer Renewed(reads: std.sync.Atomic<u64>): model.contract.Secrets needs { model.contract.Secrets } {
+    fn get(key: model.contract.SecretKey) -> Option<model.Secret> fails { model.contract.SecretError } {
+        let value = model.contract.Secrets.get(key)?
+        if reads.fetch_add(1, .AcqRel) == 0 && value is .Some(packed) {
+            let token = request.auth.oauth2.Token.unpack(packed) ?? request.auth.oauth2.Token {}
+            let old = token.clone()
+            old.asked_at -= 2000
+            token.fields = [.{ name: "access_token", value: "made-up-access-2" }, .{ name: "refresh_token", value: "made-up-renew-2" }]
+            model.contract.Secrets.put(key, token.pack())?
+            return .Some(old.pack())
+        }
+        value
+    }
+    ..
+}
+
+@timeout(ms: 30000)
+test "a refused refresh tries the replacement in storage once and the next send needs no lookup" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, std.os.Libc } {
+        provide { std.Unsafe } { provide { mac.tls.System } {
+            let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move fd)
+            let port = std.sys.Net.local_port(fd)?
+            let issuer = std.sync.Mutex.new(Issuer { turn: 2 })
+            defer emptied(move issuer)
+            let hub = request.send.Hub.new(1)
+            defer hub.release()
+            let suite = signed(port)
+            signed_in_before(suite)
+            let reads = std.sync.Atomic.new(0u64)
+            let results = after_renewal(Recovery { fd, issuer, hub, suite }, reads)
+            assert results == ["200", "200", "200"]
+            assert issuer.with({ s => s.refused }) == 1
+            assert reads.load(.Acquire) == 2
+        } }
+    }
+}
+
+@derive(Copy)
+priv struct Recovery {
+    fd: view std.os.Fd
+    issuer: view std.sync.Mutex<Issuer>
+    hub: view request.send.Hub
+    suite: view runner.plan.Suite
+}
+
+priv fn after_renewal(r: Recovery, reads: std.sync.Atomic<u64>) -> Vec<str> needs {
+    mac.tls.System, model.contract.Secrets, request.cookie.Cookies
+    std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Dns, std.sys.Random, std.sys.Clock, std.tasks.Tasks
+} {
+    let Recovery { fd, issuer, hub, suite } = r
+    let results: Vec<str> = []
+    provide { Renewed(reads) } {
+        scope {
+            let server = fork { issue(fd, issuer) }
+            let names = fork { request.send.resolve(hub) }
+            let hand = fork { courier(hub) }
+            for _ in 0..3 { results.push(single(hub, suite.job(0, []))) }
+            hub.stop()
+            hand.join_ok()
+            names.join_ok()
+            server.cancel()
+        }
+    }
+    results
+}
+
+priv layer CountReads(reads: std.sync.Atomic<u64>): model.contract.Secrets needs { model.contract.Secrets } {
+    fn get(key: model.contract.SecretKey) -> Option<model.Secret> fails { model.contract.SecretError } {
+        let _ = reads.fetch_add(1, .AcqRel)
+        model.contract.Secrets.get(key)?
+    }
+    ..
+}
+
+priv fn ordinary_day(reads: std.sync.Atomic<u64>) -> str needs {
+    mac.tls.System, model.contract.Files, model.contract.Secrets, request.cookie.Cookies, std.r#test.Asserts
+    std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Dns, std.sys.Random, std.sys.Clock, std.tasks.Tasks
+} fails { std.sys.IoError } {
+    provide { CountReads(reads) } { day(false)? }
+}
+
+@timeout(ms: 30000)
+test "a successful refresh of the token in memory needs no second read from storage" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Files.Fake, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, std.os.Libc } {
+        provide { std.Unsafe } { provide { mac.tls.System } {
+            let reads = std.sync.Atomic.new(0u64)
+            assert ordinary_day(reads)? == "tab 200, tab 200"
+            assert reads.load(.Acquire) == 1
+        } }
+    }
+}

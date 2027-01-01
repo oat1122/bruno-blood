@@ -1,0 +1,145 @@
+namespace desktop.openapi.sync
+
+priv const FIRST: str = r#"openapi: 3.0.3
+info: {title: Shop, version: '1'}
+paths:
+  /pets:
+    get: {summary: List pets, tags: [Pets]}
+    post: {summary: Create pet, tags: [Pets]}
+"#
+
+priv const SECOND: str = r#"openapi: 3.0.3
+info: {title: Shop, version: '2'}
+paths:
+  /pets:
+    get: {summary: Find pets, tags: [Pets]}
+  /orders:
+    get: {summary: List orders, tags: [Orders]}
+"#
+
+priv fn place() -> collection.exchange.sync.Place { .{ folder: "/shop", memory: .{ folder: "/data" } } }
+
+priv fn collection_file(source: str) needs { model.contract.FilesControl, std.test.Asserts } {
+    let list: Vec<model.OpenapiSync> = if source.is_empty() { [] } else { [.{ source: source.clone() }] }
+    let doc: collection.format.Document = .Collection(.{ name: "Shop", config: .{ openapi: list } })
+    let .Ok(text) = try collection.format.write(doc) else { assert false; return }
+    model.contract.FilesControl.put("/shop/collection.api", text)
+}
+
+priv layer Local: request.send.Sends needs { model.contract.Transport } {
+    fn send(move job: request.send.Job) -> model.contract.SendId {
+        model.contract.Transport.start(.{ url: job.request.url.clone(), options: job.context.options.clone() })
+    }
+    fn next(id: model.contract.SendId) -> Option<model.contract.SendEvent> { model.contract.Transport.next(id) }
+    fn cancel(id: model.contract.SendId) { model.contract.Transport.cancel(id) }
+    fn timeline(_id: model.contract.SendId) -> model.contract.Timeline { model.contract.Timeline {} }
+}
+
+priv fn step(mut s: State, mut desk: desktop.catalog.SyncDesk, t: Transfer)
+    needs { model.contract.Files, request.send.Sends, std.sys.Clock, std.tasks.Tasks, std.test.Asserts } {
+    let .Some(task) = take(mut s, s.number + 1) else { assert false; return }
+    let outcome = desktop.catalog.perform_sync(mut desk, task, t)
+    receive(mut s, .{ number: task.number, folder: task.folder.clone(), wrote: task.work.writes(), outcome })
+}
+
+test "connect by file, review conflict and removal, detect a stale file and apply only a fresh review" {
+    provide { model.contract.Files.Fake, model.contract.Transport.Fake, Local, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let t = Transfer.new()
+        defer t.release()
+        let d = desktop.catalog.desk(place().memory)
+        collection_file("")
+        model.contract.FilesControl.put("/spec.yaml", FIRST)
+        let s = initial()
+        begin(mut s, "/shop")
+        step(mut s, mut d, t)
+        assert s.page is .Connect
+        picked(mut s, .Some("/spec.yaml"))
+        on(mut s, .Minutes)
+        on(mut s, .Configure)
+        for _ in 0..3 { step(mut s, mut d, t) }
+        assert s.remote && s.list.answers == [convert.openapi.sync.Choice.Take, .Take] && ready(s)
+        assert collection.exchange.sync.watch(place())?.check.every == 15
+        on(mut s, .Apply)
+        step(mut s, mut d, t)
+        let path = "/shop/Pets/List pets.api"
+        let local = model.contract.FilesControl.text_of(path).get()?.replace("List pets", "Mine")
+        model.contract.FilesControl.put(path, local)
+        model.contract.FilesControl.put("/spec.yaml", SECOND)
+        for _ in 0..2 { step(mut s, mut d, t) }
+        if s.page is .Report { on(mut s, .Back) }
+        assert s.list.left == 2 && !ready(s)
+        on(mut s, .Apply)
+        assert !waiting(s)
+        on(mut s, .Text)
+        step(mut s, mut d, t)
+        assert s.paper.left == FIRST && s.paper.right == SECOND
+        on(mut s, .Back)
+        for pass in 0..2 {
+            on(mut s, .Filter(1))
+            assert s.list.shown.len() == 1
+            on(mut s, .Group)
+            on(mut s, .Answer(.Take))
+            on(mut s, .Details)
+            assert s.message.any({ word => word.contains("Mine") || word.contains("Find pets") })
+            on(mut s, .Back)
+            on(mut s, .Preview)
+            step(mut s, mut d, t)
+            assert s.paper.left.contains("Mine") && s.paper.right.contains("Find pets")
+            on(mut s, .Back)
+            on(mut s, .Next(100.0))
+            assert s.list.rows[selected(s.list).get()?].state is .Gone
+            on(mut s, .Answer(.Remove))
+            assert ready(s)
+            if pass == 0 { model.contract.FilesControl.put(path, local.replace("Mine", "Mine again")) }
+            on(mut s, .Apply)
+            step(mut s, mut d, t)
+            if pass == 0 {
+                assert s.trouble.contains("ไฟล์เปลี่ยน") && model.contract.FilesControl.trashed().is_empty()
+                for _ in 0..2 { step(mut s, mut d, t) }
+                assert s.list.left == 2
+            }
+        }
+        assert model.contract.FilesControl.text_of(path).get()?.contains("Find pets")
+        assert model.contract.FilesControl.trashed() == ["/shop/Pets/Create pet.api"]
+        assert s.report.any({ w => w.contains("Create pet.api") })
+        for _ in 0..2 { step(mut s, mut d, t) }
+        on(mut s, .Back)
+        on(mut s, .Settings)
+        on(mut s, .Disconnect)
+        assert !waiting(s)
+        on(mut s, .Confirm)
+        step(mut s, mut d, t)
+        assert collection.exchange.sync.watch(place())?.standing is .NoSource
+    }
+}
+
+test "approval is local, declining and replacement never contact a server" {
+    provide { model.contract.Files.Fake, model.contract.Transport.Fake, Local, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let t = Transfer.new()
+        defer t.release()
+        let d = desktop.catalog.desk(place().memory)
+        collection_file("http://localhost:8221/openapi")
+        let s = initial()
+        begin(mut s, "/shop")
+        step(mut s, mut d, t)
+        assert s.page is .Permission && s.watch.source is .Some(x) && x.is_private
+        on(mut s, .Dismiss)
+        for _ in 0..2 { step(mut s, mut d, t) }
+        assert s.page is .Dismissed
+        on(mut s, .Reconsider)
+        on(mut s, .Approve)
+        for _ in 0..2 { step(mut s, mut d, t) }
+        collection_file("http://127.0.0.1:8222/other")
+        step(mut s, mut d, t)
+        assert s.trouble == UNAPPROVED && model.contract.TransportControl.requests().is_empty()
+        assert decoded([255u8]) is .Err(_)
+        assert decoded(std.bytes.of_str("a".repeat(LIMIT + 1))) == .Err(TOO_BIG)
+    }
+}
+
+test "what could not go to the Trash is told together with what happens next" {
+    let s = State { open: true, folder: "/shop", number: 1 }
+    receive(mut s, .{ number: 1, folder: "/shop", wrote: true, outcome: .Applied(.{ removed: ["A.api"], left: ["B.api"], is_remembered: false }) })
+    let told = std.text.join(s.report, "")
+    assert told.contains("ถามไฟล์ที่เหลืออีกครั้ง") && told.contains("ย้ายไม่ได้ · B.api")
+}

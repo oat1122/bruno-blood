@@ -1,0 +1,64 @@
+namespace runner.batch
+
+priv fn changes_cookie(a: Attempt) -> bool needs { request.cookie.Cookies } {
+    a.deferred && a.cookie is .Some(key) && request.cookie.Cookies.changes(key)
+}
+
+/// Whether an answer before it changed the cookies that it should have gone with.
+priv fn outdated(a: Attempt) -> bool needs { request.cookie.Cookies } {
+    a.deferred && !barred(a) && a.cookie is .Some(key) && request.cookie.Cookies.stale(key)
+}
+
+priv fn stale(a: Attempt) -> bool needs { request.cookie.Cookies } { a.job.request.method.is_safe() && outdated(a) }
+
+priv fn finish_cookies(a: Attempt, decision: request.cookie.Decision) needs { request.cookie.Cookies } {
+    if a.cookie is .Some(key) { request.cookie.Cookies.finish(key, decision) }
+}
+
+@derive(Copy)
+priv struct Session { host: u64, changed: bool }
+
+// Stale neighbours that share the new session are checked again when their turn comes.
+priv fn refresh(mut s: State, workers: Workers, session: Session) needs {
+    request.cookie.Cookies, request.send.Sends, Reports, Steps
+} {
+    let run = workers.run
+    let host = session.host
+    let sent = 0u64
+    let group = s.hosts.values_view()[host]
+    let changing = session.changed || group.changes < group.pending
+    let limit = std.num.clamp(run.options.per_host, 1u32, 16u32).to_u64()
+    if s.hosts.values_view()[host].rotations == 1 { limit = std.num.min(limit, 4) }
+    for i in s.index + 1..s.slots.len() {
+        if run.stop.requested() || s.live.len() >= 96 || s.hosts.values_view()[host].active >= limit || at_budget(s) { break }
+        let .Some(item) = s.slots[i].answer else {
+            if s.slots[i].gate is .New { break }
+            continue
+        }
+        let prior = item.view()
+        if prior.host != host { continue }
+        if !(prior.needs.access.checks_only || prior.scripted) || cancelled(prior) { break }
+        if prior.kept || !stale(prior) {
+            if s.slots[i].changes_cookie { break }
+            continue
+        }
+        if s.slots[i].refreshed { break }
+        let boundary = changing && s.slots[i].changes_cookie
+        if session.changed && boundary && sent == 0 { break }
+        let a = candidate(run, s, i)
+        a.host = host
+        take_along(mut a, s.bare)
+        if doubtful(run, a) { break }
+        waiting(prior.at, .Cookies, i)
+        if run.stop.requested() { break }
+        finish_cookies(prior, .Discard)
+        s.bytes -= body_size(prior)
+        if s.slots[i].changes_cookie { s.hosts.with_value_mut(host) { mut h => h.changes -= 1 } }
+        s.slots[i] = Slot { gate: .Taken, refreshed: true }
+        a.deferred = true
+        s.summary.resent += 1
+        launch(move a, mut s, workers.work)
+        sent += 1
+        if boundary { break }
+    }
+}

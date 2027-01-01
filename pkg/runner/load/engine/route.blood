@@ -1,0 +1,79 @@
+/// The proxy of a run. It is chosen once, because every request of a run goes to the same place.
+namespace runner.load.engine
+
+/// Decides which proxy the run goes through. `machine` is what this Mac is set to, for a collection and an app that leave
+/// it to that.
+pub fn Prepared.route(mut p: Prepared, machine: net.proxy.Machine) fails { Error } {
+    let to = net.proxy.Target { secure: p.to.scheme is .Https, host: p.to.host, port: p.to.port }
+    let passed = net.proxy.bypassed(p.options.proxy_bypass, to.host, to.port)
+    let server: Option<net.proxy.Server> = match p.options.proxy {
+        .Direct => .None
+        .Through(text) => if passed { .None } else { .Some(proxy_at(text, p.options.proxy_auth)?) }
+        .Script(_) => if passed { .None } else { fail .ProxyScript }
+        .ThisMac => match try machine.way(to) {
+            .Ok(.Direct) => .None
+            .Ok(.Through(s)) => .Some(s.clone())
+            .Ok(.Script(_)) => { fail .ProxyScript }
+            .Err(_) => { fail .Proxy }
+        }
+    }
+    p.options.proxy = .Direct
+    p.options.proxy_auth = model.Secret.new("")
+    let .Some(s) = move server else { return }
+    let tunnel = !s.forwards(p.to.scheme)
+    // Such a proxy reads the requests itself, and it is spoken to in HTTP/1.1.
+    if !tunnel && p.options.version == .Http2 { fail .Request }
+    p.via = .Some(.{ server: move s, tunnel })
+    p.bytes = onward(p, std.mem.take(mut p.bytes))
+    if !tunnel {
+        // The certificate of the person is for the target, not for the proxy.
+        p.options.certificate = .None
+        p.options.passphrase = model.Secret.new("")
+    }
+}
+
+priv fn proxy_at(text: str, login: model.Secret) -> net.proxy.Server fails { Error } {
+    let server = net.proxy.Server.parse(text) ?? fail .Proxy
+    if !login.is_empty() { server.login = login.clone() }
+    server
+}
+
+/// The connection a request of the run needs.
+priv fn road(p: Prepared) -> net.pool.Key {
+    let own = key(p.to)
+    let .Some(v) = p.via else { return own }
+    let proxy = v.server.identity()
+    if v.tunnel { return .{ proxy, ..own } }
+    .{ host: v.server.host.clone(), port: v.server.port, scheme: if v.server.protocol is .Https { .Https } else { .Http }, proxy }
+}
+
+/// Where to connect to.
+priv fn doors(p: Prepared) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } fails { Error } {
+    if p.via is .Some(v) {
+        let host = std.text.ascii_lower_str(v.server.host)
+        return addresses(.{ local: loopback(host), host, port: v.server.port, scheme: .Http })?
+    }
+    addresses(p.to)?
+}
+
+/// The bytes of a request as this run sends them. A proxy that asks the target itself gets the whole address, and its own
+/// sign-in.
+priv fn onward(p: Prepared, move bytes: Vec<u8>) -> Vec<u8> {
+    let .Some(v) = p.via else { return bytes }
+    if v.tunnel { return bytes }
+    let method = std.bytes.find_byte(bytes, 0, bytes.len(), 32) + 1
+    let line = std.bytes.find_byte(bytes, method, bytes.len(), 10) + 1
+    let out = Vec.with_capacity<u8>(bytes.len() + 256)
+    out.push_bytes(bytes[..method])
+    out.push_bytes("http://${p.to.host}${if p.to.port == 80 { "" } else { ":${p.to.port}" }}")
+    out.push_bytes(bytes[method..line])
+    let login = v.server.authorization()
+    if !login.is_empty() { out.push_bytes("Proxy-Authorization: $login\r\n") }
+    out.push_bytes(bytes[line..])
+    out
+}
+
+/// Whether the connection takes a layer that speaks to a proxy or encrypts.
+priv fn above_tcp(io: net.r#loop.Connections) -> bool {
+    (io.route is .Some(k) && k.scheme is .Https) || (io.via is .Some(v) && v.tunnel)
+}

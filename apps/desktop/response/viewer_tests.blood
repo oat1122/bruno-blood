@@ -1,0 +1,155 @@
+namespace desktop.response
+
+test "save uses bare and encoded names then URL and media extension" {
+    let r = Reply { tab: tab_id(), last: .{ sent: .{ method: .Get, url: "http://localhost/path/manual%201.pdf?q=fake" } } }
+    let h = head_of(200, "application/pdf")
+    r.last.head = .Some(h.clone())
+    assert file_name(r) == "manual 1.pdf"
+    r.last.sent.url = "http://localhost/"
+    assert file_name(r) == "response.pdf"
+    h.headers.push(header("Content-Disposition", "attachment; filename=../file.pdf"))
+    r.last.head = .Some(h.clone())
+    assert file_name(r) == "file.pdf"
+    h.headers[2].value = "attachment; filename=\"old.pdf\"; filename*=UTF-8''..%2Fnew%20file.pdf"
+    r.last.head = .Some(move h)
+    assert file_name(r) == "new file.pdf"
+}
+
+test "additional image signatures beat generic binary headers" {
+    let marks: [[u8]; 6] = [b"BM\x00", b"II*\x00", b"MM\x00*", b"\x00\x00\x01\x00", b"\x00\x00\x00\x18ftypavif", b"  <svg width='1'/>"]
+    for start in marks {
+        assert desktop.response.body.kind_of(start, "application/octet-stream") == .Image
+    }
+}
+
+test "caret path and value address the innermost JSON or XML node" {
+    let src = "{\"x\":[1,{\"a.b\":true}]}"
+    let path = desktop.response.jsonpath.node(src, 12, true)?
+    assert path == "$$[\"x\"][1][\"a.b\"]"
+    assert desktop.response.jsonpath.node(src, 12, false)? == "true"
+    let xml = "<a><b/><b>tea</b></a>"
+    assert desktop.response.body.element(xml, 11, true) == .Some("/a[1]/b[2]")
+    assert desktop.response.body.element(xml, 11, false) == .Some("<b>tea</b>")
+    assert !desktop.response.body.prepare(bytes_of("<a id=42/>"), "application/xml").warning.is_empty()
+    assert desktop.response.body.prepare(bytes_of("<a id='42'/>"), "application/xml").warning.is_empty()
+    assert desktop.response.body.prepare(bytes_of("<a>\n</b>"), "application/xml").warning.contains("2")
+}
+
+test "no program can be offered for handoff even with a PDF content type" {
+    let r = Reply { tab: tab_id(), stage: .Done, last: .{ sent: .{ method: .Get, url: "http://localhost/" }, head: .Some(head_of(200, "application/pdf")) } }
+    for start in ["#!", "MZ", "xar!"] {
+        r.body.ready = desktop.response.body.prepare(bytes_of(start), "application/pdf")
+        assert external(r).is_none()
+    }
+    r.body.ready = desktop.response.body.prepare(bytes_of("%PDF-1.4"), "application/pdf")
+    for ext in ["App", "command", "sh", "pkg", "dmg", "exe", "js"] {
+        r.last.sent.url = "http://localhost/tool.$ext?x=y"
+        assert external(r).is_none()
+    }
+    for tail in ["tool.app/Contents/data", "%2Esh", "x%2Epkg", "launch.command/"] {
+        r.last.sent.url = "http://localhost/$tail"
+        assert external(r).is_none()
+    }
+    r.last.sent.url = "http://localhost/report.pdf"
+    assert external(r) == .Some(("PDF", "pdf"))
+}
+
+test "only confirmation for the current body sends its bytes to another app" {
+    let s = initial()
+    let id = tab_id()
+    let c = ui.Cmds.new<Msg>()
+    for mime in ["text/html", "application/pdf", "audio/mpeg", "video/mp4", "application/octet-stream"] {
+        begin(mut s, id, .Get, "http://localhost/", 0)
+        feed(mut s, id, .Headers(head_of(200, mime)), 1)
+        feed(mut s, id, .Body(bytes_of("demo")), 1)
+        feed(mut s, id, .Finished { timing: time_of(2), wire_size: 4, trailers: [] }, 2)
+        let turn = s.replies[0].turn
+        let _ = on(mut s, id, .Ask, mut c)
+        let _ = on(mut s, id, .Confirm(turn - 1), mut c)
+        assert s.pending.is_empty()
+        let _ = on(mut s, id, .Confirm(turn), mut c)
+        assert s.pending.len() == 1 && s.pending[0] is .External(p) && p.bytes == bytes_of("demo")
+        s.pending.clear()
+    }
+}
+
+test "unresolved names carry their source and jump without changing text" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let req = model.Request { url: "http://localhost/{{route}}", headers: [.{ name: "X-Id", value: "{{known}} {{who}}" }], body: .{ mode: .Text, text: "{{why}}" } }
+        let scope = request.vars.Scope {}
+        let _ = request.prepare.wire(req, .{ environment: .{ variables: [.{ name: "known", value: "test" }] } }, mut scope)?
+        assert scope.unresolved.len() == 3
+        let editor = desktop.request.http.initial(req.clone(), model.Ids.new())
+        for i in 0..3 {
+            desktop.request.http.locate(mut editor, scope.unresolved[i])
+            assert editor.tab == [desktop.request.http.Tab.Body, .Headers, .Body][i]
+        }
+        assert editor.editor.text() == "{{why}}"
+    }
+}
+
+test "script errors select their line and timeline links select the function" {
+    let lua = "function pre_request()\n  error('test')\nend"
+    let editor = desktop.request.http.initial(.{ script: .{ lua: lua.clone() } }, model.Ids.new())
+    assert desktop.request.http.jump(mut editor, .PreRequest, 2)
+    let pick = editor.editor.selection()
+    assert lua[pick.low()..pick.high()] == "  error('test')"
+    assert desktop.request.http.jump(mut editor, .PreRequest, 0)
+    assert editor.editor.selection().low() == 0 && editor.editor.text() == lua
+}
+
+test "clear drops only this response and ignores the worker coming back" {
+    let s = initial()
+    let ids = model.Ids.new()
+    let (a, b) = (ids.next(), ids.next())
+    receive_json(mut s, a, "[1]")
+    receive_json(mut s, b, "[2]")
+    let _ = on(mut s, a, .Clear, mut ui.Cmds.new<Msg>())
+    assert s.reply(a).is_none() && s.reply(b).is_some()
+}
+
+test "timeline chips distinguish requests, scripts, redirects and both sign-in types" {
+    let s = initial()
+    let id = tab_id()
+    receive_json(mut s, id, "{}")
+    let t = model.contract.Timeline {}
+    for (cause, name) in [(model.contract.Cause.Request, "first"), (.Script(.PreRequest), "second"), (.Redirect, "third"), (.SignIn, "fourth"), (.Oauth2, "fifth")] {
+        t.exchanges.push(.{ cause, sent: .{ method: .Get, url: "http://localhost/$name" } })
+    }
+    record(mut s, id, move t)
+    let c = ui.Cmds.new<Msg>()
+    let _ = on(mut s, id, .Tab(.Timeline), mut c)
+    for (origin, want) in [(desktop.response.timeline.Origin.Request, "first"), (.Script, "second"), (.Redirect, "third"), (.Login, "fourth")] {
+        let _ = on(mut s, id, .Past(.Filter(origin)), mut c)
+        let shown = declarations(s).0
+        assert shown.contains("localhost/$want") && shown.contains("localhost/fifth") == (origin is .Login)
+    }
+}
+
+test "handoff creates a fresh file and never replaces an existing file" {
+    provide { std.sys.MemFs } {
+        let paths: Vec<str> = []
+        let file = Preview { bytes: bytes_of("demo"), suffix: "pdf" }
+        let path = temporary("/preview", file, mut paths)
+        assert path.ends_with(".pdf") && paths.len() == 1 && paths[0] == path
+        assert std.sys.Fs.read(path)? == file.bytes
+        assert temporary("/preview", file, mut paths).is_empty() && paths.len() == 1
+        for name in paths { std.sys.Fs.remove(name)? }
+        assert (try std.sys.Fs.read(path)) is .Err(_)
+    }
+}
+
+test "preview files on disk are private and removed when the worker closes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let folder = std.r#test.TempDir.with_prefix("response-viewer")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let dir = folder.join("preview")?
+        let files: Vec<str> = []
+        let file = Preview { bytes: bytes_of("demo"), suffix: "pdf" }
+        let path = temporary(dir, file, mut files)
+        assert path.ends_with(".pdf") && std.sys.Fs.read(path)? == file.bytes
+        assert (std.sys.Fs.stat(path)?.mode % 512).to_u64() == 0o600
+        remove_previews(files)
+        assert (try std.sys.Fs.read(path)) is .Err(_)
+    }
+}

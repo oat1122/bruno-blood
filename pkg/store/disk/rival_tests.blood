@@ -1,0 +1,174 @@
+// What happens when another program writes at the same moment, and on volumes that cannot rename that way.
+namespace store.disk
+
+/// Another program that writes `text` to a file just before each of the next `turns` steps.
+priv layer Rival(text: str, turns: u64): Renames needs { Renames, std.sys.Fs } {
+    let left: Shared<Mutex<u64>> = Shared.new_mutex(turns)
+    fn swap(a: str, b: str) fails { std.sys.IoError } {
+        let turn = left.with_mutex { mut n => let now = n; if n > 0 { n -= 1 }; now }
+        if turn > 0 { std.sys.Fs.write(b, std.bytes.of_str("$text ${turns - turn + 1}"))? }
+        Renames.swap(a, b)?
+    }
+    fn place(from: str, to: str) fails { std.sys.IoError } {
+        std.sys.Fs.write(to, std.bytes.of_str(text))?
+        Renames.place(from, to)?
+    }
+    ..
+}
+
+/// A volume without such renames.
+priv layer Simple: Renames needs { Renames } {
+    fn swap(_a: str, b: str) fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOTSUP, b) }
+    fn place(_from: str, to: str) fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOTSUP, to) }
+    ..
+}
+
+/// A volume that says it swapped but only renamed, as macOS 27 does on FAT.
+priv layer Pretender: Renames needs { Renames } {
+    fn swap(a: str, b: str) fails { std.sys.IoError } { Renames.over(a, b)? }
+    fn place(_from: str, to: str) fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOTSUP, to) }
+    ..
+}
+
+priv fn outcome(result: Result<(), model.contract.FileError>) -> str {
+    match result {
+        .Ok(_) => "ok"
+        .Err(e) => "${e.kind}"
+    }
+}
+
+priv fn names(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = [entry.name.clone() for entry in std.sys.Fs.list(dir)?]
+    out.sort()
+    out
+}
+
+test "a late write by another program is never replaced, however often it comes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        for turns in 1u64..5 {
+            let temp = std.r#test.TempDir.with_prefix("rival")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            let dir = temp.path()
+            std.sys.Fs.write("$dir/a", std.bytes.of_str("old"))?
+            provide { LibSystem, Renames.Mac, Rival("theirs", turns), Trash.Missing } { provide { Volume } {
+                assert outcome(try model.contract.Files.replace("$dir/a", "old", "mine")) == "FileErrorKind.Changed"
+            } }
+            assert std.sys.Fs.read_text("$dir/a")? == "theirs $turns"
+            assert names(dir)? == ["a"]
+        }
+    }
+}
+
+test "a file that another program makes first stays, and so does one that comes while ours goes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("rival")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        provide { LibSystem, Renames.Mac, Rival("theirs", 0), Trash.Missing } { provide { Volume } {
+            assert outcome(try model.contract.Files.create("$dir/a", "mine")) == "FileErrorKind.Exists"
+        } }
+        assert std.sys.Fs.read_text("$dir/a")? == "theirs"
+        assert names(dir)? == ["a"]
+    }
+}
+
+test "a volume without these renames still checks first" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("simple")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        provide { LibSystem, Renames.Mac, Simple, Trash.Missing } { provide { Volume } {
+            model.contract.Files.create("$dir/a", "one")?
+            assert outcome(try model.contract.Files.create("$dir/a", "two")) == "FileErrorKind.Exists"
+            assert outcome(try model.contract.Files.replace("$dir/a", "two", "three")) == "FileErrorKind.Changed"
+            model.contract.Files.replace("$dir/a", "one", "two")?
+            model.contract.Files.create("$dir/b", "b")?
+            assert outcome(try model.contract.Files.move_to("$dir/a", "$dir/b")) == "FileErrorKind.Exists"
+            model.contract.Files.move_to("$dir/a", "$dir/A")?
+            assert outcome(try model.contract.Files.remove("$dir/b", "x")) == "FileErrorKind.Changed"
+            model.contract.Files.remove("$dir/b", "b")?
+        } }
+        assert std.sys.Fs.read_text("$dir/A")? == "two"
+        assert names(dir)? == ["A"]
+    }
+}
+
+test "a volume that only renames when it should swap still saves" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("pretender")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        provide { LibSystem, Renames.Mac, Pretender, Trash.Missing } { provide { Volume } {
+            model.contract.Files.create("$dir/a", "one")?
+            model.contract.Files.replace("$dir/a", "one", "two")?
+            assert outcome(try model.contract.Files.replace("$dir/a", "one", "three")) == "FileErrorKind.Changed"
+            model.contract.Files.replace("$dir/a", "two", "four")?
+        } }
+        assert std.sys.Fs.read_text("$dir/a")? == "four"
+        assert names(dir)? == ["a"]
+    }
+}
+
+/// Another program writes while ours is still being staged. Answers what is there in the end.
+priv fn written_meanwhile(dir: str) -> (bool, str) needs { std.sys.Fs, Renames } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.write("$dir/a", std.bytes.of_str("theirs"))?
+    let ending = exchange(stage("$dir/a", .None, "mine", true)?, "$dir/a", "old", .None, std.bytes.of_str("mine"))?
+    (ending is .Done, std.sys.Fs.read_text("$dir/a")?)
+}
+
+test "what another program wrote meanwhile stays on every kind of volume" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("meanwhile")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        assert (provide { LibSystem, Renames.Mac } { written_meanwhile(dir)? }) == (false, "theirs")
+        assert (provide { LibSystem, Renames.Mac, Simple } { written_meanwhile(dir)? }) == (false, "theirs")
+        assert (provide { LibSystem, Renames.Mac, Pretender } { written_meanwhile(dir)? }) == (false, "theirs")
+        assert names(dir)? == ["a"]
+    }
+}
+
+test "replacing keeps the mode bits and leaves no other file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("mode")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        std.sys.Fs.write("$dir/a", std.bytes.of_str("old"))?
+        set_mode("$dir/a", 0o640)?
+        provide { Trash.Missing } { provide { Disk } {
+            model.contract.Files.replace("$dir/a", "old", "new")?
+            model.contract.Files.create("$dir/b", "b")?
+            model.contract.Files.remove("$dir/b", "b")?
+            assert outcome(try model.contract.Files.replace("$dir/none", "", "x")) == "FileErrorKind.NotFound"
+            assert outcome(try model.contract.Files.create("$dir/none/b", "x")) == "FileErrorKind.NotFound"
+        } }
+        assert std.sys.Fs.read_text("$dir/a")? == "new"
+        assert (std.sys.Fs.stat("$dir/a")?.mode % 512).to_u64() == 0o640
+        assert names(dir)? == ["a"]
+    }
+}
+
+priv layer CompetingMove: Renames needs { Renames, std.sys.Fs } {
+    fn place(from: str, to: str) fails { std.sys.IoError } {
+        std.sys.Fs.write(to, std.bytes.of_str("another window"))?
+        Renames.place(from, to)?
+    }
+    ..
+}
+
+test "move never overwrites a late arrival" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("move")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let from = "$dir/a"
+        let to = "$dir/b"
+        std.sys.Fs.write(from, std.bytes.of_str("mine"))?
+        provide { LibSystem, Renames.Mac, CompetingMove, Trash.Missing } { provide { Volume } {
+            let result = try model.contract.Files.move_to(from, to)
+            assert std.sys.Fs.read_text(to)? == "another window"
+            assert result is .Err(e) && e.kind is .Exists
+            assert std.sys.Fs.read_text(from)? == "mine"
+        } }
+    }
+}

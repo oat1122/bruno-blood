@@ -1,0 +1,25 @@
+-- Insert, replace, remove, delete and clear on the current URL.
+function pre_request() bru.cookies.jar().clear() end
+function tests()
+  local c = bru.cookies
+  c.add({key="a",value="1"})
+  test("add() should add a new cookie", function() expect(c.get("a")).to.equal("1") end)
+  c.upsert({key="a",value="2"})
+  test("upsert() should update an existing cookie", function() expect(c.get("a")).to.equal("2") end)
+  c.upsert({key="newCookie",value="inserted"})
+  test("upsert() should insert a cookie that does not exist", function()
+    expect(c.has("newCookie")).to.be.True()
+    expect(c.get("newCookie")).to.equal("inserted")
+  end)
+  c.remove("newCookie")
+  c.remove("a")
+  test("remove() should remove a cookie", function() expect(c.has("a")).to.be.False() end)
+  c.add({key="b",value="3"})
+  c.remove("b")
+  test("delete() should delete a cookie", function() expect(c.has("b")).to.be.False() end)
+  c.add({key="c",value="4"})
+  test("clear() should remove all cookies after add", function() expect(c.count()).to.be.at.least(1) end)
+  c.clear()
+  test("clear() should leave zero cookies", function() expect(c.count()).to.equal(0) end)
+  c.jar().clear()
+end

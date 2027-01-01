@@ -1,0 +1,158 @@
+/// A made-up server that keeps the rules and is otherwise unpredictable.
+namespace net.h2
+
+/// One request of a conversation and what its person has to hear.
+priv struct Part { id: u32, heard: str = "", headed: bool = false, left: Option<u64> = .None, notes: u64 = 0 }
+
+priv struct Talk {
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    parts: Vec<Part>
+    /// What the line as a whole has to tell.
+    line: str = ""
+    /// Fields both sides remember, the last one first.
+    table: Vec<(str, str)> = []
+    pings: u64 = 0
+    settings: u64 = 0
+}
+
+/// Everything a server says until each of these requests is over.
+priv fn a_talk(mut t: std.Tape, ids: Vec<u32>) -> Talk {
+    let k = Talk { parts: [Part { id } for id in ids] }
+    let open: Vec<u64> = [i for i in 0u64..ids.len()]
+    while !open.is_empty() {
+        aside(mut t, mut k)
+        let j = t.pick(open.len())
+        let i = open[j]
+        if t.pick(60) == 59 && k.line.split(";").len() < NOTES {
+            let text = "bye ${t.pick(1000)}"
+            put_goaway(mut k.out, k.parts[i].id, 0, text)
+            k.line.push("leaving ${k.parts[i].id} 0 $text;")
+            for x in open { if x > i { k.parts[x].heard.push("over refused") } }
+            open.retain({ x => x <= i })
+            continue
+        }
+        if step_on(mut t, mut k, i) { let _ = open.try_remove(j) }
+    }
+    k
+}
+
+/// The next frames of one answer. True when nothing follows.
+priv fn step_on(mut t: std.Tape, mut k: Talk, i: u64) -> bool {
+    let id = k.parts[i].id
+    if t.pick(20) == 19 {
+        let code = t.pick(14).to_u32()
+        put_number(mut k.out, 3, id, code)
+        let short = code == 0 && k.parts[i].left is .Some(left) && left > 0
+        k.parts[i].heard.push(if short { "over Fault.Length" } else { "over reset $code" })
+        return true
+    }
+    if k.parts[i].headed { return go_on(mut t, mut k, i) }
+    if k.parts[i].notes < 3 && t.pick(4) == 3 {
+        k.parts[i].notes += 1
+        let block = std.bytes.Bytes.new()
+        put_field(mut block, ":status", "103")
+        let said = extras(mut t, mut k, mut block)
+        put_block(mut t, mut k.out, id, block.view_of(), false)
+        k.parts[i].heard.push("interim 103 :status=103|$said;")
+        return false
+    }
+    k.parts[i].headed = true
+    let block = std.bytes.Bytes.new()
+    let (index, status) = [(9u64, 204u64), (9, 204), (11, 304), (13, 404), (8, 200), (8, 200), (8, 200)][t.pick(7)]
+    put_status(mut t, mut k, mut block, index, "$status")
+    let said = ":status=$status|"
+    let bare = status < 400 && status > 200 || t.pick(5) == 4
+    let size = if bare { if status == 304 { 50 } else { 0 } } else { t.pick(400) }
+    if t.bool() {
+        put_field(mut block, "content-length", "$size")
+        said.push("content-length=$size|")
+        if !bare { k.parts[i].left = .Some(size) }
+    }
+    said.push(extras(mut t, mut k, mut block))
+    put_block(mut t, mut k.out, id, block.view_of(), bare)
+    k.parts[i].heard.push("head $status $said;${if bare { "end" } else { "" }}")
+    bare
+}
+
+/// A piece of a body, or its end.
+priv fn go_on(mut t: std.Tape, mut k: Talk, i: u64) -> bool {
+    let id = k.parts[i].id
+    let text = "abcdefghij".repeat(1 + t.pick(9))
+    let most = k.parts[i].left ?? 90
+    let n = std.num.min(t.pick(text.len() + 1), most)
+    let whole = k.parts[i].left is .None || n == most
+    let end = whole && t.pick(3) == 0
+    put_data(mut t, mut k.out, id, text[0..n], end)
+    k.parts[i].heard.push(std.text.from_utf8_lossy(text[0..n]))
+    if k.parts[i].left is .Some(left) { k.parts[i].left = .Some(left - n) }
+    if end { k.parts[i].heard.push("end") }
+    if end || !whole || t.pick(3) != 0 { return end }
+    let block = std.bytes.Bytes.new()
+    put_field(mut block, "x-sum", "7")
+    let said = extras(mut t, mut k, mut block)
+    put_block(mut t, mut k.out, id, block.view_of(), true)
+    k.parts[i].heard.push("trailers x-sum=7|$said;")
+    true
+}
+
+/// HEADERS as a server may write them: padded, with a priority, in several frames.
+priv fn put_block(mut t: std.Tape, mut out: std.bytes.Bytes, id: u32, block: [u8], end: bool) {
+    let flags: u8 = if end { 1 } else { 0 }
+    let first = std.bytes.Bytes.new()
+    let pad = if t.pick(4) == 3 { t.pick(20) } else { 0 }
+    if pad > 0 {
+        flags |= 8
+        first.push_byte(pad.to_u8())
+    }
+    if t.pick(5) == 4 {
+        flags |= 32
+        first.push_bytes([0, 0, 0, 0, 15])
+    }
+    let more = if t.pick(4) == 3 { 1 + t.pick(3) } else { 0 }
+    if more == 0 { flags |= 4 }
+    let at = if more == 0 { block.len } else { t.pick(block.len + 1) }
+    first.push_bytes(block[0..at])
+    for _ in 0..pad { first.push_byte(0) }
+    put_frame(mut out, 1, flags, id, first.view_of())
+    for k in 0..more {
+        let last = k + 1 == more
+        let to = if last { block.len } else { at + t.pick(block.len - at + 1) }
+        put_frame(mut out, 9, if last { 4 } else { 0 }, id, block[at..to])
+        at = to
+    }
+}
+
+priv fn put_data(mut t: std.Tape, mut out: std.bytes.Bytes, id: u32, bytes: [u8], end: bool) {
+    let flags: u8 = if end { 1 } else { 0 }
+    if t.pick(4) != 3 { return put_frame(mut out, 0, flags, id, bytes) }
+    let pad = t.pick(30)
+    let body = std.bytes.Bytes.new()
+    body.push_byte(pad.to_u8())
+    body.push_bytes(bytes)
+    for _ in 0..pad { body.push_byte(0) }
+    put_frame(mut out, 0, flags | 8, id, body.view_of())
+}
+
+/// Frames that belong to no answer.
+priv fn aside(mut t: std.Tape, mut k: Talk) {
+    let id = k.parts[t.pick(k.parts.len())].id
+    match t.pick(14) {
+        8 => {
+            put_frame(mut k.out, 6, 0, 0, b"12345678")
+            k.pings += 1
+        }
+        9 => put_number(mut k.out, 8, 0, 1 + t.pick(1000).to_u32())
+        10 => put_number(mut k.out, 8, id, 1 + t.pick(1000).to_u32())
+        11 => {
+            let body = std.bytes.Bytes.new()
+            let (what, value) = [(1u8, t.pick(5000)), (3u8, t.pick(200)), (4u8, t.pick(100_000)), (5u8, 16_384 + t.pick(1000)), (0x77u8, 1u64)][t.pick(5)]
+            body.push_bytes([0, what])
+            body.push_u32_be(value.to_u32())
+            put_frame(mut k.out, 4, 0, 0, body.view_of())
+            k.settings += 1
+        }
+        12 => put_frame(mut k.out, 2, 0, id, [0, 0, 0, 0, 9])
+        13 => put_frame(mut k.out, 0xb7, t.pick(256).to_u8(), id, b"unheard of")
+        _ => {}
+    }
+}

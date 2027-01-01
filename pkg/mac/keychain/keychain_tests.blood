@@ -1,0 +1,129 @@
+namespace mac.keychain
+
+test "a secret is stored, replaced, listed and forgotten" {
+    provide { std.sys.Host, Security, Dialogs } {
+        let service_name = test_service()?
+        let result = try { store_and_forget(service_name)? } catch {
+            Wrong { what } => .Some(what)
+            model.contract.SecretError { kind, detail } => .Some("$kind $detail")
+        }
+        wipe(service_name)
+        assert (result ?? "") == ""
+        assert !stored(service_name)?
+    }
+}
+
+priv fn store_and_forget(service_name: str) -> Option<str> needs { Security } fails { Wrong, model.contract.SecretError } {
+    provide { Login(service_name.clone()) } {
+        let key = model.contract.SecretKey { folder: "/ร้าน", environment: "Test", name: "token" }
+        expect(model.contract.Secrets.get(key)? is .None, "nothing there yet")?
+        model.contract.Secrets.remove(key)?
+        expect(model.contract.Secrets.keys("/ร้าน")?.is_empty(), "no keys yet")?
+        let large = "-----BEGIN PRIVATE KEY-----\n${"bWFkZSB1cA==\n".repeat(80_000)}"
+        for value in ["made-up-1", "ค่าทดสอบ 🗝\r\n", "", "a\0b", large, "short again"] {
+            model.contract.Secrets.put(key, model.Secret.new(value.clone()))?
+            let back = model.contract.Secrets.get(key)?
+            expect(back is .Some(secret) && secret.open() == value, "a value of ${value.len()} bytes comes back")?
+        }
+        expect(model.contract.Secrets.keys("/ร้าน")? == [key.clone()], "one key after six writes")?
+        store.secret.move_folder("/ร้าน", "/ร้านใหม่")?
+        expect(model.contract.Secrets.get(key)? is .None, "nothing left in the old folder")?
+        key.folder = "/ร้านใหม่"
+        expect(model.contract.Secrets.get(key)? is .Some(secret) && secret.open() == "short again", "moved")?
+        model.contract.Secrets.remove(key)?
+        expect(model.contract.Secrets.get(key)? is .None, "forgotten")?
+        expect(!stored(service_name)?, "nothing left in the keychain")?
+    }
+    .None
+}
+
+test "keys that look alike stay apart" {
+    provide { std.sys.Host, Security, Dialogs } {
+        let service_name = test_service()?
+        let neighbour = test_service()?
+        let result = try { keep_apart(service_name, neighbour)? } catch {
+            Wrong { what } => .Some(what)
+            model.contract.SecretError { kind, detail } => .Some("$kind $detail")
+        }
+        wipe(service_name)
+        wipe(neighbour)
+        assert (result ?? "") == ""
+        assert !stored(service_name)? && !stored(neighbour)?
+    }
+}
+
+priv fn keep_apart(service_name: str, neighbour: str) -> Option<str>
+    needs { Security } fails { Wrong, model.contract.SecretError } {
+    let keys: Vec<model.contract.SecretKey> = []
+    // é as one letter and as two, a byte order mark, and characters macOS might trim or fold.
+    let names = [
+        "token", "Token", "token ", " token", "token\n", "\u{feff}token", "caf\u{e9}", "cafe\u{301}", "a|b", "a\\|b", "*", "", "🗝"
+    ]
+    for name in names { keys.push(model.contract.SecretKey { folder: "/shop", name: name.clone() }) }
+    keys.push(model.contract.SecretKey { folder: "/shop", environment: "a", name: "b" })
+    keys.push(model.contract.SecretKey { folder: "/shop", environment: "token", name: "" })
+    let count = keys.len()
+    keys.push(model.contract.SecretKey { folder: "/Shop", name: "token" })
+    keys.push(model.contract.SecretKey { folder: "/shop/", name: "token" })
+    keys.push(model.contract.SecretKey { folder: "/shop|a", name: "b" })
+    provide { Login(service_name.clone()) } {
+        for i in 0..keys.len() { model.contract.Secrets.put(keys[i], model.Secret.new("made-up-$i"))? }
+        for i in 0..keys.len() {
+            let back = model.contract.Secrets.get(keys[i])?
+            expect(back is .Some(secret) && secret.open() == "made-up-$i", "own value for key $i")?
+        }
+        let listed = model.contract.Secrets.keys("/shop")?
+        expect(listed.len() == count, "${listed.len()} of $count keys listed")?
+        for i in 0..count { expect(listed.contains(keys[i]), "key $i listed")? }
+        for bad in ["/shop\0", "\0"] {
+            let refused = try model.contract.Secrets.put(
+                model.contract.SecretKey { folder: bad.clone(), name: "token" }, model.Secret.new("made-up")
+            )
+            expect(refused is .Err(e) && e.kind is .Other && !e.detail.contains("made-up"), "a NUL is refused")?
+            expect((try model.contract.Secrets.keys(bad)) is .Err(_), "a NUL is refused when listing")?
+        }
+    }
+    provide { Login(neighbour.clone()) } {
+        expect(model.contract.Secrets.get(keys[0])? is .None, "another service name sees nothing")?
+        expect(model.contract.Secrets.keys("/shop")?.is_empty(), "another service name lists nothing")?
+    }
+    .None
+}
+
+test "many threads at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Security, Dialogs } {
+        let service_name = test_service()?
+        let problems: Vec<str> = []
+        provide { Login(service_name.clone()) } {
+            let workers: Vec<u64> = [0, 1, 2, 3, 4, 5, 6, 7]
+            for found in std.tasks.par_map(workers, { n => hammer(n) }) {
+                if found is .Some(problem) { problems.push(problem.clone()) }
+            }
+        }
+        wipe(service_name)
+        assert problems == []
+        assert !stored(service_name)?
+    }
+}
+
+priv fn hammer(worker: u64) -> Option<str> needs { model.contract.Secrets } {
+    try {
+        let own = model.contract.SecretKey { folder: "/$worker", name: "own" }
+        let shared = model.contract.SecretKey { folder: "/shared", name: "one" }
+        for round in 0u64..10 {
+            model.contract.Secrets.put(own, model.Secret.new("made-up-$worker-$round"))?
+            model.contract.Secrets.put(shared, model.Secret.new("made-up-shared"))?
+            let back = model.contract.Secrets.get(own)?
+            expect(back is .Some(secret) && secret.open() == "made-up-$worker-$round", "own value of $worker")?
+            expect(model.contract.Secrets.keys("/$worker")? == [own.clone()], "own key of $worker")?
+            if model.contract.Secrets.get(shared)? is .Some(secret) {
+                expect(secret.open() == "made-up-shared", "the shared value")?
+            }
+            if round % 3 == worker % 3 { model.contract.Secrets.remove(shared)? }
+        }
+        .None
+    } catch {
+        Wrong { what } => .Some(what)
+        model.contract.SecretError { kind, detail } => .Some("$kind $detail")
+    }
+}

@@ -1,0 +1,129 @@
+namespace net.decode
+
+priv enum Codec {
+    Plain
+    Gzip(std.compress.gzip.Decoder)
+    Compress(Lzw)
+    Deflate(Deflate)
+    Zstd(std.compress.zstd.Decoder)
+    Br(net.decode.br.Decoder)
+    Closed
+}
+
+/// One coding and the input that it has not looked at yet.
+priv struct Stage {
+    codec: Codec
+    held: Vec<u8> = []
+    at: u64 = 0
+    /// It has more to give even without the rest of `held`.
+    more: bool = false
+    /// What it holds is not enough to go on.
+    short: bool = false
+    /// Nothing comes after what it holds.
+    last: bool = false
+    done: bool = false
+}
+
+priv fn give(mut s: Stage, chunk: [u8]) {
+    if chunk.len == 0 { return }
+    if s.at > 0 {
+        s.held = s.held.view_of()[s.at..].to_vec()
+        s.at = 0
+    }
+    s.held.push_bytes(chunk)
+    s.short = false
+}
+
+priv fn can_work(s: Stage) -> bool { s.more || s.last && !s.done || s.at < s.held.len() && !s.short }
+
+/// One step of the coding.
+priv fn work(mut s: Stage) -> Vec<u8> fails { Error } {
+    if s.done && s.at < s.held.len() { fail .Invalid }
+    let out: Vec<u8> = []
+    let held = std.mem.replace(mut s.held, [])
+    let codec = std.mem.replace(mut s.codec, .Closed)
+    let next: [u8] = held.view_of()[s.at..std.num.min(s.at + FEED, held.len())]
+    let ending = next.len == 0 && !s.more
+    match move codec {
+        .Plain => {
+            out.push_bytes(next)
+            s.at += next.len
+            s.done = ending
+            s.codec = .Plain
+        }
+        .Gzip(g) => {
+            if ending { s.done = finish_gzip(mut g, mut out)? }
+            else { feed_gzip(mut s, mut g, next, mut out)? }
+            s.codec = .Gzip(move g)
+        }
+        .Compress(z) => {
+            let used = uncompress(mut z, next, mut out)?
+            s.at += used
+            s.more = !z.stack.is_empty()
+            s.short = used == 0 && out.is_empty()
+            if s.last && s.short {
+                if z.max_bits == 0 || z.skip != 0 || z.held >= 8 || z.bits != 0 { fail .Invalid }
+                s.done = true
+            }
+            s.codec = .Compress(move z)
+        }
+        .Deflate(f) => {
+            if ending { s.done = finish_deflate(mut f, mut out)? }
+            else { feed_deflate(mut s, mut f, next, mut out)? }
+            s.codec = .Deflate(move f)
+        }
+        .Zstd(z) => {
+            try {
+                if ending {
+                    let _ = z.finish_reuse(mut out)?
+                    s.done = true
+                } else {
+                    let (used, made) = z.push_bounded(next, STEP, mut out)?
+                    s.at += used
+                    s.more = made == STEP
+                }
+            } catch {
+                std.compress.zstd.Error.OutputTooLarge => { fail .Limit }
+                _ => { fail .Invalid }
+            }
+            s.codec = .Zstd(move z)
+        }
+        .Br(b) => {
+            let (used, short) = b.step(held.view_of()[s.at..], mut out)?
+            s.at += used
+            s.done = b.done()
+            s.more = !short && !s.done
+            s.short = short
+            if short && s.last || s.done && s.at < held.len() { fail .Invalid }
+            s.codec = .Br(move b)
+        }
+        .Closed => { fail .Closed }
+    }
+    s.held = move held
+    out
+}
+
+priv fn inflater(limit: u64) -> std.compress.gzip.Decoder { std.compress.gzip.Decoder.with_options(.{ max_out: limit }) }
+
+/// Give it the next input, or let it go on with what it has already taken.
+priv fn feed_gzip(mut s: Stage, mut g: std.compress.gzip.Decoder, next: [u8], mut out: Vec<u8>) fails { Error } {
+    let feed: [u8] = if s.more { "" } else { next }
+    s.at += inflate(mut g, feed, mut out)?
+    s.more = out.len() == STEP
+}
+
+/// It takes all of `src`, also when that makes more than one step.
+priv fn inflate(mut g: std.compress.gzip.Decoder, src: [u8], mut out: Vec<u8>) -> u64 fails { Error } {
+    try { g.push_bounded(src, STEP, mut out)?.0 } catch {
+        std.compress.gzip.Error.OutputTooLarge => { fail .Limit }
+        _ => { fail .Invalid }
+    }
+}
+
+priv fn finish_gzip(mut g: std.compress.gzip.Decoder, mut out: Vec<u8>) -> bool fails { Error } {
+    try { let _ = g.finish_bounded(STEP, mut out)? } catch {
+        std.compress.gzip.Error.OutputTooLarge => { fail .Limit }
+        _ => { fail .Invalid }
+    }
+    g.is_finished()
+}

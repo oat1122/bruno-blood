@@ -4,6 +4,14 @@ priv struct Reply {
     parser: Decoder
     body_start: u64 = 0
     hangup: bool = false
+    lasting: bool = false
+    /// Whether the first `Content-Type` of the headers so far is that of an event stream.
+    events: Option<bool> = .None
+}
+
+/// The time limit is over once the head of an event stream is here.
+priv fn outlast(mut c: Client, rx: Reply) {
+    if rx.events == .Some(true) && rx.lasting && rx.body_start != 0 && rx.parser.status < 300 { c.last() }
 }
 
 priv fn read<S: Stream>(mut c: Client, mut rx: Reply, mut stream: S) -> Progress
@@ -16,13 +24,17 @@ priv fn read<S: Stream>(mut c: Client, mut rx: Reply, mut stream: S) -> Progress
                 c.seen = true
                 c.result.times.first_byte = std.perf.now_ns() - c.start
             }
-            let body_start = rx.body_start
+            let (body_start, events) = (rx.body_start, rx.events)
             let progress = parse(mut rx.parser, c.scratch) { e =>
+                if e is .Status(_) { events = .None }
+                if e is .Header(h) && events is .None && named(h.name, "content-type") { events = .Some(is_event_stream(h.value)) }
                 if e is .Headers(status) && status >= 200 { body_start = std.perf.now_ns() }
                 !stopped(c.stop) && Stream.event(mut stream, e)
             }
             rx.body_start = body_start
+            rx.events = events
             c.result.status = rx.parser.status
+            c.result.mixed = rx.parser.mixed
             c.result.bytes = rx.parser.bytes
             if progress is .Invalid && rx.parser.fault == .Surplus {
                 rx.parser.close = true
@@ -47,6 +59,7 @@ priv fn pending_reply(mut c: Client) -> bool needs { net.r#loop.Transport } fail
 
 priv fn drain<S: Stream>(mut c: Client, mut rx: Reply, mut stream: S) needs { net.r#loop.Transport } fails { Fault } {
     loop {
+        outlast(mut c, rx)
         check_time(c)?
         let progress = read(mut c, mut rx, mut stream)?
         check_time(c)?
@@ -63,8 +76,11 @@ priv fn drain<S: Stream>(mut c: Client, mut rx: Reply, mut stream: S) needs { ne
 priv fn transfer<S: Stream>(mut c: Client, x: Exchange, mut stream: S) needs { net.r#loop.Transport } fails { Fault } {
     let method = if x.request.method == "HEAD" { Method.Head } else { Method.Other }
     let rx = Reply { parser: Decoder.new(method) }
+    rx.parser.upgrade = c.upgrade
+    rx.lasting = x.request.lasting
     let tx = Upload { frame: std.bytes.Bytes.new(), data: std.bytes.Bytes.new() }
     loop {
+        outlast(mut c, rx)
         check_time(c)?
         let sending = rx.parser.status < 300 && !rx.hangup
         if sending && tx.stage is .Expect && (rx.parser.continued || rx.parser.status >= 200 || std.perf.now_ns() >= tx.resume) {
@@ -97,6 +113,10 @@ priv fn transfer<S: Stream>(mut c: Client, x: Exchange, mut stream: S) needs { n
                 check_time(c)?
                 if progress is .Invalid { fail rx.parser.fault }
                 if progress is .Complete {
+                    if rx.parser.status == 101 {
+                        if !(tx.stage is .Read) { fail .Framing }
+                        return
+                    }
                     c.result.times.body = std.perf.now_ns() - rx.body_start
                     if rx.parser.close || x.plan.close || rx.hangup || !(tx.stage is .Read) {
                         disconnect(mut c)

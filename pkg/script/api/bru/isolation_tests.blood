@@ -1,0 +1,84 @@
+namespace script.api.bru
+
+priv fn thread(f: Fixture, program: script.engine.Script, index: u64) -> str needs { std.tasks.Tasks } {
+    let stop = std.sync.Atomic.new(false)
+    let how = script.engine.Run.new(stop, f.memory)
+    let s = empty()
+    s.context.collection = "case-$index"
+    let state = std.sync.Mutex.new(move s)
+    let error = play(f, program, .{ state, how })
+    let result = std.sync.Mutex.into_inner(move state)
+    if !error.is_empty() { return error }
+    if result.request.url != "http://localhost/case-$index" { return "wrong request" }
+    if result.outcome.changes.len() != 1 || result.outcome.changes[0].value != .Some(.Plain("case-$index")) { return "wrong variable" }
+    ""
+}
+
+test "requests on different workers share only compiled code" {
+    let f = fixture()?
+    let stop = std.sync.Atomic.new(false)
+    let how = script.engine.Run.new(stop, f.memory)
+    let program = script.api.http.compile("thread.lua", r#"
+assert(bru.getVar("x")==nil and req.url=="" and not leaked)
+leaked=true
+bru.setVar("x",bru.getCollectionName())
+bru.sleep(1)
+req.url="http://localhost/"..bru.getVar("x")
+bru.setVar=nil req.setUrl=nil
+"#, how)?
+    provide { std.tasks.PoolTasks } {
+        let errors = std.tasks.run_workers(4) { i => thread(f, program, i) }
+        for e in errors { assert e == "" }
+    }
+    assert f.memory.used() == 0
+}
+
+priv layer Signal(ready: view std.sync.Latch): script.engine.Host needs { script.engine.Host } {
+    fn call(c: script.engine.Call, args: [lua.Value]) -> Vec<lua.Value> fails { script.engine.Failure } {
+        if c.module == "bru" && c.function == "sleep" { ready.count_down() }
+        script.engine.Host.call(c, args)?
+    }
+    ..
+}
+
+priv fn sleeper(f: Fixture, program: script.engine.Script, ready: std.sync.Latch, call: script.api.http.Invocation)
+    -> bool needs { std.tasks.Tasks } {
+    let renderer = Interpolation { fill: fill }
+    provide {
+        script.engine.Host.Nothing, script.value.Json(f.json), script.api.http.Http(call.state, f.lib),
+        Bru(call.state, renderer), Signal(ready)
+    } {
+        match try script.api.http.run(f.template, program, call) {
+            .Ok(_) => false
+            .Err(e) => e.kind is .Cancelled
+        }
+    }
+}
+
+test "stop interrupts bru.sleep within 50 ms" {
+    let f = fixture()?
+    let stop = std.sync.Atomic.new(false)
+    let ready = std.sync.Latch.new(1)
+    let ended = std.sync.Latch.new(1)
+    let how = script.engine.Run.new(stop, f.memory)
+    let program = script.api.http.compile("sleep.lua", "bru.sleep(2000) bru.setVar('late',1)", how)?
+    let state = std.sync.Mutex.new(empty())
+    let result = provide { std.tasks.PoolTasks } {
+        scope {
+            let task = fork {
+                let stopped = sleeper(f, program, ready, .{ state, how })
+                ended.count_down()
+                stopped
+            }
+            let entered = ready.wait_timeout(std.time.millis(1000))
+            let early = ended.wait_timeout(std.time.millis(3))
+            let from = std.perf.now_ns()
+            stop.store(true, .Release)
+            let cancelled = std.tasks.Task.join_ok(move task)
+            (cancelled, std.perf.now_ns() - from, entered && !early)
+        }
+    }
+    let s = std.sync.Mutex.into_inner(move state)
+    assert result.0 && result.1 < 50_000_000 && result.2
+    assert s.outcome.changes.is_empty()
+}

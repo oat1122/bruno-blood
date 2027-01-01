@@ -1,0 +1,106 @@
+namespace request.websocket
+
+priv fn proxy_error(detail: str) -> model.contract.Failure { .{ kind: .Proxy, phase: .Connect, detail: detail.clone() } }
+
+priv fn via_for(mut client: net.h1.Client, worker: Worker, w: model.contract.WireRequest) -> Option<net.proxy.Via>
+    needs { net.r#loop.Transport, std.sys.Fs } fails { model.contract.Failure } {
+    if w.options.proxy is .Direct { return .None }
+    let url = std.url.parse(w.url) ?? fail invalid("Invalid WebSocket address.")
+    let secure = url.scheme == "https"
+    let port = url.port ?? (if secure { 443u16 } else { 80u16 })
+    let target = net.proxy.Target { secure, host: url.host, port }
+    let way: net.proxy.Way = match w.options.proxy {
+        .Direct => .Direct
+        .ThisMac => net.r#loop.Transport.proxies().way(target) ?? fail proxy_error("Cannot use system proxy settings.")
+        _ if net.proxy.bypassed(w.options.proxy_bypass, url.host, port) => .Direct
+        .Through(text) => {
+            let server = net.proxy.Server.parse(text) ?? fail proxy_error("Invalid proxy.")
+            if !w.options.proxy_auth.is_empty() { server.login = w.options.proxy_auth.clone() }
+            .Through(move server)
+        }
+        .Script(at) => .Script(at.clone())
+    }
+    let server = match move way {
+        .Direct => return .None
+        .Through(s) => move s
+        .Script(at) => {
+            let script = script_text(mut client, worker.link, .{ at, options: w.options })?
+            if net.proxy.unanswered(script) is .Some(_) { fail proxy_error("Unsupported PAC protocol.") }
+            match net.r#loop.Transport.consult(script, "${url.scheme}://${net.proxy.joined(url.host, port)}/", worker.hub.flags[worker.desk]) {
+                .Direct => return .None
+                .Through(text) => net.proxy.Server.parse(text) ?? fail proxy_error("Invalid PAC result.")
+                .Failed(why) => { fail proxy_error("Cannot evaluate the proxy script: $why") }
+                .Stopped => { fail model.contract.Failure { kind: .Cancelled } }
+            }
+        }
+    }
+    .Some(.{ server: move server, tunnel: true })
+}
+
+priv fn sign_address(mut w: model.contract.WireRequest, mut p: Plan) fails { model.contract.Failure } {
+    let url = std.url.parse(w.url) ?? fail invalid("Invalid WebSocket address.")
+    if url.userinfo.is_empty() { return }
+    let login = request.send.login(url.userinfo)
+    let password = login[std.bytes.find_byte(login, 0, login.len(), 58) + 1..]
+    if request.vars.is_long(password) { p.scope.filled.push(model.Secret.new(password.clone())) }
+    if !w.headers.any({ h => std.text.eq_ignore_ascii_case(h.name, "authorization") }) {
+        w.headers.push(.{ name: "Authorization", value: "Basic ${std.enc.base64_str(login, .Standard)}" })
+    }
+}
+
+priv fn offer(mut w: model.contract.WireRequest, job: request.send.Job, mut p: Plan)
+    needs { model.contract.Secrets, request.cookie.Cookies, std.sys.Clock, std.sys.Random, model.contract.Keys }
+    fails { model.contract.Failure } {
+    let same = request.redirect.same_site(p.origin, w.url)
+    if w.url.contains("@") { sign_address(mut w, mut p)? }
+    if !same { w.options.certificate = .None; w.options.passphrase = model.Secret.new("") }
+    let config = job.context.collection.config
+    request.send.offer(mut w.options, .{ url: w.url, root: job.context.root, certificates: config.certificates }, mut p.scope)?
+    request.send.settle_proxy(mut w.options, config.proxy, mut p.scope)?
+    if job.send_cookies {
+        let jar = if job.snapshot is .Some(k) { request.cookie.Cookies.offer(k, w.url) } else { request.cookie.Cookies.header(w.url) }
+        if !jar.is_empty() {
+            let own = ""
+            for h in w.headers { if std.text.eq_ignore_ascii_case(h.name, "Cookie") { own = h.value.clone() } }
+            let value = request.cookie.join(own, jar)
+            request.auth.basic.header(mut w, .{ name: "Cookie", value }) ?? fail invalid("Invalid cookie.")
+        }
+    }
+    if p.signer is .Some(s) && (same || (job.request.settings.forward_auth && s.travels())) {
+        let meter = request.auth.sign.Meter.new(s.hash(w.headers))
+        let hash = meter.finish()
+        let signed = s.sign(.{ request: w, headers: w.headers, hash }) ?? fail invalid("Cannot sign the WebSocket request.")
+        if signed.body.is_some() { fail invalid("WebSocket cannot carry a signed request body.") }
+        if signed.url is .Some(url) { w.url = url.clone() }
+        w.headers = move signed.headers
+    }
+}
+
+priv fn keep(job: request.send.Job, url: str, head: model.contract.ResponseHead) needs { request.cookie.Cookies } {
+    if !job.store_cookies { return }
+    let fields = [h.value.clone() for h in head.headers if std.text.eq_ignore_ascii_case(h.name, "set-cookie")]
+    if fields.is_empty() { return }
+    if job.snapshot is .Some(key) { request.cookie.Cookies.record(key, url, fields) }
+    else { request.cookie.Cookies.keep(url, fields) }
+}
+
+// mac.tls reports a CONNECT refusal through net.proxy.reason, which drops the headers.
+priv fn tunnel_answer(mut a: net.websocket.Answer, via: Option<net.proxy.Via>) {
+    let .Some(proxy) = via else { return }
+    let .Some(f) = a.failure else { return }
+    if a.complete || !(f.kind is .Proxy) || !(proxy.server.protocol is .Http | .Https) { return }
+    let s = proxy.server
+    let prefix = "The proxy ${net.proxy.joined(s.host, s.port)} refused the connection: "
+    if f.detail.starts_with(prefix) {
+        let at = prefix.len()
+        let end = at + 3
+        if f.detail.len() < end { return }
+        let bytes: [u8] = f.detail
+        for b in bytes[at..end] { if b < 48 || b > 57 { return } }
+        let code = std.num.parse_u64(f.detail[at..end]) ?? return
+        a.head.status = code.to_u16()
+    } else if f.detail.starts_with(net.proxy.unknown(s)) {
+        a.head.status = 407
+    } else { return }
+    if (try f.detail.find("\n")) is .Ok(i) { a.body = std.bytes.of_str(f.detail[i+1..]) }
+}

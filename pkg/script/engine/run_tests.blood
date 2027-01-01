@@ -1,0 +1,113 @@
+namespace script.engine
+
+/// Run `text` as `run.lua` next to `others`: what it reported and printed, then how it ended.
+priv fn tell(text: str, others: [(str, str)] = [], limits: Limits = Limits {}) -> str needs { std.tasks.Tasks } fails { Failure } {
+    let template = Template.new(doubles(), 7)?
+    let scripts: Vec<Script> = []
+    for (name, source) in others { scripts.push(compile(name, source)?) }
+    scripts.push(compile("run.lua", text) catch { f => return told(f) })
+    let stop = std.sync.Atomic.new(false)
+    let memory = Memory.new()
+    let shelf = std.sync.Mutex.new(Shelf {})
+    let world = World { template, scripts, shelf }
+    let end = match try { play(world, "run.lua", Run.new(stop, memory, limits))? } {
+        .Ok(_) => "end",
+        .Err(f) => told(f),
+    }
+    let lines = std.sync.Mutex.into_inner(move shelf).lines
+    lines.push(if memory.used() == 0 { end } else { "$end, and ${memory.used()} bytes still taken" })
+    std.text.join(lines, "\n")
+}
+
+priv fn told(f: Failure) -> str {
+    let out = "${f.kind} ${f.text()}"
+    for c in f.calls { out.push(" < ${c.script}:${c.line}") }
+    out.replace("Kind.", "")
+}
+
+/// What `text` returns, without any module.
+priv fn value(text: str) -> str fails { Failure } {
+    let template = Template.new([], 7)?
+    let script = compile("run.lua", text) catch { f => return told(f) }
+    let stop = std.sync.Atomic.new(false)
+    let memory = Memory.new()
+    provide { Host.Nothing } {
+        let v = eval(template, script, Run.new(stop, memory)) catch { f => return told(f) }
+        v.to_str() ?? v.type_name()
+    }
+}
+
+priv fn lonely(text: str) -> lua.Value fails { Failure } {
+    let stop = std.sync.Atomic.new(false)
+    let memory = Memory.new()
+    provide { Host.Nothing } { eval(Template.new([], 7)?, compile("run.lua", text)?, Run.new(stop, memory))? }
+}
+
+test "a script gives back its first value" {
+    assert value("return 1 + 2 .. '', 'more'")? == "3"
+    assert value("")? == "nil"
+    assert value("return { 1 }")? == "table"
+}
+
+test "what a script returns is dropped when nobody asked for it" {
+    provide { std.tasks.PoolTasks } {
+        assert tell("local t = {} t.t = t return t, print")? == "end"
+    }
+}
+
+test "a script reaches the host only through its modules" {
+    provide { std.tasks.PoolTasks } {
+        assert tell(r#"
+            print(res.status(), res.body.name)
+            bru.setVar("id", res.body.id)
+            print(bru.getVar("id"), bru.getVar("none"))
+            test("fine", function() assert(true) end)
+            test("not fine", function()
+              return error("wrong")
+            end)
+            bru.setVar()
+        "#)? == "run.lua:2 200\tSomchai\nrun.lua:4 7\tnil\npass fine\nFAIL not fine run.lua:7 wrong\nHost run.lua:9: expected text as argument 1"
+    }
+}
+
+test "a failure has the line of the person's script" {
+    assert value("\n\nassert(false, 'bad')")? == "Runtime run.lua:3: bad"
+    assert value("\n\nlocal x = 'unfinished")? == "Syntax run.lua:3: unfinished string near <eof>"
+    assert value("local f = function()\n  return nil + 1\nend\nf()")? == "Runtime run.lua:2: attempt to perform arithmetic on a nil value < run.lua:4"
+    assert value(" ".repeat(MAX_TEXT + 1))? == "Limit run.lua: script is longer than 1 MB"
+    let many = ""
+    for i in 0u64..1000 { many.push("local v$i = 1 ") }
+    assert value("$many${"v0 = v0 ".repeat(20_000)}")? == "Limit run.lua: script is too complex"
+}
+
+test "an error value comes back from pcall as it was thrown" {
+    assert value("local _, e = pcall(error, string.char(255)) return '' .. string.byte(e, -1)")? == "255"
+    assert value("local t = {} local _, e = pcall(error, t) return e == t and 'same' or 'other'")? == "same"
+    let tight = Limits { memory: 262_144 }
+    provide { std.tasks.PoolTasks } {
+        assert tell("local s = ('x'):rep(100000) local _, e = pcall(error, s) print(e == s)", [], tight)? == "run.lua:1 true\nend"
+    }
+}
+
+test "a table given to error speaks through its message" {
+    assert value("\nerror({ message = 'expected 200', actual = 404 })")? == "Runtime run.lua:2: expected 200"
+    let .Err(f) = try { lonely("error({ message = 5, actual = 404 })")? } else { return std.r#test.fail_msg("no error") }
+    assert f.message.starts_with("table: ")
+    assert f.value.get_view("actual") is .Some(_)
+}
+
+test "nothing of the machine is within reach" {
+    let list = "local names = {} for name in pairs(_G) do names[#names + 1] = name end table.sort(names) return table.concat(names, ' ')"
+    assert value(list)? == "_G _VERSION assert bit collectgarbage error getmetatable ipairs math next pairs pcall print rawequal rawget rawset require select setmetatable string table tonumber tostring type unpack xpcall"
+    assert value("return type(string.dump)")? == "nil"
+}
+
+test "no implicit system modules or loaders via string methods or globals" {
+    assert value(r#"
+        for _, k in ipairs({'debug','load','loadfile','loadstring','dofile','io','os','package',
+                            'getfenv','setfenv','coroutine','clock','execute','getenv','dump'}) do
+            assert(not rawget(_G,k) and not ('')[k] and not pcall(require,k))
+        end
+        return _VERSION
+    "#)? == "Lua 5.1"
+}

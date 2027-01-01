@@ -1,0 +1,127 @@
+/// V5: the time from the order to the last event of one send, the server's part included: `send KEYS [CASE]`.
+namespace bench.send
+
+priv const ROUNDS: u64 = 10
+priv const WARM: u64 = 20
+
+/// Medians and tails of the rounds in ns, and what all sends say together.
+priv struct Tally {
+    medians: Vec<u64> = []
+    tails: Vec<u64> = []
+    connect: Vec<u64> = []
+    tls: Vec<u64> = []
+    worst: u64 = 0
+    failed: u64 = 0
+}
+
+/// One send. `None` when it did not end well.
+priv fn one(job: request.send.Job) -> Option<(u64, model.contract.Timing)> needs { request.send.Sends } {
+    let end: Option<model.contract.Timing> = .None
+    let began = std.perf.now_ns()
+    let id = request.send.Sends.send(job.clone())
+    while request.send.Sends.next(id) is .Some(event) { if event is .Finished { timing, .. } { end = .Some(timing) } }
+    let took = std.perf.now_ns() - began
+    let _ = request.send.Sends.timeline(id)
+    if end is .Some(timing) { .Some((took, timing)) } else { .None }
+}
+
+priv fn measure(c: Case) -> str needs { request.send.Sends, std.sys.Clock } {
+    let t = Tally {}
+    let turn = 0u64
+    for _ in 0u64..WARM {
+        let _ = one(c.jobs[turn % c.jobs.len()])
+        turn += 1
+    }
+    for _ in 0u64..ROUNDS {
+        let took: Vec<u64> = []
+        for _ in 0u64..c.sends {
+            if c.pause_ms > 0 { std.sys.Clock.sleep(std.time.Duration { ns: c.pause_ms * 1_000_000 }) }
+            let done = one(c.jobs[turn % c.jobs.len()])
+            turn += 1
+            let .Some((ns, timing)) = done else {
+                t.failed += 1
+                continue
+            }
+            took.push(ns)
+            t.connect.push(timing.connect)
+            t.tls.push(timing.tls)
+            t.worst = std.num.max(t.worst, ns)
+        }
+        if took.is_empty() { return "${c.name} | every send failed" }
+        t.medians.push(at(took.clone(), 50))
+        t.tails.push(at(move took, 95))
+    }
+    "${c.name} | ${ROUNDS * c.sends} sends, ${t.failed} failed | median ${spread(t.medians)} | p95 ${spread(t.tails)} | worst ${micro(t.worst)} | connect ${micro(at(t.connect.clone(), 50))} | tls ${micro(at(t.tls.clone(), 50))}"
+}
+
+priv fn at(move ns: Vec<u64>, percent: u64) -> u64 {
+    ns.sort()
+    ns[(ns.len() - 1) * percent / 100]
+}
+
+priv fn spread(ns: Vec<u64>) -> str { "${micro(at(ns.clone(), 50))} [${micro(at(ns.clone(), 0))}-${micro(at(ns.clone(), 100))}]" }
+
+priv fn micro(ns: u64) -> str { "${ns / 1000}.${ns / 100 % 10}" }
+
+priv fn sender(hub: request.send.Hub) needs {
+    mac.tls.System, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks
+    model.contract.Secrets, request.cookie.Cookies
+} {
+    let link = request.send.Link.new()
+    defer link.release()
+    provide { net.r#loop.Tcp, mac.tls.Tls(link.options, link.report) } {
+        if (try request.send.work(hub, link)) is .Err(e) { std.sys.Stdio.eprintln("$e") }
+    }
+}
+
+priv fn open() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+}
+
+priv fn run(hub: request.send.Hub, keys: str, only: str) needs {
+    mac.tls.System, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks, std.os.Libc
+    model.contract.Secrets, request.cookie.Cookies
+} fails { std.sys.IoError } {
+    let small = open()?
+    defer std.sys.Net.close_quiet(move small)
+    let once = open()?
+    defer std.sys.Net.close_quiet(move once)
+    let large = open()?
+    defer std.sys.Net.close_quiet(move large)
+    let at = Places { small: std.sys.Net.local_port(small)?, once: std.sys.Net.local_port(once)?, large: std.sys.Net.local_port(large)?, keys }
+    let short = "{\"ok\":true}"
+    let long = "[${"{\"id\": 1, \"name\": \"made up\"}, ".repeat(340)}{}]"
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        tasks.push(fork { attend(Door { listener: small, answer: answer(short, ""), close: false }) })
+        tasks.push(fork { attend(Door { listener: once, answer: answer(short, "Connection: close\r\n"), close: true }) })
+        tasks.push(fork { attend(Door { listener: large, answer: answer(long, ""), close: false }) })
+        tasks.push(fork { request.send.resolve(hub) })
+        for _ in 0u64..8 { tasks.push(fork { sender(hub) }) }
+        provide { request.send.Sends.Live(hub) } {
+            for c in cases(at) {
+                if c.name.contains(only) { std.sys.Stdio.eprintln(measure(c)) }
+            }
+        }
+        // The servers sit in `accept`, so the program ends here.
+        std.os.exit(0)
+        tasks.drain_with { move t => t.join_ok() }
+    }
+}
+
+pub fn main() -> u8 needs {
+    std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.sys.Stdio
+} {
+    let .Some(keys) = std.sys.Env.arg(0) else {
+        std.sys.Stdio.eprintln("usage: send KEYS [CASE]")
+        return 2
+    }
+    let hub = request.send.Hub.new(8)
+    defer hub.release()
+    provide { std.tasks.PoolTasks, std.os.Libc, std.Unsafe, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        provide { mac.tls.System } {
+            if (try run(hub, keys, std.sys.Env.arg(1) ?? "")) is .Err(e) { std.sys.Stdio.eprintln("$e"); return 1 }
+        }
+    }
+    0
+}

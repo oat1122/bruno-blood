@@ -1,0 +1,199 @@
+namespace request.vars
+
+/// A reference and the half-open byte range of its enclosing placeholder in the input.
+@derive(Eq, Show)
+pub struct Use {
+    name: str
+    span: model.Span
+    resolved: bool
+}
+
+/// The lookups that one field may make, also through the values it finds.
+pub const LOOKUPS: u64 = 65536
+
+/// Escape replacements in quoted JSON strings.
+@derive(Copy)
+pub enum Mode { Text, Json }
+
+/// Expand one field and append references to uses. Plain input retains its original storage.
+pub fn Scope.render(mut s: Scope, move text: str, mode: Mode) -> str from {} {
+    if !text.contains("{{") { return move text }
+    let shared = std.mem.take(mut s.shared)
+    let keep = shared.is_some()
+    let state = Expansion { json: mode is .Json, room: s.room, slots: move shared ?? blank_slots(s) }
+    let out = expand(mut s, move text, mut state)
+    if keep { s.shared = .Some(move state.slots) }
+    move out
+}
+
+/// Expands the placeholder at `from..to` of `text` on its own. `left` counts the lookups that the whole of `text` may still make.
+pub fn Scope.render_part(mut s: Scope, text: str, from: u64, to: u64, mut left: u64) -> str {
+    let before = s.uses.len()
+    let state = Expansion { json: false, remaining: left, room: s.room, slots: blank_slots(s) }
+    let out = expand(mut s, text[from..to].clone(), mut state)
+    left = state.remaining
+    for i in before..s.uses.len() {
+        s.uses[i].span.start += from.to_u32()
+        s.uses[i].span.end += from.to_u32()
+    }
+    out
+}
+
+priv fn blank_slots(s: Scope) -> std.SecureMap<str, str> {
+    let seed = s.rng.clone()
+    let bytes = [0u8; 16]
+    std.bytes.store_u64_le_slice(mut bytes, 0, seed.next())
+    std.bytes.store_u64_le_slice(mut bytes, 8, seed.next())
+    std.SecureMap.with_key(std.crypto.SipKey.from_bytes(bytes))
+}
+
+priv struct Expansion {
+    stack: Vec<str> = []
+    span: model.Span = model.Span {}
+    remaining: u64 = LOOKUPS
+    room: u64
+    json: bool
+    slots: std.SecureMap<str, str>
+    offset: u64 = 0
+    quoted: bool = false
+}
+
+priv fn expand(mut s: Scope, move text: str, mut state: Expansion) -> str from {} {
+    let out = ""
+    let at: u64 = 0
+    let quoted = state.quoted
+    while at < text.len() {
+        let start = std.bytes.find(text, at, text.len(), "{{")
+        let end = std.bytes.find_byte(text, std.num.min(start + 2, text.len()), text.len(), 125)
+        if end + 1 >= text.len() { break }
+        if end == start + 2 || text.byte(end + 1) != 125 {
+            out.push(text[at..end + 1])
+            at = end + 1
+            continue
+        }
+        let prefix = text[at..start]
+        out.push(prefix)
+        if state.json && !state.quoted { quoted = in_quotes(prefix, quoted) }
+        if state.stack.is_empty() {
+            state.span = model.Span { start: start.to_u32(), end: (end + 2).to_u32() }
+        }
+        let name = text[start + 2..end].clone()
+        state.offset = start
+        let outer = state.quoted
+        state.quoted = quoted
+        let found = replacement(mut s, move name, mut state)
+        state.quoted = outer
+        if move found is .Some(value) {
+            if quoted && !outer && !valid_content(value) {
+                let escaped = std.json.encode(value)
+                value = escaped[1..escaped.len() - 1].clone()
+            }
+            if value.len() > state.room {
+                s.overflown = true
+                state.remaining = 0
+                state.room = 0
+                out.push(text[start..])
+                return move out
+            }
+            state.room -= value.len()
+            out.push(value)
+        } else {
+            out.push(text[start..end + 2])
+        }
+        at = end + 2
+    }
+    out.push(text[at..])
+    move out
+}
+
+priv fn in_quotes(text: str, initial: bool) -> bool {
+    let quoted = initial
+    let escaped = false
+    let bytes: [u8] = text
+    for b in bytes {
+        if !escaped && b == 34 { quoted = !quoted }
+        escaped = !escaped && b == 92
+    }
+    quoted
+}
+
+priv fn replacement(mut s: Scope, move name: str, mut state: Expansion) -> Option<str> from {} {
+    if state.remaining == 0 { return .None }
+    state.remaining -= 1
+    let index = s.uses.len()
+    s.uses.push(Use { name: name.clone(), span: state.span, resolved: false })
+    if state.stack.contains(name) {
+        s.unresolved.push(.{ name: name.clone(), place: s.place_in })
+        let last = state.stack[state.stack.len() - 1]
+        return .Some("{{$last}}")
+    }
+    if state.stack.len() >= 48 { return .None }
+    if name.starts_with("$$") && generated(mut s, name, mut state) is .Some(text) {
+        s.uses[index].resolved = true
+        if state.quoted {
+            let escaped = std.json.encode(text)
+            return .Some(escaped[1..escaped.len() - 1].clone())
+        }
+        return .Some(move text)
+    }
+    let .Some(found) = lookup(s, name) else {
+        s.unresolved.push(.{ name: move name, place: s.place_in })
+        return .None
+    }
+    let hidden = found is .Hidden(_) | .Part(_)
+    if hidden { s.revealed += 1 }
+    // The whole object is known as a secret, but not what is in it.
+    if found is .Part(text) && is_long(text) { s.filled.push(model.Secret.new(text.clone())) }
+    let value = match move found {
+        .Hidden(text) => move text
+        .Part(text) => move text
+        .Lacking(key) => {
+            if !s.lacking.contains(key) { s.lacking.push(move key) }
+            return .None
+        }
+        .Template(text) => move text
+    }
+    s.uses[index].resolved = true
+    if !value.contains("{{") { return .Some(move value) }
+    state.stack.push(name.clone())
+    let before = s.unresolved.len()
+    let nested = expand(mut s, move value, mut state)
+    state.stack.truncate(state.stack.len() - 1)
+    if hidden {
+        s.unresolved.truncate(before)
+        s.uses.truncate(index + 1)
+        s.filled.push(model.Secret.new(nested.clone()))
+    }
+    .Some(move nested)
+}
+
+priv fn generated(mut s: Scope, name: str, mut state: Expansion) -> Option<str> from {} {
+    if state.stack.is_empty() { return (s.dynamic)(name[1..].clone(), s.rng.next(), s.unix_ms).clone() }
+    let key = "${state.offset}:${state.stack[state.stack.len() - 1]}"
+    if state.slots.get_cloned(key) is .Some(value) { return .Some(move value) }
+    let value = (s.dynamic)(name[1..].clone(), s.rng.next(), s.unix_ms).clone()?
+    state.slots.insert(move key, value.clone())
+    .Some(move value)
+}
+
+priv fn valid_content(text: str) -> bool {
+    let i = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        i += 1
+        if b == '"' || b < 32 { return false }
+        if b != '\\' { continue }
+        if i == text.len() { return false }
+        match text.byte(i) {
+            '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' => {}
+            'u' => {
+                if i + 5 > text.len() { return false }
+                for j in i + 1..i + 5 { if !std.text.is_ascii_hexdigit(text.byte(j)) { return false } }
+                i += 4
+            }
+            _ => return false
+        }
+        i += 1
+    }
+    true
+}

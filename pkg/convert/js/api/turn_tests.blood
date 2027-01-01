@@ -1,0 +1,123 @@
+/// How the scripts of one request become one file.
+namespace convert.js.api
+
+priv fn js_of(phase: model.ScriptPhase, code: str) -> model.JavaScript { model.JavaScript { phase, code: code.clone() } }
+
+priv fn is_text(got: str, want: str) needs { std.test.Asserts } {
+    if got.trim_end() != want.trim() { std.test.fail_msg("got:\n$got\nwant:\n${want.trim()}") }
+}
+
+/// The line of the file that an issue points to.
+priv fn line_of(got: Turned, i: u64) -> str {
+    let lines = [line.clone() for line in got.lua.split("\n")]
+    lines[got.issues[i].lua_line - 1].trim().clone()
+}
+
+test "every phase has a function of its own, in the order in which they run" {
+    let got = turn([
+        js_of(.Tests, "test('ok', () => expect(res.status).to.equal(200))")
+        js_of(.AfterCallEnd, "bru.setVar('done', 1)")
+        js_of(.PostResponse, "")
+        js_of(.PreRequest, "req.setHeader('X-Id', '1')")
+    ], .Bruno)
+    is_text(got.lua, r#"
+function pre_request()
+  req.setHeader("X-Id", "1")
+end
+
+function tests()
+  test("ok", function() expect(res.status).to.equal(200) end)
+end
+
+function after_call_end()
+  bru.setVar("done", 1)
+end
+"#)
+    assert got.issues.is_empty()
+    for phase in PHASES {
+        let one = turn([js_of(phase, "pm.variables.set('a', 1)")], .Postman)
+        assert one.lua == "function ${phase.function()}()\n  bru.setVar(\"a\", 1)\nend\n"
+    }
+}
+
+test "nothing to do is no file" {
+    assert turn([], .Bruno).lua == ""
+    assert turn([js_of(.PreRequest, "  \n\n"), js_of(.Tests, "")], .Postman).lua == ""
+}
+
+test "scripts of one phase run one after the other, each with names of its own" {
+    let got = turn([
+        js_of(.PreRequest, "const id = 1;\npm.variables.set('a', id)")
+        js_of(.PreRequest, "// second\nconst id = 2;\npm.variables.set('b', id)")
+    ], .Postman)
+    is_text(got.lua, r#"
+function pre_request()
+  local function part1()
+    local id = 1
+    bru.setVar("a", id)
+  end
+  local function part2()
+    -- second
+    local id = 2
+    bru.setVar("b", id)
+  end
+  part1()
+  part2()
+end
+"#)
+}
+
+test "a file loads what its functions need once, under names that the script does not use" {
+    let got = turn([
+        js_of(.PreRequest, "function make(n) { return n * 2 }\npm.variables.set('id', require('uuid').v4() + make(1))")
+        js_of(.PostResponse, "function make(n) { return n + '!' }\nconst error = make('a');\nconst res = pm.response.json();\nconst hash = CryptoJS.MD5('a').toString();\npm.variables.set('b', error + hash + res.id)")
+    ], .Postman)
+    is_text(got.lua, r#"
+local js = require("js")
+local uuid = require("uuid")
+local hash_lib = require("hash")
+
+function pre_request()
+  local function make(n) return js.num(n) * 2 end
+  bru.setVar("id", uuid.v4() .. js.str(make(1)))
+end
+
+function post_response()
+  local function make(n) return js.str(n) .. "!" end
+  local err = make("a")
+  local response = json.decode(res.getDataBuffer())
+  local hash = hash_lib.md5("a")
+  bru.setVar("b", (js.str(err) .. hash) .. js.str(response.id))
+end
+"#)
+}
+
+test "an issue knows its line in the script and in the file" {
+    let got = turn([
+        js_of(.PostResponse, "const a = 1;\n\npm.foo.bar(\n  a\n)")
+        js_of(.PostResponse, "nobody(1)")
+        js_of(.PreRequest, "// first line\npm.variables.set('a', 1)\npm.visualizer.set('x')")
+    ], .Postman)
+    let all = [(i.script, i.js_line, i.source.clone()) for i in got.issues]
+    assert all == [(2, 3, "pm.visualizer.set('x')"), (0, 3, "pm.foo.bar(\n  a\n)"), (1, 1, "nobody(1)")]
+    assert got.issues[0].phase == .Some(.PreRequest) && got.issues[1].phase == .Some(.PostResponse)
+    for i in 0..3 { assert line_of(got, i).starts_with("js.missing(") }
+    let _ = script.engine.compile("import.lua", got.lua)?
+}
+
+test "a script that cannot be read stops with its reason, and the others are as they were" {
+    let got = turn([js_of(.PreRequest, "const a = ;"), js_of(.Tests, "test('a', () => {})")], .Bruno)
+    is_text(got.lua, r#"
+local js = require("js")
+
+function pre_request()
+  -- const a = ;
+  js.missing("column 11: expected a value, but found `;`")
+end
+
+function tests()
+  test("a", function() end)
+end
+"#)
+    assert got.issues.len() == 1 && got.issues[0].kind == "syntax" && got.issues[0].lua_line == 5
+}

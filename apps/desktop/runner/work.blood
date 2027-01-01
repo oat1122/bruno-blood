@@ -1,0 +1,240 @@
+// The part that runs on a worker of its own.
+namespace desktop.runner
+
+/// Everything a run needs from the open collection.
+pub struct Source {
+    /// The tree without the collection itself.
+    items: Vec<model.Item>
+    context: request.prepare.Context
+    layers: Vec<model.contract.VarLayer> = []
+    /// See `runner.batch.Options`.
+    suspects: Vec<model.contract.VarChange> = []
+    /// Open requests, which may be ahead of their files.
+    edits: Vec<model.Request> = []
+    workspace: str = ""
+    send_cookies: bool = true
+    store_cookies: bool = true
+    /// The person lets the scripts of this collection read secrets.
+    trusted: bool = false
+}
+
+pub enum Job {
+    /// Finds out what the list shows.
+    List { run: u64, items: Vec<model.Item>, selection: runner.plan.Selection }
+    /// Reads the files.
+    Load { run: u64, source: Source, selection: runner.plan.Selection }
+    Fire { run: u64, suite: runner.plan.Suite, options: runner.batch.Options, trusted: bool }
+    /// Ends the run under way. The window does it, because the worker is busy.
+    Halt(u64)
+}
+
+pub enum Done {
+    Listed { run: u64, items: Vec<Item> }
+    /// Ready to go, except for the values of `names`, which the person has to give.
+    Loaded { run: u64, suite: runner.plan.Suite, names: Vec<str> }
+    /// What happened since the last one. It also comes when nothing did, so that the bars grow.
+    Progress { run: u64, now: u64, steps: Vec<Step> }
+    /// The run is over. `changes` are the variables that its answers and scripts gave, at every level.
+    Ended { run: u64, now: u64, total: Total, changes: Vec<model.contract.VarChange> }
+}
+
+/// Something that happened to one row.
+pub struct Step {
+    row: u64
+    now: u64
+    what: What
+    /// What went over the network for a row that is over, without the bodies of the answers. The secrets are hidden,
+    /// cookies outside of their headers are not.
+    wire: Vec<model.contract.Exchange> = []
+}
+
+pub enum What { Waiting(runner.batch.Wait), Running, Over(Row) }
+
+/// Between two looks at a run. The list moves at most ten times a second while the processor has work.
+priv const BEAT: u64 = 100_000_000
+
+/// Sends at the same moment.
+priv const CREW: u64 = 32
+
+/// On the channel of the halts it says that the run is over. No run has this number.
+priv const OVER: u64 = 0
+
+/// What a run gets from the app. `kit` is being served; without it no script can run, so nothing is sent.
+@derive(Copy)
+pub struct Tools {
+    kit: Option<view runner.pipeline.Kit>
+    /// The number of a run on it ends that run early.
+    halts: view std.sync.Channel<u64>
+    /// Has the AWS profiles.
+    home: view str
+}
+
+/// Does one job. `post` hands the results to the window as they come.
+pub fn work(move job: Job, tools: Tools, post: |move Done| -> ()) needs {
+    mac.tls.System, model.contract.Files, model.contract.Secrets, request.cookie.Cookies
+    std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Dns, std.sys.Random, std.sys.Clock, std.tasks.Tasks
+} {
+    match move job {
+        .Halt(_) => {}
+        .Fire { run, suite, options, trusted } => {
+            let .Some(kit) = tools.kit else {
+                post(.Ended { run, now: 0, total: .{ stopped: true, problems: ["เตรียมตัวรันสคริปต์ไม่สำเร็จ ปิดแล้วเปิดแอปใหม่"] }, changes: [] })
+                return
+            }
+            crewed(.{ run, suite, options, home: tools.home, kit, rights: .{ time: runner.pipeline.now(), trusted } }, tools.halts, post)
+        }
+        other => { if answer(move other) is .Some(done) { post(move done) } }
+    }
+}
+
+priv struct Order {
+    run: u64
+    suite: view runner.plan.Suite
+    options: view runner.batch.Options
+    home: view str
+    kit: view runner.pipeline.Kit
+    rights: runner.batch.Rights
+}
+
+// Workers of its own, so that a run neither waits for the sends of the tabs nor holds them up.
+priv fn crewed(order: Order, halts: std.sync.Channel<u64>, post: |move Done| -> ()) needs {
+    mac.tls.System, model.contract.Files, model.contract.Secrets, request.cookie.Cookies
+    std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Dns, std.sys.Random, std.sys.Clock, std.tasks.Tasks
+} {
+    let hub = request.send.Hub.with_lines(CREW)
+    hub.home = order.home.to_owned()
+    defer hub.release()
+    scope {
+        let crew = fork { hands(hub) }
+        through(hub, order, halts, post)
+        hub.stop()
+        crew.join_ok()
+    }
+}
+
+priv fn hands(hub: request.send.Hub) needs {
+    mac.tls.System, model.contract.Secrets, request.cookie.Cookies
+    std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Dns, std.sys.Random, std.sys.Clock, std.tasks.Tasks
+} {
+    scope {
+        let names = [fork { request.send.resolve(hub) } for _ in 0..2]
+        // One more, which carries the connections of HTTP/2.
+        let couriers = [fork { courier(hub) } for _ in 0..CREW + 1]
+        for task in move couriers { task.join_ok() }
+        for task in move names { task.join_ok() }
+    }
+}
+
+priv fn through(hub: request.send.Hub, order: Order, halts: std.sync.Channel<u64>, post: |move Done| -> ())
+    needs { model.contract.Files, request.cookie.Cookies, std.sys.Clock, std.tasks.Tasks, mac.tls.Cc, std.sys.Random } {
+    provide { request.send.Sends.Live(hub), mac.tls.Scripts, runner.pipeline.Outside.Live } { fire(order, halts, post) }
+}
+
+priv fn courier(hub: request.send.Hub) needs {
+    mac.tls.System, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, model.contract.Secrets, request.cookie.Cookies
+} {
+    let link = request.send.Link.new()
+    defer link.release()
+    provide { net.r#loop.Tcp, mac.tls.Tls(link.options, link.report), mac.tls.Keys } {
+        // Otherwise the run would wait for sends that nobody does.
+        if (try request.send.work(hub, link)) is .Err(_) { hub.stop() }
+    }
+}
+
+/// Does a job that sends nothing.
+pub fn answer(move job: Job) -> Option<Done> needs { model.contract.Files, model.contract.Secrets } {
+    match move job {
+        .List { run, items, selection } => .Some(.Listed { run, items: [item_of(items, i) for i in runner.plan.places(items, selection)] })
+        .Load { run, source, selection } => {
+            let Source { items, context, layers, suspects, edits, workspace, send_cookies, store_cookies } = move source
+            let barred = desktop.catalog.admit(mut context)
+            let suite = runner.plan.load(items, move context, selection)
+            suite.workspace = move workspace
+            suite.send_cookies = send_cookies
+            suite.store_cookies = store_cookies
+            let names: Vec<str> = []
+            for i in 0..suite.entries.len() {
+                let id = suite.entries[i].request.id
+                if edits.find_index({ r => r.id == id }) is .Some(at) {
+                    let name = suite.entries[i].request.name.clone()
+                    suite.entries[i].request = edits[at].clone()
+                    suite.entries[i].request.name = move name
+                }
+                if !barred.is_empty() { suite.entries[i].problem = barred.clone() }
+                if !suite.entries[i].problem.is_empty() { continue }
+                let job = suite.job(i, layers)
+                runner.batch.take_in(mut job, suspects)
+                for name in request.prepare.prompts(job.request, job.context, job.layers) { if !names.contains(name) { names.push(name.clone()) } }
+            }
+            .Some(.Loaded { run, suite: move suite, names })
+        }
+        _ => .None
+    }
+}
+
+priv fn item_of(items: Vec<model.Item>, i: u64) -> Item {
+    let item = items[i]
+    Item { id: item.id, name: item.name.clone(), method: item.method.clone(), kind: if item.kind is .Request(kind) { kind } else { .Http }, folder: above(item.path) }
+}
+
+priv fn fire(order: Order, halts: std.sync.Channel<u64>, post: |move Done| -> ())
+    needs { request.send.Sends, request.cookie.Cookies, runner.pipeline.Outside, std.tasks.Tasks } {
+    let stop = runner.batch.Stop.new()
+    defer stop.release()
+    let board = std.sync.Mutex.new<Vec<Step>>([])
+    let start = std.perf.now_ns()
+    let summary = watched(order, halts, stop, board, start, post)
+    let now = std.perf.now_ns() - start
+    post(.Progress { run: order.run, now, steps: std.sync.Mutex.into_inner(move board) })
+    post(.Ended { run: order.run, now, total: total_of(summary, order.suite), changes: move summary.changes })
+}
+
+/// Tells how the run goes until it is over. It is a function of its own because Blood 0.0.26 refuses `post` after a `scope`.
+priv fn watched(order: Order, halts: std.sync.Channel<u64>, stop: runner.batch.Stop, board: std.sync.Mutex<Vec<Step>>, start: u64, post: |move Done| -> ()) -> runner.batch.Summary
+    needs { request.send.Sends, request.cookie.Cookies, runner.pipeline.Outside, std.tasks.Tasks } {
+    scope {
+        let running = fork {
+            let summary = reported(order, stop, board, start)
+            let _ = halts.send(OVER)
+            move summary
+        }
+        loop {
+            match halts.recv_timeout(BEAT) {
+                .Ok(n) => { if n == OVER { break } else if n == order.run { stop.cancel() } }
+                .Err(.Timeout) => post(.Progress { run: order.run, now: std.perf.now_ns() - start, steps: taken(board) })
+                // The app is closing.
+                .Err(.Closed) => { stop.cancel(); break }
+            }
+        }
+        running.join_ok()
+    }
+}
+
+priv fn reported(order: Order, stop: runner.batch.Stop, board: std.sync.Mutex<Vec<Step>>, start: u64) -> runner.batch.Summary
+    needs { request.send.Sends, request.cookie.Cookies, runner.pipeline.Outside, std.tasks.Tasks } {
+    provide { runner.batch.Steps.Scripts(order.kit, order.rights), Log(board, start, order.suite.entries.len()) } {
+        runner.batch.run(order.suite, order.options, stop)
+    }
+}
+
+priv fn taken(board: std.sync.Mutex<Vec<Step>>) -> Vec<Step> { board.with { mut steps => std.mem.take(mut steps) } }
+
+/// Keeps what the runner reports for the next look.
+priv layer Log(board: std.sync.Mutex<Vec<Step>>, start: u64, count: u64): runner.batch.Reports {
+    fn emit(move event: runner.batch.Event) {
+        let now = std.perf.now_ns() - start
+        let wire: Vec<model.contract.Exchange> = []
+        let (at, what) = match move event {
+            // Every row begins like this.
+            .State(_) | .Waiting { why: .Queue, .. } => return
+            .Waiting { at, why } => (at, What.Waiting(why))
+            .Running(at) => (at, What.Running)
+            .Result { at, result, reason, printed, speakers } => {
+                wire = std.mem.take(mut result.timeline.exchanges)
+                for x in mut wire { x.body = []; x.sent.body.truncate(PIECE) }
+                (at, What.Over(row_of(move result, wire, reason, move printed, speakers)))
+            }
+        }
+        board.with { mut steps => steps.push(Step { row: at.round.to_u64() * count + at.index, now, what: move what, wire: move wire }) }
+    }
+}

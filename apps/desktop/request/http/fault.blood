@@ -1,0 +1,221 @@
+namespace desktop.request.http
+
+/// Why the text in the editor cannot be read, until it is edited again.
+@derive(Copy, Eq)
+priv enum Fault { None, At { at: u64, line: u32 }, TooLarge }
+
+/// A script above this is only read when it runs.
+priv const LUA_LOOK: u64 = 65_536
+
+/// A query above this is only looked at by the server.
+priv const QUERY_LOOK: u64 = 262_144
+
+/// A text above this is only looked at when the person asks for its lines.
+priv const LOOK: u64 = 2_097_152
+/// So long after the last key, a mistake is no longer half a word.
+priv const PAUSE_MS: i64 = 500
+/// The red of the brand can be told from the page in the dark and in the light look.
+priv const INK: u32 = 0xDC1F3A
+/// A command without a counterpart is no mistake of the person.
+priv const LEFT: u32 = 0xC98A2B
+
+priv fn is_json(s: State) -> bool {
+    message_format(s) is .Some(.Json) || answer_format(s) is .Some(.Json) || s.tab is .Body && (s.document.body.mode is .Json || (s.document.body.mode is .Graphql && s.variables))
+}
+
+priv fn is_lua(s: State) -> bool { s.tab is .Script | .Tests }
+
+/// Whether a pause in the typing has the text looked at.
+priv fn is_looked_at(s: State) -> bool { is_json(s) || is_lua(s) || s.is_query() }
+
+priv fn is_tidied(s: State) -> bool { is_json(s) || s.is_query() || message_format(s) is .Some(.Xml) || answer_format(s) is .Some(.Xml) || (s.tab is .Body && s.document.body.mode is .Xml) }
+
+/// After an edit the place is another one, also inside a letter. Says whether there was one.
+priv fn forget_fault(mut s: State) -> bool {
+    if s.fault is .None { return false }
+    s.fault = .None
+    s.faults = []
+    s.unturned = []
+    mark(mut s)
+    true
+}
+
+/// Marks the place where the JSON or the Lua in the editor stops making sense.
+priv fn look(mut s: State) {
+    s.fault = .None
+    s.faults = []
+    s.unturned = []
+    s.reason = ""
+    s.looks += 1
+    if s.is_query() { look_at_query(mut s) }
+    if is_lua(s) && s.editor.len() > 0 && s.editor.len() <= LUA_LOOK { look_at_lua(mut s) }
+    if is_json(s) && s.editor.len() > 0 && s.editor.len() <= LOOK {
+        let text = s.editor.text()
+        if !text.trim().is_empty() && widget.editor.tools.fault_in_json(text) is .Some(at) { s.fault = fault_at(text, at) }
+    }
+    if !s.rpc.is_empty() && s.tab is .Messages && s.fault is .None && s.editor.len() > 0 && s.editor.len() <= LOOK {
+        let text = s.editor.text()
+        if desktop.request.grpc.mistake(s.rpc[0], s.document.grpc.method, text) is .Some((at, reason)) {
+            s.fault = fault_at(text, at)
+            s.reason = reason.clone()
+        }
+    }
+    mark(mut s)
+}
+
+priv fn look_at_lua(mut s: State) {
+    let text = s.editor.text()
+    let _ = script.engine.compile("script", text) catch {
+        f => {
+            if f.at.line > 0 {
+                s.reason = f.message.clone()
+                s.fault = fault_on(text, f.at.line)
+            }
+            return
+        }
+    }
+    s.unturned = convert.js.report.marks(text)
+    if !s.unturned.is_empty() { show_unturned(mut s, 0) }
+}
+
+/// Stands at one of the commands without a counterpart.
+priv fn show_unturned(mut s: State, n: u64) {
+    s.reason = s.unturned[n].reason.clone()
+    s.fault = fault_on(s.editor.text(), s.unturned[n].line.to_u32())
+}
+
+/// Leads to the next line that has one, and from the last to the first.
+priv fn next_unturned(mut s: State) {
+    let .At { line, .. } = s.fault else { return }
+    show_unturned(mut s, s.unturned.find_index({ one => one.line > line.to_u64() }) ?? 0)
+}
+
+/// The first word of a line, or of the last line that has one: what is missing at the end is missing behind it.
+priv fn fault_on(text: str, line: u32) -> Fault {
+    let at: u64 = 0
+    let number: u32 = 0
+    let best: Fault = .At { at: 0, line: 1 }
+    for row in text.split("\n") {
+        number += 1
+        if number > line { break }
+        let lead = row.len() - row.trim_start().len()
+        if lead < row.len() { best = .At { at: at + lead, line: number } }
+        at += row.len() + 1
+    }
+    best
+}
+
+priv fn fault_at(text: str, at: u64) -> Fault {
+    // What is missing at the end is missing behind the last word, not on the empty lines below it.
+    let to = if at >= text.len() { text.trim_end().len() } else { text.floor_char_boundary(at) }
+    .At { at, line: std.bytes.count_byte(text[0..to], '\n').to_u32() + 1 }
+}
+
+priv fn mark(mut s: State) {
+    let marks = found_marks(s)
+    for f in s.faults {
+        let (from, to) = if f.at.from < f.at.to { (f.at.from, f.at.to) } else { letter_at(s.editor.text(), f.at.from.saturating_sub(1)) }
+        marks.push(.{ from, to, id: 0, color: ui.Color.from_rgb(INK, 1.0), look: .Underline })
+    }
+    if !s.unturned.is_empty() { mark_unturned(s, mut marks) }
+    if s.fault is .At { at, .. } && s.faults.is_empty() && s.unturned.is_empty() {
+        // At the end there is nothing to mark but the last character.
+        let text = s.editor.text()
+        let (from, end) = letter_at(text, at)
+        let to = if is_lua(s) { line_end(text, from) } else { end }
+        marks.push(.{ from, to, id: 0, color: ui.Color.from_rgb(INK, 1.0), look: .Underline })
+    }
+    s.editor.set_marks(move marks)
+}
+
+/// Underlines the lines with a command without a counterpart. They come in order, so the text is walked once.
+priv fn mark_unturned(s: State, mut marks: Vec<widget.editor.core.pane.Mark>) {
+    let (at, line, next) = (0u64, 0u64, 0u64)
+    for row in s.editor.text().split("\n") {
+        line += 1
+        let words = row.trim()
+        if next < s.unturned.len() && s.unturned[next].line == line {
+            let from = at + row.len() - row.trim_start().len()
+            marks.push(.{ from, to: from + words.len(), id: 0, color: ui.Color.from_rgb(LEFT, 1.0), look: .Underline })
+            while next < s.unturned.len() && s.unturned[next].line == line { next += 1 }
+        }
+        at += row.len() + 1
+    }
+}
+
+/// The whole letter at a place, or the last one.
+priv fn letter_at(text: str, at: u64) -> (u64, u64) {
+    let from = text.floor_char_boundary(std.num.min(at, text.len().saturating_sub(1)))
+    let to = from + 1
+    while to < text.len() && !text.is_char_boundary(to) { to += 1 }
+    (from, to)
+}
+
+/// Lua names the line and not the place on it.
+priv fn line_end(text: str, from: u64) -> u64 {
+    let rest = text[from..]
+    let row = rest[..rest.find("\n") ?? rest.len()]
+    from + std.num.max(row.trim_end().len(), 1)
+}
+
+/// Puts every value on a line of its own, as one step of undo.
+priv fn tidy(mut s: State) -> Action {
+    let before = s.editor.text()
+    let caret = s.editor.selection().head
+    match if s.is_query() { tidy_query(before) } else if is_json(s) { widget.editor.tools.tidy_json(before) } else { widget.editor.tools.tidy_xml(before) } {
+        .Done(after) => {
+            look(mut s)
+            if after == before { return .None }
+            s.editor.set_text(after)
+            let at = widget.editor.tools.same_place(before, caret, after)
+            s.editor.select(at, at)
+            store_code(mut s)
+            return .Changed
+        }
+        .Broken { at } => {
+            s.fault = fault_at(before, at)
+            mark(mut s)
+            s.editor.select(at, at)
+        }
+        .TooLarge => s.fault = .TooLarge
+    }
+    .None
+}
+
+priv fn tidy_query(text: str) -> widget.editor.tools.Tidy {
+    match request.graphql.tidied(text) { .Ok(after) => .Done(after), .Err(at) => .Broken { at } }
+}
+
+priv fn fault_text(s: State) -> str {
+    if s.fault is .At { line, .. } && !s.unturned.is_empty() { return "ยังแปลงไม่ได้ ${s.unturned.len()} จุด · บรรทัด $line" }
+    match s.fault {
+        .None => ""
+        .At { line, .. } => "${if is_lua(s) { "Lua" } else if is_json(s) { "JSON" } else { "XML" }} ผิดที่บรรทัด $line"
+        .TooLarge => "ใหญ่เกินจะจัดบรรทัด"
+    }
+}
+
+/// What can be done with the text, at the end of the row of the kind of body.
+priv fn tools(s: State, mut v: ui.View<Msg>, t: widget.theme.Theme, room: f32) {
+    let small = widget.theme.Theme { md: 8.0, row: 28.0, ..t.clone() }
+    // The query has a strip of its own for them.
+    if !s.is_query() { fault_button(s, mut v, t, room - 110.0) }
+    widget.control.button(mut v, small, .{ key: "tidy", label: "จัดรูป", kind: .Quiet }, .Tidy)
+}
+
+/// Leads to the mistake. The words stand beside the sign when `room` has space for them.
+priv fn fault_button(s: State, mut v: ui.View<Msg>, t: widget.theme.Theme, room: f32) {
+    let note = fault_text(s)
+    if !note.is_empty() {
+        let look = v.style(ui.Style { hover_bg: .Some(t.raised), pressed_bg: .Some(t.clot), pressed_border: .Some(t.flare), focus_for: v.scope_id().child("fault") })
+        v.row("fault", ui.Box { h: .Fixed(28.0), align: .Center, gap: t.sm, style: look, pad: ui.Insets.xy(t.sm, 0.0) }) { mut v =>
+            widget.control.icon(mut v, .Warning, t.sand)
+            if room > v.measure_text(note, t.label()) {
+                v.text("line", note, v.style(ui.Style { font: t.label(), color: .Some(t.bone) }))
+                v.decorative()
+            }
+        }
+        v.on_click(.Fault)
+        v.describe_label(if s.reason.is_empty() { note } else { "$note · ${s.reason}" })
+    }
+}

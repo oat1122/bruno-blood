@@ -1,0 +1,154 @@
+namespace convert.code
+
+priv fn php_rows(rows: Vec<Field>, pad: str) -> str { each(rows) { h => "$pad${php(h.name)} => ${php(h.value)},\n" } }
+
+priv fn php_curl(c: Call) -> str {
+    let body = match c.body {
+        .None => ""
+        .File(path) => "    CURLOPT_POSTFIELDS => file_get_contents(${php(path)}),\n"
+        .Parts(parts) => {
+            let out = "    CURLOPT_POSTFIELDS => [\n"
+            for i in 0..parts.len() {
+                let p = parts[i]
+                // An array has one value for a name.
+                if parts.view_of()[..i].any({ o => o.name == p.name }) { out.push("        // PHP keeps only the last part with the name of an earlier one.\n") }
+                out.push("        ${php(p.name)} => ")
+                out.push(match p.value {
+                    .Text(text) if p.content_type.is_empty() => "${php(text)},\n"
+                    .Text(text) => "new CURLStringFile(${php(text)}, '', ${php(p.content_type)}),\n"
+                    .File(path) => "new CURLFile(${php(path)}, ${if p.content_type.is_empty() { "null" } else { php(p.content_type) }}, ${php(file_name(path))}),\n"
+                })
+            }
+            "$out    ],\n"
+        }
+        _ => "    CURLOPT_POSTFIELDS => ${php(encoded(c) ?? "")},\n"
+    }
+    let lines = each(c.headers) { h =>
+        if c.body is .Parts(_) && std.text.eq_fold(h.name, "content-type") { "" }
+        else { "        ${php(if h.value.is_empty() { "${h.name};" } else { "${h.name}: ${h.value}" })},\n" }
+    }
+    """
+    <?php
+
+    $$curl = curl_init(${php(c.url)});
+
+    curl_setopt_array($$curl, [
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_CUSTOMREQUEST => ${php(c.method)},
+    ${if c.method == "HEAD" { "    CURLOPT_NOBODY => true,\n" } else { "" }}${if lines.is_empty() { "" } else { "    CURLOPT_HTTPHEADER => [\n$lines    ],\n" }}$body]);
+
+    $$response = curl_exec($$curl);
+
+    if ($$response === false) {
+        throw new RuntimeException(curl_error($$curl));
+    }
+
+    echo curl_getinfo($$curl, CURLINFO_RESPONSE_CODE), ' ', $$response, PHP_EOL;
+
+    """
+}
+
+priv fn guzzle(c: Call) -> str {
+    let body = match c.body {
+        .None => ""
+        .File(path) => "    'body' => fopen(${php(path)}, 'r'),\n"
+        .Parts(parts) => {
+            let out = "    'multipart' => [\n"
+            for p in parts {
+                out.push("        [\n            'name' => ${php(p.name)},\n")
+                match p.value {
+                    .Text(text) => out.push("            'contents' => ${php(text)},\n")
+                    .File(path) => out.push("            'contents' => fopen(${php(path)}, 'r'),\n            'filename' => ${php(file_name(path))},\n")
+                }
+                if !p.content_type.is_empty() { out.push("            'headers' => ['Content-Type' => ${php(p.content_type)}],\n") }
+                out.push("        ],\n")
+            }
+            "$out    ],\n"
+        }
+        _ => "    'body' => ${php(encoded(c) ?? "")},\n"
+    }
+    let rows = fields(c)
+    let headers = if rows.is_empty() { "" } else { "    'headers' => [\n${php_rows(rows, "        ")}    ],\n" }
+    """
+    <?php
+
+    require 'vendor/autoload.php';
+
+    $$client = new GuzzleHttp\\Client();
+
+    $$response = $$client->request(${php(c.method)}, ${php(c.url)}, [
+        'http_errors' => false,
+    $headers$body]);
+
+    echo $$response->getStatusCode(), ' ', $$response->getBody(), PHP_EOL;
+
+    """
+}
+
+/// The old version of the PECL extension, for PHP 5.
+priv fn pecl_one(c: Call) -> str {
+    let body = match c.body {
+        .None => ""
+        .File(path) => "$$request->setBody(file_get_contents(${php(path)}));\n"
+        .Parts(parts) => {
+            let out = ""
+            for p in parts {
+                out.push(match p.value {
+                    .Text(text) => "$$request->addPostFields([${php(p.name)} => ${php(text)}]);\n"
+                    .File(path) => "$$request->addPostFile(${php(p.name)}, ${php(path)}, ${php(if p.content_type.is_empty() { "application/octet-stream" } else { p.content_type.clone() })});\n"
+                })
+            }
+            out
+        }
+        _ => "$$request->setBody(${php(encoded(c) ?? "")});\n"
+    }
+    let known = ["GET", "HEAD", "POST", "PUT", "DELETE", "OPTIONS", "TRACE", "CONNECT"]
+    let method = if known[0..8].any({ m => m == c.method }) { "HttpRequest::METH_${c.method}" } else { "HttpRequest::methodRegister(${php(c.method)})" }
+    let rows = fields(c)
+    let headers = if rows.is_empty() { "" } else { "$$request->setHeaders([\n${php_rows(rows, "    ")}]);\n" }
+    """
+    <?php
+
+    $$request = new HttpRequest(${php(c.url)}, $method);
+    $headers$body
+    $$response = $$request->send();
+
+    echo $$response->getResponseCode(), ' ', $$response->getBody(), PHP_EOL;
+
+    """
+}
+
+priv fn pecl_two(c: Call) -> str {
+    let body = match c.body {
+        .None => ""
+        .File(path) => "$$body->append(new http\\Message\\Body(fopen(${php(path)}, 'r')));\n"
+        .Parts(parts) => {
+            let out = ""
+            for p in parts {
+                if p.value is .Text(_) && !p.content_type.is_empty() { out.push("// This library cannot say that the next part is ${p.content_type}.\n") }
+                out.push(match p.value {
+                    .Text(text) => "$$body->addForm([${php(p.name)} => ${php(text)}]);\n"
+                    .File(path) => "$$body->addForm([], [['name' => ${php(p.name)}, 'type' => ${php(if p.content_type.is_empty() { "application/octet-stream" } else { p.content_type.clone() })}, 'file' => ${php(path)}]]);\n"
+                })
+            }
+            out
+        }
+        _ => "$$body->append(${php(encoded(c) ?? "")});\n"
+    }
+    let rows = fields(c)
+    let headers = if rows.is_empty() { "[]" } else { "[\n${php_rows(rows, "    ")}]" }
+    """
+    <?php
+
+    $$body = new http\\Message\\Body();
+    $body
+    $$request = new http\\Client\\Request(${php(c.method)}, ${php(c.url)}, $headers, $$body);
+
+    $$client = new http\\Client();
+    $$client->enqueue($$request)->send();
+    $$response = $$client->getResponse($$request);
+
+    echo $$response->getResponseCode(), ' ', $$response->getBody(), PHP_EOL;
+
+    """
+}

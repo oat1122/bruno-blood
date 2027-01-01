@@ -1,0 +1,67 @@
+-- Include inherited and overridden disabled entries only in the list.
+function tests()
+  local h = req.headerList
+  local function keys(rows)
+    local out = {}
+    for i,row in ipairs(rows) do out[i] = row.key end
+    return out
+  end
+  test("req.headerList.all() includes disabled headers", function()
+    local all = keys(h.all())
+    expect(all).to.include("x-disabled")
+    expect(all).to.include("x-another-disabled")
+  end)
+  test("disabled headers have disabled: true", function()
+    local row = h.find(function(e) return e.key=="x-disabled" end)
+    expect(row).to.Not.be.Undefined()
+    expect(row.disabled).to.be.True()
+    expect(row.value).to.equal("hidden-value")
+  end)
+  test("enabled headers do not have disabled property", function()
+    local row = h.find(function(e) return e.key=="bruno" end)
+    expect(row).to.Not.be.Undefined()
+    expect(row.disabled).to.be.Undefined()
+  end)
+  test("req.headerList.count() includes disabled headers", function()
+    local wanted = {bruno=true,della=true,["x-disabled"]=true,["x-another-disabled"]=true,["x-folder-only-disabled"]=true}
+    local n = 0
+    for _,row in ipairs(h.all()) do if wanted[row.key] then n=n+1 end end
+    expect(n).to.equal(5)
+    expect(h.count()).to.be.at.least(5)
+  end)
+  test("req.headerList.filter() can separate enabled from disabled", function()
+    local disabled = keys(h.filter(function(e) return e.disabled end))
+    expect(#disabled).to.equal(3)
+    expect(disabled).to.include("x-disabled")
+    expect(disabled).to.include("x-another-disabled")
+    expect(disabled).to.include("x-folder-only-disabled")
+  end)
+  test("req.headerList.has() finds disabled headers", function()
+    expect(h.has("x-disabled")).to.be.True()
+    expect(h.has("x-disabled","hidden-value")).to.be.True()
+  end)
+  test("req.headerList.get() returns disabled header value", function() expect(h.get("x-disabled")).to.equal("hidden-value") end)
+  test("disabled headers are not in req.headers (raw object)", function()
+    local raw = req.getHeaders()
+    expect(raw["x-disabled"]).to.be.Undefined()
+    expect(raw["x-another-disabled"]).to.be.Undefined()
+  end)
+  test("enabled headers are still in req.headers (raw object)", function()
+    local raw = req.getHeaders()
+    expect(raw.bruno).to.equal("is-awesome")
+    expect(raw.della).to.equal("is-beautiful")
+  end)
+  test("folder-level disabled headers are inherited", function()
+    expect(h.has("x-folder-only-disabled")).to.be.True()
+    local row = h.one("x-folder-only-disabled")
+    expect(row.disabled).to.be.True()
+    expect(row.value).to.equal("folder-only-hidden")
+  end)
+  test("request-level disabled header overrides folder-level (no duplicates)", function()
+    local matches = {}
+    for _,row in ipairs(h.all()) do if row.key=="x-disabled" then table.insert(matches,row) end end
+    expect(#matches).to.equal(1)
+    expect(matches[1].value).to.equal("hidden-value")
+    expect(matches[1].disabled).to.be.True()
+  end)
+end

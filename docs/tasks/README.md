@@ -1,0 +1,57 @@
+# งานที่เหลือ
+
+ใบงานเขียนเป็นภาษาอังกฤษเพื่อให้โมเดลอ่านตรงกันทุกตัว · ในใบงาน `$BRUNO` = `tools/where.sh bruno`, `$BLOOD_SOURCE` = `tools/where.sh blood`
+ทำชิ้นถัดไปด้วยสกิล `next-task` · เปลี่ยนสถานะในตารางนี้ทุกครั้งที่เริ่มและจบ
+
+สถานะ: ยังไม่เริ่ม → กำลังเขียน → เขียนแล้ว รอตรวจ → เสร็จ
+
+## งานเขียน
+
+| ลำดับ | ใบงาน | เรื่อง | สถานะ |
+|---|---|---|---|
+| 1 | [scratch](scratch.md) · [บันทึกการออกแบบ](notes/scratch.md) | request ที่ยังไม่มีที่เก็บ และตัวอย่างในหน้าเริ่มต้น | ยังไม่เริ่ม |
+| 2 | [tables](tables.md) | ตาราง ช่องกรอก และไฟล์ของ request | ยังไม่เริ่ม |
+| 3 | [tree](tree.md) | คัดลอก เลือกหลายแถว และลากข้าม collection | ยังไม่เริ่ม |
+| 4 | [envs](envs.md) | หน้า environment และไฟล์ `.env` | ยังไม่เริ่ม |
+| 5 | [signin](signin.md) | token, auth ที่รับมาจากโฟลเดอร์ และ certificate | ยังไม่เริ่ม |
+| 6 | [closing](closing.md) | ปิดแท็บ บันทึกอัตโนมัติ และเส้นแบ่งหน้าจอ | ยังไม่เริ่ม |
+| 7 | [spaces](spaces.md) | workspace หลายอัน และค้นหาข้าม collection | ยังไม่เริ่ม |
+| 8 | [writing](writing.md) | ช่องแก้โค้ด | ยังไม่เริ่ม |
+| 9 | [runs](runs.md) | หน้ารันทั้งชุดและ tag · แสดงเหตุที่ request ต้องรอด้วย (`runner.batch.outlook`, `Event.Waiting`) | ยังไม่เริ่ม |
+| 10 | [wires](wires.md) | ส่วนที่เหลือของ GraphQL, gRPC และ OpenAPI | ยังไม่เริ่ม |
+| 11 | [system](system.md) | เมนู การตั้งค่า และการเปิดแอป | ยังไม่เริ่ม |
+| 12 | [helper](helper.md) | ผู้ช่วย AI หลายผู้ให้บริการ | ยังไม่เริ่ม |
+| 13 | [grpcscript](grpcscript.md) | สคริปต์ของ gRPC (X15) | ยังไม่เริ่ม |
+| 14 | [libscripted](libscripted.md) | ตัวแปลง JavaScript ใช้ไลบรารีที่มีแล้ว | ยังไม่เริ่ม |
+| 15 | [wire](wire.md) | เทียบไบต์ที่ส่งออกกับ Bruno (B11) | ยังไม่เริ่ม |
+| 16 | [copilot](copilot.md) | GitHub Copilot (X17) · ต้องให้ user ลงทะเบียน OAuth app ก่อนจึงใช้จริงได้ | ยังไม่เริ่ม |
+
+## งานตรวจ
+
+โค้ดเหล่านี้อยู่ใน `main` แล้วแต่ยังไม่มีใครตรวจข้ามโมเดล ใบตรวจอยู่ใน `review/` ใบงานเดิมของผู้เขียนอยู่ใน `done/` · ใช้สกิล `review-task`
+
+| ใบตรวจ | เรื่อง | ผล |
+|---|---|---|
+| [aisafer](review/aisafer.md) | AI: สิ่งที่ออกจากเครื่อง และการซ่อนค่าลับ | ยังไม่ตรวจ |
+| [git4r](review/git4r.md) | Git | ยังไม่ตรวจ |
+| [ntlmr](review/ntlmr.md) | NTLM | ยังไม่ตรวจ |
+| [h2r2](review/h2r2.md) | HTTP/2 | ยังไม่ตรวจ |
+| [foundr](review/foundr.md) | สคริปต์กับ Bruno ให้ผลตรงกัน (D18) | ยังไม่ตรวจ |
+| [workspacer](review/workspacer.md) | workspace | ยังไม่ตรวจ |
+| [importr](review/importr.md) · [postmanr](review/postmanr.md) · [cliimportr](review/cliimportr.md) | นำเข้าและส่งออก | ยังไม่ตรวจ |
+| [pagesr3](review/pagesr3.md) · [specr](review/specr.md) · [varcardr](review/varcardr.md) · [aipager](review/aipager.md) | หน้า gRPC, terminal, OpenAPI, การ์ดตัวแปร, ผู้ช่วย AI | ยังไม่ตรวจ |
+| [smallr](review/smallr.md) | การแก้เล็ก ๆ 3 จุด | ยังไม่ตรวจ |
+| ไม่มีใบ: [after](notes/after.md), [viewer](notes/viewer.md), [netgaps](notes/netgaps.md) | รันพร้อมกันแบบรู้ว่าใครรอใคร, หน้าผลลัพธ์, ช่องว่างของเครือข่าย | ยังไม่ตรวจ |
+
+## branch อื่นที่เก็บไว้อ่าน
+
+- `feat/s1-a` ถึง `feat/s8`: โค้ดทดลองที่ใบงานอ้างถึง
+- `archive/leftovers`: เทสต์ที่ผู้ตรวจเขียนค้างไว้และยังไม่ได้ commit · `archive/reference-generators`: สคริปต์ที่เก็บคำตอบอ้างอิงจาก Bruno
+
+## ก่อนส่งมอบ
+
+1. วัดความเร็วของ D20 ก่อนและหลัง (คำสั่งท้าย [after](notes/after.md)) · แผน 30,000 request ครั้งแรกใช้ 22.6 ms เกินเป้า 20 ms
+2. ตรวจความปลอดภัยทั้งแอป: ค่าลับ, สคริปต์, ไฟล์นำเข้า, TLS
+3. วัด V1–V9 ใหม่บนเครื่องที่ว่าง และเปิดแอปค้าง 8 ชั่วโมงกับส่ง 10,000 request
+4. ใช้งานจริงครบ 14 ข้อใน `docs/plan.md` แล้วล่าบั๊ก
+5. คู่มือผู้ใช้ และไฟล์ `.app` ที่ส่งมอบ

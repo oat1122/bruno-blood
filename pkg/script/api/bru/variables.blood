@@ -1,0 +1,174 @@
+namespace script.api.bru
+
+@derive(Copy)
+priv struct Location { layer: u64, row: u64 }
+
+priv fn level_of(op: str) -> model.contract.VarLevel {
+    if op.contains("GlobalEnv") { return .Global }
+    if op.contains("EnvVar") { return .Environment }
+    if op.contains("Collection") { return .Collection }
+    match op { "getProcessEnv" => .Process, "getRequestVar" => .Request, "getFolderVar" => .Folder, _ => .Runtime }
+}
+
+priv fn valid(name: str) -> bool {
+    if name.len() > 1024 { return false }
+    let bytes: [u8] = name
+    for b in bytes {
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' && b != '.' { return false }
+    }
+    true
+}
+
+priv fn marker(level: model.contract.VarLevel, name: str) -> bool {
+    name == "__name__" && level is .Global | .Environment
+}
+
+priv fn variables(mut s: script.api.http.State, c: Call, args: [lua.Value]) -> Vec<lua.Value>
+    fails { script.engine.Failure } {
+    let op = c.host.function
+    let level = level_of(op)
+    if op.starts_with("deleteAll") { clear(mut s, level)?; drop_empty(mut s.context.layers, level, ""); return [] }
+    if op.starts_with("getAll") { return all(mut s, level, c.host.run)? }
+    let name = string_arg(args)?
+    if level != .Process && !valid(name) { fail script.engine.refusal("invalid characters in variable name") }
+    if marker(level, name) {
+        let value = if level is .Global { lua.Value.Nil } else { environment(s.context, level) }
+        if op.starts_with("has") { return [.Bool(!value.is_nil())] }
+        if op.starts_with("get") { return [move value] }
+        if level is .Environment && op.starts_with("set") {
+            let label = string_arg(args[1..])?
+            if label.len() > 1024 { fail script.engine.refusal("environment name too long") }
+            s.context.environment = move label
+        }
+        return []
+    }
+    let only: Option<model.contract.VarLevel> = if op == "getVar" { .None } else { .Some(level) }
+    let where = locate(s.context.layers, name, only)
+    if op.starts_with("has") { return [.Bool(where.is_some() || s.context.layers.any({ l => l.level == level && has_empty(l, name) }))] }
+    if op.starts_with("set") {
+        if name.is_empty() { fail script.engine.refusal("Creating a variable without specifying a name is not allowed.") }
+        if args.len < 2 { fail script.engine.refusal("missing variable value") }
+        drop_empty(mut s.context.layers, level, name)
+        if is_undefined(args[1]) {
+            if where.is_some() { forget(mut s, level, name.clone())? }
+            add_empty(mut s.context.layers, level, name)?
+            return []
+        }
+        if !args[1].is_nil() {
+            assign(mut s, Target { name, level, where }, args[1])?
+            return []
+        }
+    }
+    if op.starts_with("set") || op.starts_with("delete") {
+        drop_empty(mut s.context.layers, level, name)
+        if where.is_some() { forget(mut s, level, move name)? }
+        return []
+    }
+    let .Some(loc) = where else { return [.Nil] }
+    let found = s.context.layers[loc.layer].level
+    if only.is_none() && s.context.layers.any({ l => l.level > found && has_empty(l, name) }) { return [.Nil] }
+    read(mut s, loc, c)?
+}
+
+/// Starts the name of a row for a variable that is there without a value, which only a script from JavaScript makes. The row is
+/// off, so nothing but `has` sees it.
+priv const EMPTY: str = "\x01"
+
+/// `undefined` as `script.ported` hands it on.
+priv fn is_undefined(value: lua.Value) -> bool {
+    value is .Table(rows) && rows.len() == 2 && rows.all({ e => e.key is .Bool(_) && e.value is .Bool(false) })
+}
+
+priv fn has_empty(layer: model.contract.VarLayer, name: str) -> bool {
+    layer.variables.any({ row => !row.enabled && row.name.starts_with(EMPTY) && row.name[1..] == name })
+}
+
+priv fn add_empty(mut layers: Vec<model.contract.VarLayer>, level: model.contract.VarLevel, name: str) fails { script.engine.Failure } {
+    let count = 0u64
+    let at = layers.len()
+    for i in 0..layers.len() {
+        count += layers[i].variables.len()
+        if layers[i].level == level { at = i }
+    }
+    if count >= ROW_LIMIT { fail script.engine.refusal("too many variables") }
+    if at == layers.len() { layers.push(.{ level }) }
+    layers[at].variables.push(.{ name: "$EMPTY$name", enabled: false })
+}
+
+/// Without a name it drops all of the level.
+priv fn drop_empty(mut layers: Vec<model.contract.VarLayer>, level: model.contract.VarLevel, name: str) {
+    for layer in mut layers {
+        if layer.level != level { continue }
+        layer.variables.retain { row => row.enabled || !row.name.starts_with(EMPTY) || !name.is_empty() && row.name[1..] != name }
+    }
+}
+
+priv fn locate(layers: Vec<model.contract.VarLayer>, name: str, only: Option<model.contract.VarLevel>) -> Option<Location> {
+    let best = model.contract.VarLevel.Global
+    let found: Option<Location> = .None
+    for i in 0..layers.len() {
+        let layer = layers[i]
+        if layer.level < best || (only.is_none() && layer.level is .Process) { continue }
+        if only is .Some(level) && level != layer.level { continue }
+        let secret = false
+        for j in 0..layer.variables.len() {
+            let row = layer.variables[j]
+            if !row.enabled || row.name != name { continue }
+            if secret && row.secret.is_none() && layer.level is .Environment | .Global { continue }
+            best = layer.level
+            secret = row.secret.is_some()
+            found = .Some(.{ layer: i, row: j })
+        }
+    }
+    found
+}
+
+priv fn read(mut s: script.api.http.State, loc: Location, c: Call) -> Vec<lua.Value> fails { script.engine.Failure } {
+    let layer = s.context.layers[loc.layer]
+    let row = layer.variables[loc.row]
+    let secret = row.secret.is_some()
+    let json = row.data_type != .Text && layer.level != .Process
+    let raw = exposed(mut s.secrets, row, s.context.trusted)?
+    if layer.level is .Process { return [lua.Value.from_str(raw)] }
+    let text = expand(mut s, move raw, .{ renderer: c.renderer, format: if json { .Json } else { .Text } })?
+    if secret { remember(mut s.secrets, model.Secret.new(text.clone()))? }
+    if json && (try script.value.results(text, .Some(c.host.run))) is .Ok(values) { return values }
+    [lua.Value.from_str(text)]
+}
+
+priv fn rows_at(layers: Vec<model.contract.VarLayer>, level: model.contract.VarLevel) -> Vec<Location> {
+    let key = [0u8; 16]
+    std.bytes.store_u64_le_slice(mut key, 0, std.perf.now_ns())
+    std.bytes.store_u64_le_slice(mut key, 8, std.perf.now_ns())
+    let names = std.SecureMap.with_key<str, Location>(std.crypto.SipKey.from_bytes(key))
+    for i in 0..layers.len() {
+        let layer = layers[i]
+        if layer.level != level { continue }
+        for j in 0..layer.variables.len() {
+            let row = layer.variables[j]
+            if !row.enabled || marker(level, row.name) { continue }
+            if level is .Environment | .Global && row.secret.is_none() && names.get_view(row.name) is .Some(prev)
+                && prev.layer == i && layer.variables[prev.row].secret.is_some() { continue }
+            names.insert(row.name.clone(), .{ layer: i, row: j })
+        }
+    }
+    names.values_view().to_vec()
+}
+
+priv fn all(mut s: script.api.http.State, level: model.contract.VarLevel, run: script.engine.Run)
+    -> Vec<lua.Value> fails { script.engine.Failure } {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    for loc in rows_at(s.context.layers, level) {
+        let row = s.context.layers[loc.layer].variables[loc.row]
+        let text = exposed(mut s.secrets, row, s.context.trusted)?
+        if out.len() > 1 { out.push_byte(',') }
+        std.json.push_str(mut out, row.name)
+        out.push_byte(':')
+        if row.data_type == .Text || (try script.value.decode(text)).is_err() { std.json.push_str(mut out, text) }
+        else { out.push_str(text) }
+        if out.len() > TOTAL_LIMIT { fail script.engine.refusal("variable table too large") }
+    }
+    out.push_byte('}')
+    script.value.results(out, .Some(run))?
+}

@@ -1,0 +1,154 @@
+namespace lua
+
+// Tests of the changes in CHANGES.md: stopping a script from outside, the limit on printing, and
+// `require`.
+
+priv fn raise_flag(flag: std.sync.Atomic<bool>) { flag.store(true, .Release) }
+
+/// `print` and `stop` raise the flag. `require` finds the modules below.
+priv layer Host.Stopping(stop: view std.sync.Atomic<bool>): Host {
+    fn call(name: str, _args: [Value]) -> Vec<Value> fails { Error } {
+        if name == "stop" { raise_flag(stop) }
+        fail Error.host("refused")
+    }
+    fn print(line: str) { if line == "stop" { raise_flag(stop) } }
+    fn module(name: str, _at: Place) -> Option<Chunk> fails { Error } {
+        let src = match name {
+            "once" => "count = (count or 0) + 1 return {name = ..., count = count}",
+            "nothing" => "local x = 1",
+            "false" => "return false",
+            "broken" => "local a\n\na.b = 1",
+            "ring" => "return require('ring')",
+            "refused" => { fail Error.host("no access to 'refused'") },
+            "stop" => {
+                raise_flag(stop)
+                return .None
+            },
+            _ => return .None,
+        }
+        .Some(compile_named(src, "$name.lua") catch { f => fail Error { kind: f.kind, message: f.message } })
+    }
+}
+
+priv struct Watched {
+    pub text: str
+    /// What the pool still counts after `unwatch`.
+    pub left: u64
+}
+
+@derive(Copy)
+priv struct Setup {
+    pub limits: Limits = Limits {}
+    pub pool_bytes: u64 = 1_000_000_000
+    pub raised: bool = false
+}
+
+priv fn watched(src: str, setup: Setup) -> Watched {
+    let stop = std.sync.Atomic.new(setup.raised)
+    let pool = Pool.new(setup.pool_bytes)
+    let text = watched_run(src, setup.limits, stop, pool) catch { e => "${e.kind} ${e.message}" }
+    Watched { text, left: pool.used() }
+}
+
+priv fn watched_run(src: str, limits: Limits, stop: std.sync.Atomic<bool>, pool: Pool) -> str fails { Error } {
+    let vm = Vm.with_limits(limits)?
+    vm.register_fn("stop")?
+    vm.register_require()?
+    vm.watch(stop, pool)?
+    defer vm.unwatch()
+    let chunk = compile_named(src, "run.lua") catch { f => return fault_text(f) }
+    match provide { Host.Stopping(stop) } { try { vm.run_traced(chunk)? } } {
+        .Ok(v) => "ok ${v.to_str() ?? v.type_name()}",
+        .Err(f) => fault_text(f),
+    }
+}
+
+priv fn assert_watched(cases: [(str, str)], limits: Limits = Limits.standard()) needs { std.r#test.Asserts } {
+    for i in 0..cases.len() {
+        let (src, want) = cases[i]
+        let got = watched(src, limits: limits)
+        assert "$src => ${got.text}" == "$src => $want"
+        assert got.left == 0
+    }
+}
+
+priv const STOPPED: str = "ErrorKind.Cancelled script cancelled run.lua:1"
+
+test "a raised flag ends the script, and nothing in it can catch that" {
+    assert_watched([
+        ("print('stop') while true do end", STOPPED),
+        ("pcall(function() print('stop') end) return 1", "$STOPPED run.lua:1"),
+        ("xpcall(function() print('stop') end, function() return 1 end)", "$STOPPED run.lua:1"),
+        ("print('stop') local s = ('a'):rep(3000) s:find(('a*'):rep(8) .. 'b')", STOPPED),
+        ("print('stop') local s = ('a'):rep(1000000)", STOPPED),
+        ("pcall(stop)", STOPPED),
+        ("pcall(require, 'stop')", STOPPED),
+    ])
+    assert watched("return 1", raised: true).text.starts_with("ErrorKind.Cancelled script cancelled")
+    assert watched("return 1", raised: false).text == "ok number"
+}
+
+test "a comparison spanning two text blocks checks cancellation between step polls" {
+    let vm = Vm.new()?
+    let prefix = "a".repeat(131_072)
+    let a = intern_text(mut vm.state, "$prefix-1")?
+    let b = intern_text(mut vm.state, "$prefix-2")?
+    let stop = std.sync.Atomic.new(false)
+    let pool = Pool.new(1_000_000)
+    vm.watch(stop, pool)?
+    budget_charge_steps(mut vm.state.budget, 1)?
+    raise_flag(stop)
+    let result = provide { Host.Null } { try { lua_lt(mut vm.state, a, b)? } }
+    vm.unwatch()
+    assert pool.used() == 0
+    let seen = match result {
+        .Ok(answer) => "returned $answer",
+        .Err(e) => "${e.kind}",
+    }
+    assert seen == "ErrorKind.Cancelled"
+}
+
+test "printing stops at its own limit" {
+    let limits = Limits { max_output_bytes: 100 }
+    assert_watched([
+        ("for i = 1, 10 do print('123456789') end return 1", "ok number"),
+        ("for i = 1, 11 do print('123456789') end", "ErrorKind.Limit script exceeded maximum printed output run.lua:1"),
+        ("pcall(print, ('x'):rep(100))", "ErrorKind.Limit script exceeded maximum printed output run.lua:1"),
+    ], limits)
+}
+
+test "require asks the host once and runs the module in the same VM" {
+    assert_watched([
+        ("local a = require('once') local b = require('once') return tostring(a == b) .. a.name .. a.count", "ok trueonce1"),
+        ("return tostring(require('nothing')) .. tostring(require('false'))", "ok truefalse"),
+        ("\nrequire('missing')", "ErrorKind.Runtime module 'missing' not found run.lua:2"),
+        ("\nrequire('broken')", "ErrorKind.Runtime attempt to index a nil value broken.lua:3 run.lua:2"),
+        ("pcall(require, 'broken') local ok = pcall(require, 'broken') return tostring(ok)", "ok false"),
+        ("require('ring')", "ErrorKind.Runtime module 'ring' requires itself ring.lua:1 run.lua:1"),
+        ("require('refused')", "ErrorKind.Host no access to 'refused' run.lua:1"),
+        ("require({})", "ErrorKind.Runtime bad argument to 'require' (string expected) run.lua:1"),
+    ])
+    assert eval("return type(require)")? == Value.from_str("nil")
+}
+
+test "long text is read as before, except for numbers of more than 64 KB" {
+    assert_watched([
+        ("return tostring(tonumber((' '):rep(200000) .. '12' .. (' '):rep(200000)))", "ok 12"),
+        ("return tostring(tonumber((' '):rep(40000) .. '-0x1F' .. (' '):rep(40000)))", "ok -31"),
+        ("return tostring(tonumber((' '):rep(200000) .. '-1F' .. (' '):rep(200000), 16))", "ok -31"),
+        ("return tostring(tonumber((' '):rep(200000)))", "ok nil"),
+        ("return tostring(tonumber(('1'):rep(65000)))", "ok inf"),
+        ("return tostring(tonumber('1' .. (','):rep(70000)))", "ok nil"),
+        ("return tostring(tonumber(('z'):rep(70000), 16))", "ok nil"),
+        ("return tonumber(('1'):rep(70000))", "ErrorKind.Limit number text too long run.lua:1"),
+        ("return ('1'):rep(70000) + 1", "ErrorKind.Limit number text too long run.lua:1"),
+        ("return tonumber('-' .. ('f'):rep(70000), 16)", "ErrorKind.Limit number text too long run.lua:1"),
+    ])
+}
+
+test "long strings that are equal are the same key" {
+    assert_watched([
+        ("local a, b = ('ab'):rep(100000), 'ab' .. ('ab'):rep(99999) local t = {[a] = 'same'} return t[b]", "ok same"),
+        ("local t = {} for i = 1, 40 do t[('ab'):rep(40000) .. i] = i end return tostring(t[('ab'):rep(40000) .. 7])", "ok 7"),
+    ])
+}

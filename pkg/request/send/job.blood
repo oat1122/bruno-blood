@@ -1,0 +1,135 @@
+namespace request.send
+
+/// A request with everything it inherits, ready to go.
+pub struct Job {
+    request: model.Request
+    context: request.prepare.Context = request.prepare.Context {}
+    /// Variables from outside the collection: global and inherited environments, runtime, prompts, process.
+    layers: Vec<model.contract.VarLayer> = []
+    /// The folder of the workspace, which keeps the secrets of a global environment.
+    workspace: str = ""
+    /// Secrets the caller already holds. They are not asked from the store.
+    secrets: Vec<(model.contract.SecretKey, model.Secret)> = []
+    /// Captures used by this request whose values must stay out of reports.
+    private_values: Vec<model.Secret> = []
+    /// Set only for a runner attempt. The runner settles it in collection order.
+    snapshot: Option<request.cookie.Snapshot> = .None
+    /// A redirect may select a different certificate after dispatch.
+    run_keys: Option<RunKeys> = .None
+    /// The caller has asked the store for everything in time. What `secrets` lacks is missing, even if the store has it by
+    /// now. Only the certificate that a redirect selects is looked up later.
+    sealed: bool = false
+    /// Offer the cookies of the jar.
+    send_cookies: bool = true
+    /// Keep the cookies that come back.
+    store_cookies: bool = true
+    /// A longer body is refused before anything goes out.
+    most_sent: u64 = std.u64.MAX
+    /// Whether somebody is there who can sign in with a browser when it takes one.
+    attended: bool = false
+    /// The app asks this for itself and not for the person, such as for a schema. It ends with `SignIn` before connecting when
+    /// the request signs in with OAuth 2.0 and has no token, and its veil is kept for what is told of the answer.
+    own_question: bool = false
+    aim: Aim = .Send
+}
+
+/// What a job is for. The two about the token of OAuth 2.0 end without sending the request.
+@derive(Copy, Eq, Show)
+pub enum Aim {
+    Send
+    /// Asks for a new token, also when the one that is kept is still good.
+    SignIn
+    /// Forgets the token that is kept.
+    SignOut
+}
+
+priv enum Work { Exchange(model.contract.WireRequest), Whole(Job) }
+
+priv struct Order {
+    id: u64
+    place: str
+    work: Work
+}
+
+/// The part of an address that decides whether a connection can be used again. Works before variables are filled in.
+priv fn place_of(url: str) -> str {
+    let scheme = std.bytes.find(url, 0, url.len(), "://")
+    let start = if scheme < url.len() { scheme + 3 } else { 0u64 }
+    let end = std.bytes.find_byte3(url, start, url.len(), 47, 63, 35)
+    url[..end].clone()
+}
+
+/// Names required for dispatch, with no wire data.
+pub struct Inputs {
+    host: str = ""
+    uses: Vec<request.vars.Use> = []
+    lacking: Vec<model.contract.SecretKey> = []
+    invalid: bool = false
+}
+
+/// Only the references in a secret template may leave the sender.
+pub fn references(secret: model.Secret) -> Vec<str> {
+    if !secret.open().contains("{{") { return [] }
+    let scope = request.vars.Scope {}
+    let _ = scope.render(secret.open().to_owned(), .Text)
+    [u.name.clone() for u in scope.uses]
+}
+
+/// A run's handle for keys first discovered by a worker.
+@derive(Copy, Eq)
+pub struct RunKeys { priv id: u64 }
+
+priv linear struct KnownKey {
+    key: model.contract.SecretKey
+    value: Shared<Mutex<Option<Result<model.Secret, model.contract.Failure>>>>
+}
+
+priv linear struct KeyStore {
+    handle: RunKeys
+    entries: Vec<KnownKey>
+}
+
+priv fn release_keys(move store: KeyStore) {
+    let KeyStore { entries, .. } = move store
+    entries.drain_with { move row =>
+        let KnownKey { value, .. } = move row
+        value.release_mutex()
+    }
+}
+
+priv fn read_key(key: model.contract.SecretKey) -> Result<model.Secret, model.contract.Failure> needs { model.contract.Secrets } {
+    let scope = request.vars.Scope {}
+    match try fetch(mut scope, key) {
+        .Ok(_) => .Ok(scope.secrets[0].1.clone())
+        .Err(failure) => .Err(move failure)
+    }
+}
+
+priv fn key_slot(mut b: Board, handle: RunKeys, key: model.contract.SecretKey)
+    -> Option<Shared<Mutex<Option<Result<model.Secret, model.contract.Failure>>>>> {
+    for i in 0..b.stores.len() {
+        if b.stores[i].handle != handle { continue }
+        for j in 0..b.stores[i].entries.len() {
+            let entry = b.stores[i].entries[j]
+            if entry.key == key { return .Some(entry.value.share()) }
+        }
+        let value = Shared.new_mutex(Option<Result<model.Secret, model.contract.Failure>>.None)
+        let cell = value.share()
+        b.stores[i].entries.push(KnownKey { key: key.clone(), value })
+        return .Some(move cell)
+    }
+    .None
+}
+
+priv fn cached_key(hub: Hub, handle: Option<RunKeys>, key: model.contract.SecretKey)
+    -> Result<model.Secret, model.contract.Failure> needs { model.contract.Secrets } {
+    let .Some(id) = handle else { return read_key(key) }
+    let .Some(slot) = hub.board.with({ mut b => key_slot(mut b, id, key) }) else { return .Err(.{ kind: .Cancelled }) }
+    defer slot.release_mutex()
+    slot.with_mutex { mut entry =>
+        if entry is .Some(value) { return value.clone() }
+        let value = read_key(key)
+        entry = .Some(value.clone())
+        move value
+    }
+}

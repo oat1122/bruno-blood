@@ -1,0 +1,79 @@
+namespace runner.load.engine
+
+priv const ROOM: u64 = 30
+
+// Opens a number of connections and then has none left, as a Mac without free ports.
+priv layer Dwindling(code: i32): std.sys.Net needs { std.sys.Net } {
+    let dials: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        if dials.fetch_add(1, .Relaxed) >= ROOM { fail std.sys.io_of(code, "") }
+        std.sys.Net.connect_start(addr)?
+    }
+    ..
+}
+
+@timeout(ms: 30000)
+test "sockets that run out in the middle stop every worker, end the graph and hang nobody" {
+    for code in [std.os.EMFILE, std.os.EADDRNOTAVAIL] {
+        for workers in [1u32, 2, 4, 8] {
+            for path in ["", "{{$$randomUUID}}"] {
+                for how in [0u64, 1, 2, 3] {
+                    provide { Fixture, Dwindling(code), net.r#loop.Tcp } {
+                        let listener = door()?
+                        defer std.sys.Net.close_quiet(move listener)
+                        let p = prepare(request.send.Job { request: .{ url: "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/$path" } })?
+                        let consent = p.destination().consent("")?
+                        let stop = std.sync.Atomic.new(false)
+                        let done = std.sync.Atomic.new(false)
+                        let live = std.sync.Channel.new<model.contract.LoadResult>(2)
+                        defer live.release()
+                        let options = Options { count: 100_000, connections: 24, workers }
+                        if how == 1 { live.close() }
+                        if how == 3 { options.warmup_ns = SECOND }
+                        scope {
+                            let server = fork { rough(listener, done) }
+                            let graph = fork {
+                                if how == 2 { std.sys.Clock.sleep(std.time.nanos(500_000)); live.close() }
+                                while (try live.recv()) is .Ok(_) {}
+                            }
+                            let started = std.perf.now_ns()
+                            let result = try run(p, consent, .{ options, stop, live: .Some(live) })
+                            let took = std.perf.now_ns() - started
+                            live.close()
+                            graph.join_ok()
+                            done.store(true, .Release)
+                            let _ = server.join_ok()
+                            assert result is .Err(.Sockets)
+                            assert live.is_closed() && took < 3 * SECOND
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "the certificate goes only to the host it is for, whatever is written in the address" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, model.contract.Secrets.Fake } {
+        for row in [("https://api.test/", true), ("https://API.test:443/", true), ("https://api.test.evil.test/", false), ("https://evil.test/api.test", false),
+            ("https://api.test@evil.test/", false), ("https://evil.test/?https://api.test", false), ("https://evil.test\\@api.test/", false), ("https://xapi.test/", false)] {
+            let j = request.send.Job { request: .{ url: row.0.clone(), settings: .{ encode_url: false } } }
+            j.context.root = "/shop"
+            j.context.collection.config.certificates = [.{ domain: "api.test", files: .Pfx { path: "me.pfx" } }]
+            let .Ok(p) = try prepare(j) else { std.test.assert_eq(row.0, row.1, false); continue }
+            std.test.assert_eq(row.0, p.options.certificate.is_some(), row.1)
+            assert !p.destination().local
+        }
+    }
+}
+
+test "an address that changes with every send is refused, in its host, its port, its login and behind a variable" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, model.contract.Secrets.Fake } {
+        for url in ["http://{{$$randomInt}}.localhost/", "http://127.0.0.{{$$randomInt}}/", "http://localhost:{{$$randomInt}}/", "http://{{h}}/", "{{u}}"] {
+            let j = request.send.Job { request: .{ url: url.clone(), pre_vars: [.{ name: "h", value: "{{$$randomWord}}.localhost" }, .{ name: "u", value: "http://{{h}}/a" }] } }
+            std.test.assert_eq(url, (try prepare(j)) is .Err(_), true)
+        }
+        let j = request.send.Job { request: .{ url: "http://{{$$randomUserName}}:x@localhost/" } }
+        if (try prepare(j)) is .Ok(p) { assert !p.destination().local && (try p.destination().consent("")) is .Err(.Consent) }
+    }
+}

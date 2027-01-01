@@ -1,0 +1,175 @@
+/// Conversations nobody wrote down: valid ones in random pieces, damaged ones, and bodies through random windows.
+namespace net.h2
+
+/// Hands `bytes` over in pieces of 1 to `most` bytes and writes down what each request hears; `Tale.line` is the line.
+priv struct Tale { of: Vec<str>, line: str = "", ends: Vec<u64> }
+
+priv fn tell_all(mut t: std.Tape, mut s: Session, bytes: [u8], most: u64, count: u64) -> Tale {
+    let tale = Tale { of: ["" for _ in 0..count], ends: Vec.filled<u64>(count, 0) }
+    let at: u64 = 0
+    while at < bytes.len {
+        let n = std.num.min(1 + t.pick(most), bytes.len - at)
+        let rx = bytes[at..at + n].to_vec()
+        at += n
+        s.look(mut rx)
+        let i: u64 = 0
+        while s.next(rx, mut i) is .Some(event) {
+            let bye = event is .Leaving { .. }
+            retell(mut tale, move event, rx)
+            if bye { tale.line.push(" ${s.text()};") }
+        }
+    }
+    tale
+}
+
+priv fn retell(mut tale: Tale, move event: Event, rx: [u8]) {
+    let (owner, text, over) = match event {
+        .Interim { owner, status, fields } => (owner, "interim $status ${line(fields)};", false)
+        .Head { owner, status, fields, end } => (owner, "head $status ${line(fields)};", end)
+        .Body { owner, start, stop, end } => (owner, std.text.from_utf8_lossy(rx[start..stop]), end)
+        .Piece { owner, bytes, end } => (owner, std.text.from_utf8_lossy(bytes.view_of()), end)
+        .Trailers { owner, fields } => (owner, "trailers ${line(fields)};", true)
+        .Over { owner, end } => (owner, "over ${ended(end)}", true)
+        .Leaving { last, code } => { tale.line.push("leaving $last $code"); return }
+        .Failed { code } => { tale.line.push("failed $code"); return }
+    }
+    tale.of[owner].push(text)
+    if over {
+        tale.ends[owner] += 1
+        if !(event is .Trailers { .. } | .Over { .. }) { tale.of[owner].push("end") }
+    }
+}
+
+/// Requests on a line, which are number 0 and up.
+priv fn asking(mut t: std.Tape) -> (Session, Vec<u32>) fails { net.h1.Fault } {
+    let s = ready(limits(), b"")
+    let ids: Vec<u32> = []
+    for i in 0u64..1 + t.pick(6) { ids.push(s.start(i, asked("GET", "/$i"), true)?) }
+    s.out.clear()
+    (move s, ids)
+}
+
+/// Frames of that kind with those flags among these bytes.
+priv fn frames_of(bytes: [u8], kind: u8, flags: u8) -> u64 {
+    let (count, at) = (0u64, 0u64)
+    while at + 9 <= bytes.len {
+        if bytes[at + 3] == kind && bytes[at + 4] == flags { count += 1 }
+        at += 9 + (std.bytes.load_u32_be(bytes, at) >> 8).to_u64()
+    }
+    count
+}
+
+test "a valid conversation reads the same in one piece and in any others" (seed: u64, mut t: std.Tape) {
+    for _ in 0u64..12 {
+        let (whole, ids) = asking(mut t)?
+        let talk = a_talk(mut t, ids)
+        let cut = ready(limits(), b"")
+        for i in 0u64..ids.len() { let _ = cut.start(i, asked("GET", "/$i"), true)? }
+        cut.out.clear()
+        let wire = talk.out.view_of()
+        let want = std.text.join([p.heard.clone() for p in talk.parts], "\n")
+        let one = tell_all(mut t, mut whole, wire, 1_000_000, ids.len())
+        assert std.text.join(one.of, "\n") == want && one.line == talk.line
+        let many = tell_all(mut t, mut cut, wire, if t.bool() { 1 } else { 1 + t.pick(200) }, ids.len())
+        assert std.text.join(many.of, "\n") == want && many.line == talk.line
+        assert replied(mut whole, talk) && replied(mut cut, talk)
+    }
+}
+
+/// Whether nothing is open any more, and each PING and SETTINGS has its answer.
+priv fn replied(mut s: Session, talk: Talk) -> bool {
+    let said = s.out.view_of()
+    s.active() == 0 && frames_of(said, 6, 1) == talk.pings && frames_of(said, 4, 1) == talk.settings && s.abandon().is_empty()
+}
+
+test "damage never crashes, hangs or grows, and every request ends exactly once" (seed: u64, mut t: std.Tape) {
+    for round in 0u64..30 {
+        let (s, ids) = asking(mut t)?
+        let talk = a_talk(mut t, ids)
+        let wire = talk.out.view_of().to_vec()
+        for _ in 0..1 + t.pick(6) {
+            let at = t.pick(wire.len())
+            match t.pick(4) {
+                0 => { wire[at] = t.pick(256).to_u8() }
+                1 => { wire[at] ^= (1u64 << t.pick(8)).to_u8() }
+                2 => { wire = wire[0..at + 1].to_vec() }
+                _ => {
+                    let again = wire[at..std.num.min(wire.len(), at + 1 + t.pick(60))].to_vec()
+                    wire.push_bytes(again)
+                }
+            }
+        }
+        if round % 10 == 9 { wire = [t.pick(256).to_u8() for _ in 0..300] }
+        let tale = tell_all(mut t, mut s, wire, 1 + t.pick(100), ids.len())
+        for owner in s.abandon() { tale.ends[owner] += 1 }
+        assert tale.ends == Vec.filled<u64>(ids.len(), 1)
+        assert s.out.len() < 4096 + 4 * wire.len()
+        assert s.walk.text.len() <= TEXT_LIMIT && s.said.len() <= TEXT_LIMIT && s.active() == 0
+    }
+}
+
+test "bodies cross whole both ways through any windows, whatever the pieces" (seed: u64, mut t: std.Tape) {
+    let (up, down) = ((1 + t.pick(700)).to_u32(), (1 + t.pick(700)).to_u32())
+    let back = std.bytes.Bytes.new()
+    let far = http.H2Conn.open(.Server, http.H2Config { initial_stream_window: up, ..http.H2Config.streaming() }, mut back)
+    let s = opened(http.H2Config { initial_stream_window: down, ..limits() })
+    let bodies = ["abcdefghijklmnopqrstuvwxyz".repeat(t.pick(120)) for _ in 0..1 + t.pick(5)]
+    let n = bodies.len()
+    let (sent, got, over) = (Vec.filled<u64>(n, 0), ["" for _ in 0..n], Vec.filled<bool>(n, false))
+    let echo = [std.bytes.Bytes.new() for _ in 0..n]
+    let (ids, whole): (Vec<u32>, Vec<bool>) = ([], Vec.filled<bool>(n, false))
+    let turns: u64 = 0
+    while over.any({ x => !x }) {
+        turns += 1
+        assert turns < 200_000
+        if ids.len() < n && (s.settled() || ids.is_empty()) { ids.push(s.start(ids.len(), asked("POST", "/${ids.len()}"), false)?) }
+        let i = t.pick(ids.len())
+        let k = std.num.min(std.num.min(s.credit(ids[i]), 1 + t.pick(900)), bodies[i].len() - sent[i])
+        let last = sent[i] + k == bodies[i].len()
+        if !over[i] && (k > 0 || (last && !whole[i])) {
+            assert s.push(ids[i], bodies[i][sent[i]..sent[i] + k], last)
+            sent[i] += k
+            whole[i] = last
+        }
+        // The far side gives back what comes, as far as it may.
+        let count = std.num.min(s.out.len(), 1 + t.pick(500))
+        let rx = s.out.view_of()[0..count].to_vec()
+        s.out.consume(count)
+        let at: u64 = 0
+        while far.receive_stream(rx, mut at, mut back)? is .Some(event) {
+            match event {
+                .Headers { stream, .. } => far.send_headers(stream, [http.H2Field.new(":status", "200")], false, mut back)?
+                .Data { stream, bytes, end_stream } => {
+                    far.release_stream_capacity(stream, bytes.len(), mut back)?
+                    let o = ((stream - 1) / 2).to_u64()
+                    echo[o].push_bytes(bytes)
+                    if end_stream { echo[o].push_byte('.') }
+                }
+                _ => assert false
+            }
+        }
+        let o = t.pick(ids.len())
+        let m = std.num.min(std.num.max(far.send_credit(ids[o]), 0).to_u64(), echo[o].len())
+        if m > 0 {
+            let text = echo[o].view_of()[0..m].to_vec()
+            echo[o].consume(m)
+            far.send_data(ids[o], text, text[m - 1] == '.', mut back)?
+        }
+        let part = std.num.min(back.len(), 1 + t.pick(500))
+        let news = back.view_of()[0..part].to_vec()
+        back.consume(part)
+        s.look(mut news)
+        let from: u64 = 0
+        while s.next(news, mut from) is .Some(event) {
+            let (owner, text, end) = match event {
+                .Body { owner, start, stop, end } => (owner, std.text.from_utf8_lossy(news[start..stop]), end)
+                .Piece { owner, bytes, end } => (owner, std.text.from_utf8_lossy(bytes.view_of()), end)
+                .Head { owner, .. } => (owner, "", false)
+                other => { std.test.fail_msg("told ${plain(other, news)}"); return }
+            }
+            got[owner].push(text)
+            if end { over[owner] = true } else { s.release(ids[owner], text.len()) }
+        }
+    }
+    for i in 0u64..n { assert got[i] == "${bodies[i]}." }
+}

@@ -1,0 +1,128 @@
+namespace script.value
+
+priv struct Writer {
+    out: std.bytes.Bytes
+    root: str
+    path: std.bytes.Bytes = std.bytes.Bytes.new()
+    visited: u64 = 0
+    parts: [lua.Entry]
+    indent: u64
+    run: Option<script.engine.Run> = .None
+    nulls: u64 = 0
+    undefined: Vec<u64> = []
+}
+
+/// A value as JSON, and which of its nulls, counted from 0, were `undefined` of a turned script.
+pub struct Marked { text: str, undefined: Vec<u64> }
+
+/// As `encode`. Give `undefined` to `results`, and a turned script reads `undefined` there again.
+pub fn marked(value: lua.Value) -> Marked fails { script.engine.Failure } {
+    let w = Writer { out: std.bytes.Bytes.new(), root: "body", indent: 0, parts: [] }
+    write(value, mut w, 0)?
+    let text = w.out.to_str() catch { _ => fail script.engine.refusal("body: invalid UTF-8") }
+    Marked { text, undefined: std.mem.take(mut w.undefined) }
+}
+
+/// Encode a host value as JSON, naming failures relative to root and using zero to ten spaces.
+pub fn encode(value: lua.Value, root: str = "body", indent: u64 = 0) -> str fails { script.engine.Failure } {
+    let w = Writer { out: std.bytes.Bytes.new(), root: root.clone(), indent, parts: [] }
+    write(value, mut w, 0)?
+    w.out.to_str() catch { _ => fail script.engine.refusal("$root: invalid UTF-8") }
+}
+
+priv fn Writer.line(mut w: Writer, depth: u64) {
+    if w.indent == 0 { return }
+    w.out.push_byte('\n')
+    let spaces = depth * std.num.min(w.indent, 10)
+    let block = "                                "
+    while spaces >= block.len() {
+        w.out.push_str(block)
+        spaces -= block.len()
+    }
+    w.out.push_str(block[..spaces])
+}
+
+priv fn Writer.scalar(mut w: Writer, value: lua.Value) fails { script.engine.Failure } {
+    match value {
+        .Nil => { w.out.push_str("null"); w.nulls += 1 },
+        .Bool(b) => w.out.push_str(if b { "true" } else { "false" }),
+        .Num(x) => {
+            if !std.f64.is_finite(x) { fail bad(w, if std.f64.is_nan(x) { "NaN" } else { "infinity" }) }
+            push_number(mut w.out, x)
+        },
+        .Str(s) => {
+            if !std.bytes.is_valid_utf8(s) { fail bad(w, "text is not UTF-8") }
+            std.json.push_str_bytes(mut w.out, s)
+        },
+        .Function => fail bad(w, "cannot encode a function"),
+        .Table(_) => fail bad(w, "expected scalar"),
+    }
+}
+
+priv fn Writer.special(mut w: Writer, entries: [lua.Entry]) -> bool fails { script.engine.Failure } {
+    // `undefined` of script.ported has a second entry.
+    if entries.len > 0 && entries.len <= 2 && entries.all({ e => e.key is .Bool(_) && e.value is .Bool(false) }) && entries.any({ e => e.key is .Bool(true) }) {
+        w.out.push_str("null")
+        if entries.len == 2 { w.undefined.push(w.nulls) }
+        w.nulls += 1
+        return true
+    }
+    if entries.len == 2 && entries[0].key is .Bool(true) && entries[1].key is .Bool(false)
+        && entries[0].value is .Str(raw) && entries[1].value is .Num(x) {
+        if !valid_digits(raw, x) { fail bad(w, "invalid number") }
+        w.out.push_bytes(raw)
+        return true
+    }
+    false
+}
+
+priv fn bad(w: Writer, reason: str) -> script.engine.Failure {
+    script.engine.refusal("${w.root}${std.text.from_utf8_lossy(w.path)}: $reason")
+}
+
+priv fn Writer.key(mut w: Writer, key: lua.Value, i: u64) {
+    if key is .Str(k) {
+        std.json.push_str_bytes(mut w.out, k)
+        w.out.push_byte(':')
+        if w.indent > 0 { w.out.push_byte(' ') }
+        if k.is_empty() || std.bytes.find_byte2(k, 0, k.len(), '.', '[') < k.len() {
+            w.path.push_byte('[')
+            std.json.push_str_bytes(mut w.path, k)
+            w.path.push_byte(']')
+        } else {
+            w.path.push_byte('.')
+            w.path.push_bytes(k)
+        }
+    } else {
+        w.path.push_byte('[')
+        w.path.push_u64(i + 1)
+        w.path.push_byte(']')
+    }
+}
+
+priv fn write(value: lua.Value, mut w: Writer, depth: u64) fails { script.engine.Failure } {
+    if w.visited % 2048 == 0 && w.run is .Some(run) && run.stopped() { fail script.engine.refusal("JSON encode stopped") }
+    w.visited += 1
+    if w.out.len() > 134217728 { fail bad(w, "JSON output exceeds 128 MB") }
+    let .Table(entries) = value else { return w.scalar(value)? }
+    if depth == 500 && entries.len() == 1 && entries[0].key is .Bool(false) && entries[0].value is .Num(index)
+        && index >= 1.0 && index <= w.parts.len.to_f64() {
+        let part = w.parts[index.to_u64() - 1].value.clone()
+        return write(part, mut w, depth)?
+    }
+    if w.special(entries)? { return }
+    if depth >= MAX_DEPTH { fail bad(w, "more than 1000 levels of nesting") }
+    let t = table(entries, w)?
+    w.out.push_byte(if t.array { '[' } else { '{' })
+    let prefix = w.path.len()
+    for i in 0..t.count {
+        let e = entries[if t.order.is_empty() { i } else { t.order[i] }]
+        if i > 0 { w.out.push_byte(',') }
+        w.line(depth + 1)
+        w.key(e.key, i)
+        write(e.value, mut w, depth + 1)?
+        w.path.truncate(prefix)
+    }
+    if t.count > 0 { w.line(depth) }
+    w.out.push_byte(if t.array { ']' } else { '}' })
+}

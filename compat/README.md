@@ -1,6 +1,6 @@
 # Bruno read references · 820a6da8d
 
-The generator lives outside Git at `/Volumes/SSD1TB/caches/blood/bruno-reference/make/`.
+The generator lives on the branch `archive/reference-generators` in `make/`, because this tree holds no JavaScript.
 Run only in a disposable Linux Colab runtime with Node 24, npm and tar. Keep networking offline.
 Upload that directory as `/content/make` and the unprefixed, uncompressed `git archive --format=tar 820a6da8d` as `/content/bruno.tar`.
 Before running, stage the pinned Linux dependencies under `/content/bruno/` with workspace links intact.
@@ -31,6 +31,9 @@ Copy only reviewed data from `references/`. Keep the MIT notice. Never copy the 
   Compare `*.normalized.bin` after replacing the loopback Host port, Date, X-Nonce and X-UUID values with
   `<port>`, `<date>`, `<nonce>` and `<uuid>`. Replace the multipart header boundary and matching delimiter tokens
   with `<boundary>`. Preserve all other bytes, including length fields, order, casing, CRLF, encoding and binary content.
+- `js/` holds what JavaScript itself does, for the translator to Lua: `cases.jsonl` has 169 small scripts with everything that they gave
+  to `out(...)`, `pairs.jsonl` every operator over pairs of 20 values. Node 24.24.0 on Colab, 2026-12-30. What JSON cannot say is `{"$":"NaN"}`.
+  Its generator is `make-js/` on the branch `archive/reference-generators` (`node run.cjs`).
 - `replacements.jsonl` lists source or result, category, count and replacement template, never the original value.
   The pinned format and direct import inputs include 18 private-key blocks and five JWT-like strings.
   Rules cover OAuth PEM keys and certificates, JWTs, provider and EdgeGrid keys, credential fields, emails,

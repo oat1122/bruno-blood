@@ -1,0 +1,82 @@
+namespace request.grpc
+
+test "variables fill address, metadata and messages, and only texts of JSON are escaped" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake } {
+        let job = with_metadata(call_job("One"), [("X-Mine", "{{word}}"), ("x-trailer", "it is {{pin}}"), ("x-message", "got%20{{pin}}"), ("x-status", "3")])
+        job.request.url = "grpc://{{host}}:PORT/{{pin}}"
+        job.request.messages = [.{ content: r#"{"text":"{{word}}","number":{{n}}}"# }]
+        job.layers = [.{ level: .Environment, variables: [
+            .{ name: "host", value: "127.0.0.1" }, .{ name: "word", value: "a\"b" }, .{ name: "n", value: "12" }
+            .{ name: "pin", secret: .Some(.Unsaved(model.Secret.new("made-up-pin"))) }
+        ] }]
+        let (seen, log) = once(move job, [])?
+        let line = calls_in(seen)[0].clone()
+        assert line.contains(" /made-up-pin/t.S/One ") && line.contains("x-mine=a\"b|")
+        assert log.heard == [note_json("a\"b", 12)]
+        let shown = "${log.events}"
+        assert !shown.contains("made-up-pin")
+        assert log.events[1] is .Aimed { address, .. } && address.starts_with("grpc://127.0.0.1:") && address.ends_with("/<hidden>/t.S/One")
+        assert ending_of(log).message.contains("<hidden>")
+        assert ending_of(log).trailers.any { h => h.name == "x-trailer" && h.value.contains("<hidden>") }
+    }
+}
+
+test "a message that does not fit says where, and nothing goes out" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake } {
+        for (text, part) in [(r#"{"number":"x"}"#, "number"), (r#"{"nope":1}"#, "nope"), ("{", "message")] {
+            let job = call_job("One")
+            job.request.messages = [.{ content: text.clone() }]
+            let (seen, log) = once(move job, [])?
+            assert failure_of(log).contains(part)
+            assert calls_in(seen).is_empty() && !log.names.contains("connected")
+        }
+        let (_, log) = once(call_job("Echo"), [Deed.Tell(r#"{"nope":1}"#), .Tell("{}"), .End, .End, .Tell("{}")])?
+        assert log.refusals.len() == 3 && log.refusals[0].contains("nope") && log.refusals[1] == "finish" && log.refusals[2] == "Refusal.Closed"
+        assert log.heard == [note_json("", 0)]
+        let (_, one) = once(call_job("One"), [Deed.Tell("{}")])?
+        assert one.refusals == ["Refusal.Closed"] && one.heard.len() == 1
+    }
+}
+
+test "the message that is selected goes out, and an empty one where there is none" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake } {
+        let job = call_job("One")
+        job.request.messages = [.{ content: "{\"text\":\"a\"}", selected: false }, .{ content: "{\"text\":\"b\"}", selected: true }]
+        let bare = call_job("One")
+        bare.request.messages = []
+        let (_, logs) = play([Act { job: move job }, Act { job: move bare }], net.grpc.call.peer.Manner {})?
+        assert logs[0].heard == [note_json("b", 0)] && logs[1].heard == [note_json("", 0)]
+    }
+}
+
+test "names that gRPC keeps for itself are refused, and stay behind when a folder brings them" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake } {
+        for name in ["grpc-timeout", "Content-Type", "TE", ":path", "Grpc-Status"] {
+            let (seen, log) = once(with_metadata(call_job("One"), [(name.clone(), "x")]), [])?
+            assert log.names.len() == 2 && failure_of(log).contains(name)
+            assert calls_in(seen).is_empty()
+        }
+        let (_, bad) = once(with_metadata(call_job("One"), [("data-bin", "not base64!")]), [])?
+        assert failure_of(bad).contains("data-bin")
+        let job = call_job("One")
+        job.context.collection.defaults.headers = [.{ name: "Content-Type", value: "application/json" }, .{ name: "X-All", value: "yes" }]
+        let (seen, log) = once(move job, [])?
+        assert log.events[1] is .Aimed { left_out, .. } && left_out == ["Content-Type"]
+        let line = calls_in(seen)[0].clone()
+        assert line.contains("x-all=yes|") && !line.contains("application/json")
+    }
+}
+
+test "addresses without a scheme use TLS unless they are on this Mac" {
+    for (text, full) in [
+        ("localhost:50051", "http://localhost:50051"), ("a.localhost:1", "http://a.localhost:1"), ("127.0.0.1:1/x", "http://127.0.0.1:1/x")
+        ("[::1]:1", "http://[::1]:1"), ("example.test", "https://example.test"), ("127.0.0.2:1", "https://127.0.0.2:1")
+        ("grpcs://localhost:1", "https://localhost:1"), ("GRPC://example.test", "http://example.test"), (" http://x.test/a ", "http://x.test/a")
+    ] { assert normalize(text)? == full }
+    for text in ["", "unix:/tmp/a", "unix:///tmp/a", "ws://x.test"] { assert (try normalize(text)).is_err() }
+}
+
+test "a method goes behind the path and before the query" {
+    assert with_method("http://x.test", "/a.B/C") == "http://x.test/a.B/C"
+    assert with_method("http://x.test/api//?k=1#z", "a.B/C") == "http://x.test/api/a.B/C?k=1"
+}

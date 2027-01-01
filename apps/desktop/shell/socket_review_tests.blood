@@ -1,0 +1,192 @@
+namespace desktop.shell
+
+@timeout(ms: 15000)
+test "a second send cannot overtake the first while an answer is needed" {
+    let hub = request.websocket.Hub.new(1)
+    defer hub.release()
+    provide { std.sys.Host, LoadShop, request.cookie.Cookies.Memory, desktop.catalog.Catalog.Disk("/cache"), Folders.Fake(.None), desktop.response.SavePanel.Fake(.None) } { check_order(hub)? }
+}
+
+priv fn check_order(hub: request.websocket.Hub) needs {
+    std.r#test.Asserts, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, model.contract.Secrets, request.cookie.Cookies,
+    model.contract.FilesControl, model.contract.Files, desktop.catalog.Catalog, Folders, desktop.response.SavePanel, desktop.response.body.Pictures, request.send.Sends
+} fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+    defer std.sys.Net.close_quiet(move listener)
+    let c = ui.Cmds.new<Msg>()
+    let s = socket_shop("ws://127.0.0.1:${std.sys.Net.local_port(listener)?}/orders", "first {{?table}}", mut c)
+    let id = s.tabs.active
+    scope {
+        let server = fork { parrot(listener)? }
+        let worker = fork { telephone(hub) }
+        provide { request.websocket.Sockets.Live(hub) } {
+            on(mut s, .Send(id), mut c)
+            let made = dialled(mut s, mut c)
+            while request.websocket.Sockets.next(made[0].id) is .Some(event) {
+                let opened = event is .Opened { .. }
+                hears(mut s, made[0], [move event], mut c)
+                if !opened { continue }
+                choose(mut s, .Send, mut c)
+                s.documents[0].editor.document.messages[0].content = "second"
+                choose(mut s, .Send, mut c)
+                let _ = dialled(mut s, mut c)
+                answer_with(mut s, 0, "12", mut c)
+                on(mut s, .Ask(.Send), mut c)
+                let _ = dialled(mut s, mut c)
+                on(mut s, .Send(id), mut c)
+                let _ = dialled(mut s, mut c)
+            }
+        }
+        hub.stop()
+        worker.join_ok()
+        let arrived = server.join()?
+        assert std.text.join(arrived, " | ") == "first 12 | second"
+        assert arrived == ["first 12", "second"]
+    }
+}
+
+test "a peer ending the line dismisses its question" {
+    provide { LoadShop, desktop.catalog.Catalog.Disk("/cache"), Folders.Fake(.None), desktop.response.SavePanel.Fake(.None), Operator } {
+        let c = ui.Cmds.new<Msg>()
+        let s = socket_shop("ws://localhost/orders", "{{?table}}", mut c)
+        choose(mut s, .Send, mut c)
+        let made = dialled(mut s, mut c)
+        connected(mut s, made[0], mut c)
+        assert s.asking.is_some()
+        hears(mut s, made[0], [.Closed { code: 1000, reason: "", by_us: false }], mut c)
+        assert phase_of(s) == "Ended"
+        assert s.asking.is_none()
+    }
+}
+
+test "two tabs use different runs and closing one discards its late filled message" {
+    provide { LoadShop, desktop.catalog.Catalog.Disk("/cache"), Folders.Fake(.None), desktop.response.SavePanel.Fake(.None), Operator } {
+        let c = ui.Cmds.new<Msg>()
+        let s = socket_shop("ws://localhost/orders", "first", mut c)
+        let one = s.tabs.active
+        choose(mut s, .Send, mut c)
+        let first = dialled(mut s, mut c)
+        connected(mut s, first[0], mut c)
+        open_tab(mut s, one)
+        assert s.tabs.opened.len() == 1
+        open_tab(mut s, at_path(s, "three.api"))
+        settle(mut s, mut c)
+        let two = s.tabs.active
+        assert two != one
+        on(mut s, .Send(two), mut c)
+        let second = dialled(mut s, mut c)
+        connected(mut s, second[0], mut c)
+        let _ = OperatorControl.told()
+        on(mut s, .Tabs(.Close(one)), mut c)
+        let _ = follow_cmds(mut s, mut c)
+        finish(mut s, .Worded { from: first[0].from, result: .Ok("late") }, mut c)
+        let _ = dialled(mut s, mut c)
+        assert OperatorControl.told() == "close 1 1000"
+        assert phase_of(s) == "Open"
+    }
+}
+
+test "an edit survives a disk conflict and both ways of closing ask first" {
+    for quit in [false, true] {
+        provide { LoadShop, desktop.catalog.Catalog.Disk("/cache"), Folders.Fake(.None), desktop.response.SavePanel.Fake(.None), Operator, ui.WindowHost, widget.editor.core.rows.Shape.Grid(8.0) } {
+            let c = ui.Cmds.new<Msg>()
+            let d = Desk { state: socket_shop("ws://localhost/orders", "old", mut c), scene: ui.Scene.open<Msg>(512, 640.0, 480.0), sh: ui.Window.headless(.Light) }
+            defer d.scene.close()
+            d.scene.prefer(.Instant)
+            d.state.dark = false
+            step(mut d)
+            let id = d.state.tabs.active
+            say(mut d, .Http { id, msg: .Code(.Typed { text: "ใหม่🍋" }) })
+            step(mut d)
+            model.contract.FilesControl.put(PATH, socket_file("two", "ws://localhost/new", "their edit"))
+            touched(mut d.state, mut c)
+            assert outside_of(d.state, id).is_some()
+            assert d.state.documents[0].editor.document.messages[0].content == "ใหม่🍋old"
+            if quit { say(mut d, .Close) } else { say(mut d, .Tabs(.Close(id))) }
+            assert d.state.tabs.find(id).is_some() && !d.state.notices.dialogs.is_empty()
+            say(mut d, .Notice(.Back))
+            say(mut d, .Side { id, choice: .Mine })
+            say(mut d, .Bar(.Save))
+            settle(mut d.state, mut c)
+            assert !dirty(d.state) && file_of(PATH).contains("ใหม่🍋old")
+        }
+    }
+}
+
+test "stopping during the handshake question discards all unsent messages" {
+    provide { LoadShop, desktop.catalog.Catalog.Disk("/cache"), Folders.Fake(.None), desktop.response.SavePanel.Fake(.None), Operator } {
+        let c = ui.Cmds.new<Msg>()
+        let s = socket_shop("ws://localhost/{{?shop}}", "never send", mut c)
+        choose(mut s, .Send, mut c)
+        choose(mut s, .Send, mut c)
+        settle(mut s, mut c)
+        assert s.asking.is_some()
+        on(mut s, .Ask(.Cancel), mut c)
+        let _ = dialled(mut s, mut c)
+        assert phase_of(s) == "Ended" && OperatorControl.told() == ""
+        assert s.unsaid.is_empty()
+    }
+}
+
+test "the connected address identifies the resolved destination after the environment changes" {
+    provide { LoadShop, desktop.catalog.Catalog.Disk("/cache"), Folders.Fake(.None), desktop.response.SavePanel.Fake(.None), Operator } {
+        let c = ui.Cmds.new<Msg>()
+        let s = socket_shop("ws://localhost/{{place}}?token=fakequery", "{{place}}", mut c)
+        s.runtime = [.{ name: "place", value: "one" }]
+        let id = s.tabs.active
+        choose(mut s, .Send, mut c)
+        s.runtime = [.{ name: "place", value: "two" }]
+        let made = dialled(mut s, mut c)
+        connected(mut s, made[0], mut c)
+        // The engine tells where it went.
+        hears(mut s, made[0], [.Aimed { address: "ws://localhost/one?token=fakequery" }], mut c)
+        edit(mut s, "ws://localhost/elsewhere", mut c)
+        choose(mut s, .Send, mut c)
+        let _ = dialled(mut s, mut c)
+        let log = OperatorControl.told()
+        assert log.ends_with("say 1 one | say 1 two")
+        let .Some(line) = s.replies.live(id) else { assert false; return }
+        assert !line.address.contains("fakequery")
+        assert line.address.starts_with("ws://localhost/one?")
+    }
+}
+
+test "stopping a WebSocket sign in prevents a late browser visit or socket" {
+    provide { model.contract.Files.Fake, model.contract.Secrets.Fake, std.tasks.PoolTasks, Browser, desktop.catalog.Catalog.Disk("/cache"), desktop.response.SavePanel.Fake(.None), desktop.response.body.Pictures.Fake, Operator } {
+        let c = ui.Cmds.new<Msg>()
+        let s = socket_shop("ws://localhost/orders", "{{?table}}", mut c)
+        let id = s.tabs.active
+        on(mut s, .Http { id, msg: .Token(.SignIn) }, mut c)
+        let queue = departed(mut s, mut c)
+        let .Follow { from, .. } = queue.pop()? else { assert false; return }
+        let sent = Watched.seen()
+        assert sent.jobs.len() == 1 && sent.jobs[0].aim is .SignIn && sent.jobs[0].request.kind is .Http
+        on(mut s, .Send(id), mut c)
+        finish(mut s, .Event { from, event: .SignIn { address: "http://localhost/login", callback: "", listens: true } }, mut c)
+        let _ = dialled(mut s, mut c)
+        assert Watched.seen().visits.is_empty() && OperatorControl.told() == ""
+    }
+}
+
+test "an old run cannot send a prepared message after reopening its file" {
+    provide { LoadShop, desktop.catalog.Catalog.Disk("/cache"), Folders.Fake(.None), desktop.response.SavePanel.Fake(.None), Operator } {
+        let c = ui.Cmds.new<Msg>()
+        let s = socket_shop("ws://localhost/orders", "old", mut c)
+        let id = s.tabs.active
+        on(mut s, .Send(id), mut c)
+        let made = dialled(mut s, mut c)
+        connected(mut s, made[0], mut c)
+        choose(mut s, .Send, mut c)
+        let pending = jobs(mut s)
+        shut(mut s, id)
+        open_tab(mut s, id)
+        settle(mut s, mut c)
+        on(mut s, .Send(id), mut c)
+        let again = dialled(mut s, mut c)
+        assert again[0].from != made[0].from
+        let _ = OperatorControl.told()
+        work(mut s, move pending, mut c)
+        let _ = dialled(mut s, mut c)
+        assert OperatorControl.told() == ""
+    }
+}

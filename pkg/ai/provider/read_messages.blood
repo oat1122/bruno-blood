@@ -1,0 +1,122 @@
+namespace ai.provider
+
+/// One event of the Messages API. Kinds that are not known are passed over, as its documentation asks.
+priv fn read_messages(mut d: Draft, data: str) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(data)
+    match words_at(c, "type")? {
+        "message_start" => if object_at(c, "message") is .Some(m) { count_messages(mut d, m) }
+        "content_block_start" => begin_block(mut d, index_at(c, "index")?, needed_at(c, "content_block")?)?
+        "content_block_delta" => extend_block(mut d, index_at(c, "index")?, needed_at(c, "delta")?)?
+        "message_delta" => {
+            count_messages(mut d, c)
+            if object_at(c, "delta") is .Some(delta) { note_stop(mut d, delta)? }
+        }
+        "message_stop" => { d.over = true }
+        "error" => { d.trouble = .Some(trouble_in(c)) }
+        _ => {}
+    }
+}
+
+/// The counts are totals so far, not differences.
+priv fn count_messages(mut d: Draft, holder: std.json.Cursor) {
+    let .Some(u) = object_at(holder, "usage") else { return }
+    let cached = number_at(u, "cache_read_input_tokens")
+    let input = number_at(u, "input_tokens") + cached + number_at(u, "cache_creation_input_tokens")
+    d.usage.input = std.num.max(d.usage.input, input)
+    d.usage.cached = std.num.max(d.usage.cached, cached)
+    d.usage.output = std.num.max(d.usage.output, number_at(u, "output_tokens"))
+}
+
+priv fn begin_block(mut d: Draft, index: u64, c: std.json.Cursor) fails { std.json.Bad } {
+    let b = Block { index, kind: .Other, start: written(c)?, id: words_at(c, "id")?, name: words_at(c, "name")? }
+    match words_at(c, "type")? {
+        "text" => {
+            b.kind = .Text
+            let text = words_at(c, "text")?
+            b.words.push_str(text)
+            d.text.push_str(text)
+        }
+        "thinking" => {
+            b.kind = .Thinking
+            b.words.push_str(words_at(c, "thinking")?)
+            b.signature = words_at(c, "signature")?
+            d.thinking = true
+        }
+        "redacted_thinking" => { d.thinking = true }
+        "tool_use" => {
+            b.kind = .Call
+            if c.opt_field("input")? is .Some(input) { b.given = written(input)? }
+        }
+        _ => {}
+    }
+    d.blocks.push(move b)
+}
+
+priv fn extend_block(mut d: Draft, index: u64, delta: std.json.Cursor) fails { std.json.Bad } {
+    // The piece of a block that nobody began would be missing in another one.
+    let i = block_at(d, index) ?? fail std.json.Bad { at: delta.offset(), expected: "a block that began", found: .Other }
+    match words_at(delta, "type")? {
+        "text_delta" => {
+            let text = words_at(delta, "text")?
+            d.blocks[i].words.push_str(text)
+            d.text.push_str(text)
+        }
+        "input_json_delta" => add_arguments(mut d.blocks[i], delta, "partial_json")?
+        "thinking_delta" => d.blocks[i].words.push_str(words_at(delta, "thinking")?)
+        "signature_delta" => d.blocks[i].signature.push(words_at(delta, "signature")?)
+        _ => {}
+    }
+}
+
+priv fn note_stop(mut d: Draft, delta: std.json.Cursor) fails { std.json.Bad } {
+    match words_at(delta, "stop_reason")? {
+        "" => {}
+        "end_turn" | "stop_sequence" => { d.end = .Some(.Done) }
+        "tool_use" => { d.end = .Some(.Tools) }
+        "max_tokens" | "model_context_window_exceeded" => { d.end = .Some(.Length) }
+        "refusal" => {
+            let words = if object_at(delta, "stop_details") is .Some(s) { text_at(s, "explanation") } else { "" }
+            d.trouble = .Some(Failure { kind: .Declined, detail: words })
+        }
+        "schema_enforcement_failed" => { d.trouble = .Some(Failure { kind: .Broken, detail: "schema_enforcement_failed" }) }
+        _ => { d.end = .Some(.Other) }
+    }
+}
+
+/// The blocks as one JSON array. Each keeps every field it came with; only what arrived in pieces is put together.
+priv fn raw_messages(d: Draft) -> str fails { std.json.Bad } {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for b in d.blocks {
+        // The API refuses an empty text.
+        if b.kind is .Text && b.words.is_empty() { continue }
+        w.begin_object()
+        let c = std.json.Cursor.new(b.start)
+        while c.next_field()? is .Some(f) {
+            let key = f.key_str()?
+            if !is_pieced(b.kind, key) { w.field_raw(key, written(f.value)?)? }
+        }
+        let words = std.text.from_utf8_lossy(b.words)
+        match b.kind {
+            .Text => w.field_str("text", words)
+            .Thinking => {
+                w.field_str("thinking", words)
+                w.field_str("signature", b.signature)
+            }
+            .Call => w.field_raw("input", if is_damaged(b) { "{}" } else { arguments_of(b) })?
+            .Other => {}
+        }
+        w.end_object()
+    }
+    w.end_array()
+    if w.len() <= 2 { "" } else { w.finish() }
+}
+
+priv fn is_pieced(kind: BlockKind, key: str) -> bool {
+    match kind {
+        .Text => key == "text"
+        .Thinking => key == "thinking" || key == "signature"
+        .Call => key == "input"
+        .Other => false
+    }
+}

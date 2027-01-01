@@ -1,0 +1,171 @@
+namespace convert.js.lua
+
+priv fn function_code(p: script.js.Program, mut w: Writer, f: script.js.Function, name: str) -> Code from {} {
+    let raw = slice(w.source, f.place)
+    let varargs = !f.is_arrow && raw.contains("arguments") || f.params.len() > 45
+    if varargs && are_tied(p, f, raw) {
+        let _ = unsupported(mut w, "arguments: a change of it changes the parameter in JavaScript, and the other way round. Write to a name of its own.", "api")
+    }
+    let hint = std.mem.replace(mut w.hint, .None) ?? Hint { unused: false }
+    let is_async = f.is_async && !hint.waits
+    let outer = std.mem.replace(mut w.flow, Flow { unused: hint.unused, waits: hint.waits, returns: hint.returns })
+    let guarded = std.mem.replace(mut w.guarded, w.guarded || hint.returns == .Failure)
+    let around_reads = std.mem.replace(mut w.reads_this, false)
+    let (frame, awake) = (w.frame, w.awake)
+    w.frame = w.scopes.len()
+    if !hint.at_once || f.is_async || f.is_generator { w.awake = w.frame }
+    w.scopes.push(new_scope())
+    let params: Vec<str> = []
+    let setup = ""
+    if varargs { line(mut setup, "local __arguments = js.array(...)") }
+    let d = Declaration { name: "", level: w.frame }
+    let arity = f.params.len()
+    for i in 0..f.params.len() {
+        let id = f.params[i]
+        register_pattern(p, mut w, id, d)
+        if p.pattern(id).kind is .Default { .. } && i < arity { arity = i }
+        if !varargs && p.pattern(id).kind is .Name { name: n } {
+            let key = n.clone()
+            let given = hinted(hint, i, "nil")
+            let b = set_binding(mut w, key, given)
+            if must_follow(p, w, b, given.path) {
+                let _ = unsupported(mut w, "$key: this name gets another value later. Give that value a name of its own.", "api")
+            }
+            params.push(b.text.clone())
+        } else {
+            let param = if varargs { "js.get(__arguments, $i)" } else { "__arg${i+1}" }
+            if !varargs { params.push(param.clone()) }
+            line(mut setup, bind_pattern(p, mut w, id, hinted(hint, i, param), .Parameter))
+        }
+    }
+    if varargs || f.rest.is_some() { params.push("...") }
+    if f.rest is .Some(rest) {
+        register_pattern(p, mut w, rest, d)
+        let list = if varargs { "js.slice(__arguments, ${f.params.len()})" } else { "js.array(...)" }
+        line(mut setup, bind_pattern(p, mut w, rest, code(list, .List), .Parameter))
+    }
+    let short = setup.is_empty()
+    match f.body {
+        .Value { value } => {
+            w.waits = hint.waits
+            let text = if hint.unused { effect(p, mut w, value) } else { "return ${result_text(expr(p, mut w, value), hint.returns)}" }
+            line(mut setup, if text.starts_with(IDLE_VALUE) && !(p.expr(value).kind is .Sequence { .. }) { "return ${text[IDLE_VALUE.len()..text.len() - 4]}" } else { text })
+            w.waits = false
+        }
+        .Block { body } => {
+            hoist(p, mut w, body)
+            let text = if f.is_generator { generator_body(p, mut w, body) }
+                else if is_async { async_body(p, mut w, body) } else { body_text(p, mut w, body) }
+            line(mut setup, text)
+            if hint.unused {
+                if setup == IDLE_RETURN || setup.ends_with("\n$IDLE_RETURN") { setup = std.text.trim_end(setup[0..setup.len() - IDLE_RETURN.len()]) }
+            } else if !hint.takes_one && !f.is_generator && (body.is_empty() || !(p.stmt(body[body.len()-1]).kind is .Return { .. } | .Throw { .. })) {
+                line(mut setup, "return nil")
+            }
+        }
+    }
+    let content = exit_scope(mut w, setup)
+    let receiver = !f.is_arrow && w.reads_this
+    w.reads_this = around_reads || f.is_arrow && w.reads_this
+    let head = "function(${if !receiver { "" } else if params.is_empty() { "__this" } else { "__this, " }}${std.text.join(params, ", ")})"
+    w.frame = frame
+    w.awake = awake
+    w.guarded = guarded
+    w.flow = move outer
+    let text = if content.is_empty() { "$head end" }
+        else if short && !content.contains("\n") && !content.contains("--") && content.len() + head.len() < 76 { "$head $content end" }
+        else { block(head, content) }
+    if receiver || !name.is_empty() && raw.contains("arguments") {
+        text = "js.fn($text, $receiver, ${quote(name)}, $arity)"
+    }
+    if is_async { text = "js.async($text)"; w.flush = true }
+    let gives = f.is_async || f.is_generator || !(f.body is .Block { .. }) || gives_back(raw)
+    Code { lua: text, kind: .Function, shape: .Some(Shape { length: arity, gives }) }
+}
+
+priv fn result_text(x: Code, returns: Returns) -> str from {} {
+    match returns { .Condition => truth(x), .Known => unmarked(x.lua), _ => or_null(x) }
+}
+
+priv fn sleep_arg(p: script.js.Program, w: Writer, id: script.js.ExprId) -> Option<script.js.ExprId> {
+    let .New { target, args } = p.expr(id).kind else { return .None }
+    let .Name { name } = p.expr(target).kind else { return .None }
+    if name != "Promise" || args.len() != 1 || locate(w, name).is_some() || locate(w, "setTimeout").is_some() { return .None }
+    let .Value { value } = args[0] else { return .None }
+    let .Function { function } = p.expr(value).kind else { return .None }
+    let f = function.view()
+    if f.params.len() != 1 { return .None }
+    let .Name { name: resolve } = p.pattern(f.params[0]).kind else { return .None }
+    let .Value { value: call } = f.body else { return .None }
+    let .Call { target: callee, args: params, .. } = p.expr(call).kind else { return .None }
+    let .Name { name: timer } = p.expr(callee).kind else { return .None }
+    if timer != "setTimeout" || params.len() != 2 { return .None }
+    let .Value { value: handler } = params[0] else { return .None }
+    let .Name { name: r } = p.expr(handler).kind else { return .None }
+    let .Value { value: ms } = params[1] else { return .None }
+    if r == resolve { .Some(ms) } else { .None }
+}
+
+/// Whether the value could be one to wait for. What a list or a text gives never is, nor is anything that JavaScript works out.
+priv fn may_wait(p: script.js.Program, w: Writer, id: script.js.ExprId) -> bool {
+    let todo: Vec<script.js.ExprId> = [id]
+    while !todo.is_empty() {
+        let at = todo.pop() ?? return false
+        match p.expr(at).kind {
+            .Name { name } => { if name != "undefined" { return true } }
+            .Call { target, .. } => { if w.own_each || !(p.expr(target).kind is .Member { name, .. } && name.text == "forEach") { return true } }
+            .Member { .. } | .Index { .. } | .New { .. } | .Chain { .. } | .Tagged { .. } | .This | .Import { .. } => return true
+            .Object { members } => {
+                for m in members {
+                    let key = match m.kind { .Value { key, .. } => key, .Method { key, .. } => key, .Spread { .. } => return true }
+                    match key.kind {
+                        .Name { name } => { if name == "then" { return true } }
+                        .Text { value } => { if value == "then" { return true } }
+                        .Computed { .. } => return true
+                        _ => {}
+                    }
+                }
+            }
+            .Assign { value, .. } => todo.push(value)
+            .Change { op: .Logical { .. }, .. } => return true
+            .Sequence { items } => { if !items.is_empty() { todo.push(items[items.len() - 1]) } }
+            .Conditional { then, otherwise, .. } => { todo.push(then); todo.push(otherwise) }
+            .Logical { left, right, .. } => { todo.push(left); todo.push(right) }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn await_code(p: script.js.Program, mut w: Writer, id: script.js.ExprId) -> Code from {} {
+    if !w.flush && sleep_arg(p, w, id) is .Some(ms) { return code("bru.sleep(${expr(p, mut w, ms).lua})", .Undefined) }
+    let v = expr(p, mut w, id)
+    if v.kind == .Promise || w.flush || v.kind is .Unknown | .Object && !v.direct {
+        return Code { lua: around("js.await(", v.lua, ")"), held: v.held, kind: if v.kind == .Promise { .Unknown } else { v.kind }, path: v.path, calls: v.calls }
+    }
+    v
+}
+
+priv fn async_body(p: script.js.Program, mut w: Writer, body: [script.js.StmtId]) -> str {
+    let out = ""
+    let start = 0u64
+    let pending: Vec<str> = []
+    for i in 0..body.len {
+        let .Expr { value } = p.stmt(body[i]).kind else { continue }
+        let .Await { value: id } = p.expr(value).kind else { continue }
+        if pending.len() >= 48 { return unsupported(mut w, "too many async continuations", "depth") }
+        line(mut out, body_text(p, mut w, body[start..i]))
+        let x = expr(p, mut w, id)
+        line(mut out, "return js.after(${x.lua}, function()")
+        pending.push(move out)
+        out = ""
+        start = i + 1
+    }
+    line(mut out, body_text(p, mut w, body[start..body.len]))
+    while !pending.is_empty() {
+        let head = pending.pop() ?? ""
+        out = block(head, out, "end)")
+    }
+    if start > 0 { return block("do", out) }
+    out
+}

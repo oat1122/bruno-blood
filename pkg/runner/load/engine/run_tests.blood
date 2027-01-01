@@ -1,0 +1,176 @@
+namespace runner.load.engine
+
+priv const REPLY: str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+priv const CLOSE: str = "HTTP/1.1 404\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+
+priv fn read_head(fd: std.os.Fd) -> str needs { std.sys.Net } {
+    let data = std.bytes.Bytes.with_capacity(2048)
+    while data.len() < 8192 {
+        let n = std.sys.Net.recv_upto(fd, mut data, 2048) ?? return ""
+        if n == 0 { return "" }
+        if std.bytes.ends_with(data, "\r\n\r\n") { return data.to_str() ?? "" }
+    }
+    ""
+}
+
+priv struct Host {
+    stop: std.sync.Atomic<bool>
+    done: std.sync.Atomic<bool>
+    cut: std.sync.Atomic<u64>
+    seen: std.sync.Atomic<u64>
+}
+
+priv fn host() -> Host {
+    Host { stop: std.sync.Atomic.new(false), done: std.sync.Atomic.new(false),
+        cut: std.sync.Atomic.new(0u64), seen: std.sync.Atomic.new(0u64) }
+}
+
+@derive(Copy)
+priv enum Behavior { Count, Hang, Stop, Values, Delay, Mixed, Head, Fast }
+
+priv fn answer(mode: Behavior, n: u64) -> str needs { std.sys.Clock } {
+    if mode is .Delay && n == 1 { std.sys.Clock.sleep(std.time.nanos(300_000_000)) }
+    if mode is .Count { return CLOSE }
+    if mode is .Head { return "HTTP/1.1 200\r\nContent-Length: 333\r\n\r\n" }
+    if mode is .Mixed {
+        return match n {
+            1 => "HTTP/1.1 103\r\nContent-Length: 10\r\n\r\nHTTP/1.1 204\r\nContent-Length: 22\r\n\r\n"
+            2 => "HTTP/1.1 302\r\nLocation: /ignored\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n0\r\n\r\n"
+            3 => "HTTP/1.1 403\r\nContent-Length: 2\r\n\r\na"
+            4 => ""
+            5 => "BAD\r\n"
+            6 => { std.sys.Clock.sleep(std.time.nanos(130_000_000)); REPLY }
+            7 => CLOSE
+            _ => REPLY
+        }
+    }
+    REPLY
+}
+
+priv fn serve(listener: std.os.Fd, h: Host, mode: Behavior) -> Vec<str> needs { std.sys.Net, std.sys.Clock } {
+    let ids: Vec<str> = []
+    let keep: Vec<i32> = []
+    let deadline = std.perf.now_ns() + 12 * SECOND
+    while !h.done.load(.Acquire) && std.perf.now_ns() < deadline {
+        let .Ok(fd) = try std.sys.Net.accept_nonblocking(listener) else {
+            std.sys.Clock.sleep(std.time.nanos(200_000))
+            continue
+        }
+        let _ = try std.sys.Net.set_nonblocking(fd, false)
+        loop {
+            let text = read_head(fd)
+            if text.is_empty() { break }
+            let n = h.seen.fetch_add(1, .Relaxed) + 1
+            if mode is .Hang | .Stop {
+                if mode is .Stop && n == 500 {
+                    std.sys.Clock.sleep(std.time.nanos(20_000_000))
+                    h.cut.store(std.perf.now_ns(), .Release)
+                    h.stop.store(true, .Release)
+                }
+                if mode is .Stop && n <= 404 {
+                    if (try std.sys.Net.send(fd, REPLY)) is .Err(_) { break }
+                }
+                break
+            }
+            if mode is .Values { ids.push(text.clone()) }
+            let data = answer(mode, n)
+            if !data.is_empty() && (try std.sys.Net.send(fd, data)) is .Err(_) { break }
+            if mode is .Count || (mode is .Mixed && n >= 3 && n <= 7) { break }
+        }
+        if mode is .Hang | .Stop { keep.push(std.os.into_raw(move fd)) }
+        else { std.sys.Net.close_quiet(move fd) }
+    }
+    for raw in keep { std.sys.Net.close_quiet(move std.os.from_raw(raw)) }
+    ids
+}
+
+priv struct Trial {
+    result: model.contract.LoadResult
+    seen: u64
+    after: u64
+    ids: Vec<str>
+    live: Vec<model.contract.LoadResult>
+}
+
+priv fn trial(mode: Behavior, options: Options) -> Trial
+    needs { std.test.Asserts, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Dns, std.tasks.Tasks, model.contract.Secrets }
+    fails { Error, std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let port = std.sys.Net.local_port(listener)?
+    let name = if mode is .Head { "localhost" } else { "127.0.0.1" }
+    let path = if mode is .Values { r#"{{$randomUUID}}"# } else { "test" }
+    let job = request.send.Job { request: .{ method: if mode is .Head { .Head } else { .Get }, url: "http://$name:$port/$path" } }
+    let p = prepare(job)?
+    let consent = p.destination().consent("")?
+    let h = host()
+    let live = std.sync.Channel.new<model.contract.LoadResult>(4)
+    scope {
+        let server = fork { serve(listener, h, mode) }
+        let kick = fork { () }
+        let result = provide { net.r#loop.Tcp } { try run(p, consent, .{ options, stop: h.stop, live: .Some(live) }) }
+        let end = std.perf.now_ns()
+        h.done.store(true, .Release)
+        kick.join_ok()
+        let ids = server.join_ok()
+        let snapshots = live.into_vec()
+        let r = result?
+        let seen = h.seen.load(.Acquire)
+        if options.count > 0 && options.warmup_ns == 0 && !r.stopped {
+            std.test.assert_eq("total attempts", r.requests + r.failures, options.count)
+            std.test.assert_eq("server counted", seen, options.count)
+        }
+        Trial { result: move r, seen, ids, after: end - h.cut.load(.Acquire), live: snapshots }
+    }
+}
+
+priv bundle Fixture = { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake }
+
+@timeout(ms: 15000)
+test "shared tickets are exact across one, seven and five hundred connections" {
+    provide { Fixture } {
+        for n in [1u32, 7, 500] {
+            let t = trial(.Count, .{ connections: n, workers: std.num.min(n, 4), count: 1013 })?
+            assert t.result.requests == 1013 && t.result.statuses[0].status == 404
+        }
+    }
+}
+
+@timeout(ms: 8000)
+test "whoever waits for the graph is let go on every way out of a run" {
+    provide { Fixture, net.r#loop.Tcp } {
+        let p = fixed(.{ url: "http://127.0.0.1:1/" })?
+        let consent = p.destination().consent("")?
+        let stop = std.sync.Atomic.new(false)
+        let good = std.sync.Channel.new<model.contract.LoadResult>(2)
+        let options = Options { count: 1 }
+        let first = try run(p, consent, .{ options, stop, live: .Some(good) })
+        let usual = good.is_closed()
+        let bad = std.sync.Channel.new<model.contract.LoadResult>(2)
+        let none = Options {}
+        let second = try run(p, consent, .{ options: none, stop, live: .Some(bad) })
+        let ended = bad.is_closed()
+        good.release()
+        bad.release()
+        assert first is .Ok(_) && second is .Err(.Limits) && usual
+        std.test.assert_eq("closed after a refusal", ended, true)
+    }
+}
+
+test "a denied or pre-stopped run closes the graph before returning" {
+    provide { Fixture, net.r#loop.Tcp } {
+        let p = fixed(.{ url: "http://127.0.0.1:1/" })?
+        let other = target("http://localhost:1/")?.consent("")?
+        let stop = std.sync.Atomic.new(true)
+        let options = Options { count: 1 }
+        let denied = std.sync.Channel.new<model.contract.LoadResult>(1)
+        defer denied.release()
+        assert (try run(p, other, .{ options, stop, live: .Some(denied) })) is .Err(.Consent)
+        assert denied.try_recv() is .Err(.Closed)
+        let halted = std.sync.Channel.new<model.contract.LoadResult>(1)
+        defer halted.release()
+        assert run(p, p.destination().consent("")?, .{ options, stop, live: .Some(halted) })?.stopped
+        assert halted.try_recv() is .Err(.Closed)
+    }
+}

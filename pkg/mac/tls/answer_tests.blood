@@ -1,0 +1,128 @@
+namespace mac.tls
+
+/// The version, the protocol and whether a connection was used again, as the events tell it.
+priv fn terms(events: Vec<model.contract.SendEvent>) -> str {
+    let out = ""
+    for event in events {
+        if event is .Connected { reused, .. } { out.push(if reused { "reused " } else { "new " }) }
+        if event is .TlsDone { version, protocol } { out.push("$version $protocol ") }
+    }
+    out
+}
+
+test "both versions work, the host is named to the server and an address is not" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, std.Unsafe } {
+        provide { System } {
+            let dir = std.r#test.TempDir.new()?
+            defer { let _ = try dir.close() }
+            std.sys.Fs.write(dir.join("ok")?, std.bytes.of_str(OK))?
+            authority(dir.path(), "ca")?
+            issue(dir.path(), Leaf { name: "address", names: "IP:127.0.0.1" })?
+            issue(dir.path(), Leaf { name: "host", names: "DNS:localhost" })?
+            let ca_path = dir.join("ca.pem")?
+            for (flag, want) in [("-tls1_2", "new TLSv1.2 http/1.1 "), ("-tls1_3", "new TLSv1.3 http/1.1 ")] {
+                // The second certificate goes to clients that name `localhost`, the first to all others.
+                let server = serve(dir.path(), "address", "$flag -alpn http/1.1 -servername localhost -cert2 host.pem -key2 host.key -HTTP")?
+                defer stop(move server)
+                let port = server.port
+                stage({ hub =>
+                    for host in ["localhost", "127.0.0.1"] {
+                        let events = send(hub, get("https://$host:$port/ok", .{ ca_path: ca_path.clone() }))
+                        assert last(events) is .Finished { .. } && body_of(events) == "ok" && terms(events) == want
+                    }
+                })
+            }
+        }
+    }
+}
+
+test "one connection serves request after request until the server closes it" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, std.Unsafe } {
+        provide { System } {
+            let dir = std.r#test.TempDir.new()?
+            defer { let _ = try dir.close() }
+            authority(dir.path(), "ca")?
+            issue(dir.path(), Leaf { name: "server" })?
+            let server = serve(dir.path(), "server", "-tls1_3")?
+            defer stop(move server)
+            let url = "https://127.0.0.1:${server.port}/"
+            let ca_path = dir.join("ca.pem")?
+            let seen: Vec<str> = []
+            stage({ hub =>
+                for round in 0u64..4 {
+                    let id = begin(hub, get("$url$round", .{ ca_path: ca_path.clone() }))
+                    assert heard(mut server, "GET /$round HTTP/1.1\r\n") != ""
+                    let _ = try server.child.write_all(std.bytes.of_str(OK))
+                    let events = follow(hub, id)
+                    assert last(events) is .Finished { .. } && body_of(events) == "ok"
+                    seen.push(terms(events))
+                    if round == 2 {
+                        // Ends this connection and waits for the next one.
+                        let _ = try server.child.write_all(std.bytes.of_str("q\n"))
+                        assert heard(mut server, "DONE") != ""
+                    }
+                }
+            })
+            // The last one may meet the old connection in the moment it closes: it then goes out again on a new one.
+            assert seen[0] == "new TLSv1.3  " && seen[1] == "reused " && seen[2] == "reused "
+            assert seen[3].ends_with("new TLSv1.3  ")
+        }
+    }
+}
+
+/// macOS 27 resumes no TLS 1.3 session, whatever the server offers.
+test "a TLS 1.2 session is resumed, but not under other rules" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, std.Unsafe } {
+        provide { System } {
+            let dir = std.r#test.TempDir.new()?
+            defer { let _ = try dir.close() }
+            authority(dir.path(), "ca")?
+            issue(dir.path(), Leaf { name: "server" })?
+            let ca_path = dir.join("ca.pem")?
+            for memory in ["-no_cache", "-no_ticket"] {
+                let server = serve(dir.path(), "server", "-tls1_2 $memory -www")?
+                defer stop(move server)
+                let url = "https://127.0.0.1:${server.port}/"
+                stage({ hub =>
+                    for (verify_tls, want) in [(false, "New, "), (true, "New, "), (true, "Reused, "), (false, "Reused, ")] {
+                        let events = send(hub, get(url, .{ ca_path: ca_path.clone(), verify_tls }))
+                        assert terms(events).starts_with("new ") && body_of(events).contains(want)
+                    }
+                })
+            }
+        }
+    }
+}
+
+test "an answer nobody asked for never answers the next request" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, std.Unsafe } {
+        provide { System } {
+            let dir = std.r#test.TempDir.new()?
+            defer { let _ = try dir.close() }
+            authority(dir.path(), "ca")?
+            issue(dir.path(), Leaf { name: "server" })?
+            let server = serve(dir.path(), "server", "-tls1_3")?
+            defer stop(move server)
+            let ca_path = dir.join("ca.pem")?
+            let url = "https://127.0.0.1:${server.port}/"
+            stage({ hub =>
+                for round in 0u64..4 {
+                    let id = begin(hub, get("$url$round", .{ ca_path: ca_path.clone() }))
+                    assert heard(mut server, "GET /$round HTTP/1.1\r\n") != ""
+                    // With its headers as large as one read, so that the rest stays behind in the layer.
+                    let body = if round == 2 { "2".repeat(16342) } else { "$round" }
+                    let answer = "HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+                    if round == 1 { let _ = try server.child.write_all(std.bytes.of_str(answer)) }
+                    else { let _ = try server.child.write_all(std.bytes.of_str("$answer$OK")) }
+                    let events = follow(hub, id)
+                    assert body_of(events) == body && terms(events) == "new TLSv1.3  "
+                    nap(20)
+                    if round == 1 {
+                        let _ = try server.child.write_all(std.bytes.of_str(OK))
+                        nap(20)
+                    }
+                }
+            })
+        }
+    }
+}

@@ -1,0 +1,131 @@
+namespace request.websocket
+
+test "defaults depend on the whole host, and explicit schemes win" {
+    for host in ["localhost", "127.0.0.1", "[::1]", "a.b.localhost"] {
+        assert normalize("$host:1234/a")? == "http://$host:1234/a"
+    }
+    assert normalize("localhost.invalid/x")? == "https://localhost.invalid/x"
+    assert normalize("ws://example.invalid/")? == "http://example.invalid/"
+    assert normalize("wss://localhost")? == "https://localhost"
+    assert normalize("https://localhost")? == "https://localhost"
+}
+
+test "message variables are filled at send time and only JSON escapes" {
+    let scope = request.vars.Scope { layers: [.{ level: .Request, variables: [.{ name: "x", value: "\"hi" }] }] }
+    let m = model.Message { content: "\"{{x}}\"" }
+    assert fill(m, mut scope) == "\"\\\"hi\""
+    m.format = .Text
+    assert fill(m, mut scope) == "\"\"hi\""
+    m.format = .Xml
+    scope.layers[0].variables[0].value = "<new>"
+    assert fill(m, mut scope) == "\"<new>\""
+}
+
+test "URL, path, query, headers, Basic and handshake budget" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, model.contract.Secrets.Fake } {
+        let job = job_for(8888)
+        job.request.pre_vars = [.{ name: "host", value: "localhost" }, .{ name: "x", value: "two words" }]
+        job.request.url = "{{host}}:8888/:part"
+        job.request.path_params = [.{ name: "part", value: "{{x}}" }]
+        job.request.query_params = [.{ name: "q", value: "{{x}}" }]
+        job.request.headers.push(.{ name: "X", value: "{{x}}" })
+        job.request.auth = .{ mode: .Basic, basic: .{ username: "u", password: .Plain("p") } }
+        let p = prepare(mut job)?
+        assert p.wire.url == "http://localhost:8888/two%20words?q=two%20words"
+        assert p.wire.headers.any { h => h.name == "X" && h.value == "two words" }
+        assert p.wire.headers.any { h => h.value == "Basic dTpw" }
+        assert p.wire.options.timeout_ms == 30000
+        job.request.settings.timeout = .Millis(0)
+        assert prepare(mut job)?.wire.options.timeout_ms == 0
+    }
+}
+
+test "OAuth 2 token goes into the query or header and stays out of a cross-site redirect" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, model.contract.Secrets.Fake } {
+        let job = job_for(8899)
+        let config = model.Oauth2 { grant: .ClientCredentials, client_id: "client", token_url: "http://localhost/t", token_place: .Query }
+        let scope = request.vars.Scope {}
+        let key = request.auth.oauth2.slot(request.auth.oauth2.plan(config, mut scope)?, "")
+        let token = request.auth.oauth2.Token { fields: [.{ name: "access_token", value: "example-token" }] }
+        model.contract.Secrets.put(key, token.pack())?
+        job.request.auth = .{ mode: .Oauth2, oauth2: config.clone() }
+        let plan = prepare(mut job)?
+        assert plan.wire.url.ends_with("?access_token=example-token")
+        assert cover(plan, plan.wire, .None).text("example-token") == "<hidden>"
+        let head = model.contract.ResponseHead { status: 302, headers: [.{ name: "Location", value: "wss://localhost:9000/new?access_token=example-token" }] }
+        assert redirect(mut plan, job, head)
+        assert !plan.wire.url.contains("example-token")
+        job.request.auth.oauth2.token_place = .Header
+        assert prepare(mut job)?.wire.headers.any { h => h.value == "Bearer example-token" }
+    }
+}
+
+test "API key and private headers stop at a new origin" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, model.contract.Secrets.Fake } {
+        for place in [model.KeyPlace.Header, .Query] {
+            let job = job_for(8888)
+            job.request.auth = .{ mode: .ApiKey, api_key: .{ name: "custom", value: .Plain("abc-test"), place } }
+            job.request.headers.push(.{ name: "Cookie", value: "test=123" })
+            let plan = prepare(mut job)?
+            if place is .Query { assert plan.wire.url.ends_with("?custom=abc-test") }
+            else { assert plan.wire.headers.any { h => h.value == "abc-test" } }
+            assert redirect(mut plan, job, .{ status: 307, headers: [.{ name: "Location", value: "http://localhost:9000/x?custom=abc-test" }] })
+            assert !plan.wire.headers.any { h => h.name == "Cookie" || h.name == "custom" }
+            if place is .Query { assert !plan.wire.url.contains("abc-test") }
+        }
+    }
+}
+
+test "a plain Basic password echoed by a refusing server stays private" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, model.contract.Secrets.Fake } {
+        let job = job_for(8888)
+        job.request.auth = .{ mode: .Basic, basic: .{ username: "u", password: .Plain("fake-pass") } }
+        let plan = prepare(mut job)?
+        assert cover(plan, plan.wire, .None).text("bad fake-pass") == "bad <hidden>"
+    }
+}
+
+test "the macOS proxy failure preserves a CONNECT status and text body" {
+    let server = net.proxy.Server.parse("http://127.0.0.1:8080")?
+    let opening = net.proxy.opening(server, "localhost", 9000)?
+    let reply = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 4\r\n\r\noops"
+    assert opening.shake.advance(reply) is .Refused
+    let detail = net.proxy.reason(server, opening.shake, reply, false)
+    let a = net.websocket.Answer { failure: .Some(proxy_error(detail)) }
+    tunnel_answer(mut a, .Some(.{ server, tunnel: true }))
+    assert a.head.status == 502 && a.body == b"oops"
+}
+
+/// What `job` tells people about its address.
+priv fn aimed(move job: request.send.Job) -> str needs { model.contract.Secrets, std.sys.Random, std.sys.Clock } {
+    let plan = prepare(mut job) ?? return "none"
+    cover(plan, plan.wire, .None).text(plan.address)
+}
+
+test "the address for people has its variables filled in, but no secret and no encoding" {
+    provide { std.sys.Host, model.contract.Secrets.Fake } {
+        let job = job_for(8888)
+        let key = model.Variable { name: "key", secret: .Some(.Unsaved(model.Secret.new("made-up-9271"))) }
+        job.context.environment.variables = [.{ name: "host", value: "localhost" }, .{ name: "shop", value: "ร้านกาแฟ" }, move key]
+        job.request.url = "{{host}}:8888/:part"
+        job.request.path_params = [.{ name: "part", value: "{{shop}}" }]
+        job.request.query_params = [.{ name: "q", value: "{{shop}} 2" }, .{ name: "k", value: "{{key}}" }]
+        assert aimed(job.clone()) == "ws://localhost:8888/ร้านกาแฟ?q=ร้านกาแฟ 2&k=<hidden>"
+        job.request.url = "example.invalid/{{nothing}}"
+        job.request.query_params = []
+        assert aimed(move job) == "wss://example.invalid/{{nothing}}"
+    }
+}
+
+test "stored secrets of a folder and an environment stay out of the address" {
+    provide { std.sys.Host, model.contract.Secrets.Fake } {
+        let job = simple_job()
+        job.request.url = "ws://localhost/{{floor}}?q={{seat}}"
+        job.context.root = "/sample"
+        job.context.folders = [.{ name: "room", defaults: .{ pre_vars: [.{ name: "floor", secret: .Some(.Stored("floor")) }] } }]
+        job.context.environment = .{ name: "local", variables: [.{ name: "seat", secret: .Some(.Stored("seat")) }] }
+        model.contract.Secrets.put(.{ folder: "/sample", name: "floor" }, model.Secret.new("fake-floor-123"))?
+        model.contract.Secrets.put(.{ folder: "/sample", environment: "local", name: "seat" }, model.Secret.new("fake-seat-456"))?
+        assert aimed(move job) == "ws://localhost/<hidden>?q=<hidden>"
+    }
+}

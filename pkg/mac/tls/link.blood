@@ -1,0 +1,146 @@
+/// One connection from the side of its worker.
+namespace mac.tls
+
+/// Pieces handed over that the framework has not finished.
+priv const WINDOW: u64 = 4
+priv const PIECE: u64 = 65536
+
+priv struct Link {
+    id: u64
+    cell: u64
+    /// The address, for messages.
+    to: str
+    /// Whether TLS with the target is part of it.
+    secure: bool = true
+    /// The proxy it goes through as a tunnel.
+    proxy: Option<net.proxy.Server> = .None
+    /// Bytes taken out of the inbox and not read to their end; 0 = none.
+    piece: u64 = 0
+    at: u64 = 0
+    /// Pieces handed to the framework.
+    asked: u64 = 0
+    /// Whether the worker waits for room to write.
+    blocked: bool = false
+    /// Whether the worker knows that TLS is up.
+    met: bool = false
+    /// Whether anything ever came.
+    heard: bool = false
+    /// The versions of HTTP the server was offered.
+    offer: Offer = Offer {}
+}
+
+/// Hands `src` or its first part over, once. From then on it counts as sent.
+priv fn write(mut link: Link, src: [u8]) -> net.r#loop.Flow needs { Nw, Disp, Atom } {
+    if word(link.cell, GONE) != 0 { return broken(link.cell) }
+    if link.asked - word(link.cell, SENT) >= WINDOW {
+        link.blocked = true
+        return .Wait
+    }
+    let n = std.num.min(src.len, PIECE)
+    let data = Disp.data(src[..n], 0, 0)
+    expect_answer(link.cell)
+    Nw.send(word(link.cell, RAW), data, constant(Nw.message_context()), true, link.cell + ON_SENT)
+    Disp.release(data)
+    link.asked += 1
+    link.blocked = n < src.len
+    .Bytes(n)
+}
+
+/// Bytes still in the memory of the framework.
+@derive(Copy)
+priv struct Part { data: u64, at: u64, count: u64, last: bool }
+
+@derive(Copy)
+priv enum Got { Bytes(Part), Nothing(net.r#loop.Flow) }
+
+/// Takes at most `room` bytes.
+priv fn read(mut link: Link, room: u64) -> Got needs { Nw, Disp, Atom } {
+    // Before the inbox: what is in it came before the end.
+    let gone = word(link.cell, GONE) != 0
+    let ended = word(link.cell, ENDED) != 0
+    if link.piece == 0 {
+        link.piece = take(link.cell, INBOX)
+        link.at = 0
+        if word(link.cell, PARKED) != 0 && take(link.cell, PARKED) != 0 { arm(link.cell) }
+    }
+    if link.piece != 0 {
+        let size = Disp.size(link.piece)
+        let part = Part { data: link.piece, at: link.at, count: std.num.min(room, size - link.at), last: false }
+        link.heard = true
+        link.at += part.count
+        if link.at < size { return .Bytes(part) }
+        link.piece = 0
+        return .Bytes(Part { last: true, ..part })
+    }
+    if ended { return .Nothing(.Eof) }
+    .Nothing(if gone { broken(link.cell) } else { .Wait })
+}
+
+/// What the end of a connection means to HTTP. Many servers leave without the goodbye of TLS: that is an end too.
+priv fn broken(cell: u64) -> net.r#loop.Flow needs { Atom } {
+    let end = end_of(cell)
+    if is_reset(end) { .Reset } else if end.domain == TLS && end.code == NO_NOTIFY { .Eof } else { .Failed }
+}
+
+priv fn hand_out(part: Part, mut dst: std.bytes.Bytes) needs { Disp, Heap } {
+    dst.resize(part.count, 0)
+    copy_out(part.data, part.at, mut dst.slice_mut(0, part.count))
+    if part.last { Disp.release(part.data) }
+}
+
+/// Copies the bytes of `data` from offset `at` on into `into`.
+priv fn copy_out(data: u64, at: u64, mut into: [u8]) needs { Disp, Heap } {
+    let done: u64 = 0
+    while done < into.len {
+        let start: u64 = 0
+        let part = Disp.piece(data, at + done, mut start)
+        let from: u64 = 0
+        let count: u64 = 0
+        let map = Disp.map(part, mut from, mut count)
+        let skip = at + done - start
+        let to = done + std.num.min(count - skip, into.len - done)
+        Heap.copy_out(mut into[done..to], from + skip, to - done)
+        Disp.release(map)
+        Disp.release(part)
+        done = to
+    }
+}
+
+/// What the worker has to know about the connection now. Bytes and an end are told again until they are read.
+priv fn news(mut link: Link) -> Option<std.sys.PollEvent> needs { Atom } {
+    let gone = word(link.cell, GONE) != 0
+    let up = word(link.cell, READY) != 0
+    let event = std.sys.PollEvent {
+        token: std.sys.Token { raw: link.id }, readable: false, writable: !link.met && up, hangup: false, error: gone
+    }
+    if link.met {
+        event.hangup = word(link.cell, ENDED) != 0
+        event.readable = link.piece != 0 || word(link.cell, INBOX) != 0
+        event.writable = link.blocked && link.asked - word(link.cell, SENT) < WINDOW
+    } else if up { event.error = false }
+    if event.readable || event.writable || event.hangup || event.error { .Some(event) } else { .None }
+}
+
+/// Ends the connection: in order when everything written has left, at once otherwise. Gives its cell.
+priv fn hang_up(link: Link) -> u64 needs { Nw, Disp, Atom } {
+    if link.piece != 0 { Disp.release(link.piece) }
+    set(link.cell, LEFT, 1)
+    let raw = word(link.cell, RAW)
+    let calm = link.met && word(link.cell, GONE) == 0 && word(link.cell, SENT) == link.asked
+    if calm { Nw.cancel(raw) } else { Nw.cut(raw) }
+    link.cell
+}
+
+/// The TLS version and the protocol both sides agreed on.
+priv fn agreed(cell: u64) -> model.contract.SendEvent needs { Nw, Sec, Atom } {
+    let definition = Nw.tls_definition()
+    defer Nw.release(definition)
+    let metadata = Nw.metadata(word(cell, RAW), definition)
+    if metadata == 0 { return .TlsDone { version: "", protocol: "" } }
+    defer Nw.release(metadata)
+    let sec = Nw.tls_metadata(metadata)
+    defer Sec.release(sec)
+    let version = match Sec.version(sec) { TLS12 => "TLSv1.2", TLS13 => "TLSv1.3", other => "$other" }
+    let protocol = match Sec.protocol(sec) { .Some(name) => name.to_str() ?? "", .None => "" }
+    .TlsDone { version, protocol: protocol.clone() }
+}

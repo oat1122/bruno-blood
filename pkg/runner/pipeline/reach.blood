@@ -1,0 +1,153 @@
+// What scripts that nobody trusts must not do: bring a secret into a request that it did not have, or send one elsewhere.
+namespace runner.pipeline
+
+priv const UNTRUSTED: str = "untrusted secret access"
+
+/// What leaves with a request, and where to.
+priv struct Reach {
+    /// The secrets among its variables, with the level and the environment that they belong to.
+    secrets: Vec<(model.contract.VarLevel, str, model.Sensitive)> = []
+    /// Whether it signs in with something that is a secret by itself.
+    signed: bool = false
+    /// Scheme, host and port of all that it talks to, its own address first.
+    to: Vec<str> = []
+}
+
+priv fn reach_of(job: request.send.Job) -> Reach {
+    let out = Reach { signed: signs_in(job) }
+    let scope = request.vars.Scope { layers: request.send.levels(job) }
+    for used in uses_of(job) {
+        // Of an object `{{a.b}}` fills in a part.
+        let root = std.bytes.find_byte2(used.name, 0, used.name.len(), '.', '[')
+        let at = scope.place(used.name) ?? scope.place(used.name[..root]) ?? { continue }
+        let layer = scope.layers[at.0]
+        let .Some(row) = layer.variables.get_view(at.1) else { continue }
+        let .Some(value) = row.secret else { continue }
+        let secret = (layer.level, layer.name.clone(), value.clone())
+        if !out.secrets.contains(secret) { out.secrets.push(move secret) }
+    }
+    out.to.push(origin(job.request.url, mut scope))
+    let auth = request.prepare.effective(job.request, job.context)
+    if auth.mode is .Oauth2 {
+        let plan = request.auth.oauth2.named(auth.oauth2, mut scope)
+        for url in [plan.authorization_url, plan.token_url, plan.refresh_url] { out.to.push(origin(url, mut scope)) }
+    }
+    let proxy = job.context.collection.config.proxy
+    if proxy.mode is .Custom { out.to.push("${scope.render(proxy.host.clone(), .Text)}:${scope.render(proxy.port.clone(), .Text)}") }
+    out
+}
+
+/// Whether a request or its proxy signs in with something that is a secret by itself.
+priv fn signs_in(job: request.send.Job) -> bool {
+    let auth = request.prepare.effective(job.request, job.context)
+    let proxy = job.context.collection.config.proxy
+    if auth.mode is .Oauth2 | .AwsV4 || (proxy.mode is .Custom && !(proxy.password is .Plain(_))) { return true }
+    request.send.sensitives(auth).any({ value => !(value is .Plain(_)) })
+}
+
+/// The variables that the sender fills in. Where it cannot read one part of a request, it does not come to the ones behind.
+priv fn uses_of(job: request.send.Job) -> Vec<request.vars.Use> {
+    let found = job.inputs()
+    let uses = std.mem.take(mut found.uses)
+    if !found.invalid { return uses }
+    for part in 0u64..3 {
+        let one = job.clone()
+        one.request.url = "http://localhost"
+        one.request.query_params = []
+        if part != 0 {
+            one.request.headers = []
+            one.context.collection.defaults.headers = []
+            for f in mut one.context.folders { f.defaults.headers = [] }
+        }
+        if part != 1 { one.request.body = model.Body {} }
+        if part != 2 { one.request.auth = .{ mode: .None } }
+        let more = one.inputs()
+        uses.append_move(move more.uses)
+    }
+    uses
+}
+
+/// As far as it can be told, when a secret is in there. What makes up values gives the same ones each time.
+priv fn origin(url: str, mut scope: request.vars.Scope) -> str {
+    scope.unix_ms = 0
+    let r = model.Request { url: url.clone(), auth: .{ mode: .None } }
+    let made = provide { std.sys.Random.Fixed, std.sys.Clock.Fixed } { try request.prepare.wire(r, request.prepare.Context {}, mut scope) }
+    let .Ok(w) = made else { return "" }
+    if (try std.url.parse(w.url)) is .Ok(to) { return to.origin() }
+    let host = std.num.min(std.bytes.find(w.url, 0, w.url.len(), "://") + 3, w.url.len())
+    w.url[..std.bytes.find_byte3(w.url, host, w.url.len(), '/', '?', '#')].clone()
+}
+
+/// Why scripts may not make `now` out of `was`, if so. They may leave a sign-in out, but bring none in.
+priv fn misuse(was: Reach, now: Reach) -> Option<model.contract.Failure> {
+    let stays = now.to[0] == was.to[0] && now.to.all({ place => was.to.contains(place) })
+    let why = if !now.secrets.all({ s => was.secrets.contains(s) }) { "a script brought a secret into the request" }
+        else if (now.signed || !now.secrets.is_empty()) && !stays { "a script changed where a request with a secret goes" }
+        else { return .None }
+    .Some(.{ kind: .InvalidRequest, detail: "$UNTRUSTED: $why" })
+}
+
+/// Why a request must not go out, when scripts before it changed variables. `own` gives it with those as they would be without
+/// these scripts, and is only asked when the request has a secret.
+pub fn astray(now: request.send.Job, own: || -> request.send.Job) -> Option<model.contract.Failure> {
+    if !signs_in(now) && !has_secret(request.send.levels(now)) { return .None }
+    misuse(reach_of(own()), reach_of(now))
+}
+
+priv fn has_secret(layers: Vec<model.contract.VarLayer>) -> bool { layers.any({ l => l.variables.any({ row => row.secret.is_some() }) }) }
+
+/// Whether a script made this variable lead to a secret. `job` is whole: it has all variables, and not only those that a
+/// run foresees.
+pub fn betrays(job: request.send.Job, change: model.contract.VarChange) -> bool {
+    change.value is .Some(.Plain(text)) && text.contains("{{") && leads(request.send.levels(job), text)
+}
+
+/// Whether a text leads to a secret, no matter which variables count on the way there: it outlives its request, and what
+/// hides a secret now can be gone later.
+priv fn leads(layers: Vec<model.contract.VarLayer>, text: str) -> bool {
+    let names: Vec<str> = []
+    cite(mut names, text)
+    let read = Set.new<(u64, u64)>()
+    while !names.is_empty() {
+        names.sort()
+        let more: Vec<str> = []
+        for i in 0..layers.len() {
+            let layer = layers[i]
+            for j in 0..layer.variables.len() {
+                let row = layer.variables[j]
+                let name = if layer.level is .Process { "process.env.${row.name}" } else { row.name.clone() }
+                if !row.enabled || (try names.binary_search(name)) is .Err(_) { continue }
+                if row.secret.is_some() { return true }
+                if read.insert((i, j)) { cite(mut more, row.value) }
+            }
+        }
+        names = move more
+    }
+    false
+}
+
+/// Adds the names in a text. Of an object `{{a.b}}` fills in one text alone, and without the escapes that it has in there.
+priv fn cite(mut names: Vec<str>, text: str) {
+    if !text.contains("{{") { return }
+    for name in request.send.references(model.Secret.new(text.clone())) {
+        let end = std.bytes.find_byte2(name, 0, name.len(), '.', '[')
+        if end < name.len() { names.push(name[..end].clone()) }
+        names.push(name.clone())
+    }
+    let start = std.text.trim_view(text)
+    if start.starts_with("{") || start.starts_with("[") {
+        if (try std.json.Value.parse(text)) is .Ok(value) { cite_all(mut names, value) }
+    }
+}
+
+priv fn cite_all(mut names: Vec<str>, value: std.json.Value) {
+    match value {
+        .List { items } => for i in 0..items.len() { cite_all(mut names, items.get(i)) }
+        .Object { keys, values } => {
+            for i in 0..keys.len() { cite(mut names, keys.get(i)) }
+            for i in 0..values.len() { cite_all(mut names, values.get(i)) }
+        }
+        .Str { value: text } => cite(mut names, text)
+        _ => {}
+    }
+}

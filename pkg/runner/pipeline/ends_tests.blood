@@ -1,0 +1,97 @@
+// How a run goes on, or ends, after what its scripts did.
+namespace runner.pipeline
+
+/// One line for each request.
+priv fn story(tale: Tale) -> str {
+    let out: Vec<str> = []
+    for line in tale.lines {
+        let r = line.result
+        let what = match r.outcome { .Answered(a) => "${a.head.status}", .Failed(f) => std.text.show(f.kind), .Skipped => "skipped ${line.reason}" }
+        let tests = std.text.join(["${if t.status is .Passed { "+" } else { "-" }}${t.name}" for t in r.tests], ", ")
+        out.push(std.text.join([part.clone() for part in [what, tests, std.text.join(line.printed, ", ")] if !part.is_empty()], " | "))
+    }
+    std.text.join(out, "\n")
+}
+
+priv fn went(t: Town, rows: Vec<(str, str)>) -> (str, Tale, Vec<str>) needs { Outside, request.cookie.Cookies, std.tasks.Tasks, std.sys.Clock } {
+    let tale = walk(t, suite_of(t, rows), .{})
+    (story(tale), move tale, heard(t))
+}
+
+priv const READS: str = "function tests() print(tostring(bru.getVar('x'))) end"
+
+@timeout(ms: 20000)
+test "a script that breaks fails its request, and the run goes on with what it set" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, Outside.Nothing } {
+        town(4) { t =>
+            let fine = "function tests() test('t', function() end) end"
+            for (phase, want) in [
+                ("pre_request", "FailureKind.InvalidRequest | -Pre-Request Script Error | 1"), ("post_response", "200 | -Post-Response Script Error, +t | 1")
+                ("tests", "200 | -Test Script Error | 1")
+            ] {
+                let lua = "function $phase() bru.setVar('x', 'set') print(1) error('no') print(2) end\n${if phase == "tests" { "" } else { fine }}"
+                let (text, tale, got) = went(t, [("/one", ""), ("/two", lua), ("/three", READS)])
+                std.test.assert_eq_str(phase, text, "200\n$want\n200 | set")
+                // One that broke beside another is sent once more by itself.
+                assert got.len() == (if phase == "pre_request" { 2u64 } else { 3 }) + tale.summary.retried && tale.summary.script_errors == 1
+                assert tale.summary.errors == (if phase == "pre_request" { 1u64 } else { 0 }) && tale.summary.stopped.is_empty()
+            }
+        }?
+    }
+}
+
+@timeout(ms: 20000)
+test "scripts skip a request, choose the next one and end the run, and the last word counts" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, Outside.Nothing } {
+        town(4) { t =>
+            let skip = "function pre_request() bru.setVar('x', 1) test('t', function() end) bru.runner.skipRequest() print('after') end function tests() print('never') end"
+            std.test.assert_eq_str("skip", went(t, [("/one", skip), ("/two", READS)]).0, "skipped skipRequest | +t | after\n200 | 1")
+
+            let leap = "function pre_request() bru.runner.setNextRequest('two') end function post_response() bru.setNextRequest('three') end function tests() bru.setNextRequest('four') end"
+            let next = went(t, [("/one", leap), ("/two", ""), ("/three", ""), ("/four", READS)])
+            std.test.assert_eq_str("next", next.0, "200\nskipped setNextRequest\nskipped setNextRequest\n200 | nil")
+
+            let back = "function tests() local n = (bru.getVar('n') or 0) + 1 bru.setVar('n', n) if n < 3 then bru.setNextRequest('one') end end"
+            let loop_ = went(t, [("/one", ""), ("/two", back), ("/three", "")])
+            assert loop_.2.len() == 7 && loop_.1.summary.passed == 7
+
+            let end_ = "function PHASE() bru.setVar('x', 1) bru.runner.stopExecution() print('after') end"
+            let early = went(t, [("/one", end_.replace("PHASE", "pre_request")), ("/two", READS)])
+            std.test.assert_eq_str("end before", early.0, "skipped stopExecution | after\nskipped stopExecution")
+            assert early.2.is_empty() && early.1.summary.stopped == "stopExecution" && left_of(early.1.summary.layers) == "VarLevel.Runtime x=1"
+            let late = went(t, [("/one", end_.replace("PHASE", "tests")), ("/two", READS)])
+            std.test.assert_eq_str("end after", late.0, "200 | after\nskipped stopExecution")
+            assert late.2.len() == 1
+        }?
+    }
+}
+
+@timeout(ms: 20000)
+test "scripts in JavaScript do not run, and that is a problem of each request once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, Outside.Nothing } {
+        town(4) { t =>
+            let suite = suite_of(t, [("/one", ""), ("/two", READS), ("/three", "")])
+            for i in 0u64..2 { suite.entries[i].request.script.javascript = [.{ phase: .Tests, code: "test('x', () => {})" }] }
+            suite.context.collection.defaults.script.javascript = [.{ phase: .PreRequest, code: "bru.setVar('x', 1)" }]
+            let tale = walk(t, suite, .{})
+            std.test.assert_eq_str("rows", story(tale), "200\n200 | nil\n200")
+            assert tale.summary.problems == [FOREIGN, FOREIGN, FOREIGN] && heard(t).len() == 3
+        }?
+    }
+}
+
+@timeout(ms: 20000)
+test "a script in a run knows where it is" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, Outside.Nothing } {
+        town(4) { t =>
+            let code = "function tests() print(json.encode({ req.getTags(), req.getName(), req.getExecutionMode(), bru.getCollectionName(), bru.getEnvName() })) end"
+            let suite = suite_of(t, [("/one", code)])
+            suite.folders = [.{ id: model.Id.none(), name: "outer", tags: ["wide", "both"] }]
+            suite.entries[0].parents = [0]
+            suite.entries[0].request.tags = ["both", "own"]
+            let tale = walk(t, suite, .{ rounds: 2 })
+            let row = r#"200 | [["both","own","wide"],"one","runner","Shop","local"]"#
+            std.test.assert_eq_str("rows", story(tale), "$row\n$row")
+        }?
+    }
+}

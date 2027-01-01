@@ -1,0 +1,100 @@
+namespace mac.tls
+
+/// One connection to make.
+@derive(Copy)
+priv struct Order {
+    id: u64
+    server: view net.pool.Key
+    options: view model.contract.WireOptions
+    /// The proxy at the address, when it is to pass bytes on.
+    tunnel: view Option<net.proxy.Server>
+}
+
+/// Starts connecting to the address `io` names. TCP and TLS happen on the threads of the system.
+priv fn dial(mut lane: Lane, mut io: net.r#loop.Connections, order: Order)
+    needs { System, std.sys.Poll, std.sys.Fs } fails { model.contract.Failure } {
+    sweep(mut lane)
+    let realm = enter(mut lane, order.server, order.options)?
+    let to = io.target.text()
+    if (try listen(mut lane, mut io.queue)) is .Err(e) { fail failure(.Unreachable, .Connect, "$to: ${e.kind.message()}") }
+    let secure = order.server.scheme is .Https
+    let host = bare(order.server.host)
+    let opening: Option<net.proxy.Opening> = if order.tunnel is .Some(s) {
+        match try net.proxy.opening(s, order.server.host, order.server.port) {
+            .Ok(o) => .Some(move o)
+            .Err(e) => { fail failure(.Proxy, .Prepare, e.detail) }
+        }
+    } else { .None }
+    let cell = lane.spare.pop() ?? new_cell()
+    set(cell, LANE, lane.memory)
+    set(cell, ACCEPT_ALL, if order.options.verify_tls { 0 } else { 1 })
+    // Without authorities of one's own, those of this Mac are all there is.
+    set(cell, ANCHORS_ONLY, if order.options.system_cas || realm.anchors == 0 { 0 } else { 1 })
+    if realm.anchors != 0 { set(cell, ANCHORS, Cf.retain(realm.anchors)) }
+    if realm.identity != 0 { set(cell, IDENTITY, Sec.retain(realm.identity)) }
+    set(cell, POLICY, policy_for(host))
+    if opening is .Some(o) { set(cell, TALK, new_talk(o)) }
+    let proxy = if order.tunnel is .Some(s) && s.protocol is .Https { bare(s.host) } else { "" }
+    if !proxy.is_empty() { set(cell, PROXY_POLICY, policy_for(proxy)) }
+    let offer = offer_of(order.options)
+    let layers = Layers { proxy, tunnel: order.tunnel is .Some(_), host: if secure { host } else { "" }, offer }
+    let parameters = stack(cell, realm, layers, lane.queue)
+    let place = endpoint(io.target)
+    let raw = Nw.connection(place, parameters)
+    Nw.release(place)
+    Nw.release(parameters)
+    set(cell, RAW, raw)
+    Nw.set_queue(raw, lane.queue)
+    Nw.on_state(raw, cell + ON_STATE)
+    Nw.start(raw)
+    let proxy = order.tunnel.to_owned()
+    lane.links.push(Link { id: order.id, cell, to, secure, proxy, offer })
+}
+
+priv fn policy_for(host: str) -> u64 needs { Sec, Cf } {
+    let name = text(host)
+    defer Cf.release(name)
+    Sec.policy(1, name)
+}
+
+priv fn index_of(lane: Lane, id: std.sys.Token) -> Option<u64> {
+    for i in 0u64..lane.links.len() { if lane.links[i].id == id.raw { return .Some(i) } }
+    .None
+}
+
+/// What there is to know about every connection. A reason nobody has heard yet goes to `report`.
+priv fn look(mut lane: Lane, report: std.sync.Channel<model.contract.SendEvent>) -> Vec<std.sys.PollEvent>
+    needs { Sec, Cf, Atom, Heap } {
+    let out: Vec<std.sys.PollEvent> = []
+    for i in 0u64..lane.links.len() {
+        if news(mut lane.links[i]) is .Some(event) {
+            if event.error && !lane.links[i].met { explain(lane.links[i], report) }
+            out.push(event)
+        }
+    }
+    out
+}
+
+priv fn explain(link: Link, report: std.sync.Channel<model.contract.SendEvent>) needs { Sec, Cf, Atom, Heap } {
+    let reason = if link.proxy is .Some(s) && word(link.cell, OPENED_AT) == 0 { no_tunnel(link.cell, s, link.to) }
+        else { unsupported(link) ?? not_made(link.cell, link.to) }
+    let _ = report.try_send(.Failed { failure: reason, timing: model.contract.Timing {} })
+}
+
+/// Tells whether a connection nobody waits for any longer was already in its handshake: `Timeout` in phase `Tls`, or `Proxy`
+/// in that phase when it was the one with a proxy.
+priv fn give_up(link: Link, report: std.sync.Channel<model.contract.SendEvent>) needs { Atom } {
+    if link.met || word(link.cell, GONE) != 0 || word(link.cell, REACHED_AT) == 0 { return }
+    if link.proxy is .Some(s) && word(link.cell, OPENED_AT) == 0 {
+        let late = "The proxy ${net.proxy.joined(s.host, s.port)} took the connection, but did not answer in time."
+        let _ = report.try_send(.Failed { failure: failure(.Proxy, .Tls, late), timing: model.contract.Timing {} })
+        return
+    }
+    let reason = failure(.Timeout, .Tls, "${link.to} took the connection, but did not finish the TLS handshake in time.")
+    let _ = report.try_send(.Failed { failure: reason, timing: model.contract.Timing {} })
+}
+
+/// TLS 1.3 lets a server turn us down after the handshake: that is still the reason nothing came.
+priv fn complain(link: Link, report: std.sync.Channel<model.contract.SendEvent>) needs { Sec, Cf, Atom, Heap } {
+    if !link.heard && end_of(link.cell).domain == TLS { explain(link, report) }
+}

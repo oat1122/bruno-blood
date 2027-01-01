@@ -1,0 +1,221 @@
+namespace desktop.shell
+
+/// An open request or settings file in the shared editor. The editor may be ahead of them.
+priv struct Document {
+    editor: desktop.request.http.State
+    folder_names: Vec<str> = []
+    page: Option<desktop.collection.State> = .None
+    closing: Option<u64> = .None
+    api: str
+    lua: str
+    /// Counts edits, so a finished save knows whether it was the last word.
+    edits: u64 = 0
+    saving: bool = false
+    /// Cmd-S was pressed again while saving.
+    again: bool = false
+    /// To be saved once what was asked for before is done, because its file may move or go.
+    held: bool = false
+    /// What another program did to the files, until the person decides.
+    outside: Option<desktop.catalog.Outside> = .None
+    /// The save under way, or the one held back, started by itself, so only a problem is worth a word.
+    quiet: bool = false
+    /// The person gave up the edits until this one, so they no longer save themselves.
+    given_up: Option<u64> = .None
+    /// The bulk drafts that could not be read then.
+    given_up_drafts: Vec<str> = []
+    pasted: Option<Pasted> = .None
+    /// Tells this opening from an earlier one of the same request.
+    born: u64
+}
+
+/// The ids for the rows of an open request, with those of its examples.
+priv const ROOM: u64 = 1 << 40
+
+priv fn document(s: State, id: model.Id) -> Option<u64> { s.documents.find_index { doc => doc.editor.document.id == id } }
+
+/// The request of a tab, or none for settings, files of one text and pending reads.
+pub fn State.request(s: State, id: model.Id) -> Option<view model.Request> from { s } {
+    let .Some(i) = document(s, id) else { return .None }
+    if s.documents[i].page.is_some() || !(s.documents[i].editor.text_file is .None) { return .None }
+    .Some(s.documents[i].editor.document)
+}
+
+priv fn saving(s: State) -> bool {
+    for doc in s.documents { if doc.saving { return true } }
+    false
+}
+
+/// Puts a request in an editor of its own.
+priv fn attach(mut s: State, move request: model.Request, api: str, lua: str) {
+    let id = request.id
+    let editor = desktop.request.http.initial(move request, s.ids.split(ROOM))
+    s.documents.push(Document { born: s.ids.next().number(), editor: move editor, api: api.clone(), lua: lua.clone() })
+    tell_known(mut s, id)
+}
+
+/// The variables that a request can use. Values stay out of the editors. The page of the collection itself has its own rows.
+priv fn names(s: State, root: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for shelf in s.workspace.shelves { for v in shelf.local { out.push("process.env.${v.name}") } }
+    for v in s.computer { out.push("process.env.${v.name}") }
+    for layer in in_use(s) { for variable in layer.variables { if variable.enabled { out.push(variable.name.clone()) } } }
+    if root { return out }
+    for variable in s.workspace.collection.defaults.pre_vars { if variable.enabled { out.push(variable.name.clone()) } }
+    out
+}
+
+/// The person changed the request.
+priv fn edited(mut s: State, id: model.Id) {
+    let (.Some(at), .Some(i)) = (s.tabs.find(id), document(s, id)) else { return }
+    s.documents[i].edits += 1
+    tell_known(mut s, id)
+    s.tabs.opened[at].method = s.documents[i].editor.document.method.clone()
+    s.tabs.opened[at].dirty = true
+    s.revision += 1
+    save_later(mut s)
+}
+
+priv fn read(mut s: State, id: model.Id) {
+    let .Some(item) = s.tree.item(id) else { return }
+    let path = desktop.catalog.file_path(item)
+    s.pending.push(.Open { id, folder: s.workspace.folder.clone(), path, ids: s.ids.split(1000000) })
+}
+
+/// Saves what the tab holds now, when its turn comes. Answers why it cannot.
+priv fn save(mut s: State, id: model.Id) -> str {
+    let (.Some(_), .Some(i)) = (s.tabs.find(id), document(s, id)) else { return "" }
+    s.documents[i].quiet = false
+    let draft = draft_of(s.documents[i])
+    if is_free(s, id) && s.wishes.all({ wish => wish is .Save(_) }) {
+        // An older one may still wait behind the save of another tab.
+        forget_saves(mut s, id, draft.edits)
+        return write_out(mut s, move draft)
+    }
+    if s.documents[i].saving { s.documents[i].again = true } else { s.documents[i].held = true }
+    save_in_turn(mut s, move draft)
+    ""
+}
+
+/// Starts to save a draft. The text is made here, so typing can go on while the disk is busy.
+priv fn write_out(mut s: State, move draft: Draft) -> str {
+    let Draft { id, file: whole, lua: script, edits } = move draft
+    let (.Some(at), .Some(i)) = (s.tabs.find(id), document(s, id)) else { return "" }
+    if s.documents[i].page.is_some() && s.documents[i].outside.is_some() { return "เลือกว่าจะใช้ไฟล์บนดิสก์หรือเก็บที่แก้ไว้ก่อนบันทึก" }
+    if s.documents[i].editor.text_file is .Module { save_module(mut s, id, at, i, script, edits); return "" }
+    let nameless = collection.format.has_unnamed(whole)
+    let named = whole.clone()
+    let _ = collection.format.take_secrets(mut named, "", [])
+    let api = try { collection.format.write(named)? } catch {
+        collection.format.WriteError.Unsaved(name) => return "ยังไม่ได้เก็บรหัส $name ใน Keychain"
+        collection.format.WriteError.Broken(p) => return "ไฟล์ผิดรูปแบบที่บรรทัด ${p.line}"
+        collection.format.WriteError.Unwritable(what) => return "บันทึกไม่ได้: $what"
+    }
+    let place = s.tabs.opened[at].path.clone()
+    let path = "${s.workspace.folder}/$place"
+    let was = s.documents[i].api.clone()
+    let scripts: Vec<collection.edit.Replacement> = []
+    if script != s.documents[i].lua { scripts.push(.{ path: collection.open.script_path(path), was: s.documents[i].lua.clone(), text: script.clone() }) }
+    s.documents[i].saving = true
+    if nameless {
+        write(mut s, .Keep { id, edits, folder: s.workspace.folder.clone(), path: place, file: move whole, was, others: scripts })
+        return ""
+    }
+    if edits == s.documents[i].edits {
+        collection.format.settle(mut named, api.clone())
+        adopt(mut s.documents[i], move named)
+        s.documents[i].editor.document.script.lua_source = script
+    }
+    let files: Vec<collection.edit.Replacement> = []
+    if api != was { files.push(.{ path, was, text: api }) }
+    files.append_move(move scripts)
+    write(mut s, .Save { id, edits, files })
+    ""
+}
+
+/// A file with typed secrets was saved, or nothing changed. The request goes on with the names of the secrets.
+priv fn kept(mut s: State, id: model.Id, edits: u64, path: str, move done: desktop.catalog.Kept, mut c: ui.Cmds<Msg>) {
+    if document(s, id) is .Some(i) {
+        replaced(mut s.documents[i], done.replaced)
+        if done.problem.is_empty() || done.written > 0 { name_secrets(mut s.documents[i], path, done, edits == s.documents[i].edits) }
+    }
+    // Another folder can have the same names for other secrets.
+    let here = "${s.workspace.folder}/$path"
+    if done.files.any({ file => file.path == here }) {
+        give_back(mut s, done.replaced)
+        // The files do not tell that a secret was typed over.
+        if path == "collection.api" {
+            let names = [v.name.clone() for v in s.workspace.collection.defaults.pre_vars if v.secret is .Some(.Stored(key)) && done.secrets.any({ new => new.name == key })]
+            overrule(mut s, s.workspace.collection.id, names)
+        }
+    }
+    saved(mut s, id, edits, done.files, done.written, done.problem, mut c)
+}
+
+/// `same`: nothing was edited since the file was made.
+priv fn name_secrets(mut doc: Document, path: str, done: desktop.catalog.Kept, same: bool) {
+    let whole = contents(doc)
+    let found = collection.format.take_secrets(mut whole, path, done.taken)
+    // One that was typed over in the meantime waits for the next save, with the others.
+    if found.any({ new => !done.secrets.any({ old => old.name == new.name && old.value == new.value }) }) { return }
+    if same { collection.format.settle(mut whole, done.api.clone()) }
+    adopt(mut doc, move whole)
+    if same { doc.editor.document.script.lua_source = doc.editor.document.script.lua.clone() }
+}
+
+priv const UNREAD: str = "มีบรรทัดที่ยังอ่านไม่ได้ในช่อง Bulk edit แก้หรือกดยกเลิกในช่องนั้นก่อน"
+
+priv fn save_all(mut s: State, mut c: ui.Cmds<Msg>) { save_tabs(mut s, [tab.id for tab in s.tabs.opened], mut c) }
+
+/// Saves what was edited in these tabs, and says so when something cannot be saved.
+priv fn save_tabs(mut s: State, tabs: Vec<model.Id>, mut c: ui.Cmds<Msg>) {
+    let dirty = [tab.id for tab in s.tabs.opened if tab.dirty && tabs.contains(tab.id)]
+    if document(s, s.tabs.active) is .Some(i) && s.documents[i].page.is_some() && s.documents[i].api.is_empty()
+        && !dirty.contains(s.tabs.active) && !unapplied(s, s.tabs.active) { dirty.push(s.tabs.active) }
+    if unread(s).any({ id => tabs.contains(id) && !dirty.contains(id) }) { c.send(.Notice(.Show(.Error("ยังไม่ได้บันทึก · $UNREAD")))) }
+    for id in dirty {
+        let problem = save(mut s, id)
+        if !problem.is_empty() { c.send(.Notice(.Show(.Error(problem)))) }
+    }
+}
+
+priv fn saved(mut s: State, id: model.Id, edits: u64, files: Vec<collection.edit.Replacement>, written: u64, problem: str, mut c: ui.Cmds<Msg>) {
+    let quiet = false
+    if document(s, id) is .Some(i) {
+        s.documents[i].saving = false
+        quiet = s.documents[i].quiet
+        s.documents[i].quiet = false
+        for n in 0..written {
+            let is_api = files[n].path.ends_with(".api")
+            if !is_api { s.documents[i].lua = files[n].text.clone() }
+            if is_api || s.documents[i].editor.text_file is .Module { s.documents[i].api = files[n].text.clone() }
+        }
+        let latest = edits == s.documents[i].edits
+        if problem.is_empty() {
+            if latest && s.tabs.find(id) is .Some(at) { s.tabs.opened[at].dirty = false }
+            forget_saves(mut s, id, edits)
+        }
+        // What was typed while the disk was busy is due as well, also when this save failed.
+        if (problem.is_empty() || !latest) && s.save_at.is_none() { save_later(mut s) }
+    }
+    settings_saved(mut s, files[..written])
+    if document(s, id) is .Some(i) && s.documents[i].closing == .Some(edits) && !(waits_to_save(s, id) && !problem.is_empty()) {
+        s.documents[i].closing = .None
+        if problem.is_empty() && !is_touched(s, id) { shut(mut s, id) }
+    }
+    let word: widget.control.Notice = if !problem.is_empty() { .Error(problem.clone()) }
+        else if quiet { return }
+        else if unapplied(s, id) { .Error("บันทึกส่วนที่อ่านได้แล้ว · $UNREAD") }
+        else { .Success("บันทึกแล้ว") }
+    c.send(.Notice(.Show(word)))
+}
+
+/// Closes a tab and forgets its request.
+priv fn shut(mut s: State, id: model.Id) {
+    stop(mut s, id)
+    drop_questions(mut s, .Some(id))
+    s.wishes.retain { wish => !(wish is .Save(draft) && draft.id == id) }
+    desktop.tabs.remove(mut s.tabs, id)
+    desktop.response.forget(mut s.replies, id)
+    s.documents.retain { doc => doc.editor.document.id != id }
+    s.tree.current = s.tabs.active
+}

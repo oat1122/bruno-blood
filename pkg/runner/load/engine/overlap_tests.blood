@@ -1,0 +1,78 @@
+namespace runner.load.engine
+
+priv fn h2_worker(hub: request.send.Hub) needs {
+    std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, model.contract.Secrets, request.cookie.Cookies
+} {
+    let link = request.send.Link.new()
+    defer link.release()
+    provide { net.r#loop.Tcp, model.contract.Keys.None } { assert (try request.send.work(hub, link)) is .Ok(_) }
+}
+
+priv fn get_after(port: u16, path: str) -> model.Request {
+    model.Request { url: "http://127.0.0.1:$port/wait/$path", settings: .{ http_version: .Http2 } }
+}
+
+priv fn tab_size(hub: request.send.Hub, move r: model.Request) -> u64 {
+    provide { request.send.Sends.Live(hub) } {
+        let id = r.id
+        let result = request.send.collect(id, request.send.Sends.send(.{ request: move r }))
+        if result.outcome is .Answered(a) && a.head.protocol == .Http2 { a.body.len() } else { 0 }
+    }
+}
+
+priv layer BatchReply: runner.batch.Reports {
+    fn emit(move event: runner.batch.Event) {
+        if event is .Result { result, .. } {
+            assert result.outcome is .Answered(r) && r.head.protocol == .Http2 && r.body.len() == 103
+        }
+    }
+}
+
+priv fn batch_on(hub: request.send.Hub, port: u16) -> u64 needs { runner.pipeline.Outside, request.cookie.Cookies, std.tasks.Tasks } {
+    let suite = runner.plan.Suite { entries: [.{ request: get_after(port, "50/103") }] }
+    let stop = runner.batch.Stop.new()
+    defer stop.release()
+    provide { request.send.Sends.Live(hub), runner.batch.Steps.Checks, BatchReply } {
+        runner.batch.run(suite, .{}, stop).passed
+    }
+}
+
+@timeout(ms: 20000)
+test "B17 two tabs, a batch and a load on the same host receive only their own answers" {
+    provide { Fixture, request.cookie.Cookies.Memory, runner.pipeline.Outside.Nothing } {
+        let stand = net.h2.peer.Stand.open(.{})?
+        defer stand.release()
+        let tabs = request.send.Hub.with_lines(2)
+        defer tabs.release()
+        let batch = request.send.Hub.with_lines(1)
+        defer batch.release()
+        let p = fixed(.{ url: "http://127.0.0.1:${stand.port}/wait/30/104", options: .{ version: .Http2 } })?
+        let consent = p.destination().consent("")?
+        let stop = std.sync.Atomic.new(false)
+        let options = Options { connections: 4, count: 12 }
+        scope {
+            let peer = fork { let _ = try stand.serve() }
+            let tab_names = fork { request.send.resolve(tabs) }
+            let batch_names = fork { request.send.resolve(batch) }
+            let tab_workers = [fork { h2_worker(tabs) } for _ in 0u64..3]
+            let batch_workers = [fork { h2_worker(batch) } for _ in 0u64..2]
+            let first = fork { tab_size(tabs, get_after(stand.port, "90/101")) }
+            let second = fork { tab_size(tabs, get_after(stand.port, "15/102")) }
+            let run_batch = fork { batch_on(batch, stand.port) }
+            let result = provide { net.r#loop.Tcp } { try run(p, consent, .{ options, stop }) }
+            let sizes = (first.join_ok(), second.join_ok(), run_batch.join_ok())
+            tabs.stop()
+            batch.stop()
+            tab_names.join_ok()
+            batch_names.join_ok()
+            for worker in move tab_workers { worker.join_ok() }
+            for worker in move batch_workers { worker.join_ok() }
+            stand.stop()
+            peer.join_ok()
+            let load = result?
+            assert sizes == (101, 102, 1)
+            assert load.requests == 12 && load.lines == 1 && load.failures == 0 && load.waiting == 0
+            assert stand.counts() == (15, 3)
+        }
+    }
+}

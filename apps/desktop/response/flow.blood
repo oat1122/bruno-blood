@@ -1,0 +1,116 @@
+// An answer that comes as events. They are listed while the server still sends, like the messages of a connection.
+namespace desktop.response
+
+priv struct Flow {
+    /// The answer comes as events.
+    on: bool = false
+    parser: net.decode.Sse = net.decode.Sse.new()
+    list: desktop.response.stream.State = desktop.response.stream.initial()
+    /// The bytes are shown the way they came, in place of the list.
+    raw: bool = false
+}
+
+/// The tab shows an answer whose events still come in, for as long as the server likes.
+pub fn State.flows(s: State, tab: model.Id) -> bool { s.reply(tab) is .Some(r) && r.flow.on && r.stage is .Receiving }
+
+/// The list on screen in a tab: that of its connection, or of an answer that comes as events.
+fn State.listed(s: State, tab: model.Id) -> Option<view desktop.response.stream.State> from { s } {
+    let .Some(r) = s.reply(tab) else { return s.live(tab) }
+    if r.lists() { .Some(r.flow.list) } else { .None }
+}
+
+/// The events are on screen, and not the bytes they are made of.
+fn Reply.lists(r: Reply) -> bool { r.shown is .Response && r.flow.on && !r.flow.raw && r.stage is .Receiving | .Preparing | .Done }
+
+/// Whether an answer comes as events.
+pub fn is_event_stream(head: model.contract.ResponseHead) -> bool {
+    head.status >= 200 && head.status < 300 && head.header("content-type") is .Some(kind) && net.h1.is_event_stream(std.bytes.of_str(kind))
+}
+
+priv fn begin_flow(mut r: Reply, now: u64) {
+    r.flow.on = true
+    desktop.response.stream.begin(mut r.flow.list, r.last.sent.url, now)
+    r.flow.list.phase = .Open
+}
+
+priv fn hear_events(mut r: Reply, bytes: [u8], wall: i64) {
+    if !r.flow.on { return }
+    for e in move r.flow.parser.push(bytes) { list_event(mut r.flow, move e, wall) }
+}
+
+priv fn list_event(mut f: Flow, move e: net.decode.Event, wall: i64) {
+    desktop.response.stream.add(mut f.list, desktop.response.stream.Entry { at: wall, side: .Heard, words: .Text(e.data), name: e.name })
+}
+
+/// No more events come. The last one may lack its empty line, but not when the person or an error cut it off.
+priv fn end_flow(mut r: Reply, wall: i64, failure: Option<model.contract.Failure>) {
+    if !r.flow.on { return }
+    let parser = std.mem.replace(mut r.flow.parser, net.decode.Sse.new())
+    if failure.is_none() { for e in move parser.finish() { list_event(mut r.flow, move e, wall) } }
+    let (side, text): (desktop.response.stream.Side, str) = match failure {
+        .None => (.Note, "จบแล้ว · server ปิดสาย")
+        .Some(why) if why.kind is .Cancelled => (.Note, "หยุดรับแล้ว")
+        .Some(why) => (.Trouble, desktop.response.stream.trouble_of(why))
+    }
+    desktop.response.stream.add(mut r.flow.list, desktop.response.stream.Entry { at: wall, side, words: .Text(text) })
+    r.flow.list.phase = .Ended
+}
+
+priv fn came_as_events(x: model.contract.Exchange) -> bool { x.head is .Some(head) && is_event_stream(head) }
+
+/// An answer from the history, whose events have lost their times. The last one may be in half when the answer was `cut`.
+priv fn list_again(mut r: Reply, cut: bool) {
+    if !came_as_events(r.last) { return }
+    begin_flow(mut r, 0)
+    let bytes = r.arrived.view_of().to_vec()
+    hear_events(mut r, bytes, 0)
+    let failure = r.last.failure.clone()
+    if failure.is_none() && cut { r.flow.parser = net.decode.Sse.new() }
+    end_flow(mut r, 0, failure)
+}
+
+priv fn flow_event(mut s: State, i: u64, move m: desktop.response.stream.Msg, mut c: ui.Cmds<Msg>) {
+    s.turns += 1
+    let child = ui.Cmds.new<desktop.response.stream.Msg>()
+    let action = desktop.response.stream.on(mut s.replies[i].flow.list, move m, s.turns, mut child)
+    child.drain { move effect => c.push(effect.map { move msg => Msg.Stream(move msg) }) }
+    match move action {
+        .None => {}
+        .Copy(text) => s.copied = .Some(move text)
+        .Save { bytes } => s.saves.push(Saving { name: named_for(bytes, "event", ""), bytes })
+        .Prepare { bytes } => s.pending.push(.Prepare { tab: s.replies[i].tab, turn: s.turns, bytes, content_type: "" })
+    }
+}
+
+/// Under this width the buttons of the list get a line of their own.
+priv const LINE: f32 = 420.0
+
+/// The events so far, and what can be done with them.
+priv fn events(s: State, r: Reply, mut v: ui.View<Msg>, t: widget.theme.Theme, room: ui.Size) {
+    let f = r.flow
+    let two = room.w < LINE
+    let small = widget.theme.Theme { row: 30.0, md: 6.0, ..t.clone() }
+    let top = if two { 72.0f32 } else { 36.0 }
+    let look = desktop.response.stream.Layout { theme: t.clone(), size: ui.Size.new(room.w, std.num.max(0.0, room.h - top)), zone: s.earlier.zone, now: s.now }
+    v.row("flow", ui.Box { h: .Fixed(36.0), align: .Center, gap: t.sm }) { mut v =>
+        let count = "${f.list.messages} event"
+        if r.stage is .Receiving {
+            widget.control.button(mut v, small, .{ key: "cancel", label: "หยุดรับ", kind: .Plain, symbol: .Some(.Stop) }, .Cancel)
+            v.text("count", count, v.style(ui.Style { font: t.label(), color: .Some(t.moss) }))
+        } else {
+            v.text("count", count, v.style(ui.Style { font: t.label(), color: .Some(t.ash) }))
+            widget.control.button(mut v, small, .{ key: "raw", label: "ดูแบบดิบ", kind: .Quiet }, .Raw)
+        }
+        v.space()
+        if !two { v.scope("stream", stream_msg) { mut child => desktop.response.stream.tools(f.list, mut child, small) } }
+    }
+    if two { v.row("tools", ui.Box { h: .Fixed(36.0), align: .Center }) { mut v => v.scope("stream", stream_msg) { mut child => desktop.response.stream.tools(f.list, mut child, small) } } }
+    v.scope("stream", stream_msg) { mut child => desktop.response.stream.draw(f.list, mut child, look) }
+}
+
+/// The way back from the bytes to the list.
+priv fn back_to_events(mut v: ui.View<Msg>, t: widget.theme.Theme) {
+    v.row("flow", ui.Box { h: .Fixed(36.0), align: .Center }) { mut v =>
+        widget.control.button(mut v, widget.theme.Theme { row: 30.0, md: 6.0, ..t.clone() }, .{ key: "raw", label: "ดูทีละ event", kind: .Quiet }, .Raw)
+    }
+}

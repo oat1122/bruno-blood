@@ -1,0 +1,110 @@
+// One environment: its file, and the secrets the Keychain holds under its name. Under a new name they are stored before the
+// file says so and the old ones go after it, so whatever stops the app, the file on disk still finds its secrets.
+namespace desktop.catalog
+
+/// What became of one edit. With a problem nothing has changed; a leftover is what did not follow.
+priv struct Outcome { problem: str = "", leftover: str = "" }
+
+priv fn write_environment(folder: str, edit: EnvironmentEdit) -> Outcome needs { model.contract.Files, model.contract.Secrets } {
+    let .Write { path, was, now: asked } = edit else { return Outcome {} }
+    let now = asked.clone()
+    if !path.is_empty() && on_disk("$folder/$path") != .Some(now.source.clone()) {
+        return Outcome { problem: reason(collection.edit.Error.Changed("$folder/$path")) }
+    }
+    let moves = path.is_empty() || was != now.name
+    if moves && taken(folder, now.name) is .Some(problem) { return Outcome { problem } }
+    let old = if path.is_empty() { "" } else { was.clone() }
+    let swaps = match try gather(folder, old, now) { .Ok(found) => found.clone(), .Err(e) => return Outcome { problem: unsaved(e) } }
+    for row in mut now.variables { if row.secret is .Some(.Unsaved(_)) | .Some(.Stored(_)) { row.secret = .Some(.Stored(row.name.clone())) } }
+    let text = try { collection.format.write(.Environment(now.clone()))? } catch { e => return Outcome { problem: reason(.Document(e)) } }
+    let kept = [row.name.clone() for row in now.variables if row.secret.is_some()]
+    let leftover = ""
+    let problem = if moves { settle_in(folder, path, was != now.name, now, swaps, mut leftover) } else {
+        let used = collection.format.secrets_in(now.source)
+        for name in kept { used.push(name.clone()) }
+        let trial = model.contract.SecretKey { folder: folder.clone(), environment: now.name.clone(), name: trial_name(used) }
+        swap_in([.{ path: "$folder/$path", was: now.source.clone(), text }], swaps, trial).problem
+    }
+    if !problem.is_empty() { return Outcome { problem } }
+    let cleared = try {
+        store.secret.forget_environment(folder, now.name, kept)?
+        // A copy of the file may still have the old name, and with it these secrets.
+        if moves && !old.is_empty() && !environments_in(folder, mut model.Ids.new()).list.any({ e => e.name == old }) {
+            store.secret.forget_environment(folder, old, [])?
+        }
+    }
+    if cleared is .Err(e) { leftover = "บันทึกแล้ว แต่รหัสเก่ายังอยู่ในพวงกุญแจ เพราะ${refused(e)}" }
+    Outcome { leftover }
+}
+
+/// Writes an environment under a name that is new, with its secrets. What is there under that name was left behind, but its
+/// file may come back in this very moment, so without ours the Keychain gets it back.
+priv fn settle_in(folder: str, path: str, renamed: bool, now: model.Environment, swaps: Vec<Swap>, mut leftover: str) -> str
+    needs { model.contract.Files, model.contract.Secrets } {
+    let out = Swapped {}
+    if !store_all(swaps, mut out) { return out.problem }
+    out.problem = write_file(folder, path, renamed, now, mut leftover)
+    if !out.problem.is_empty() { take_back(swaps, mut out) }
+    out.problem
+}
+
+/// Why no environment may get this name now.
+priv fn taken(folder: str, name: str) -> Option<str> needs { model.contract.Files, model.contract.Secrets } {
+    let all = environments_in(folder, mut model.Ids.new())
+    if all.list.any({ e => e.name == name }) { return .Some("ยังไม่ได้บันทึก เพราะมี environment ชื่อ $name อยู่แล้ว") }
+    if all.notes.is_empty() { return .None }
+    let keys = match try model.contract.Secrets.keys(folder) { .Ok(found) => found.clone(), .Err(e) => return .Some(unsaved(e)) }
+    if !keys.any({ key => key.environment == name }) { return .None }
+    .Some("ยังไม่ได้บันทึก เพราะพวงกุญแจมีรหัสของ $name อยู่ และอ่าน ${all.notes[0].place} ไม่ได้ จึงไม่รู้ว่าเป็นของไฟล์นั้นหรือไม่")
+}
+
+/// What storing `now` changes in the Keychain. `was` is the name that the environment has on disk. Fails when an old value
+/// cannot be read, because a secret has the name of its variable and so no other place to go to.
+priv fn gather(folder: str, was: str, now: model.Environment) -> Vec<Swap> needs { model.contract.Secrets } fails { model.contract.SecretError } {
+    let swaps: Vec<Swap> = []
+    let there = collection.format.secrets_in(now.source)
+    for row in now.variables {
+        let key = model.contract.SecretKey { folder: folder.clone(), environment: now.name.clone(), name: row.name.clone() }
+        let new: Option<model.Secret> = match row.secret {
+            .Some(.Unsaved(value)) => .Some(value.clone())
+            .Some(.Stored(name)) => {
+                let from = model.contract.SecretKey { folder: folder.clone(), environment: was.clone(), name: name.clone() }
+                if from == key { continue }
+                if was.is_empty() { .None } else { model.contract.Secrets.get(from)? }
+            }
+            // Marked as secret, and nothing typed yet.
+            .Some(.Plain(text)) if text.is_empty() => .None
+            _ => continue
+        }
+        let before = model.contract.Secrets.get(key)?
+        // A variable without a value has none under its new name either, whatever was there before.
+        if new.is_none() && before.is_none() { continue }
+        swaps.push(Swap { new, known: before.is_some() || there.contains(row.name), old: before, key })
+    }
+    swaps
+}
+
+priv fn delete_environment(folder: str, path: str) -> Outcome needs { model.contract.Files, model.contract.Secrets } {
+    let before = environments_in(folder, mut model.Ids.new())
+    if (try collection.edit.delete("$folder/$path")) is .Err(e) { return Outcome { problem: reason(e) } }
+    let .Some(i) = before.paths.find_index({ p => p == path }) else { return Outcome {} }
+    let name = before.list[i].name.clone()
+    if environments_in(folder, mut model.Ids.new()).list.any({ e => e.name == name }) { return Outcome {} }
+    if (try store.secret.forget_environment(folder, name, [])) is .Err(e) {
+        return Outcome { leftover: "ลบ environment แล้ว แต่รหัสของมันยังอยู่ในพวงกุญแจ เพราะ${refused(e)}" }
+    }
+    Outcome {}
+}
+
+priv fn write_file(folder: str, path: str, renamed: bool, now: model.Environment, mut leftover: str) -> str needs { model.contract.Files } {
+    let document: collection.format.Document = .Environment(now.clone())
+    let shelf = "$folder/environments"
+    if path.is_empty() {
+        if !there(shelf) && (try model.contract.Files.make_folder(shelf)) is .Err(e) { return why(e) }
+        return if (try collection.edit.create(shelf, mut document)) is .Err(e) { reason(e) } else { "" }
+    }
+    if (try collection.edit.save("$folder/$path", mut document)) is .Err(e) { return reason(e) }
+    // The name inside the file counts, so one that keeps its old file name is saved all the same.
+    if renamed && (try collection.edit.rename("$folder/$path", now.name, "")) is .Err(e) { leftover = "บันทึกแล้ว แต่ไฟล์ยังชื่อเดิม เพราะ${reason(e)}" }
+    ""
+}

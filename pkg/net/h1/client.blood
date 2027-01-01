@@ -18,8 +18,14 @@ pub struct Outcome {
     pub bytes: u64 = 0
     pub accepted: u64 = 0
     pub times: Times = Times {}
+    /// A response carried both chunked framing and a length. The connection was retired.
+    pub mixed: bool = false
     pub reused: bool = false
+    /// How often the request went out.
+    pub tries: u64 = 0
     pub retried: bool = false
+    /// It went out again because the connection that was kept had closed.
+    pub renewed: bool = false
 }
 
 /// One outstanding send and at most one idle connection, owned by a worker.
@@ -32,9 +38,12 @@ pub struct Client {
     priv pending: [u64; 96]
     priv generation: u64 = 0
     priv id: std.sys.Token = std.sys.Token { raw: 0 }
+    priv upgrade: bool = false
     priv live: bool = false
     priv start: u64 = 0
     priv deadline: u64 = 0
+    /// Longest wait before another look at the stop flag.
+    priv look_ns: u64 = 10_000_000
     priv seen: bool = false
     priv result: Outcome = Outcome {}
 }
@@ -48,6 +57,13 @@ pub fn Client.open(resolver: view net.r#loop.Resolver, stop: view std.sync.Atomi
         events: Vec.with_capacity<std.sys.PollEvent>(std.sys.POLL_BATCH)
         scratch: std.bytes.Bytes.with_capacity(16384)
     }
+}
+
+/// Give the handle that ends a wait at once. Set the stop flag, then wake: the client no longer looks every 10 ms.
+pub fn Client.waker(mut c: Client) -> std.sys.Waker fails { std.sys.IoError } {
+    let waker = c.io.queue.waker(std.sys.WAKE_TOKEN)?
+    c.look_ns = std.u64.MAX
+    move waker
 }
 
 priv fn disconnect(mut c: Client) needs { net.r#loop.Transport } {
@@ -76,7 +92,7 @@ priv fn poll(mut c: Client, until: u64) needs { net.r#loop.Transport } fails { F
     check_time(c)?
     let now = std.perf.now_ns()
     let end = std.num.min(until, c.deadline)
-    let wait = if end > now { std.num.min(end - now, 10_000_000) } else { 0u64 }
+    let wait = if end > now { std.num.min(end - now, c.look_ns) } else { 0u64 }
     net.r#loop.Transport.poll(mut c.io, mut c.events, wait) ?? fail .Poll
     check_time(c)?
 }
@@ -94,35 +110,25 @@ priv fn reusable(mut c: Client, key: net.pool.Key) -> bool needs { net.r#loop.Tr
 priv fn exchange<S: Stream>(mut c: Client, r: Request, mut stream: S) needs { net.r#loop.Transport } fails { Fault } {
     check_time(c)?
     let plan = prepare(r)?
-    c.result.reused = reusable(mut c, r.key)
-    if !c.result.reused {
+    let kept = reusable(mut c, r.key)
+    if !kept {
         disconnect(mut c)
         connect(mut c, r)?
     }
-    let first = try transfer(mut c, Exchange { request: r, plan }, mut stream)
-    if first is .Err(reason) {
-        // Only an idempotent, replayable send racing a stale idle close before any response byte.
-        if !c.result.reused || c.seen || reason != .Disconnected || !idempotent(r.method) || r.body is .Chunks {
-            fail reason
-        }
+    c.set_out(kept)
+    if (try transfer(mut c, Exchange { request: r, plan }, mut stream)) is .Err(why) {
+        // A server may close an idle connection at the moment the request goes out.
+        if !c.again(r, if kept && why == .Disconnected { .Stale } else { .Unknown }) { fail why }
         check_time(c)?
         disconnect(mut c)
-        c.result.retried = true
         connect(mut c, r)?
+        c.set_out(true)
         transfer(mut c, Exchange { request: r, plan }, mut stream)?
     }
 }
 
 /// Send one request and deliver response events synchronously on this worker.
 pub fn Client.send<S: Stream>(mut c: Client, r: Request, mut stream: S) -> Outcome needs { net.r#loop.Transport } {
-    c.start = std.perf.now_ns()
-    c.deadline = limit(c.start, r.timeout_ns)
-    c.result = Outcome {}
-    c.seen = false
-    if (try exchange(mut c, r, mut stream)) is .Err(err) {
-        disconnect(mut c)
-        c.result.fault = .Some(err)
-    }
-    c.result.times.total = std.perf.now_ns() - c.start
-    c.result.clone()
+    c.begin(r.timeout_ns)
+    c.go_on(r, mut stream)
 }

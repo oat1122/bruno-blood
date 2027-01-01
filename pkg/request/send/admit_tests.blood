@@ -1,0 +1,213 @@
+namespace request.send
+
+priv const GOOD: str = "{\"access_token\":\"made-up-token-1\",\"refresh_token\":\"made-up-renew-1\",\"expires_in\":3600}"
+
+priv fn signing(s: Stage, path: str) -> model.Request {
+    let r = asking(s, path)
+    r.auth = model.Auth { mode: .Oauth2, oauth2: model.Oauth2 {
+        grant: .ClientCredentials, token_url: "http://127.0.0.1:${s.port}/token", client_id: "shop"
+        client_secret: .Unsaved(model.Secret.new("made-up-client-key"))
+    } }
+    r
+}
+
+priv fn issued(json: str) -> Vec<Act> { reply("200 OK", "Content-Type: application/json\r\n", json) }
+
+/// A token that a send of `r` finds in the Keychain.
+priv fn plant_token(r: model.Request, json: str, age_ms: i64) -> model.contract.SecretKey needs { model.contract.Secrets, std.sys.Clock } {
+    let scope = request.vars.Scope { unlock: opened }
+    let plan = request.auth.oauth2.plan(r.auth.oauth2, mut scope) ?? request.auth.oauth2.Plan {}
+    let key = request.auth.oauth2.slot(plan, "")
+    let head = model.contract.ResponseHead { status: 200 }
+    let token = request.auth.oauth2.answered(plan, head, json, wall_ms() - age_ms) ?? request.auth.oauth2.Token {}
+    model.contract.Secrets.put(key, token.pack()) ?? {}
+    key
+}
+
+priv fn held(key: model.contract.SecretKey) -> request.auth.oauth2.Token needs { model.contract.Secrets } {
+    let found = try model.contract.Secrets.get(key)
+    let .Ok(.Some(packed)) = found else { return request.auth.oauth2.Token {} }
+    request.auth.oauth2.Token.unpack(packed) ?? request.auth.oauth2.Token {}
+}
+
+test "a token is asked for once, goes into the header and is used again" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let heard = stage(1, Script { connections: [[issued(GOOD), reply("200 OK", "", "one"), reply("200 OK", "", "two")]] }, { s =>
+            let (events, timeline) = whole_events(s, Job { request: signing(s, "/a") })
+            assert events.count({ e => e is .Headers(_) }) == 1 && last(events) is .Finished { .. }
+            assert body_of(events) == "one"
+            assert timeline.exchanges.len() == 2 && timeline.exchanges[0].cause is .Oauth2 && timeline.exchanges[1].cause is .Request
+            let shown = "$timeline"
+            for secret in ["made-up-token-1", "made-up-renew-1", "made-up-client-key"] { assert !shown.contains(secret) }
+            let again = whole_send(s, Job { request: signing(s, "/b") })
+            assert again.timeline.exchanges.len() == 1 && answer_of(again).head.status == 200
+        })?
+        assert heard.len() == 3 && heard[0].starts_with("POST /token ") && heard[0].contains("grant_type=client_credentials")
+        assert heard[1].contains("Authorization: Bearer made-up-token-1\r\n") && heard[2].contains("Authorization: Bearer made-up-token-1\r\n")
+    }
+}
+
+test "sends that start together ask for one token" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let slow = issued(GOOD)
+        slow.insert(0, .Pause(60)) ?? {}
+        let ok = reply("200 OK", "", "")
+        let script = Script { connections: [[slow.clone(), ok.clone(), ok.clone()], [ok.clone(), ok.clone()], [ok.clone(), ok.clone()], [ok.clone(), ok.clone()]] }
+        let heard = stage(4, script, { s =>
+            let ids = [begin_on(s.hub, "", .Whole(Job { request: signing(s, "/$i") })) for i in 0..4]
+            for id in ids { assert last(follow(s.hub, id)) is .Finished { .. } }
+        })?
+        assert heard.count({ h => h.starts_with("POST /token ") }) == 1
+        assert heard.count({ h => h.contains("Authorization: Bearer made-up-token-1") }) == 4
+    }
+}
+
+test "an old token is renewed and keeps its refresh token" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let script = Script { connections: [[issued("{\"access_token\":\"made-up-token-2\"}"), reply("200 OK", "", "")]] }
+        let heard = stage(1, script, { s =>
+            let r = signing(s, "/")
+            r.auth.oauth2.auto_refresh = true
+            let key = plant_token(r, GOOD, 4_000_000)
+            assert answer_of(whole_send(s, Job { request: r })).head.status == 200
+            let kept = held(key)
+            assert kept.get("access_token") == "made-up-token-2" && kept.get("refresh_token") == "made-up-renew-1"
+        })?
+        assert heard[0].contains("grant_type=refresh_token") && heard[0].contains("refresh_token=made-up-renew-1")
+        assert heard[1].contains("Bearer made-up-token-2")
+    }
+}
+
+test "a server that is away does not cost the old token, and one that refuses is asked anew" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let no = reply("400 Bad Request", "Content-Type: application/json\r\n", "{\"error\":\"invalid_grant\"}")
+        let script = Script { connections: [[[.Pause(0)]], [no, issued(GOOD), reply("200 OK", "", "")]] }
+        let heard = stage(1, script, { s =>
+            let r = signing(s, "/")
+            r.auth.oauth2.auto_refresh = true
+            let key = plant_token(r, GOOD, 4_000_000)
+            let broken = failure_of(whole_send(s, Job { request: r.clone() }))
+            assert broken.kind is .SignIn && broken.detail.starts_with("The token was not asked for at 127.0.0.1:${s.port}: The connection")
+            assert held(key).get("access_token") == "made-up-token-1"
+            assert answer_of(whole_send(s, Job { request: r })).head.status == 200
+        })?
+        assert heard.len() == 4 && heard[2].contains("grant_type=client_credentials")
+    }
+}
+
+test "what the server says against a sign-in is shown without the secrets in it" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let no = reply("401 Unauthorized", "Content-Type: application/json\r\n", "{\"error\":\"invalid_client\",\"error_description\":\"no made-up-client-key here\"}")
+        let heard = stage(1, Script { connections: [[no]] }, { s =>
+            let (events, timeline) = whole_events(s, Job { request: signing(s, "/") })
+            assert last(events) is .Failed { failure, .. } && failure.kind is .SignIn && failure.detail == "invalid_client: no <hidden> here"
+            assert endings(events) == 1 && events.count({ e => e is .Headers(_) | .Body(_) }) == 0
+            assert timeline.exchanges.len() == 1 && !"$timeline".contains("made-up-client-key")
+        })?
+        assert heard.len() == 1
+    }
+}
+
+test "a token in the query stays hidden and at home" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let script = Script { connections: [
+            [issued(GOOD), reply("302 Found", "Location: http://localhost:PORT/b?access_token=made-up-token-1&x=1\r\n", "")], [reply("200 OK", "", "")]
+        ] }
+        let heard = stage(1, script, { s =>
+            let r = signing(s, "/a?x=1")
+            r.auth.oauth2.token_place = .Query
+            let done = whole_send(s, Job { request: r })
+            assert answer_of(done).head.status == 200 && !"${done.timeline}".contains("made-up-token-1")
+        })?
+        assert heard[1].starts_with("GET /a?x=1&access_token=made-up-token-1 ") && heard[2].starts_with("GET /b?x=1 ")
+    }
+}
+
+/// Plays the browser: goes back to the address it is told, with what the server would add.
+priv fn come_home(id: model.contract.SendId, s: Stage, answer: str) -> Vec<model.contract.SendEvent> {
+    let out: Vec<model.contract.SendEvent> = []
+    while next_on(s.hub, id) is .Some(event) {
+        if event is .SignIn { address, callback, .. } {
+            let state = address[std.bytes.find(address, 0, address.len(), "&state=") + 7..]
+            answer_on(s.hub, id, "$callback?$answer&state=${state[..std.bytes.find_byte(state, 0, state.len, 38)]}")
+        }
+        out.push(move event)
+    }
+    out
+}
+
+priv fn browsing(s: Stage) -> model.Request {
+    let r = signing(s, "/")
+    r.auth.oauth2.grant = .AuthorizationCode
+    r.auth.oauth2.pkce = true
+    r.auth.oauth2.authorization_url = "http://127.0.0.1:${s.port}/login"
+    r.auth.oauth2.callback_url = "https://made-up.example/back"
+    r
+}
+
+test "an address that the person brings back ends the sign-in" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let heard = stage(1, Script { connections: [[issued(GOOD), reply("200 OK", "", "in")]] }, { s =>
+            let id = begin_on(s.hub, "", .Whole(Job { request: browsing(s), attended: true }))
+            let events = come_home(id, s, "code=made-up-code")
+            assert last(events) is .Finished { .. } && body_of(events) == "in"
+            assert events.any({ e => e is .SignIn { listens, .. } && !listens })
+            assert !"${timeline_on(s.hub, id)}".contains("made-up-code")
+        })?
+        assert heard[0].contains("code=made-up-code") && heard[0].contains("code_verifier=")
+    }
+}
+
+test "without a person nothing waits for a browser" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let _ = stage(1, Script { connections: [] }, { s =>
+            assert failure_of(whole_send(s, Job { request: browsing(s) })).detail.contains("takes a browser")
+        })?
+    }
+}
+
+@timeout(ms: 10000)
+test "a cancel ends a sign-in in the browser, also for the sends that wait behind it" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let _ = stage(3, Script { connections: [] }, { s =>
+            let ids = [begin_on(s.hub, "", .Whole(Job { request: browsing(s), attended: true })) for _ in 0..3]
+            nap(100)
+            let began = std.perf.now_ns()
+            for id in ids { cancel_on(s.hub, id) }
+            for id in ids {
+                let events = follow(s.hub, id)
+                assert endings(events) == 1 && last(events) is .Cancelled { .. }
+            }
+            assert std.perf.now_ns() - began < 100_000_000
+        })?
+    }
+}
+
+test "a token can be asked for without the request, also while the old one is good, and be forgotten" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let newer = "{\"access_token\":\"made-up-token-9\",\"expires_in\":60}"
+        let heard = stage(1, Script { connections: [[issued(newer), reply("200 OK", "", "a"), issued(GOOD), reply("200 OK", "", "b")]] }, { s =>
+            let r = signing(s, "/a")
+            r.auth.oauth2.auto_fetch = false
+            let key = plant_token(r, GOOD, 0)
+            let (events, timeline) = whole_events(s, Job { request: r.clone(), aim: .SignIn })
+            assert events.any({ e => e is .Token { lasts: .Some(ms) } && ms > 50_000 && ms <= 60_000 })
+            assert !events.any({ e => e is .Headers(_) }) && last(events) is .Finished { .. } && timeline.exchanges.len() == 1
+            assert held(key).get("access_token") == "made-up-token-9"
+            assert answer_of(whole_send(s, Job { request: r.clone() })).head.status == 200
+            let (gone, quiet) = whole_events(s, Job { request: r.clone(), aim: .SignOut })
+            assert last(gone) is .Finished { .. } && quiet.exchanges.is_empty() && held(key).get("access_token") == ""
+            r.auth.oauth2.auto_fetch = true
+            assert answer_of(whole_send(s, Job { request: r })).head.status == 200
+        })?
+        assert heard.len() == 4 && heard[1].contains("Bearer made-up-token-9") && heard[3].contains("Bearer made-up-token-1")
+    }
+}
+
+test "asking for a token of a request that signs in another way says so" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let _ = stage(1, Script { connections: [] }, { s =>
+            for aim in [Aim.SignIn, .SignOut] { assert failure_of(whole_send(s, Job { request: asking(s, "/"), aim })).kind is .SignIn }
+        })?
+    }
+}

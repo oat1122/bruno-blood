@@ -1,0 +1,105 @@
+namespace request.grpc
+
+/// Connections that wait for another call, and nanoseconds they wait.
+priv const PLACES: u64 = 16
+priv const PATIENCE: u64 = 30_000_000_000
+
+priv struct Parked { key: net.pool.Key, remote: str, rested: net.grpc.call.Rested }
+
+priv linear struct Board {
+    last: u64 = 0
+    stopped: bool = false
+    calls: Vec<Inbox> = Vec.new_linear<Inbox>()
+    parked: Vec<Parked> = []
+}
+
+/// Shared job queue, resolver, cancellation flags and resting connections for a fixed set of workers.
+pub struct Hub {
+    priv board: std.sync.Mutex<Board>
+    priv jobs: std.sync.Channel<u64>
+    priv flags: Vec<std.sync.Atomic<bool>>
+    priv taken: std.sync.Atomic<u64>
+    priv names: net.r#loop.Resolver
+    /// The home folder, where the tools of AWS keep their profiles.
+    home: str = ""
+}
+
+/// Allocate once, then start count workers and a resolver.
+pub fn Hub.new(count: u64) -> Hub {
+    let flags: Vec<std.sync.Atomic<bool>> = []
+    for _ in 0u64..count { flags.push(std.sync.Atomic.new(false)) }
+    Hub {
+        board: std.sync.Mutex.new(Board {}), jobs: std.sync.Channel.new<u64>(0), flags: move flags
+        taken: std.sync.Atomic.new(0u64), names: net.r#loop.Resolver.new()
+    }
+}
+
+/// End all calls and unblock workers and resolution before joining.
+pub fn Hub.stop(hub: Hub) {
+    let ids = hub.board.with { mut b =>
+        b.stopped = true
+        [x.id for x in b.calls]
+    }
+    for id in ids { cancel_one(hub, id) }
+    hub.jobs.close()
+    hub.names.stop()
+}
+
+/// Free the queues after all workers and readers have returned.
+pub fn Hub.release(move hub: Hub) {
+    let Hub { board, jobs, names, .. } = move hub
+    jobs.release()
+    names.release()
+    let Board { calls, .. } = std.sync.Mutex.into_inner(move board)
+    calls.drain_with { move line => dispose(move line) }
+}
+
+/// Resolve names off the workers.
+pub fn resolve(hub: Hub) needs { std.sys.Dns } { provide { LocalNames } { hub.names.serve() } }
+
+priv layer LocalNames: std.sys.Dns needs { std.sys.Dns } {
+    fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } {
+        if local_name(host) { return ["::1", "127.0.0.1"] }
+        std.sys.Dns.resolve(host)?
+    }
+}
+
+priv fn find(b: Board, id: u64) -> Option<u64> { b.calls.find_index { x => x.id == id } }
+
+/// Keeps a connection for the next call to the same place. Gives back what has no place here.
+priv fn park(hub: Hub, move one: Parked) -> Option<Parked> {
+    hub.board.with { mut b =>
+        if b.stopped { return .Some(move one) }
+        let gone = if b.parked.len() >= PLACES { b.parked.try_remove(0) } else { Option<Parked>.None }
+        b.parked.push(move one)
+        move gone
+    }
+}
+
+priv fn unpark(hub: Hub, key: net.pool.Key) -> Option<Parked> {
+    hub.board.with { mut b =>
+        let i = b.parked.len()
+        while i > 0 {
+            i -= 1
+            if b.parked[i].key == key { return b.parked.try_remove(i) }
+        }
+        .None
+    }
+}
+
+/// One that waited for too long, or any when the hub stops.
+priv fn outdated(hub: Hub, now: u64) -> Option<Parked> {
+    hub.board.with { mut b =>
+        let i = b.parked.find_index({ p => b.stopped || now >= p.rested.since + PATIENCE }) ?? return .None
+        b.parked.try_remove(i)
+    }
+}
+
+/// When the next connection has waited for long enough. `None`: there is none.
+priv fn next_outdated(hub: Hub) -> Option<u64> {
+    hub.board.with { mut b =>
+        let next = std.u64.MAX
+        for p in b.parked { next = std.num.min(next, p.rested.since + PATIENCE) }
+        if next == std.u64.MAX { .None } else { .Some(next) }
+    }
+}

@@ -1,0 +1,221 @@
+// The request as scripts see it, and back. Nothing is filled in yet: scripts see and write `{{variables}}`.
+namespace runner.pipeline
+
+priv fn request_of(job: request.send.Job) -> script.api.http.Request {
+    let r = job.request
+    let auth = request.prepare.effective(r, job.context)
+    let out = script.api.http.Request {
+        method: r.method.text().to_owned(), url: address(r), path_params: r.path_params.clone(), headers: headers(job)
+        body: std.bytes.of_str(content(r.body)), auth: auth.mode, settings: r.settings.clone()
+    }
+    let kind = request.prepare.media(r.body.mode)
+    if !kind.is_empty() && values_of(out.headers, TYPE).is_empty() { out.headers.push(.{ name: TYPE.clone(), value: kind.clone() }) }
+    if signed(auth) is .Some(row) {
+        if auth.mode is .ApiKey { out.api_key_header = row.name.clone() }
+        put(mut out.headers, row)
+    }
+    out
+}
+
+/// All levels in one list, where the closest one counts, then the rows that are switched off.
+priv fn headers(job: request.send.Job) -> Vec<model.Pair> {
+    let levels: Vec<Vec<model.Pair>> = [job.context.collection.defaults.headers.clone()]
+    for f in job.context.folders { levels.push(f.defaults.headers.clone()) }
+    levels.push(job.request.headers.clone())
+    let on: Vec<model.Pair> = []
+    let off: Vec<model.Pair> = []
+    for rows in move levels {
+        for row in move rows {
+            if !fits(row.name) { continue }
+            if row.enabled { put(mut on, row) }
+            else if off.find_index({ old => old.name == row.name }) is .Some(i) { off[i] = move row }
+            else { off.push(move row) }
+        }
+    }
+    on.append_move(move off)
+    on
+}
+
+/// Whether scripts can have a header with this name. One like `{{name}}` stays in the request, and they do not see it.
+priv fn fits(name: str) -> bool {
+    let bytes: [u8] = name
+    for b in bytes {
+        if !std.text.is_ascii_alnum(b) && std.bytes.find_byte("!#$$%&'*+-.^_`|~", 0, 15, b) == 15 { return false }
+    }
+    !name.is_empty() && name.len() <= 1024
+}
+
+priv const TYPE: str = "content-type"
+
+priv fn put(mut rows: Vec<model.Pair>, row: model.Pair) {
+    let known = false
+    for old in mut rows { if is_on(old, row.name) { old.value = row.value.clone(); known = true } }
+    if !known { rows.push(row.clone()) }
+}
+
+priv fn is_on(row: model.Pair, name: str) -> bool { row.enabled && std.text.eq_ignore_ascii_case(row.name, name) }
+
+priv fn values_of(rows: Vec<model.Pair>, name: str) -> Vec<str> { [row.value.clone() for row in rows if is_on(row, name)] }
+
+/// The header of a sign-in that is one before scripts run, as in Bruno. Not one with a secret in it.
+priv fn signed(auth: model.Auth) -> Option<model.Pair> {
+    match auth.mode {
+        .Bearer => if auth.bearer is .Plain(token) { .Some(.{ name: "Authorization", value: "Bearer $token" }) } else { .None }
+        .ApiKey => if auth.api_key.place is .Header && auth.api_key.value is .Plain(key) && !auth.api_key.name.is_empty() {
+            .Some(.{ name: auth.api_key.name.clone(), value: key.clone() })
+        } else { .None }
+        _ => .None
+    }
+}
+
+/// The name of that header, whether scripts see it or not.
+priv fn signs(auth: model.Auth) -> str {
+    match auth.mode {
+        .Bearer => "Authorization"
+        .ApiKey => if auth.api_key.place is .Header { auth.api_key.name.clone() } else { "" }
+        .Wsse => "X-WSSE"
+        _ => ""
+    }
+}
+
+priv fn content(body: model.Body) -> str {
+    match body.mode {
+        .Json => request.prepare.decomment(body.json)
+        .Text => body.text.clone()
+        .Xml => body.xml.clone()
+        .Sparql => body.sparql.clone()
+        .Graphql => {
+            let raw = request.prepare.decomment(body.graphql.variables)
+            let variables = if raw.trim().is_empty() { "{}" } else if (try std.json.Value.parse(raw)) is .Ok(_) { raw } else { std.json.encode(raw) }
+            "{\"query\":${std.json.encode(body.graphql.query)},\"variables\":$variables}"
+        }
+        .Form => std.text.join(["${encoded(row.name)}=${encoded(row.value)}" for row in body.form if row.enabled], "&")
+        .Multipart | .File | .None => ""
+    }
+}
+
+/// Encoded for a form, but for its `{{variables}}`.
+priv fn encoded(text: str) -> str {
+    let out = ""
+    let at = 0u64
+    while at < text.len() {
+        let from = std.bytes.find(text, at, text.len(), "{{")
+        let end = std.num.min(std.bytes.find(text, from, text.len(), "}}") + 2, text.len())
+        std.url.encode_form(mut out, text[at..from])
+        out.push(text[from..end])
+        at = end
+    }
+    out
+}
+
+priv fn omits(r: script.api.http.Request, name: str) -> bool { r.settings.omit_headers.any({ n => std.text.eq_ignore_ascii_case(n, name) }) }
+
+/// Why what a script made of a request cannot be sent.
+priv struct Unfit { message: str }
+
+/// Puts into the job what scripts changed of `given`, and leaves the rest as the person wrote it.
+priv fn write_back(mut job: request.send.Job, given: script.api.http.Request, move got: script.api.http.Request) fails { Unfit } {
+    if !std.bytes.is_valid_utf8(got.body) { fail Unfit { message: "A request body from a script has to be UTF-8 text." } }
+    if got.method != given.method { job.request.method = model.Method.from_text(got.method) }
+    if got.url != given.url { readdress(mut job.request, got.url) }
+    let name = signs(request.prepare.effective(job.request, job.context))
+    // A script that writes or deletes the header of a sign-in takes its place.
+    if !name.is_empty() && (values_of(got.headers, name) != values_of(given.headers, name) || omits(got, name) != omits(given, name)) {
+        job.request.auth = .{ mode: .None }
+    }
+    for row in given.headers {
+        if row.enabled && !got.headers.any({ r => r.enabled && r.name == row.name }) { strike(mut job, row.name) }
+    }
+    for row in got.headers {
+        if row.enabled && !given.headers.any({ r => r.enabled && r.name == row.name && r.value == row.value }) { put(mut job.request.headers, row) }
+    }
+    job.request.settings = got.settings.clone()
+    if got.body == given.body { return }
+    // This mode sends the text as it is, and nothing but a header says what it is.
+    if values_of(headers(job), TYPE).is_empty() {
+        for kind in values_of(got.headers, TYPE) { job.request.headers.push(.{ name: TYPE.clone(), value: kind.clone() }) }
+    }
+    let text = std.text.from_utf8_lossy(got.body)
+    // As rows, so that the values of variables are encoded as well.
+    if got.fields && text.contains("{{") { job.request.body = .{ mode: .Form, form: script.api.http.rows(text) }; return }
+    job.request.body = .{ mode: if text.is_empty() { .None } else { .Text }, text }
+}
+
+/// A body of files or parts looks empty to scripts. One that was asked to be empty has none of them left.
+priv fn drop_parts(mut job: request.send.Job, got: script.api.http.Request) {
+    if got.body.is_empty() && job.request.body.mode is .Multipart | .File { job.request.body = model.Body {} }
+}
+
+priv fn differs(given: script.api.http.Request, got: script.api.http.Request) -> bool {
+    got.method != given.method || got.url != given.url || got.headers != given.headers || got.body != given.body
+}
+
+/// The names in all that scripts wrote anew.
+priv fn names_in(given: script.api.http.Request, state: script.api.http.State) -> Vec<str> {
+    let out: Vec<str> = []
+    let got = state.request
+    if got.url != given.url { note(mut out, got.url) }
+    for row in got.headers {
+        if given.headers.contains(row) { continue }
+        note(mut out, row.name)
+        note(mut out, row.value)
+    }
+    if got.body != given.body && std.bytes.find(got.body, 0, got.body.len(), "{{") < got.body.len() {
+        note(mut out, std.text.from_utf8_lossy(got.body))
+    }
+    for change in state.outcome.changes {
+        match change.value {
+            .Some(.Plain(text)) => note(mut out, text)
+            .Some(.Unsaved(secret)) => out.append_move(request.send.references(secret))
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn note(mut names: Vec<str>, text: str) {
+    if text.contains("{{") { names.append_move(request.send.references(model.Secret.new(text.clone()))) }
+}
+
+/// Takes a header out on every level.
+priv fn strike(mut job: request.send.Job, name: str) {
+    job.context.collection.defaults.headers.retain { row => !is_on(row, name) }
+    for f in mut job.context.folders { f.defaults.headers.retain { row => !is_on(row, name) } }
+    job.request.headers.retain { row => !is_on(row, name) }
+}
+
+/// Up to this size the timeline has the whole body.
+priv const WHOLE: u64 = 65_536
+
+/// What went out, for the scripts that run with the answer: filled in, and with a mask over every secret. `veil` hides more, for
+/// scripts without trust.
+priv fn put_sent(mut r: script.api.http.Request, timeline: model.contract.Timeline, veil: Option<request.send.Veil>) {
+    for e in timeline.exchanges {
+        if !(e.cause is .Request) { continue }
+        r.method = e.sent.method.text().to_owned()
+        r.url = e.sent.url.clone()
+        let headers = e.sent.headers.clone()
+        if e.sent.body_size <= WHOLE { r.body = e.sent.body.clone() }
+        if veil is .Some(v) {
+            r.url = v.text(r.url)
+            headers = v.headers(headers)
+            r.body = v.bytes(r.body)
+        }
+        let rows = [model.Pair { name: known_as(r.headers, h.name), value: h.value.clone() } for h in headers]
+        for row in r.headers {
+            if !row.enabled { rows.push(.{ value: if veil is .Some(v) { v.text(row.value) } else { row.value.clone() }, ..row.clone() }) }
+        }
+        r.headers = move rows
+        return
+    }
+}
+
+/// The name of a header in the letter case that scripts know, whatever case went out.
+priv fn known_as(rows: Vec<model.Pair>, name: str) -> str {
+    let out = name.clone()
+    for row in rows {
+        if row.enabled && row.name == name { return row.name.clone() }
+        if is_on(row, name) { out = row.name.clone() }
+    }
+    out
+}

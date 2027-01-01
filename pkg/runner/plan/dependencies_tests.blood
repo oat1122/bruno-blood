@@ -1,0 +1,128 @@
+namespace runner.plan
+
+test "only GET HEAD OPTIONS overlap by default and explicit labels win" {
+    let methods: Vec<model.Method> = [.Get, .Head, .Options, .Trace, .Post, .Patch, .Delete, .Put, .Connect, .Custom("OTHER")]
+    for i in 0..methods.len() {
+        let r = model.Request { method: methods[i].clone(), url: "http://localhost/" }
+        let job = request.send.Job { request: move r }
+        assert inspect(job, Access {}).together == (i < 3)
+        job.request.parallel = .Together
+        assert inspect(job, Access {}).together
+        job.request.parallel = .Alone
+        assert !inspect(job, Access {}).together
+    }
+}
+
+test "dependencies include nested templates, inherited fields, sign-in and both assertion operands" {
+    let r = model.Request {
+        url: "http://localhost/{{nested}}/:id"
+        path_params: [.{ name: "id", value: "{{path}}" }]
+        query_params: [.{ name: "{{query}}", value: "{{term}}" }]
+        pre_vars: [.{ name: "nested", value: "{{object.id}}" }]
+        body: .{ mode: .Json, json: "{\"a\":\"{{payload}}\"}" }
+        auth: .{ mode: .Bearer, bearer: .Plain("{{token}}") }
+        assertions: [.{ expression: "bru.getVar('last')", value: "{{expected}}" }, .{ expression: "other.id" }]
+        post_vars: [.{ name: "local", local: true }, .{ name: "session", value: "res.status" }]
+    }
+    let job = request.send.Job {
+        request: move r
+        context: .{ folders: [.{ defaults: .{ headers: [.{ name: "{{key}}", value: "{{value}}" }], post_vars: [.{ name: "global" }] } }] }
+    }
+    let n = inspect(job, Access { reads: ["script"], writes: ["made"] })
+    for name in ["nested", "object", "path", "query", "term", "payload", "token", "key", "value", "last", "expected", "other", "script"] {
+        assert n.access.reads.contains(name)
+        assert n.waits_for(Access { writes: [name.clone()] })
+    }
+    assert n.access.writes == ["made", "global", "session"]
+}
+
+test "a cycle terminates, dynamic names wait for all and a timed assertion serializes" {
+    let job = request.send.Job { request: .{
+        url: "http://localhost/{{a}}", pre_vars: [.{ name: "a", value: "{{b}}" }, .{ name: "b", value: "{{a}}" }]
+    } }
+    let n = inspect(job, Access {})
+    assert n.access.reads == ["a", "b"]
+    assert !n.waits_for(Access { writes: ["c"] })
+    job.request.assertions = [.{ expression: "bru.getVar(res.body.key)" }]
+    assert inspect(job, Access {}).waits_for(Access {})
+    job.request.assertions = [.{ expression: "bru.getVar('SESSION'.toLowerCase())" }]
+    assert inspect(job, Access {}).waits_for(Access {})
+    job.request.assertions = [.{ expression: "res.responseTime" }]
+    assert inspect(job, Access {}).timed
+}
+
+test "a computed script read and a hidden reference never bypass previous writers" {
+    let job = request.send.Job { request: .{ url: "http://127.0.0.1/{{name}}" } }
+    assert inspect(job, Access { reads: ["{{lookup}}"] }).waits_for(Access {})
+    job.layers = [.{ level: .Environment, variables: [.{ name: "name", secret: .Some(.Unsaved(model.Secret.new("{{key}}"))) }] }]
+    assert inspect(job, Access {}).waits_for(Access { writes: ["key"] })
+}
+
+test "inherited sign-ins read their own fields, OAuth 2 waits for every earlier send" {
+    let job = request.send.Job { request: .{ url: "http://127.0.0.1/" } }
+    let kinds: Vec<model.Auth> = [
+        .{ mode: .Ntlm, ntlm: .{ domain: "{{alias}}" } }
+        .{ mode: .Oauth1, oauth1: .{ private_key: .File("{{alias}}") } }
+        .{ mode: .AwsV4, aws: .{ region_name: "{{alias}}" } }
+        .{ mode: .EdgeGrid, edge_grid: .{ client_secret: .Plain("{{alias}}") } }
+    ]
+    job.context.environment.variables = [.{ name: "alias", value: "{{key}}" }]
+    for auth in kinds {
+        job.context.collection.defaults.auth = auth.clone()
+        let n = inspect(job, Access {})
+        assert n.access.reads.contains("alias") && n.waits_for(Access { writes: ["key"] })
+        assert !n.waits_for(Access { writes: ["other"] })
+    }
+    job.request.auth.mode = .Oauth2
+    let oauth = inspect(job, Access {})
+    assert oauth.waits_for(Access {}) && !oauth.together
+}
+
+test "a PFX path and domain read nested names, disabled certificates and blank captures are ignored" {
+    let job = request.send.Job { request: .{ url: "https://127.0.0.1/", post_vars: [.{ name: "  ", value: "res.responseTime" }] } }
+    job.context.collection.config.certificates = [
+        .{ domain: "{{host}}", files: .Pfx("{{alias}}") }, .{ domain: "x", files: .Pfx("{{off}}"), enabled: false }
+    ]
+    job.context.environment.variables = [.{ name: "alias", value: "{{path}}" }]
+    let n = inspect(job, Access {})
+    assert n.access.reads.contains("host") && n.access.reads.contains("path")
+    assert !n.waits_for(Access { writes: ["off"] }) && !n.timed && n.access.writes.is_empty()
+}
+
+priv fn waits_for_all(job: request.send.Job) -> bool { inspect(job, Access {}).waits_for(Access { writes: ["another"] }) }
+
+test "a sign-in or a secret with a known name does not wait for every earlier request" {
+    let token = model.Sensitive.Plain("{{token}}")
+    let login = model.Login { username: "fixture", password: token.clone() }
+    let kinds: Vec<(str, model.Auth)> = [
+        ("bearer", .{ mode: .Bearer, bearer: token.clone() })
+        ("basic", .{ mode: .Basic, basic: login.clone() })
+        ("api_key", .{ mode: .ApiKey, api_key: .{ name: "X-Key", value: token.clone() } })
+        ("digest", .{ mode: .Digest, digest: login.clone() })
+        ("wsse", .{ mode: .Wsse, wsse: login.clone() })
+    ]
+    let typed = request.send.Job { request: .{ url: "http://127.0.0.1/", headers: [.{ name: "Authorization", value: "Bearer {{token}}" }] } }
+    assert !waits_for_all(typed)
+    let late: Vec<str> = []
+    for kind in kinds {
+        let job = request.send.Job { request: .{ url: "http://127.0.0.1/", auth: kind.1.clone() } }
+        assert inspect(job, Access {}).waits_for(Access { writes: ["token"] })
+        if waits_for_all(job) { late.push(kind.0.clone()) }
+    }
+    let secret = request.send.Job { request: .{ url: "http://127.0.0.1/", headers: [.{ name: "X-Key", value: "{{key}}" }] } }
+    secret.context.environment = .{ name: "local", variables: [.{ name: "key", secret: .Some(.Stored("key")) }] }
+    if waits_for_all(secret) { late.push("secret") }
+    std.test.assert_eq_str("waits for all", std.text.join(late, " "), "")
+}
+
+test "the client certificate of the collection waits for the variables in it" {
+    let job = request.send.Job { request: .{ url: "https://127.0.0.1/" } }
+    job.context.collection.config.certificates = [.{ domain: "127.0.0.1", files: .Pem { cert: "{{cert}}", key: "{{key}}" }, passphrase: .Plain("{{pass}}") }]
+    let missed = [name.clone() for name in ["cert", "key", "pass"] if !inspect(job, Access {}).waits_for(Access { writes: [name.clone()] })]
+    std.test.assert_eq_str("missed", std.text.join(missed, " "), "")
+}
+
+test "a captured row without a name, which takes nothing, does not end the overlap of the whole run" {
+    let job = request.send.Job { request: .{ url: "http://127.0.0.1/", post_vars: [.{ name: "", value: "" }] } }
+    assert !inspect(job, Access {}).access.opaque
+}

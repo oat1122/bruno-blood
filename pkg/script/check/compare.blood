@@ -1,0 +1,124 @@
+namespace script.check
+
+/// The right side of an assertion with everything filled in.
+priv struct Operand {
+    value: Option<std.json.Value>
+    /// How it was written, for operators that compare text.
+    text: str
+    /// It was written as a number, without quotes.
+    number: bool = false
+}
+
+/// A bare word is text, a number is a number unless JavaScript could not hold it, and `${…}` in it is evaluated.
+priv fn operand(k: Known, written: str) -> Operand fails { Problem } {
+    let text = std.text.trim_view(written)
+    if text.is_empty() { return Operand { value: .Some(.Str { value: "" }), text: "" } }
+    if text == "undefined" { return Operand { value: .None, text: "undefined" } }
+    if text == "true" || text == "false" || text == "null" { return Operand { value: .Some(std.json.Value.parse(text) ?? .Null), text: text.to_owned() } }
+    let first = text.byte(0)
+    if (first == '"' || first == '\'') && text.len() > 1 && text.byte(text.len() - 1) == first {
+        let inside = text[1..text.len() - 1].clone()
+        return Operand { value: .Some(.Str { value: inside.clone() }), text: inside }
+    }
+    let n = read_number(text)
+    if n.is_some() || exact(text).is_some() {
+        let value = if n is .Some(n) && is_held(n) { std.json.Value.from_f64(n) } else { std.json.Value.Str { value: text.to_owned() } }
+        return Operand { value: .Some(value), text: text.to_owned(), number: true }
+    }
+    let full = fill_in(k, text)?
+    Operand { value: .Some(.Str { value: full.clone() }), text: full }
+}
+
+/// The operand for a person. A number that JavaScript would round is shown as it was written.
+priv fn wanted(right: Operand) -> str {
+    let rounded = right.number && right.value is .Some(.Number { value }) && compare(value.text, right.text) != 0
+    if rounded { right.text.clone() } else { show(right.value) }
+}
+
+priv fn fill_in(k: Known, text: str) -> str fails { Problem } {
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let next = std.bytes.find(text, at, text.len(), "\u{24}{")
+        out.push(unescape(text[at..next]))
+        if next == text.len() { break }
+        let end = bracket_end(text, next + 1) ?? { fail .Broken("วงเล็บไม่ปิด") }
+        let inside = text[next + 2..end - 1].clone()
+        if std.text.trim_view(inside).is_empty() { fail .Broken("ใน \u{24}{} ไม่มีอะไร") }
+        out.push(text_of(evaluate(k, inside)?))
+        at = end
+    }
+    out
+}
+
+/// `===` of JavaScript. Two lists or objects are never the same one.
+priv fn same(a: Option<std.json.Value>, b: Option<std.json.Value>) -> bool {
+    let .Some(x) = a else { return b.is_none() }
+    let .Some(y) = b else { return false }
+    if x.is_array() || x.is_object() || x.kind() != y.kind() { return false }
+    if x is .Number { value: one } && y is .Number { value: other } { return compare(one.text, other.text) == 0 }
+    x == y
+}
+
+/// `same`, with the number as it was written.
+priv fn equals(left: Option<std.json.Value>, right: Operand) -> bool {
+    if right.number && left is .Some(.Number { value }) { return compare(value.text, right.text) == 0 }
+    same(left, right.value)
+}
+
+/// Below 0, 0 or above it as the answer is smaller, equal or larger.
+priv fn order(left: Option<std.json.Value>, right: Operand, side: str) -> i32 fails { Problem } {
+    let .Some(value) = left else { fail .Broken("ค่าที่ได้ ไม่มีค่า") }
+    let .Number { value: got } = value else { fail .Broken("ค่าที่ได้ คือ ${show(left)} ไม่ใช่ตัวเลข") }
+    if right.value.is_none() { fail .Broken("$side ไม่มีค่า") }
+    if !right.number { fail .Broken("$side คือ ${show(right.value)} ไม่ใช่ตัวเลข") }
+    compare(got.text, right.text)
+}
+
+priv fn has(left: Option<std.json.Value>, right: Operand) -> bool fails { Problem } {
+    let .Some(value) = left else { fail .Broken("ไม่มีค่า") }
+    if value.as_str_view() is .Some(text) { return text.contains(right.text) }
+    if !value.is_array() { fail .Broken("ได้ ${show(left)} ซึ่งไม่ใช่ข้อความหรือรายการ") }
+    for i in 0..value.len() { if equals(value.at_view(i).cloned(), right) { return true } }
+    false
+}
+
+priv fn is_blank(left: Option<std.json.Value>) -> bool fails { Problem } {
+    let .Some(value) = left else { fail .Broken("ไม่มีค่า") }
+    if !(value.is_str() || value.is_array() || value.is_object()) { fail .Broken("ได้ ${show(left)} ซึ่งไม่ใช่ข้อความ รายการ หรือ object") }
+    value.is_str() && value.as_str() == .Some("") || !value.is_str() && value.len() == 0
+}
+
+/// Operators that take one value on the right, or none.
+priv fn holds(op: model.Operator, left: Option<std.json.Value>, right: Operand) -> bool fails { Problem } {
+    match op {
+        .Eq => equals(left, right)
+        .Neq => !equals(left, right)
+        .Gt => order(left, right, "ค่าที่คาดไว้")? > 0
+        .Gte => order(left, right, "ค่าที่คาดไว้")? >= 0
+        .Lt => order(left, right, "ค่าที่คาดไว้")? < 0
+        .Lte => order(left, right, "ค่าที่คาดไว้")? <= 0
+        .Contains => has(left, right)?
+        .NotContains => !has(left, right)?
+        .Length => {
+            let .Some(value) = left else { fail .Broken("ไม่มีค่า") }
+            let .Some(n) = length_of(value) else { fail .Broken("ได้ ${show(left)} ซึ่งไม่มีความยาว") }
+            if right.number && compare("$n", right.text) == 0 { true } else { fail .Broken("ยาว $n") }
+        }
+        .StartsWith => left is .Some(.Str { value }) && value.starts_with(right.text)
+        .EndsWith => left is .Some(.Str { value }) && value.ends_with(right.text)
+        .IsEmpty => is_blank(left)?
+        .IsNotEmpty => !is_blank(left)?
+        .IsNull => left is .Some(.Null)
+        .IsUndefined => left.is_none()
+        .IsDefined => left.is_some()
+        .IsTruthy => left is .Some(.Bool { value: true })
+        .IsFalsy => left is .Some(.Bool { value: false })
+        .IsJson => left is .Some(.List { .. }) || left is .Some(.Object { .. })
+        .IsNumber => left is .Some(.Number { .. })
+        .IsString => left is .Some(.Str { .. })
+        .IsBoolean => left is .Some(.Bool { .. })
+        .IsArray => left is .Some(.List { .. })
+        .In | .NotIn | .Between | .Matches | .NotMatches => false
+    }
+}

@@ -1,0 +1,186 @@
+// What other programs do to the files of the open collection. Unsaved edits never give way without a word.
+namespace desktop.shell
+
+/// The two ways out when a file changed under unsaved edits.
+@derive(Copy, Eq)
+pub enum Side { Mine, Theirs }
+
+/// Asks a worker for the state of the disk, now or as soon as the window's own work on it is done.
+priv fn look(mut s: State) {
+    if s.workspace.folder.is_empty() { return }
+    s.stale = true
+    if s.looking || working(s) { return }
+    s.stale = false
+    s.looking = true
+    let items = s.tree.items.clone()
+    let opened: Vec<desktop.catalog.Opened> = []
+    for tab in s.tabs.opened {
+        let .Some(i) = document(s, tab.id) else { continue }
+        opened.push(.{ id: tab.id, path: tab.path.clone(), api: s.documents[i].api.clone(), lua: s.documents[i].lua.clone() })
+        // A file that comes back is still the one in the tab.
+        if s.tree.item(tab.id).is_none() {
+            let path = if tab.settings { std.path.parent(tab.path) ?? "" } else { tab.path.clone() }
+            items.push(.{ id: tab.id, name: tab.name.clone(), kind: kind_of(tab), path })
+        }
+    }
+    s.pending.push(.Look { folder: s.workspace.folder.clone(), items, opened, ids: s.ids.split(10000000) })
+}
+
+/// A collection without a name goes by the one of its folder.
+priv fn title_of(c: model.Collection, folder: str) -> str {
+    if !c.name.is_empty() { c.name.clone() } else { std.path.file_name(folder) ?? "Collection" }
+}
+
+/// Whether the disk is about to change by our own hand.
+priv fn working(s: State) -> bool { s.loading != 0 || is_writing(s) }
+
+priv fn seen(mut s: State, folder: str, move now: desktop.catalog.Seen, mut c: ui.Cmds<Msg>) {
+    s.looking = false
+    if folder != s.workspace.folder { return }
+    // What was seen may be out of date by the time our own work is done.
+    if working(s) { s.stale = true; return }
+    if !now.problem.is_empty() { c.send(.Notice(.Show(.Error(now.problem.clone())))); return }
+    if now.info is .Some(info) && (info.source != s.workspace.collection.source || info.defaults.script.lua != s.workspace.collection.defaults.script.lua) {
+        let (id, names) = (s.workspace.collection.id, differing(s.workspace.collection.defaults.pre_vars, info.defaults.pre_vars))
+        overrule(mut s, id, names)
+        s.workspace.collection = model.Collection { id, ..info.clone() }
+        now.items[0].name = title_of(info, folder)
+    }
+    if s.tree.items != now.items {
+        desktop.sidebar.replace(mut s.tree, now.items.clone())
+        desktop.runner.outdate(mut s.runner)
+        if s.runner.wants_list() { list_requests(mut s) }
+    }
+    environments_seen(mut s, OWN, now.environments)
+    s.workspace.shelves[OWN].local = now.local.clone()
+    workspace_seen(mut s, now.around)
+    let stuck = s.documents.any({ doc => doc.outside.is_some() })
+    for i in 0..s.documents.len() { s.documents[i].outside = .None }
+    for there in now.outside { meet(mut s, there) }
+    follow_items(mut s, Set.new<model.Id>())
+    // An edit that waited for a decision may save itself when there is nothing left to decide.
+    if stuck && s.save_at.is_none() { save_later(mut s) }
+    tell_names(mut s)
+    refresh_parents(mut s)
+}
+
+/// An untouched request takes over what is in its file. An edited one keeps its edits until the person decides.
+priv fn meet(mut s: State, there: desktop.catalog.Outside) {
+    let (.Some(at), .Some(i)) = (s.tabs.find(there.id), document(s, there.id)) else { return }
+    if is_touched(s, there.id) || (there.request.is_none() && !there.gone) { s.documents[i].outside = .Some(there.clone()) }
+    else if !there.gone { take_theirs(mut s, there) }
+    else if s.tabs.opened[at].settings { shut(mut s, there.id) }
+}
+
+/// Reads the environments again, unless they are being edited.
+priv fn environments_seen(mut s: State, which: u64, now: desktop.catalog.Environments) {
+    let before = [e.source.clone() for e in s.workspace.shelves[which].list]
+    if s.paged == which && s.environments.is_dirty() || (now.paths == s.workspace.shelves[which].files && [e.source.clone() for e in now.list] == before) { return }
+    let _ = take_environments(mut s, which, now.list, now.paths, [], false)
+    if s.environments.open && s.paged == which { lay_out(mut s) }
+}
+
+/// Brings the tabs in line with the tree. A tab whose file is gone closes, unless it holds edits that nobody gave up.
+/// `deleted`: what went by our own hand.
+priv fn follow_items(mut s: State, deleted: Set<model.Id>) {
+    let gone: Vec<model.Id> = []
+    for at in 0..s.tabs.opened.len() {
+        let id = s.tabs.opened[at].id
+        if s.tree.item(id) is .Some(item) {
+            let (path, name, seq) = (desktop.catalog.file_path(item), item.name.clone(), item.seq)
+            s.tabs.opened[at].path = path
+            s.tabs.opened[at].name = name
+            if document(s, id) is .Some(i) { s.documents[i].editor.document.seq = seq }
+            continue
+        }
+        if is_touched(s, id) && document(s, id) is .Some(i) && !(deleted.contains(id) && is_let_go(s.documents[i])) {
+            // The person decides again whether there is a file.
+            forget_saves(mut s, id, s.documents[i].edits)
+            s.documents[i].closing = .None
+            if !s.documents[i].api.is_empty() { s.documents[i].outside = .Some(.{ id, gone: true }) }
+        } else { gone.push(id) }
+    }
+    for id in gone { shut(mut s, id) }
+}
+
+/// The item and everything in it.
+priv fn within(s: State, id: model.Id) -> Set<model.Id> {
+    let out = Set.new<model.Id>()
+    let _ = out.insert(id)
+    // Parents come before what is in them.
+    for item in s.tree.items { if out.contains(item.parent) { let _ = out.insert(item.id) } }
+    out
+}
+
+priv fn take_theirs(mut s: State, there: desktop.catalog.Outside) {
+    let (.Some(at), .Some(i), .Some(request)) = (s.tabs.find(there.id), document(s, there.id), there.request.clone()) else { return }
+    let method = request.method.clone()
+    let kind = request.kind
+    let now = move request
+    now.id = there.id
+    now.seq = s.documents[i].editor.document.seq
+    // The file may be of another kind now, and so is its tab then.
+    if s.tree.item(there.id) is .Some(item) { s.tabs.opened[at].text_file = text_file_of(item.kind) }
+    let section = s.documents[i].editor.tab
+    let editor = desktop.request.http.initial(move now, s.ids.split(ROOM))
+    desktop.request.http.show(mut editor, section)
+    s.documents[i].editor = move editor
+    if s.tabs.opened[at].settings {
+        attach_settings(mut s, there.id, there.extra.clone())
+        desktop.request.http.show(mut s.documents[i].editor, section)
+    }
+    else if !s.tabs.opened[at].is_request() { desktop.request.http.as_text_file(mut s.documents[i].editor, s.tabs.opened[at].text_file) }
+    s.documents[i].api = there.api.clone()
+    s.documents[i].lua = there.lua.clone()
+    s.documents[i].outside = .None
+    s.documents[i].edits += 1
+    s.tabs.opened[at].method = move method
+    s.tabs.opened[at].kind = kind
+    s.tabs.opened[at].dirty = false
+    tell_known(mut s, there.id)
+}
+
+/// The person chose between the edits and the file. Keeping the edits lets the next save replace the file.
+priv fn side(mut s: State, id: model.Id, choice: Side) {
+    let .Some(i) = document(s, id) else { return }
+    let .Some(there) = s.documents[i].outside.clone() else { return }
+    if choice is .Theirs {
+        forget_saves(mut s, id, s.documents[i].edits)
+        if there.gone { shut(mut s, id) } else { take_theirs(mut s, there); inherit(mut s, id) }
+        return
+    }
+    s.documents[i].api = there.api.clone()
+    s.documents[i].lua = there.lua.clone()
+    s.documents[i].outside = .None
+    // With nothing but an unread line the request still differs from its file from now on.
+    edited(mut s, id)
+}
+
+priv const STRIP: f32 = 40.0
+
+/// Whether the file is of another kind than its tab, an app where a request was for example.
+priv fn is_turned(s: State, id: model.Id) -> bool {
+    s.tree.item(id) is .Some(item) && s.tabs.find(id) is .Some(at) && s.tabs.opened[at].text_file != text_file_of(item.kind)
+}
+
+/// Says over the request what happened to its file, and offers both ways out.
+priv fn strip(s: State, there: desktop.catalog.Outside, dirty: bool, mut v: ui.View<Msg>, t: widget.theme.Theme) {
+    let style = v.style(ui.Style { bg: .Some(t.clot), pad: ui.Insets.xy(t.md, 0.0) })
+    v.row("outside", ui.Box { h: .Fixed(STRIP), gap: t.sm, align: .Center, style }) { mut v =>
+        let text = if there.gone { "ไฟล์นี้ถูกลบไปแล้ว แต่ที่แก้ไว้ยังอยู่" }
+            else if is_turned(s, there.id) { "ไฟล์นี้ถูกเปลี่ยนเป็นไฟล์ชนิดอื่นจากนอกแอป" }
+            else if there.request.is_none() { "ไฟล์นี้ถูกแก้จากนอกแอปและอ่านไม่ได้ · ${there.problem}" }
+            else { "ไฟล์นี้ถูกแก้จากนอกแอปหลังจากที่เริ่มแก้ในนี้" }
+        v.text("what", text, v.style(ui.Style { font: t.label(), color: .Some(t.bone) }))
+        v.space()
+        let id = there.id
+        if there.gone || there.request.is_some() {
+            widget.control.button(mut v, t, widget.control.Button { key: "theirs", label: if there.gone { "ปิดแท็บ" } else { "ใช้ไฟล์บนดิสก์" } }, .Side { id, choice: .Theirs })
+        }
+        if dirty { widget.control.button(mut v, t, widget.control.Button { key: "mine", label: "เก็บที่ฉันแก้ไว้", kind: .Primary }, .Side { id, choice: .Mine }) }
+    }
+}
+
+priv fn strip_height(s: State, id: model.Id) -> f32 {
+    if document(s, id) is .Some(i) && s.documents[i].outside.is_some() { STRIP } else { 0.0 }
+}

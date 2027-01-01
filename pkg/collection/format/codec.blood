@@ -1,0 +1,167 @@
+// One walk over a document that reads it, writes its changes, or renumbers its rows, so reading and writing cannot
+// drift apart. The walk visits sections and keys in the order a new file has them.
+namespace collection.format
+
+@derive(Copy, Eq)
+priv enum Mode {
+    /// Fill the document from the file.
+    Read
+    /// Turn what differs from the file into edits. The document is only read.
+    Write
+    /// Take the places of the rows from the file that was just written.
+    Settle
+    /// Forget ids and places, so every row counts as new.
+    Fresh
+}
+
+/// A section that the file does not have yet.
+priv struct Pending {
+    visit: u32
+    text: str
+}
+
+/// The file, or one repeatable section with its parts.
+priv struct Scope {
+    /// What the names of its sections start with, e.g. `example.`.
+    prefix: str = ""
+    /// Its sections, `first` being its head. Equal numbers mean it is new.
+    first: u64 = 0
+    last: u64 = 0
+    pending: Vec<Pending> = []
+    edits: Vec<Edit> = []
+    /// Sections that go away, as ranges of section numbers.
+    gone: Vec<(u64, u64)> = []
+    /// The section being visited, or `None` when the file does not have it.
+    at: Option<u64> = .None
+    name: str = ""
+    /// Where the next new key goes.
+    cursor: u32 = 0
+    /// The lines of a section that the file does not have.
+    lines: str = ""
+    /// Where the edits of this section start in `edits`.
+    mark: u64 = 0
+    removed: u32 = 0
+    added: u32 = 0
+    /// Something is left of a removed row, such as a comment.
+    remains: bool = false
+}
+
+priv struct Codec {
+    mode: Mode
+    src: str
+    doc: Doc
+    ids: model.Ids
+    nl: str = "\n"
+    /// The file does not exist yet.
+    new: bool = false
+    environment: bool = false
+    request: model.RequestKind = .Http
+    here: Scope = Scope {}
+    /// When each section was visited; 0 is never.
+    visits: Vec<u32> = []
+    visit: u32 = 0
+    /// A value holds CRLF, which a file with CRLF line endings cannot keep.
+    needs_lf: bool = false
+    failure: Option<WriteError> = .None
+    /// What `take_secrets` or `rename_secrets` is doing, in mode `Fresh`.
+    renaming: Option<Renaming> = .None
+}
+
+priv fn text_of(c: Codec, s: model.Span) -> view str from { c } { s.text(c.src) }
+
+/// The section called `name` in the scope, or one after it.
+priv fn is_named(c: Codec, section: u64, name: str) -> bool {
+    let full = text_of(c, c.doc.sections[section].name)
+    let prefix = c.here.prefix
+    full.len() == prefix.len() + name.len() && full.starts_with(prefix) && full.ends_with(name)
+}
+
+/// The keys at the top of the file or of a repeatable section.
+priv fn open_head(mut c: Codec) {
+    let new = c.here.first == c.here.last
+    start_section(mut c, if new { Option.None } else { Option.Some(c.here.first) })
+}
+
+/// Goes to the section `name`; false when there is nothing to do there. Each `open` that is true needs a `close`.
+priv fn open(mut c: Codec, name: str) -> bool {
+    if c.mode is .Fresh {
+        c.here.name = name.clone()
+        return true
+    }
+    let found: Option<u64> = .None
+    for i in c.here.first + 1..std.num.max(c.here.last, c.here.first + 1) {
+        if c.visits[i] == 0 && is_named(c, i, name) {
+            found = .Some(i)
+            break
+        }
+    }
+    if found is .None && !(c.mode is .Write) { return false }
+    c.here.name = name.clone()
+    start_section(mut c, found)
+    true
+}
+
+priv fn start_section(mut c: Codec, found: Option<u64>) {
+    c.visit += 1
+    c.here.at = found
+    c.here.lines = ""
+    c.here.mark = c.here.edits.len()
+    c.here.removed = 0
+    c.here.added = 0
+    c.here.remains = false
+    if found is .Some(i) {
+        c.visits[i] = c.visit
+        c.here.cursor = c.doc.sections[i].head_end
+    }
+}
+
+priv fn close(mut c: Codec) {
+    if c.mode is .Fresh { c.here.name = "" }
+    if !(c.mode is .Write) { return }
+    let .Some(i) = c.here.at else {
+        if !c.here.lines.is_empty() {
+            let head = "[${c.here.prefix}${c.here.name}]${c.nl}"
+            head.push(c.here.lines)
+            c.here.pending.push(Pending { visit: c.visit, text: head })
+        }
+        return
+    }
+    let s = c.doc.sections[i]
+    let empty = c.here.removed > 0 && c.here.removed == s.units && c.here.added == 0
+    if !empty || s.loose || s.commented || c.here.remains { return }
+    c.here.edits.truncate(c.here.mark)
+    c.here.gone.push((i, i + 1))
+}
+
+priv fn edit(mut c: Codec, start: u32, end: u32, kind: EditKind, move text: str) {
+    c.here.edits.push(Edit { start, end, kind, text })
+}
+
+/// Adds lines after the key that was visited last.
+priv fn add_lines(mut c: Codec, move text: str) {
+    c.here.added += 1
+    if c.here.at is .None && !c.here.name.is_empty() { c.here.lines.push(text) }
+    else { edit(mut c, c.here.cursor, c.here.cursor, .After, text) }
+}
+
+priv fn units_here(c: Codec) -> (u64, u64) {
+    let .Some(i) = c.here.at else { return (0, 0) }
+    let s = c.doc.sections[i]
+    (s.first.to_u64(), (s.first + s.units).to_u64())
+}
+
+/// Text that follows `:` or `@word`: nothing, the text itself, or the text between fences.
+priv fn spelled(mut c: Codec, text: str, exact: bool) -> str {
+    if text.is_empty() { return "" }
+    if !exact && !needs_fence(text) { return text.clone() }
+    if c.nl != "\n" && text.contains("\r\n") { c.needs_lf = true }
+    fence_text(text, c.nl)
+}
+
+/// The text of a value in the file.
+priv fn value_of(c: Codec, line: Line) -> str {
+    let text = text_of(c, line.value).to_owned()
+    if line.fenced && c.doc.crlf { text.replace("\r\n", "\n") } else { text }
+}
+
+priv fn refuse(mut c: Codec, move error: WriteError) { if c.failure is .None { c.failure = .Some(move error) } }

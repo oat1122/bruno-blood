@@ -1,0 +1,163 @@
+namespace request.cookie
+
+/// Handle for one send, valid until the runner discards or merges it.
+@derive(Copy, Eq)
+pub struct Snapshot { priv id: u64 }
+
+/// What to do with a completed send's private writes.
+@derive(Copy)
+pub enum Decision { Merge, Ordered, Discard }
+
+priv struct Visit { to: Place, at: i64 }
+
+@derive(Copy)
+priv struct Settlement { decision: Decision, now: i64 }
+
+priv enum Action {
+    Read { to: Place, at: i64, sent: str }
+    Write(Receipt)
+}
+
+priv struct Branch {
+    key: Snapshot
+    saved: Vec<(str, Vec<Cookie>)> = []
+    steps: Vec<Action> = []
+    changes: bool = false
+    rotates: bool = false
+}
+
+priv fn begin(mut s: Shelves) -> Snapshot {
+    s.last += 1
+    let key = Snapshot { id: s.last }
+    s.views.push(.{ key })
+    key
+}
+
+// A redirect can visit a site nobody knew about when the send started.
+priv fn preserve(mut s: Shelves, site: str) {
+    if s.views.is_empty() { return }
+    let old = s.sites.get_view(site)
+    for i in 0..s.views.len() {
+        if !s.views[i].saved.any({ p => p.0 == site }) {
+            s.views[i].saved.push((site.clone(), if old is .Some(rows) { rows.to_owned() } else { [] }))
+        }
+    }
+}
+
+priv fn project(s: Shelves, sites: Vec<str>, saved: Vec<(str, Vec<Cookie>)>) -> Shelves {
+    let out = Shelves { position: s.position }
+    for name in sites {
+        if saved.find_index({ p => p.0 == name }) is .Some(i) {
+            out.give(name.clone(), saved[i].1.clone())
+        } else if s.sites.get_view(name) is .Some(rows) { out.give(name.clone(), rows.to_owned()) }
+    }
+    out
+}
+
+priv fn read(mut s: Shelves, key: Snapshot, move visit: Visit) -> str {
+    let Visit { to, at } = move visit
+    let .Some(i) = s.views.find_index({ v => v.key == key }) else { return "" }
+    let v = s.views[i]
+    let sent = ""
+    if s.count > 0 || !v.saved.is_empty() || !v.steps.is_empty() {
+        let sites = endings(to.host)
+        let jar = project(s, sites, v.saved)
+        for step in v.steps {
+            if step is .Write(answer) && sites.contains(site_of(answer.from.host)) { jar.install(answer, answer.at) }
+            if step is .Read { to: prior, at: when, sent: old } && !old.is_empty() { let _ = jar.line(prior, when) }
+        }
+        if jar.count > 0 { sent = jar.line(to, at) }
+    }
+    s.views[i].steps.push(.Read { to, at, sent: sent.clone() })
+    sent
+}
+
+/// The cookies that a view has for `to`, or all of them.
+priv fn seen(s: Shelves, key: Option<Snapshot>, to: Option<Place>, now: i64) -> Vec<Cookie> {
+    let all: Vec<Cookie> = []
+    let view_at: Option<u64> = if key is .Some(k) { s.views.find_index({ v => v.key == k }) } else { .None }
+    let sites = if to is .Some(place) { endings(place.host) } else { every_site(s, view_at) }
+    if view_at is .Some(i) {
+        let jar = project(s, sites, s.views[i].saved)
+        for step in s.views[i].steps {
+            if step is .Write(answer) && sites.contains(site_of(answer.from.host)) { jar.install(answer, answer.at) }
+        }
+        all = jar.aged(now)
+    } else { for name in sites { if s.sites.get_view(name) is .Some(rows) { all.append_cloned(rows) } } }
+    all.retain { c => if to is .Some(place) { fits(c, place, now) } else { !expired(c, now) } }
+    all.sort_by { (a: Cookie, b: Cookie) -> std.Ordering => std.Ord.cmp((b.path.len(), a.created, a.position), (a.path.len(), b.created, b.position)) }
+    for c in mut all { c.used = 0; c.position = 0 }
+    all
+}
+
+priv fn every_site(s: Shelves, view_at: Option<u64>) -> Vec<str> {
+    let out: Vec<str> = []
+    s.sites.for_each({ name, _ => out.push(name.clone()) })
+    let .Some(i) = view_at else { return out }
+    for (name, _) in s.views[i].saved { if !out.contains(name) { out.push(name.clone()) } }
+    for step in s.views[i].steps {
+        if step is .Write(answer) && !out.contains(site_of(answer.from.host)) { out.push(site_of(answer.from.host)) }
+    }
+    out
+}
+
+priv fn write(mut s: Shelves, key: Snapshot, move answer: Receipt) {
+    if answer.cookies.is_empty() { return }
+    let .Some(i) = s.views.find_index({ v => v.key == key }) else { return }
+    let rows = s.sites.get_view(site_of(answer.from.host))
+    let at = answer.at
+    for c in answer.cookies {
+        if rows is .Some(old) && old.find_index({ x => same(x, c) }) is .Some(j) {
+            let prior = old[j]
+            if !expired(prior, at) && prior.value == c.value && !expired(c, at) { continue }
+            if expired(prior, at) && expired(c, at) { continue }
+            let n = s.views[i].steps.len()
+            if n > 0 && s.views[i].steps[n - 1] is .Read { to, at: sent_at, .. } && fits(prior, to, sent_at) {
+                s.views[i].rotates = true
+            }
+        } else if expired(c, at) { continue }
+        s.views[i].changes = true
+    }
+    s.views[i].steps.push(.Write(move answer))
+}
+
+priv fn stale(s: Shelves, key: Snapshot) -> bool {
+    let .Some(i) = s.views.find_index({ v => v.key == key }) else { return false }
+    let v = s.views[i]
+    if v.saved.is_empty() { return false }
+    let names: Vec<str> = []
+    for step in v.steps {
+        let host = match step { .Read { to, .. } => to.host.clone(), .Write(answer) => answer.from.host.clone() }
+        for name in endings(host) { if !names.contains(name) { names.push(name.clone()) } }
+    }
+    let jar = project(s, names, [])
+    // Compare at the instant each hop left. Time spent waiting for an earlier report cannot invalidate it.
+    for step in v.steps {
+        match step {
+            .Read { to, at, sent } => { if jar.line(to, at) != sent { return true } }
+            .Write(answer) => jar.install(answer, answer.at)
+        }
+    }
+    false
+}
+
+priv fn finish(mut s: Shelves, key: Snapshot, end: Settlement) {
+    let Settlement { decision, now } = end
+    let .Some(i) = s.views.find_index({ v => v.key == key }) else { return }
+    let .Some(v) = s.views.try_remove(i) else { return }
+    if decision is .Discard || v.steps.is_empty() { return }
+    // Only relative Max-Age moves with an ordered answer. Redirect time still counts.
+    let last = match v.steps[v.steps.len() - 1] { .Read { at, .. } => at, .Write(r) => r.at }
+    let delay = if decision is .Ordered && now > last { now.saturating_sub(last) } else { 0i64 }
+    for step in move v.steps {
+        match step {
+            .Read { to, sent, .. } => { if !sent.is_empty() { let _ = s.line(to, now) } }
+            .Write(answer) => {
+                for j in answer.relative {
+                    if answer.cookies[j].expires is .Some(expiry) { answer.cookies[j].expires = .Some(expiry.saturating_add(delay)) }
+                }
+                s.install(answer, now)
+            }
+        }
+    }
+}

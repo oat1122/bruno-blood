@@ -1,0 +1,87 @@
+namespace cli.import
+
+/// Answers with a collection, sends on, or sends without an end.
+priv fn site(listener: std.os.Fd, done: std.sync.Atomic<bool>, asked: std.sync.Mutex<str>, port: u16) needs { std.sys.Net, std.sys.Clock } {
+    let guests: Vec<i32> = []
+    let data = std.bytes.Bytes.with_capacity(4096)
+    let much = "a".repeat(65_536)
+    while !done.load(.Acquire) {
+        if (try std.sys.Net.accept_nonblocking(listener)) is .Ok(fd) { guests.push(std.os.into_raw(move fd)) }
+        for raw in guests {
+            let fd = std.os.from_raw(raw)
+            data.clear()
+            if (try std.sys.Net.recv_upto(fd, mut data, 4096)) is .Ok(n) && n > 0 {
+                let text = data.to_str() ?? ""
+                asked.with { mut all => all.push(text) }
+                let path = text.split(" ")[1].clone()
+                let (head, body) = match path {
+                    "/shop" => ("200 OK", SHOP.clone())
+                    "/moved" => ("302 Found\r\nLocation: /shop", "")
+                    "/away" => ("302 Found\r\nLocation: http://localhost:$port/shop?key=made-up", "")
+                    "/big" => ("200 OK", "")
+                    _ => ("404 Not Found", "")
+                }
+                let length = if path == "/big" { 50_000_000 } else { body.len() }
+                let _ = try std.sys.Net.send(fd, "HTTP/1.1 $head\r\nContent-Length: $length\r\n\r\n$body")
+                while path == "/big" && !done.load(.Acquire) {
+                    if (try std.sys.Net.send(fd, much)) is .Err(_) { std.sys.Clock.sleep(std.time.nanos(1_000_000)) }
+                }
+            }
+            let _ = std.os.into_raw(move fd)
+        }
+        std.sys.Clock.sleep(std.time.nanos(100_000))
+    }
+    for raw in guests { std.sys.Net.close_quiet(move std.os.from_raw(raw)) }
+}
+
+/// What the command says to `source`, where `$HOST` is the test server, and what that was asked.
+priv fn from_site(dir: str, source: str) -> (Said, str) needs {
+    std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.Clock, std.tasks.Tasks, std.os.Libc, mac.tls.System, store.disk.LibSystem
+} fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let port = std.sys.Net.local_port(listener)?
+    let done = std.sync.Atomic.new(false)
+    let asked = std.sync.Mutex.new<str>("")
+    let result = scope {
+        let server = fork { site(listener, done, asked, port) }
+        let s = said(dir, "out/ร้าน", ["auto", "-s", source.replace("$$HOST", "127.0.0.1:$port"), "-o", "$$DIR/out"])
+        done.store(true, .Release)
+        server.join_ok()
+        s
+    }
+    (result, std.sync.Mutex.into_inner(move asked))
+}
+
+@timeout(ms: 60000)
+test "a file is loaded over HTTP without a sign-in, and comes without its secrets" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, store.disk.LibSystem } { provide { std.Unsafe } { provide { mac.tls.System } {
+        let temp = std.r#test.TempDir.new()?
+        defer { let _ = try temp.close() }
+        let dir = std.sys.Fs.resolve(temp.path()) ?? temp.path()
+        let (s, asked) = from_site(dir, "http://$$HOST/moved")?
+        std.test.assert_eq("code", "${s.code} ${s.out.contains("2 request")}", "0 true")
+        assert asked.contains("GET /moved ") && asked.contains("GET /shop ")
+        let small = asked.lower()
+        assert !small.contains("authorization") && !small.contains("cookie")
+        assert s.secrets.is_empty() && s.err.contains("password") && std.sys.Fs.exists("$dir/out/ร้าน/Orders/Add.api")?
+    } } }
+}
+
+@timeout(ms: 60000)
+test "what cannot be loaded writes nothing and says why" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, store.disk.LibSystem } { provide { std.Unsafe } { provide { mac.tls.System } {
+        let temp = std.r#test.TempDir.new()?
+        defer { let _ = try temp.close() }
+        let dir = std.sys.Fs.resolve(temp.path()) ?? temp.path()
+        for (source, word) in [
+            ("http://$$HOST/gone", "404"), ("http://$$HOST/big", "32 MB"), ("http://$$HOST/away", "http://localhost:"), ("http://somchai:made-up@$$HOST/shop", "รหัส")
+            ("ftp://$$HOST/shop", "http://"), ("git@localhost:shop/api.git", "clone"), ("http://127.0.0.1:1/shop", "ไม่มีอะไรรอ")
+        ] {
+            let (s, _) = from_site(dir, source)?
+            std.test.assert_eq(source, "${s.code} ${s.err.contains(word)} ${s.err.contains("made-up")}", "1 true false")
+        }
+        assert !std.sys.Fs.exists("$dir/out")?
+    } } }
+}

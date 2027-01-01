@@ -1,0 +1,211 @@
+// What the next start of the app finds.
+namespace desktop.cookie
+
+priv const LATER: i64 = 4_000_000_000_000
+
+priv fn dated(name: str, value: str) -> request.cookie.Cookie {
+    request.cookie.Cookie { name: name.clone(), value: value.clone(), domain: "a.example.com", path: "/v1", expires: .Some(LATER), secure: true, http_only: true, same_site: .Lax, host_only: true, created: 5 }
+}
+
+/// What a start of the app does. Returns what the Keychain has.
+priv fn restore() -> str needs { request.cookie.Cookies, model.contract.Secrets } {
+    let d = Drawer {}
+    d.read()
+    move d.last
+}
+
+/// Writes what changed. `last` is what the Keychain had, or nothing when nobody knows. Returns what it has now.
+priv fn store(move last: str) -> str needs { request.cookie.Cookies, model.contract.Secrets } {
+    let d = Drawer { trouble: if last.is_empty() { .Unread } else { .None }, last: move last }
+    d.write()
+    move d.last
+}
+
+test "a cookie with a date is there again, one without is not" {
+    provide { std.sys.Clock.Live, model.contract.Secrets.Fake } {
+        let kept = provide { request.cookie.Cookies.Memory } {
+            request.cookie.Cookies.put(dated("session", "made-up \"value\"; ไทย"))
+            request.cookie.Cookies.put(sample("until-the-end", "a.example.com"))
+            store("")
+        }
+        assert kept.contains("session") && !kept.contains("until-the-end")
+        provide { request.cookie.Cookies.Memory } {
+            // The server was quicker than the Keychain.
+            request.cookie.Cookies.put(dated("new", "from the server"))
+            assert restore() == kept
+            let all = request.cookie.Cookies.all()
+            assert all.len() == 2
+            let .Some(at) = all.find_index({ c => c.name == "session" }) else { assert false; return }
+            assert all[at] == dated("session", "made-up \"value\"; ไทย")
+        }
+        provide { request.cookie.Cookies.Memory } {
+            request.cookie.Cookies.put(dated("session", "newer"))
+            let _ = restore()
+            assert request.cookie.Cookies.all()[0].value == "newer"
+        }
+    }
+}
+
+test "the item goes when the last cookie does, and a refusal is tried again" {
+    provide { std.sys.Clock.Live, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        request.cookie.Cookies.put(dated("a", "1"))
+        let kept = store("")
+        assert store(kept.clone()) == kept
+        request.cookie.Cookies.clear("")
+        model.contract.SecretsControl.fail_next(.Locked)
+        assert store(kept.clone()) == kept
+        assert store(kept.clone()).is_empty()
+        assert (try model.contract.Secrets.get(drawer())) is .Ok(.None)
+    }
+}
+
+test "the writer wakes for a change and writes at the end without waiting" {
+    provide { std.sys.Clock.Live, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, std.tasks.PoolTasks } {
+        let work = std.sync.Channel.new<Work>(0)
+        defer work.release()
+        let began = std.perf.now_ns()
+        scope {
+            let writer = fork { keep(work) { move _listed => } }
+            request.cookie.Cookies.put(dated("a", "1"))
+            let _ = work.send(.Look)
+            work.close()
+            writer.join_ok()
+        }
+        assert std.perf.now_ns() - began < 2_000_000_000
+        let .Ok(.Some(secret)) = try model.contract.Secrets.get(drawer()) else { assert false; return }
+        assert secret.open().contains("a.example.com")
+    }
+}
+
+/// Whether the Keychain refuses now, and how often it was asked.
+priv shareable service Mood {
+    fn refuse(reads: bool, writes: bool)
+    fn asked() -> u64
+    /// Counts the question. Returns whether it is refused.
+    fn hears(writing: bool) -> bool
+}
+
+priv struct Temper { reads: bool = false, writes: bool = false, asked: u64 = 0 }
+
+priv layer Mood.Held: Mood {
+    let temper: Shared<Mutex<Temper>> = Shared.new_mutex(Temper {})
+    fn refuse(reads: bool, writes: bool) { temper.with_mutex { mut t => t.reads = reads; t.writes = writes } }
+    fn asked() -> u64 { temper.with_mutex { t => t.asked } }
+    fn hears(writing: bool) -> bool { temper.with_mutex { mut t => t.asked += 1; if writing { t.writes } else { t.reads } } }
+}
+
+/// A Keychain with that mood, for items of up to `most` bytes.
+priv layer Moody(most: u64): model.contract.Secrets needs { model.contract.Secrets, Mood } {
+    fn get(key: model.contract.SecretKey) -> Option<model.Secret> fails { model.contract.SecretError } {
+        if Mood.hears(false) { fail model.contract.SecretError { kind: .Denied } }
+        model.contract.Secrets.get(key)?
+    }
+    fn put(key: model.contract.SecretKey, move value: model.Secret) fails { model.contract.SecretError } {
+        if Mood.hears(true) { fail model.contract.SecretError { kind: .Denied } }
+        if value.open().len() > most {
+            // As the real one, which takes the old item away before it adds the new one.
+            model.contract.Secrets.remove(key)?
+            fail model.contract.SecretError { kind: .Other }
+        }
+        model.contract.Secrets.put(key, move value)?
+    }
+    fn remove(key: model.contract.SecretKey) fails { model.contract.SecretError } {
+        if Mood.hears(true) { fail model.contract.SecretError { kind: .Denied } }
+        model.contract.Secrets.remove(key)?
+    }
+    ..
+}
+
+priv fn in_drawer() -> str needs { model.contract.Secrets } {
+    if (try model.contract.Secrets.get(drawer())) is .Ok(.Some(secret)) { secret.open().to_owned() } else { "" }
+}
+
+test "nothing is written over cookies that could not be read, and the page says so until they are" {
+    provide { std.sys.Clock.Live, model.contract.Secrets.Fake } {
+        provide { request.cookie.Cookies.Memory } {
+            request.cookie.Cookies.put(dated("old", "1"))
+            request.cookie.Cookies.put(dated("ended", "1"))
+            assert !store("").is_empty()
+        }
+        provide { request.cookie.Cookies.Memory, Mood.Held, Moody(MOST) } {
+            let d = Drawer {}
+            Mood.refuse(true, false)
+            d.read()
+            let said: Vec<Trouble> = []
+            d.serve(.Put { cookie: dated("new", "2"), instead: .None }) { move l => said.push(l.trouble) }
+            // A server ends one that nobody has seen yet.
+            request.cookie.Cookies.keep("https://a.example.com/v1", ["ended=; Max-Age=0; Path=/v1"])
+            d.serve(.Read) { move l => said.push(l.trouble) }
+            assert said == [Trouble.Unread, .Unread]
+            Mood.refuse(false, false)
+            d.serve(.Put { cookie: dated("newer", "3"), instead: .None }) { move l =>
+                said.push(l.trouble)
+                assert std.text.join([r.cookie.name.clone() for r in l.rows], ",") == "new,newer,old"
+            }
+            assert said[2] == .None
+            let text = in_drawer()
+            assert text.contains("\"old\"") && text.contains("\"new\"") && text.contains("\"newer\"") && !text.contains("ended")
+        }
+    }
+}
+
+test "an item that is no list of cookies is left alone" {
+    provide { std.sys.Clock.Live, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        model.contract.Secrets.put(drawer(), model.Secret.new("[{\"later\": 1}"))?
+        let d = Drawer {}
+        d.read()
+        request.cookie.Cookies.put(dated("new", "2"))
+        d.write()
+        assert d.trouble == .Unread && in_drawer() == "[{\"later\": 1}"
+    }
+}
+
+test "what the Keychain refuses is said, and tried again with the next change and not before" {
+    provide { std.sys.Clock.Live, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, Mood.Held, Moody(MOST) } {
+        let d = Drawer {}
+        d.read()
+        let said: Vec<Trouble> = []
+        d.serve(.Put { cookie: dated("a", "1"), instead: .None }) { move l => said.push(l.trouble) }
+        Mood.refuse(false, true)
+        d.serve(.Remove(dated("a", "1"))) { move l => said.push(l.trouble) }
+        let asked = Mood.asked()
+        d.serve(.Read) { move l => said.push(l.trouble) }
+        d.write()
+        assert Mood.asked() == asked && said == [Trouble.None, .Unwritten, .Unwritten]
+        assert in_drawer().contains("a.example.com")
+        Mood.refuse(false, false)
+        // The same cookies as at the last good write, which may be gone from the Keychain since.
+        d.serve(.Put { cookie: dated("a", "1"), instead: .None }) { move l => said.push(l.trouble) }
+        assert said[3] == .None && Mood.asked() > asked
+        d.serve(.Remove(dated("a", "1"))) { move l => said.push(l.trouble) }
+        assert said[4] == .None && in_drawer().is_empty()
+    }
+}
+
+test "when there is no room for all, the ones used last are kept and the others are counted" {
+    for (most, count) in [(MOST, 0u64), (SURE + 1, 1u64)] {
+        provide { std.sys.Clock.Live, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, Mood.Held, Moody(most) } {
+            let d = Drawer {}
+            d.read()
+            for i in 0..1000 {
+                let c = dated("n$i", "x".repeat(1200))
+                c.domain = "127.0.0.${1 + i % 30}"
+                c.path = "/"
+                c.secure = false
+                request.cookie.Cookies.put(c)
+            }
+            std.time.sleep(std.time.millis(3))
+            assert request.cookie.Cookies.header("http://127.0.0.1/").contains("n0=")
+            d.write()
+            let text = in_drawer()
+            assert text.contains("\"n0\"") && text.len() <= most
+            let .Left(left) = d.trouble else { assert count == 0 && d.trouble == .None; continue }
+            assert count == 1 && left > 100 && left + text.count("\"name\"") == 1000
+            // Another one is used now, but no cookie changed.
+            let _ = request.cookie.Cookies.header("http://127.0.0.2/")
+            let asked = Mood.asked()
+            d.write()
+            assert Mood.asked() == asked
+        }
+    }
+}

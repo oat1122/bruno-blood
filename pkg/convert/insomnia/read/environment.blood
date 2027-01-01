@@ -1,0 +1,143 @@
+// Environments. A tree of values becomes one list, `user.roles[0]`, and an environment has what its base has too.
+namespace convert.insomnia
+
+priv struct Named {
+    name: str
+    value: str
+    is_secret: bool = false
+    /// What there is to say when the value lies open in a file.
+    note: Option<str> = .None
+}
+
+/// The last value of a name counts, at the place of the first one.
+priv struct Values { at: std.BTreeMap<str, u64> = std.BTreeMap.new(), list: Vec<Named> = [] }
+
+/// Where a value is: its whole name, and the name of the field with the name of what that is in.
+priv struct Spot { path: str = "", above: str = "environment", key: str = "" }
+
+/// Insomnia keeps its encrypted values here, and requests ask for them as `vault.name`.
+priv const VAULT: str = "__insomnia_vault"
+
+priv fn values_of(mut r: Reader, n: std.json.DocNode, is_secret: bool) -> Values {
+    let out = Values {}
+    if !n.is_object() { if !convert.source.is_nothing(n) { warn(mut r, "environment is not an object and was left out") }; return out }
+    flatten(mut r, n, Spot {}, is_secret, mut out)
+    out
+}
+
+/// `convert.source.DEEPEST` limits how often it calls itself.
+priv fn flatten(mut r: Reader, n: std.json.DocNode, s: Spot, is_secret: bool, mut out: Values) {
+    if r.full { return }
+    if n.is_array() {
+        let i: u64 = 0
+        let it = n.elems()
+        while it.next(n) is .Some(one) {
+            if !charge(mut r, s.path.len() + s.above.len() + 8) { return }
+            flatten(mut r, one, .{ path: "${s.path}[$i]", above: s.above.clone(), key: s.key.clone() }, is_secret, mut out)
+            i += 1
+        }
+        return
+    }
+    if n.is_object() {
+        let above = if s.path.is_empty() { s.above.clone() } else { "environment.${s.path}" }
+        let it = n.fields()
+        while it.next(n) is .Some(found) {
+            let key = found.key_str()
+            if s.path.is_empty() && key == VAULT { add_vault(mut r, found.value, mut out); continue }
+            if !charge(mut r, s.path.len() * 2 + key.len() * 2 + 32) { return }
+            let path = if s.path.is_empty() { key.clone() } else { "${s.path}.$key" }
+            flatten(mut r, found.value, .{ path, above: above.clone(), key }, is_secret, mut out)
+        }
+        return
+    }
+    if s.path.is_empty() { warn(mut r, "environment has a value without a name, which was left out"); return }
+    let value = if n.is_null() { "null" } else { filled(mut r, convert.source.text_of(n)) }
+    let note = if is_secret { Option<str>.None } else { convert.postman.sign_in_warning(s.above, s.key, without_tags(value)) }
+    add(mut r, mut out, .{ name: s.path.clone(), value, is_secret, note })
+}
+
+priv fn add_vault(mut r: Reader, n: std.json.DocNode, mut out: Values) {
+    if !n.is_object() { return }
+    let it = n.fields()
+    while it.next(n) is .Some(found) { add(mut r, mut out, .{ name: "vault.${found.key_str()}", value: "", is_secret: true }) }
+    if n.len() > 0 { warn(mut r, "the values in the vault are encrypted by Insomnia and were left out, type them again") }
+}
+
+priv fn add(mut r: Reader, mut out: Values, move one: Named) {
+    if !charge(mut r, std.mem.size_of<Named>() + one.name.len() * 2 + one.value.len()) { return }
+    if out.at.get_cloned(one.name) is .Some(i) { out.list[i] = one; return }
+    out.at.insert(one.name.clone(), out.list.len())
+    out.list.push(one)
+}
+
+priv fn variables(mut r: Reader, move from: Values) -> Vec<model.Variable> {
+    let out: Vec<model.Variable> = []
+    for one in move from.list {
+        if !charge(mut r, std.mem.size_of<model.Variable>()) { return out }
+        let Named { name, value, is_secret, note } = move one
+        if note is .Some(detail) { warn(mut r, detail) }
+        let v = model.Variable { id: r.ids.next(), name: name.clone() }
+        // A file never has the value of a secret variable, also when that is only `{{name}}`.
+        if is_secret { v.secret = .Some(if value.is_empty() { .Stored(name) } else { .Unsaved(model.Secret.new(value)) }) } else { v.value = value }
+        out.push(v)
+    }
+    out
+}
+
+priv fn is_private(n: std.json.DocNode) -> bool { convert.source.is_on(n, "isPrivate") || convert.source.text_in(n, "meta", "isPrivate") == "true" }
+
+/// The base environment, and each of `subs` with the values of the base below its own.
+priv fn environments(mut r: Reader, base: Option<std.json.DocNode>, subs: Vec<std.json.DocNode>) -> Vec<model.Environment> {
+    let out: Vec<model.Environment> = []
+    let below = Values {}
+    if base is .Some(n) {
+        let e = model.Environment { id: r.ids.next(), name: environment_name(n, 1) }
+        enter(mut r, convert.postman.shown(e.name))
+        below = data_of(mut r, n)
+        e.variables = variables(mut r, below.clone())
+        leave(mut r)
+        out.push(e)
+    }
+    if subs.len() > MOST_REQUESTS { r.full = true }
+    let number: u64 = 1
+    for n in subs {
+        number += 1
+        let bytes = std.mem.size_of<model.Environment>()
+        for one in below.list { bytes += std.mem.size_of<Named>() * 2 + one.name.len() * 2 + one.value.len() }
+        if !charge(mut r, bytes) { return out }
+        let e = model.Environment { id: r.ids.next(), name: environment_name(n, number) }
+        enter(mut r, convert.postman.shown(e.name))
+        let all = below.clone()
+        // What is secret in the base stays secret, and everything in a private environment is.
+        if is_private(n) { for one in mut all.list { one.is_secret = true; one.note = .None } }
+        let own = data_of(mut r, n)
+        for one in move own.list { add(mut r, mut all, move one) }
+        e.variables = variables(mut r, move all)
+        leave(mut r)
+        out.push(e)
+    }
+    out
+}
+
+priv fn data_of(mut r: Reader, n: std.json.DocNode) -> Values {
+    if convert.source.field(n, "data") is .Some(data) { values_of(mut r, data, is_private(n)) } else { Values {} }
+}
+
+priv fn environment_name(n: std.json.DocNode, number: u64) -> str { named(n, "Environment $number").trim() }
+
+/// Version 4: the first environment of the workspace is the base of all others. What belongs to another workspace stays out.
+priv fn environments_four(mut r: Reader, all: Vec<std.json.DocNode>, own: str) -> Vec<model.Environment> {
+    let others = std.BTreeSet.new<str>()
+    for n in all { if convert.source.text_at(n, "_type") == "workspace" && convert.source.text_at(n, "_id") != own { others.insert(convert.source.text_at(n, "_id")) } }
+    let list: Vec<std.json.DocNode> = [move n for n in all if convert.source.text_at(n, "_type") == "environment" && !others.contains(convert.source.text_at(n, "parentId"))]
+    for n in all { if convert.source.text_at(n, "_type") == "environment" && others.contains(convert.source.text_at(n, "parentId")) { others.insert(convert.source.text_at(n, "_id")) } }
+    let base: Option<std.json.DocNode> = .None
+    let subs: Vec<std.json.DocNode> = []
+    for n in list {
+        let parent = convert.source.text_at(n, "parentId")
+        if parent != own { if !others.contains(parent) { subs.push(move n) } }
+        else if base is .None { base = .Some(move n) }
+        else { warn(mut r, "a second base environment \"${convert.postman.shown(named(n, "without a name"))}\" was left out") }
+    }
+    environments(mut r, base, subs)
+}

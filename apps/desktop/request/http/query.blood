@@ -1,0 +1,201 @@
+namespace desktop.request.http
+
+priv struct Address {
+    field: ui.TextField = ui.TextField {}
+    query: Vec<model.Pair> = []
+    path: Vec<model.Pair> = []
+    /// Every slot there was since the document was opened.
+    known: Map<(str, u64), model.Pair> = Map.new()
+    /// Rows of the file that the address has no slot for.
+    loose: Vec<model.Pair> = []
+    blank: Set<model.Id> = Set.new()
+}
+
+@derive(Copy)
+priv struct Bounds { query: u64, fragment: u64 }
+
+priv fn delimiter(text: str, start: u64, token: u8) -> u64 {
+    let p = start
+    while p < text.len() {
+        if text.byte(p) == token { return p }
+        if text.byte(p) == '{' && widget.editor.core.tint.name_end(text, p) is .Some(end) { p = end } else { p += 1 }
+    }
+    text.len()
+}
+
+priv fn bounds(url: str) -> Bounds {
+    let fragment = delimiter(url, 0, '#')
+    Bounds { fragment, query: delimiter(url[..fragment], 0, '?') }
+}
+
+priv fn query_rows(url: str, b: Bounds) -> Vec<model.Pair> {
+    let result: Vec<model.Pair> = []
+    let i = b.query
+    while i+1 < b.fragment {
+        let start = i+1
+        i = delimiter(url[..b.fragment], start, '&')
+        let eq = delimiter(url[..i], start, '=')
+        let value = if eq == i { "" } else { url[eq+1..i].clone() }
+        result.push(model.Pair { name: url[start..eq].clone(), value, bare: eq == i })
+    }
+    if i < b.fragment && i > b.query { result.push(model.Pair { bare: true }) }
+    result
+}
+
+/// `braces` also encodes every brace that is not part of a variable.
+priv fn append_query(mut out: str, text: str, column: widget.table.Column, braces: bool) {
+    let start = 0u64
+    let i = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '{' && widget.editor.core.tint.name_end(text, i) is .Some(end) { i = end; continue }
+        if b == '&' || b == '#' || (b == '=' && column is .Name) || (braces && (b == '{' || b == '}')) {
+            out.push(text[start..i])
+            out.push(match b { '&' => "%26", '#' => "%23", '=' => "%3D", '{' => "%7B", _ => "%7D" })
+            start = i+1
+        }
+        i += 1
+    }
+    out.push(text[start..])
+}
+
+priv fn matches(raw: str, typed: str, column: widget.table.Column) -> bool {
+    if raw == typed { return true }
+    if typed.len() >= raw.len() { return false }
+    for braces in [false, true] {
+        let encoded = ""
+        append_query(mut encoded, typed, column, braces)
+        if raw == encoded { return true }
+    }
+    false
+}
+
+priv fn reconcile(mut rows: Vec<model.Pair>, old: Vec<model.Pair>, mut ids: model.Ids) {
+    let taken = Vec.filled<bool>(old.len(), false)
+    if old.len() == rows.len() {
+        for j in 0..old.len() {
+            if old[j].enabled && matches(rows[j].name, old[j].name, .Name) && matches(rows[j].value, old[j].value, .Value) {
+                rows[j] = old[j].clone()
+                taken[j] = true
+            }
+        }
+    }
+    for exact in [true, false] {
+        for row in mut rows {
+            if row.id.exists() { continue }
+            for j in 0..old.len() {
+                if taken[j] || !old[j].enabled || !matches(row.name, old[j].name, .Name) { continue }
+                let keep = matches(row.value, old[j].value, .Value)
+                if exact && !keep { continue }
+                taken[j] = true
+                row = model.Pair { value: if keep { old[j].value.clone() } else { row.value.clone() }, ..old[j].clone() }
+                break
+            }
+        }
+    }
+    let p = 0u64
+    for row in mut rows {
+        if row.id.exists() { continue }
+        while p < old.len() && (taken[p] || !old[p].enabled) { p += 1 }
+        if p == old.len() { row.id = ids.next() }
+        else {
+            let value = if matches(row.value, old[p].value, .Value) { old[p].value.clone() } else { row.value.clone() }
+            row = model.Pair { name: row.name.clone(), value, ..old[p].clone() }
+            p += 1
+        }
+    }
+    for j in 0..old.len() {
+        if !old[j].enabled {
+            let _ = rows.insert(std.num.min(j, rows.len()), old[j].clone()) ?? { return }
+        }
+    }
+}
+
+priv fn read_url(mut a: Address, mut ids: model.Ids) {
+    let url = a.field.value
+    let b = bounds(url)
+    let rows = query_rows(url, b)
+    let bare = [row.bare for row in rows]
+    let placeholders: Vec<(u64,model.Pair)> = []
+    if !a.blank.is_empty() {
+        for j in 0..a.query.len() {
+            if a.blank.contains(a.query[j].id) { placeholders.push((j, a.query[j].clone())) }
+        }
+        a.query.retain { row => !a.blank.contains(row.id) }
+    }
+    reconcile(mut rows, a.query, mut ids)
+    let i = 0u64
+    for row in mut rows {
+        if !row.enabled { continue }
+        row.bare = bare[i]
+        i += 1
+    }
+    for (j, row) in move placeholders {
+        let _ = rows.insert(std.num.min(j, rows.len()), move row) ?? { continue }
+    }
+    a.query = move rows
+    let path = url[..b.query].clone()
+    read_path(mut a, path, mut ids)
+}
+
+priv fn write_query(mut a: Address) {
+    let next = written(a, false)
+    let b = bounds(next)
+    let tail = a.field.value.len() - bounds(a.field.value).fragment
+    let sent = a.query.len() - [p.id for p in a.query if !p.enabled || a.blank.contains(p.id)].len()
+    // Braces that one row opens and another one closes would read as a variable.
+    if query_rows(next, b).len() != sent || next.len() - b.fragment != tail { next = written(a, true) }
+    a.field.set(next)
+}
+
+priv fn written(a: Address, braces: bool) -> str {
+    let url = a.field.value
+    let b = bounds(url)
+    let next = url[..b.query].clone()
+    let sep = "?"
+    for row in a.query {
+        if !row.enabled || a.blank.contains(row.id) { continue }
+        next.push(sep)
+        sep = "&"
+        append_query(mut next, row.name, .Name, braces)
+        if !row.value.is_empty() || !row.bare {
+            next.push("=")
+            append_query(mut next, row.value, .Value, braces)
+        }
+    }
+    next.push(url[b.fragment..])
+    next
+}
+
+/// The rows for the document.
+priv fn query_params(a: Address) -> Vec<model.Pair> {
+    let rows = a.query.clone()
+    for row in mut rows { row.bare = row.bare && row.value.is_empty() }
+    rows
+}
+
+/// What is sent has a `=` where the address on the screen has one, also when the file says nothing about it.
+priv fn agree(mut rows: Vec<model.Pair>, a: Address) {
+    if rows.len() != a.query.len() { return }
+    for i in 0..rows.len() { if rows[i].name == a.query[i].name { rows[i].bare = a.query[i].bare } }
+}
+
+priv fn address_of(r: model.Request, mut ids: model.Ids) -> Address {
+    let a = Address { query: r.query_params.clone(), loose: r.path_params.clone() }
+    a.field.set(r.url)
+    if r.kind is .Grpc { return a }
+    for row in mut a.query { if !row.id.exists() { row.id = ids.next() } }
+    for row in mut a.loose { if !row.id.exists() { row.id = ids.next() } }
+    if !a.query.is_empty() {
+        let original = query_rows(r.url, bounds(r.url))
+        let i = 0u64
+        let same = for row in a.query {
+            if !row.enabled { continue }
+            if i >= original.len() || !matches(original[i].name, row.name, .Name) || !matches(original[i].value, row.value, .Value) { break false }
+            i += 1
+        } else { true }
+        if !same || i != original.len() { write_query(mut a) }
+    }
+    read_url(mut a, mut ids)
+    a
+}

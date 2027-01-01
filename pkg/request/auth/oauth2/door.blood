@@ -1,0 +1,194 @@
+namespace request.auth.oauth2
+
+/// Browsers open connections in advance and leave them silent, so several wait at once.
+priv const GUESTS: u64 = 16
+priv const HEAD_LIMIT: u64 = 16_384
+priv const WAKE: std.sys.Token = std.sys.Token { raw: 1000 }
+priv const FIRST_GUEST: u64 = 10
+
+/// A connection, or a free place when `raw` is below zero.
+priv struct Guest { raw: i32 = -1, heard: std.bytes.Bytes = std.bytes.Bytes.new() }
+
+/// Where the browser comes back to on this Mac. Only this Mac can reach it. Close it when the sign-in is over.
+pub linear struct Door {
+    priv queue: std.sys.Poller
+    priv listeners: Vec<i32>
+    priv guests: Vec<Guest>
+}
+
+/// Listens at `redirect` when that is an address of this Mac. For any other one it only waits for a pasted address.
+pub fn Door.open(redirect: str) -> Door needs { std.sys.Net, std.sys.Poll } fails { Refusal } {
+    let queue = try std.sys.Poll.open()
+    let door = match move queue {
+        .Ok(q) => Door { queue: move q, listeners: [], guests: [] }
+        .Err(e) => fail Refusal { cause: .Door, detail: "This Mac cannot wait for the browser: ${e.kind.message()}" }
+    }
+    for at in places(redirect) {
+        if (try listen(mut door, at)) is .Err(e) {
+            // Without IPv6 the browser takes the other address.
+            if at is .V6 { .. } && door.listeners.len() > 0 && !in_use(e) { continue }
+            door.close()
+            fail Refusal { cause: .Door, detail: "Nothing can listen at $redirect on this Mac: ${e.kind.message()}" }
+        }
+    }
+    door
+}
+
+/// Whether the browser can come back by itself.
+pub fn Door.listens(d: Door) -> bool { !d.listeners.is_empty() }
+
+/// Makes `answer` look at its stop flag and at pasted addresses.
+pub fn Door.waker(mut d: Door) -> std.sys.Waker needs { std.sys.Poll } fails { std.sys.IoError } { d.queue.waker(WAKE)? }
+
+pub fn Door.close(move d: Door) needs { std.sys.Net, std.sys.Poll } {
+    let Door { queue, listeners, guests } = move d
+    for guest in guests { if guest.raw >= 0 { std.sys.Net.close_quiet(move std.os.from_raw(guest.raw)) } }
+    for raw in listeners { std.sys.Net.close_quiet(move std.os.from_raw(raw)) }
+    let _ = try std.sys.Poll.close(mut queue)
+}
+
+/// What a door waits for besides the browser.
+@derive(Copy)
+pub struct Watch {
+    errand: view Errand
+    /// Addresses the person copied from the browser.
+    pasted: view std.sync.Channel<str>
+    stop: view std.sync.Atomic<bool>
+    /// A reading of `std.perf.now_ns()`.
+    until: u64
+    /// Set when the person clears the token that this sign-in is for.
+    cleared: Option<view std.sync.Atomic<bool>> = .None
+}
+
+/// Waits until the browser is back, an address was pasted, the time is over or one of the flags is set. Sleeps in between.
+/// An empty text in `pasted` gives `.Anyway` when this door does not listen.
+pub fn Door.answer(mut d: Door, w: Watch) -> Landing needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Refusal } {
+    let ready: Vec<std.sys.PollEvent> = []
+    loop {
+        if is_set(w.stop) { fail Refusal { cause: .Cancelled, detail: "The sign-in was stopped." } }
+        if w.cleared is .Some(flag) && is_set(flag) { fail cleared() }
+        while w.pasted.try_recv() is .Ok(text) {
+            if text.is_empty() && !d.listens() { return .Anyway }
+            let landing = pasted(w.errand, text, std.time.wall_ns() / 1_000_000)?
+            if !(landing is .Elsewhere) { return landing }
+        }
+        let now = std.perf.now_ns()
+        if now >= w.until { fail Refusal { cause: .Late, detail: "The browser did not come back in time." } }
+        if (try std.sys.Poll.wait(mut d.queue, mut ready, .Some(w.until - now))) is .Err(e) {
+            fail Refusal { cause: .Door, detail: "This Mac cannot wait for the browser: ${e.kind.message()}" }
+        }
+        for event in ready {
+            if event.token.raw < d.listeners.len() { welcome(mut d, event.token.raw) }
+            else if event.token.raw >= FIRST_GUEST && event.token.raw < FIRST_GUEST + GUESTS {
+                let landing = hear(mut d, event.token.raw - FIRST_GUEST, w.errand)?
+                if !(landing is .Elsewhere) { return landing }
+            }
+        }
+    }
+}
+
+priv fn is_set(flag: std.sync.Atomic<bool>) -> bool { flag.load(.Acquire) }
+
+/// The port of this Mac that a sign-in with this callback comes back to, `None` when it ends elsewhere.
+pub fn home_port(redirect: str) -> Option<u16> {
+    let url = std.url.parse(redirect) ?? { return .None }
+    if places(redirect).is_empty() { .None } else { .Some(url.port ?? 80) }
+}
+
+/// The addresses of this Mac that `redirect` stands for.
+priv fn places(redirect: str) -> Vec<std.sys.SocketAddr> {
+    let url = std.url.parse(redirect) ?? { return [] }
+    if url.scheme != "http" { return [] }
+    let port = url.port ?? 80
+    if url.host == "127.0.0.1" { return [std.sys.SocketAddr.localhost(port)] }
+    if url.host == "[::1]" { return [std.sys.SocketAddr.localhost_v6(port)] }
+    if url.host != "localhost" { return [] }
+    [std.sys.SocketAddr.localhost(port), std.sys.SocketAddr.localhost_v6(port)]
+}
+
+priv fn in_use(e: std.sys.IoError) -> bool {
+    if e.kind is .Other { code } { code == std.os.EADDRINUSE } else { false }
+}
+
+priv fn listen(mut d: Door, at: std.sys.SocketAddr) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let raw = std.os.into_raw(std.sys.Net.listen(at, std.sys.ListenOptions {})?)
+    let token = std.sys.Token { raw: d.listeners.len() }
+    d.listeners.push(raw)
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    std.sys.Net.set_nonblocking(fd, true)?
+    std.sys.Poll.register(mut d.queue, raw, token, std.sys.Interest.of(.Readable))?
+}
+
+/// Takes the next connection. When all places are taken, one that has said nothing goes.
+priv fn welcome(mut d: Door, listener: u64) needs { std.sys.Net, std.sys.Poll } {
+    let fd = std.os.from_raw(d.listeners[listener])
+    defer { let _ = std.os.into_raw(move fd) }
+    let .Ok(guest) = try std.sys.Net.accept_nonblocking(fd) else { return }
+    let raw = std.os.into_raw(move guest)
+    let slot = seat(mut d)
+    dismiss(mut d, slot)
+    if (try std.sys.Poll.register(mut d.queue, raw, std.sys.Token { raw: FIRST_GUEST + slot }, std.sys.Interest.of(.Readable))) is .Err(_) {
+        std.sys.Net.close_quiet(move std.os.from_raw(raw))
+        return
+    }
+    d.guests[slot] = Guest { raw }
+}
+
+/// A free place, a new one, or that of a guest who has said nothing.
+priv fn seat(mut d: Door) -> u64 {
+    let silent: u64 = 0
+    for i in 0u64..d.guests.len() {
+        if d.guests[i].raw < 0 { return i }
+        if d.guests[i].heard.len() == 0 { silent = i }
+    }
+    if d.guests.len() == GUESTS { return silent }
+    d.guests.push(Guest {})
+    d.guests.len() - 1
+}
+
+priv fn dismiss(mut d: Door, slot: u64) needs { std.sys.Net, std.sys.Poll } {
+    let raw = d.guests[slot].raw
+    d.guests[slot] = Guest {}
+    if raw < 0 { return }
+    let _ = try std.sys.Poll.deregister(mut d.queue, raw)
+    std.sys.Net.close_quiet(move std.os.from_raw(raw))
+}
+
+/// Reads what a guest says and answers once its request is complete.
+priv fn hear(mut d: Door, slot: u64, e: Errand) -> Landing needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Refusal } {
+    if slot >= d.guests.len() || d.guests[slot].raw < 0 { return .Elsewhere }
+    let fd = std.os.from_raw(d.guests[slot].raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    let there = drain(fd, mut d.guests[slot].heard)
+    let .Some(target) = asked(d.guests[slot].heard.view_of()) else {
+        if !there || d.guests[slot].heard.len() > HEAD_LIMIT { dismiss(mut d, slot) }
+        return .Elsewhere
+    }
+    let (page, landing) = greet(e, target)
+    let _ = try std.sys.Net.send(fd, page)
+    dismiss(mut d, slot)
+    landing?
+}
+
+/// Whether the guest is still there.
+priv fn drain(fd: std.os.Fd, mut into: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    while into.len() <= HEAD_LIMIT {
+        match try std.sys.Net.recv_upto(fd, mut into, 4096) {
+            .Ok(0) => return false
+            .Ok(_) => {}
+            .Err(e) => return e.kind is .WouldBlock
+        }
+    }
+    true
+}
+
+/// The target of a complete request, empty when it is not a GET.
+priv fn asked(heard: [u8]) -> Option<str> {
+    let end = std.bytes.find(heard, 0, heard.len, "\r\n\r\n")
+    if end == heard.len { return .None }
+    let line = std.text.from_utf8_lossy(heard[..std.bytes.find_byte(heard, 0, end, 13)])
+    let words = line.split(" ")
+    if words.len() != 3 || words[0] != "GET" { return .Some("") }
+    .Some(words[1].clone())
+}

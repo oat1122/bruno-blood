@@ -1,0 +1,102 @@
+namespace runner.load.engine
+
+/// Preparation and startup failures never contain request values.
+@derive(Copy, Eq, Show)
+pub enum Error { Address, Consent, Changed, Digest, SignIn, Signature, File, TooLarge, Secret, Request, Limits, Resolve, Network, Sockets, Collection, Environment, Proxy, ProxyScript }
+
+/// The destination after interpolation. Only literal loopback destinations can skip confirmation.
+pub struct Target {
+    host: str
+    port: u16
+    local: bool
+    priv scheme: net.pool.Scheme
+}
+
+/// Permission bound to one destination.
+pub struct Consent { priv key: net.pool.Key, priv explicit: bool }
+
+priv fn loopback(host: str) -> bool {
+    if host == "localhost" || (host.ends_with(".localhost") && host.len() > 10) { return true }
+    if host.starts_with("[") && host.ends_with("]") {
+        let ip = std.sys.Ipv6Addr.parse(host[1..host.len() - 1]) ?? return false
+        let bytes = ip.octets()
+        for i in 0..10 { if bytes[i] != 0 { return false } }
+        if bytes[10] == 255 && bytes[11] == 255 { return bytes[12] == 127 }
+        for i in 10..15 { if bytes[i] != 0 { return false } }
+        return bytes[15] == 1
+    }
+    if !host.starts_with("127.") { return false }
+    let parts = std.text.split_views(host, ".")
+    if parts.len() > 4 { return false }
+    for i in 1..parts.len() {
+        let part = parts[i]
+        if part.is_empty() || (part.len() > 1 && part.starts_with("0")) { return false }
+        for j in 0..part.len() { if !std.text.is_ascii_digit(part.byte(j)) { return false } }
+        let n = std.num.parse_u64(part) ?? return false
+        let bits = if i + 1 == parts.len() { 8 * (5 - parts.len()) } else { 8u64 }
+        if n >= (1u64 << bits) { return false }
+    }
+    true
+}
+
+priv fn authority_text(url: str) -> view str fails { Error } {
+    let start = (url.find("://") ?? fail .Address) + 3
+    let end = std.bytes.find_byte3(url, start, url.len(), '/', '?', '#')
+    url[..end]
+}
+
+/// Classify the literal host before WHATWG canonicalization can turn e.g. 0x7f.1 into loopback.
+pub fn target(url: str) -> Target fails { Error } {
+    let raw = std.url.parse_view(authority_text(url)?) ?? fail .Address
+    let scheme = if std.text.eq_ignore_ascii_case(raw.scheme, "https") { net.pool.Scheme.Https }
+        else if std.text.eq_ignore_ascii_case(raw.scheme, "http") { net.pool.Scheme.Http } else { fail .Address }
+    let host = std.text.ascii_lower_str(raw.host.to_owned())
+    let port = raw.port ?? (if scheme is .Https { 443u16 } else { 80u16 })
+    if host.is_empty() || port == 0 || host.contains("%") { fail .Address }
+    Target { local: loopback(host), host, port, scheme }
+}
+
+priv struct Destination { to: Target, parsed: std.url.Url }
+
+priv fn destination(text: str) -> Destination fails { Error } {
+    let parsed = std.url.parse(text) ?? fail .Address
+    let literal = target(text)?
+    let port = parsed.port ?? (if parsed.scheme == "https" { 443u16 } else { 80u16 })
+    if parsed.host.is_empty() || literal.port != port { fail .Address }
+    let local = literal.local && loopback(parsed.host) && !authority_text(text)?.contains("@")
+    let to = Target { host: parsed.host.clone(), port, scheme: literal.scheme, local }
+    Destination { to, parsed }
+}
+
+/// Exact string to display and accept from --yes, including brackets for IPv6.
+pub fn Target.authority(t: Target) -> str { "${t.host}:${t.port}" }
+
+priv fn key(t: Target) -> net.pool.Key {
+    .{ host: t.host.clone(), port: t.port, scheme: t.scheme }
+}
+
+priv fn same_target(a: Target, b: Target) -> bool {
+    a.local == b.local && a.host == b.host && a.scheme == b.scheme && a.port == b.port
+}
+
+/// Empty confirmation works only for this Mac.
+pub fn Target.consent(t: Target, confirmation: str) -> Consent fails { Error } {
+    if !(confirmation.is_empty() && t.local && loopback(t.host)) && confirmation != t.authority() { fail .Consent }
+    Consent { key: key(t), explicit: !confirmation.is_empty() }
+}
+
+priv fn addresses(t: Target) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } fails { Error } {
+    if t.host == "localhost" || t.host.ends_with(".localhost") {
+        return [std.sys.SocketAddr.localhost_v6(t.port), std.sys.SocketAddr.localhost(t.port)]
+    }
+    if (try std.sys.SocketAddr.parse(t.authority())) is .Ok(addr) { return [addr] }
+    if t.local {
+        let normal = std.url.parse("http://${t.host}/") ?? fail .Address
+        let addr = std.sys.SocketAddr.parse_ip(normal.host, t.port) ?? fail .Address
+        return [addr]
+    }
+    let hosts = std.sys.Dns.resolve(t.host) ?? fail .Resolve
+    let found = std.sys.SocketAddr.from_dns(hosts, t.port) ?? fail .Resolve
+    if found.is_empty() { fail .Resolve }
+    found
+}

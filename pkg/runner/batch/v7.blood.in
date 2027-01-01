@@ -1,0 +1,130 @@
+namespace runner.batch
+
+/// The test of each request in the mode `tested`.
+priv const TEST: str = r#"
+function tests()
+  test("is ready", function()
+    expect(res.status).to.equal(200)
+    expect(res.body).to.have.property("ok", true)
+    expect(res.body.ok).to.be.True()
+    expect(res.body.ok).to.be.a("boolean")
+    expect(res.status).to.Not.equal(404)
+  end)
+end
+"#
+
+/// The script of each request in the mode `computed`: values that only show while it runs.
+priv const COMPUTED: str = r#"
+function pre_request()
+  bru.setVar("seen", bru.interpolate("{{$timestamp}}"))
+  req.setHeader("X-Place", "at " .. bru.getVar("place"))
+end
+"#
+
+/// The same in the mode `edited`, for a script that changes the texts of the request.
+priv const EDITED: str = r#"function pre_request() req.setUrl((req.getUrl():gsub("fast", "slow"))) end"#
+
+priv layer Sink: Reports {
+    fn emit(move _event: Event) {}
+}
+
+priv fn serve_hub(hub: request.send.Hub) needs {
+    std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, model.contract.Secrets, request.cookie.Cookies
+} {
+    let link = request.send.Link.new()
+    defer link.release()
+    provide { net.r#loop.Tcp, model.contract.Keys.None } { assert (try request.send.work(hub, link)) is .Ok(_) }
+}
+
+priv fn direct(suite: runner.plan.Suite) -> u64 needs { request.send.Sends, std.tasks.Tasks } {
+    let start = std.perf.now_ns()
+    let index = 0u64
+    while index < suite.entries.len() {
+        let ids: Vec<model.contract.SendId> = []
+        for i in index..std.num.min(index + 16, suite.entries.len()) {
+            ids.push(request.send.Sends.send(suite.job(i, [])))
+        }
+        scope {
+            let readers = [fork { request.send.collect(suite.entries[index + i].request.id, ids[i]) } for i in 0..ids.len()]
+            for reader in move readers {
+                let row = reader.join_ok()
+                assert row.outcome is .Answered(r) && r.head.status == 200 && r.body.len() == 11
+            }
+        }
+        index += ids.len()
+    }
+    std.perf.now_ns() - start
+}
+
+priv fn sample(hub: request.send.Hub, kit: runner.pipeline.Kit, suite: runner.plan.Suite, mode: str)
+    needs { request.cookie.Cookies, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    provide { request.send.Sends.Live(hub), runner.pipeline.Outside.Nothing, Steps.Scripts(kit, .{ time: runner.pipeline.now() }), Sink } {
+        let stop = Stop.new()
+        defer stop.release()
+        let allocs = std.perf.heap_allocs()
+        if mode == "direct" {
+            let ns = direct(suite)
+            std.sys.Stdio.write_out("direct ns=$ns count=1000 coordinator_allocs=${std.perf.heap_allocs() - allocs}\n")?
+        } else {
+            let result = run(suite, Options {}, stop)
+            assert result.passed == 1000 && result.retried == 0 && result.resent == 0
+            if mode == "batch" { assert result.assertions == 2000 }
+            if mode == "tested" { assert result.tests_passed == 1000 }
+            if mode == "jar" { assert request.cookie.Cookies.all().len() == 3000 }
+            std.sys.Stdio.write_out("batch ns=${result.elapsed_ns} count=${result.passed} overlapped=${result.overlapped} coordinator_allocs=${std.perf.heap_allocs() - allocs}\n")?
+        }
+    }
+}
+
+pub fn main() needs {
+    std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns
+} fails { std.sys.IoError } {
+    let mode = std.sys.Env.arg(0) ?? "batch"
+    let delay = std.sys.Env.arg(1) ?? "20"
+    let ids = model.Ids.new()
+    let suite = runner.plan.Suite {}
+    for i in 0u64..1000 {
+        let req = model.Request {
+            id: ids.next(), name: "request $i", url: "http://127.0.0.1:18080/slow"
+            assertions: [.{ expression: "res.status", value: "200" }, .{ expression: "res.body.ok", value: "true" }]
+        }
+        if mode != "batch" && mode != "direct" { req.assertions = [] }
+        if mode == "tested" { req.script.lua = TEST.clone() }
+        if mode == "computed" { req.script.lua = COMPUTED.clone() }
+        if mode == "edited" { req.script.lua = EDITED.clone() }
+        if mode == "steady" || mode == "mixed" || mode == "outlier" {
+            let ms = if mode == "mixed" && i % 10 == 5 { "200" } else if mode == "outlier" && i == 100 { "5000" } else { delay.clone() }
+            req.url = "http://127.0.0.1:18099/$mode/$ms"
+        }
+        suite.entries.push(.{ request: move req })
+    }
+    if mode == "bearer" {
+        suite.context.environment.variables = [.{ name: "token", value: "fixture-token" }]
+        suite.context.collection.defaults.auth = .{ mode: .Bearer, bearer: .Plain("{{token}}") }
+    }
+    if mode == "computed" { suite.context.environment.variables = [.{ name: "place", value: "home" }] }
+    provide { std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        if mode == "steady" { request.cookie.Cookies.keep("http://127.0.0.1/", ["sid=fixture; Path=/"]) }
+        if mode == "jar" {
+            for n in 0u64..3000 {
+                request.cookie.Cookies.put(.{ name: "c", value: "fixture", domain: "site$n.test" })
+            }
+        }
+        let hub = request.send.Hub.new(16)
+        defer hub.release()
+        let .Ok(kit) = try runner.pipeline.Kit.new() else { return }
+        defer kit.release()
+        scope {
+            let searches = fork { kit.serve() }
+            let names = fork { request.send.resolve(hub) }
+            let workers = [fork { serve_hub(hub) } for _ in 0u64..16]
+            let measured = try sample(hub, kit, suite, mode)
+            hub.stop()
+            kit.stop()
+            searches.join_ok()
+            for worker in move workers { worker.join_ok() }
+            names.join_ok()
+            measured?
+        }
+    }
+}

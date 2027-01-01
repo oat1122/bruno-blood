@@ -1,0 +1,88 @@
+namespace request.send
+
+priv fn after_head(request: str) -> str {
+    let at = std.bytes.find(request, 0, request.len(), "\r\n\r\n") + 4
+    if at > request.len() { "" } else { request[at..].clone() }
+}
+
+test "a body from memory, one from a file and a mixed form arrive byte for byte" {
+    let big = "0123456789abcdef".repeat(20_000)
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let dir = std.r#test.TempDir.new()?
+        defer { let _ = try dir.close() }
+        let path = dir.join("big.txt")?
+        std.sys.Fs.write(path, std.bytes.of_str(big))?
+        let link = dir.join("link.txt")?
+        std.sys.Fs.symlink("big.txt", link)?
+        let heard = stage(1, Script { connections: [[[.Say(OK)], [.Say(OK)], [.Say(OK)]]] }, { s =>
+            let small = get(s, "/")
+            small.method = .Post
+            small.body = .Whole(.Bytes(std.bytes.of_str("hello")))
+            let events = send(s, move small)
+            assert last(events) is .Finished { .. }
+            let file = get(s, "/")
+            file.method = .Put
+            file.body = .Whole(.File(path.clone()))
+            assert last(send(s, move file)) is .Finished { .. }
+            let form = get(s, "/")
+            form.method = .Post
+            form.body = .Multipart { boundary: "XX", parts: [
+                .{ headers: [.{ name: "Content-Disposition", value: "form-data; name=\"a\"" }], content: .Bytes(std.bytes.of_str("1")) }
+                .{ headers: [.{ name: "Content-Disposition", value: "form-data; name=\"b\"" }], content: .File(link.clone()) }
+            ] }
+            let sent = send(s, move form)
+            assert last(sent) is .Finished { .. }
+            assert sent[1] is .Connected { reused, .. } && reused
+        })?
+        assert heard.len() == 3
+        assert after_head(heard[0]) == "hello"
+        assert heard[1].contains("Content-Length: 320000\r\n")
+        assert after_head(heard[1]) == big
+        let start = "--XX\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--XX\r\nContent-Disposition: form-data; name=\"b\"\r\n\r\n"
+        assert after_head(heard[2]) == "$start$big\r\n--XX--\r\n"
+    }
+}
+
+test "a missing file is named before anything is sent" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let heard = stage(1, Script { connections: [] }, { s =>
+            let request = get(s, "/")
+            request.method = .Post
+            request.body = .Whole(.File("/nowhere/at/all.bin"))
+            let events = send(s, move request)
+            assert reason(events) is .Some((.MissingFile, .Prepare))
+            assert last(events) is .Failed { failure, .. } && failure.detail.contains("/nowhere/at/all.bin")
+        })?
+        assert heard.is_empty()
+    }
+}
+
+test "a sign-in in the address becomes a header and leaves the address" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        for own in ["", "Bearer made-up"] {
+            let heard = stage(1, once(OK), { s =>
+                let request = get(s, "/")
+                request.url = "http://us%40er:pa%3Ass@127.0.0.1:${s.port}/x#part"
+                if !own.is_empty() { request.headers = [.{ name: "authorization", value: own.clone() }] }
+                assert last(send(s, move request)) is .Finished { .. }
+            })?
+            assert heard[0].starts_with("GET /x HTTP/1.1\r\n")
+            let basic = "Authorization: Basic ${std.enc.base64_str("us@er:pa:ss", .Standard)}\r\n"
+            // What the request says itself counts, and then the one in the address goes nowhere.
+            assert heard[0].contains(if own.is_empty() { basic } else { "authorization: $own\r\n" })
+            assert heard[0].contains(basic) == own.is_empty()
+        }
+    }
+}
+
+test "sends run side by side, one per worker" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let slow: Vec<Vec<Act>> = [[.Pause(150), .Say(OK)]]
+        let _ = stage(4, Script { connections: [slow.clone(), slow.clone(), slow.clone(), slow] }, { s =>
+            let began = std.perf.now_ns()
+            let ids = [begin_on(s.hub, "", .Exchange(get(s, "/"))) for _ in 0u64..4]
+            for id in ids { assert last(follow(s.hub, id)) is .Finished { .. } }
+            assert std.perf.now_ns() - began < 400_000_000
+        })?
+    }
+}

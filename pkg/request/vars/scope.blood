@@ -1,0 +1,192 @@
+namespace request.vars
+
+/// Caller-supplied layers, per-send entropy and secret access. Later peers win.
+pub struct Scope {
+    layers: Vec<model.contract.VarLayer> = []
+    /// The folder of the collection, and the one of the workspace, which keeps the secrets of global environments.
+    folder: str = ""
+    workspace: str = ""
+    secrets: Vec<(model.contract.SecretKey, model.Secret)> = []
+    /// `secrets` is all there is: whoever fills in the scope reads no more of them from the store.
+    sealed: bool = false
+    /// Secrets that variables needed and `secrets` does not have.
+    lacking: Vec<model.contract.SecretKey> = []
+    unlock: fn(model.Sensitive) -> Option<str> = default_unlock()
+    dynamic: fn(move str, u64, u64) -> Option<str> = default_dynamic()
+    rng: std.rand.Rng = std.rand.seeded(0)
+    unix_ms: u64 = 0
+    uses: Vec<Use> = []
+    place_in: model.contract.Location = .Settings
+    unresolved: Vec<model.contract.Unresolved> = []
+    /// Expanded secret values for the sender to redact alongside the original templates.
+    filled: Vec<model.Secret> = []
+    /// How often a secret was filled in, also as a part of another variable.
+    revealed: u64 = 0
+    /// The headers of the request prepared last whose text a secret was filled into.
+    secret_headers: Vec<str> = []
+    /// The bytes that variables may add to one field. From where they no longer fit it stays as it was written.
+    room: u64 = std.u64.MAX
+    /// Whether that happened.
+    overflown: bool = false
+    /// Set by `together`: what the variables have made up so far.
+    shared: Option<std.SecureMap<str, str>> = .None
+}
+
+priv fn default_unlock() -> fn(model.Sensitive) -> Option<str> { locked }
+priv fn default_dynamic() -> fn(move str, u64, u64) -> Option<str> { request.fake.generate }
+priv fn locked(_value: model.Sensitive) -> Option<str> { .None }
+
+/// Until `apart`, a variable that makes up a value gives the same one in every field, as it does within one text.
+pub fn Scope.together(mut s: Scope) { s.shared = .Some(blank_slots(s)) }
+
+pub fn Scope.apart(mut s: Scope) { s.shared = .None }
+
+/// Resolve a credential only at the wire boundary, refusing missing secrets.
+pub fn Scope.credential(mut s: Scope, value: model.Sensitive) -> Option<str> {
+    let text = match value {
+        .Plain(template) => template.clone()
+        .Stored(name) => held(s, .{ folder: s.folder.clone(), name: name.clone() })?
+        .Unsaved(_) => (s.unlock)(value).clone()?
+    }
+    if !text.contains("{{") { return .Some(move text) }
+    let start = s.uses.len()
+    let result = s.render(move text, .Text)
+    if !(value is .Plain(_)) { s.uses.truncate(start) }
+    s.filled.push(model.Secret.new(result.clone()))
+    .Some(move result)
+}
+
+/// The text of the secret with this key. Its name alone does not do, because every environment can have its own.
+priv fn held(s: Scope, key: model.contract.SecretKey) -> Option<str> {
+    for pair in s.secrets {
+        if pair.0 == key { return (s.unlock)(model.Sensitive.Unsaved(pair.1.clone())).clone() }
+    }
+    .None
+}
+
+/// The key of a secret that a variable of this layer names.
+priv fn key_in(s: Scope, layer: model.contract.VarLayer, move name: str) -> model.contract.SecretKey {
+    match layer.level {
+        .Global => .{ folder: s.workspace.clone(), environment: layer.name.clone(), name }
+        .Environment => .{ folder: s.folder.clone(), environment: layer.name.clone(), name }
+        _ => .{ folder: s.folder.clone(), name }
+    }
+}
+
+/// Whether a text that nobody marked as a secret can be one. With fewer than 8 characters it is an ordinary word or number.
+pub fn is_long(text: str) -> bool { std.text.char_count(text) >= 8 }
+
+/// `Part` is one of an object that is a secret.
+priv enum Replacement { Template(str), Hidden(str), Part(str), Lacking(model.contract.SecretKey) }
+
+priv fn lookup(s: Scope, name: str) -> Option<Replacement> {
+    if name.starts_with("?") && (name.len() == 1 || std.text.trim_view(name[1..]) != name[1..]) {
+        return .None
+    }
+    if name.starts_with("process.env.") { return exact(s, name[12..], .Process) }
+    if exact(s, name, .Normal) is .Some(v) { return .Some(move v) }
+    let dot = std.bytes.find_byte2(name, 0, name.len(), 46, 91)
+    if dot == name.len() { return .None }
+    let (text, secret) = match move exact(s, name[..dot], .Object)? {
+        .Template(whole) => (whole, false)
+        .Hidden(whole) => (whole, true)
+        other => return .Some(other)
+    }
+    let parsed = std.json.Value.parse(text) ?? { return .None }
+    let leaf = descend(parsed, name[dot..])?
+    let value = leaf.as_str() ?? leaf.encode()
+    .Some(if secret { .Part(move value) } else { .Template(move value) })
+}
+
+priv fn descend(value: std.json.Value, path: str) -> Option<view std.json.Value> from { value } {
+    let node: view std.json.Value = value
+    let at: u64 = 0
+    while at < path.len() {
+        let bracket = path.byte(at) == 91
+        if !bracket && path.byte(at) != 46 { return .None }
+        let start = at + 1
+        let end = if bracket { std.bytes.find_byte(path, start, path.len(), 93) }
+            else { std.bytes.find_byte2(path, start, path.len(), 46, 91) }
+        if bracket && end == path.len() { return .None }
+        let key = path[start..end]
+        if node.is_array() {
+            let index = std.num.parse_u64(key) ?? { return .None }
+            node = node.at_view(index)?
+        } else if bracket && key.len() >= 2 && (key.byte(0) == 39 || key.byte(0) == 34)
+            && key.byte(0) == key.byte(key.len() - 1) {
+            node = node.get_view(key[1..key.len() - 1])?
+        } else {
+            node = node.get_view(key)?
+        }
+        at = if bracket { end + 1 } else { end }
+    }
+    .Some(node)
+}
+
+@derive(Copy)
+priv enum Source { Normal, Object, Process }
+
+/// The layer that this name gets its value from, and the row in it. `process.env.NAME` is looked for among those of the
+/// computer. The row is one past the last for `__name__`, which is the name of the layer.
+pub fn Scope.place(s: Scope, name: str) -> Option<(u64, u64)> {
+    if name.starts_with("process.env.") { place_of(s, name[12..], .Process) } else { place_of(s, name, .Normal) }
+}
+
+priv fn place_of(s: Scope, name: str, source: Source) -> Option<(u64, u64)> {
+    let best = model.contract.VarLevel.Global
+    let winner: Option<(u64, u64)> = .None
+    for i in 0u64..s.layers.len() {
+        let layer = s.layers[i]
+        if layer.level < best || (layer.level is .Process) != (source is .Process) { continue }
+        let secret = false
+        for j in 0u64..layer.variables.len() {
+            let row = layer.variables[j]
+            if !row.enabled || row.name != name { continue }
+            if secret && row.secret is .None && layer.level is .Environment | .Global { continue }
+            best = layer.level
+            secret = row.secret is .Some(_)
+            winner = .Some((i, j))
+        }
+        if name == "__name__" && layer.level is .Environment | .Global && !layer.name.is_empty() {
+            winner = .Some((i, layer.variables.len()))
+            best = layer.level
+        }
+    }
+    winner
+}
+
+priv fn exact(s: Scope, name: str, source: Source) -> Option<Replacement> {
+    let indices = place_of(s, name, source)?
+    let layer = s.layers[indices.0]
+    let .Some(row) = layer.variables.get_view(indices.1) else { return .Some(.Template(layer.name.clone())) }
+    if source is .Object && row.data_type != .Object { return .None }
+    if row.secret is .Some(value) {
+        if value is .Plain(text) { return .Some(.Hidden(text.clone())) }
+        if value is .Stored(stored) {
+            let key = key_in(s, layer, stored.clone())
+            if held(s, key) is .Some(text) { return .Some(.Hidden(text)) }
+            return .Some(.Lacking(move key))
+        }
+        return .Some(.Hidden((s.unlock)(value).clone()?))
+    }
+    .Some(.Template(typed(row)))
+}
+
+priv fn typed(row: model.Variable) -> str {
+    if row.data_type == .Object {
+        if (try std.json.Value.parse(row.value)) is .Ok(value) && (value.is_object() || value.is_array()) {
+            return value.encode()
+        }
+    }
+    if row.data_type == .Number {
+        // An id with more digits than JavaScript can hold is not rounded.
+        if whole(row.value.trim()) is .Some(digits) { return digits }
+        if (try std.num.parse_f64(row.value.trim())) is .Ok(n) && std.f64.is_finite(n) {
+            if n == 0.0 { return "0" }
+            let encoded = std.json.Value.from_f64(n).encode()
+            if encoded.ends_with(".0") { return encoded[..encoded.len() - 2].clone() }
+            return encoded
+        }
+    }
+    row.value.clone()
+}

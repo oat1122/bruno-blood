@@ -1,0 +1,139 @@
+namespace runner.batch
+
+/// Limits, input variables and execution policy for a run.
+pub struct Options {
+    per_host: u32 = 16
+    delay_ms: u32 = 0
+    bail: bool = false
+    serial: bool = false
+    rounds: u32 = 1
+    rows: Vec<Vec<model.Variable>> = []
+    layers: Vec<model.contract.VarLayer> = []
+    /// What scripts without trust set before the run. It counts as if one of the run had, and `layers` do not have it.
+    suspects: Vec<model.contract.VarChange> = []
+    alone: Vec<model.Id> = []
+}
+
+/// Why a run has switched to sequential sends.
+@derive(Copy, Eq, Show)
+pub enum Reason { Bail, ResponseTime, OpaqueStep, Serial, Delay }
+
+/// The current reason a request cannot proceed.
+@derive(Copy, Eq, Show)
+pub enum Wait { Queue, Barrier, Variable(model.Id), Host, Delay, Cookies, Retry, Ordered }
+
+/// Request identifier and zero-based round and index.
+@derive(Copy, Eq, Show)
+pub struct Place { request: model.Id, round: u32, index: u64 }
+
+/// Waiting identifies the blocker. Results are delivered in collection order.
+pub enum Event {
+    State(Phase)
+    /// `because` says more than `why`, and `by` is the request that it is about, which can be the waiting one itself.
+    /// `because.text` makes a sentence of both.
+    Waiting { at: Place, why: Wait, variable: str, waits_for: Option<u64>, because: runner.plan.Why, by: u64 }
+    Running(Place)
+    Result {
+        at: Place, result: model.contract.SendResult, reason: str, next_request_name: str, should_stop_runner_execution: bool
+        /// What its scripts printed.
+        printed: Vec<str>, speakers: model.contract.Speakers
+    }
+}
+
+/// Receive progress on the coordinator thread without blocking.
+pub service Reports { fn emit(move event: Event) }
+
+/// A capture or control-flow problem and the request that caused it.
+pub struct Problem { at: Place, message: str }
+
+/// Totals for final attempts only, plus the resulting variable layers.
+pub struct Summary {
+    passed: u64 = 0
+    failed: u64 = 0
+    errors: u64 = 0
+    cancelled: u64 = 0
+    skipped: u64 = 0
+    tests: u64 = 0
+    tests_passed: u64 = 0
+    tests_failed: u64 = 0
+    script_errors: u64 = 0
+    assertions: u64 = 0
+    elapsed_ns: u64 = 0
+    overlapped: u64 = 0
+    overlap_percent: f64 = 0.0
+    retried: u64 = 0
+    resent: u64 = 0
+    alone: Vec<model.Id> = []
+    serial: Option<Reason> = .None
+    /// The setNextRequest jump limit ended this run.
+    loop_limit: bool = false
+    stopped: str = ""
+    layers: Vec<model.contract.VarLayer> = []
+    changes: Vec<model.contract.VarChange> = []
+    problems: Vec<str> = []
+    issues: Vec<Problem> = []
+}
+
+priv fn problem(mut s: Summary, at: Place, move message: str) {
+    s.problems.push(message.clone())
+    s.issues.push(.{ at, message })
+}
+
+priv struct Report {
+    at: Place
+    reason: str = ""
+    next: model.contract.NextRequest = .Following
+    /// The name in `next` as a person may see it.
+    named: str = ""
+    stop: bool = false
+    printed: Vec<str> = []
+    speakers: model.contract.Speakers = model.contract.Speakers {}
+}
+
+priv fn publish(mut s: State, report: Report, move result: model.contract.SendResult) needs { Reports } {
+    let at = report.at
+    assert advance_run(mut s.book, .Report(at.index))
+    for t in result.tests {
+        if t.script_error { s.summary.script_errors += 1; continue }
+        s.summary.tests += 1
+        if t.status is .Passed { s.summary.tests_passed += 1 }
+        if t.status is .Failed { s.summary.tests_failed += 1 }
+    }
+    s.summary.assertions += result.assertions.len()
+    match result.outcome {
+        .Skipped => s.summary.skipped += 1
+        .Failed(f) if f.kind is .Cancelled => s.summary.cancelled += 1
+        .Failed(_) => s.summary.errors += 1
+        .Answered(_) => {
+            if result.passed() { s.summary.passed += 1 } else { s.summary.failed += 1 }
+        }
+    }
+    Reports.emit(.Result {
+        at, result: move result, reason: report.reason.clone()
+        next_request_name: report.named.clone()
+        should_stop_runner_execution: report.stop || report.next is .Stop, printed: report.printed.clone(), speakers: report.speakers
+    })
+}
+
+priv fn skip(mut s: State, at: Place, reason: str) needs { Reports } {
+    publish(mut s, Report { at, reason: reason.clone() }, .{ request: at.request, outcome: .Skipped })
+}
+
+priv fn waiting(at: Place, why: Wait, index: u64) needs { Reports } {
+    let because: runner.plan.Why = match why { .Delay => runner.plan.Why.Delay, .Cookies => runner.plan.Why.Cookie, .Retry => runner.plan.Why.Flaky, _ => runner.plan.Why.Nothing }
+    held(at, why, index, .{ why: because, by: at.index })
+}
+
+/// A reason, and the request and the variable that it is about.
+priv struct Cause { why: runner.plan.Why, by: u64, variable: str = "" }
+
+priv fn held(at: Place, why: Wait, index: u64, cause: Cause) needs { Reports } {
+    Reports.emit(.Waiting { at, why, variable: cause.variable.clone(), waits_for: .Some(index), because: cause.why, by: cause.by })
+}
+
+priv fn end(mut s: State, reason: str) needs { Reports } {
+    if !s.summary.stopped.is_empty() { return }
+    assert advance_run(mut s.book, .Stop)
+    s.summary.stopped = reason.clone()
+    Reports.emit(.State(.Stopping))
+}

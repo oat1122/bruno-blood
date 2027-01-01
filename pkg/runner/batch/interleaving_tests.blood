@@ -1,0 +1,81 @@
+namespace runner.batch
+
+priv fn interleaved(port: u16, seed: u64) -> runner.plan.Suite {
+    let rng = std.rand.seeded(seed)
+    let names: Vec<str> = ["locked", "login", "order"]
+    let every = 2 + rng.below(15)
+    for i in 0..17 + rng.below(12) {
+        let kind = if i % every == 0 { "rotate" } else { "plain" }
+        names.push("m/$kind/$i/x")
+    }
+    names.push("hang")
+    let suite = locked_away(port, names)
+    suite.context.options.timeout_ms = 150
+    suite.entries[0].request.headers = [.{ name: "X-Key", value: "{{one}}" }]
+    suite.entries[2].request.method = .Post
+    suite.entries[2].request.assertions = [.{ expression: "res.status", value: "200" }]
+    suite.entries[3].request.post_vars = [.{ name: "first", value: "res.body.token" }]
+    suite.entries[4 + rng.below(12)].request.headers = [.{ name: "X-V", value: "{{first}}" }]
+    suite.entries[suite.entries.len() - 1].request.url = "http://localhost:$port/hang"
+    suite
+}
+
+priv fn compare_waits(guard: Porter) needs {
+    std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.tasks.Tasks
+    model.contract.Secrets, request.cookie.Cookies, Steps, std.r#test.Asserts
+} fails { std.sys.IoError } {
+    let rules: Vec<Rule> = [
+        .{ path: "/locked", when: "X-Key: made-up-one" }
+        .{ path: "/login", headers: "Set-Cookie: brief=fixture; Path=/order; Max-Age=1\r\n" }
+        .{ path: "/order", when: "brief=fixture", headers: "Set-Cookie: brief=; Path=/order; Max-Age=0\r\n" }
+        .{ path: "/hang", silent_from: 1 }
+    ]
+    provide { Guarded(guard) } {
+        grow(8, move rules) { p =>
+            for seed in 1u64..13 {
+                let suite = interleaved(p.port, seed)
+                let one = seen(p, suite, Options { serial: true })
+                guard.slow_ms.store(if seed == 1 { 1300 } else { 2 + seed }, .Release)
+                let many = seen(p, suite, Options { per_host: 3 + seed.to_u32() })
+                guard.slow_ms.store(0, .Release)
+                std.test.assert_eq_str("seed $seed", many.text, one.text)
+                assert many.rows == one.rows && many.cookies == one.cookies
+                assert many.layers == one.layers && many.changes == one.changes
+                assert many.posts == 1 && one.posts == 1 && many.rows[2].passed()
+                let last = suite.entries.len() - 1
+                assert many.rows[last].outcome is .Skipped && hits(p.farm, "/hang") > 0
+                let _ = suite.entries.try_remove(last)
+                let _ = many.rows.try_remove(last)
+                singles(p, suite, .{ seed, seen: many, rounds: 1, rows: [] })
+            }
+        }?
+    }
+}
+
+@timeout(ms: 60000)
+test "random overlaps match serial sends across a slow secret, expiry, partial renewal and a silent host" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, Steps.Checks } {
+        stock("one", "made-up-one")
+        let guard = porter(0)
+        defer { let _ = dismissed(move guard) }
+        compare_waits(guard)?
+    }
+}
+
+/// How many go out before the first answer counts depends on how fast the others are done, so on the load of the computer. After
+/// that the rules allow 15 beside the one that renews the session, and after the first renewal 3.
+priv fn is_cheap(s: Seen) -> bool { s.again <= s.beside - 1 + 15 + 3 }
+
+@timeout(ms: 60000)
+test "renewal with gaps costs each request that was out before it once more, and few others" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, Steps.Checks } {
+        grow(16, [Rule { path: "/" }]) { p =>
+            for every in [1u64, 2, 3, 4, 5, 8, 16] {
+                let kinds: Vec<str> = ["rotate"]
+                for _ in 1..every { kinds.push("plain") }
+                let many = seen(p, turning(p.port, kinds, 320), Options {})
+                std.test.assert_eq_str("one in $every, ${many.again} again, ${many.beside} beside", "${is_cheap(many) && many.heard == 320 + many.again}", "true")
+            }
+        }?
+    }
+}

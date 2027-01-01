@@ -1,0 +1,210 @@
+namespace request.vars
+
+test "plain input keeps its storage" {
+    let s = Scope {}
+    let text = "http://localhost/long-enough-to-need-heap".replace("long", "plain")
+    let before = std.perf.heap_allocs()
+    let out = s.render(move text, .Text)
+    let count = std.perf.heap_allocs() - before
+    assert count == 0
+    assert out == "http://localhost/plain-enough-to-need-heap"
+    assert s.uses.is_empty()
+}
+
+test "typed paths, exact dotted keys, process namespace, cycles and UTF-8 offsets" {
+    let s = Scope { layers: [
+        .{ level: .Process, variables: [.{ name: "X", value: "ok" }] },
+        .{ level: .Request, variables: [
+            .{ name: "obj", data_type: .Object, value: r#"{"a":[1,{"b":"Hi"}],"x":1}"# },
+            .{ name: "obj.x", value: "exact" },
+            .{ name: "v", value: "{{obj.a[1].b}} {{process.env.X}}" },
+            .{ name: "X", value: "other" },
+            .{ name: "loop", value: "{{loop}}" }
+        ] }
+    ] }
+    let input = "π{{v}} {{obj.x}} {{ X }} {{loop}}"
+    assert s.render(input.clone(), .Text) == "πHi ok exact {{ X }} {{loop}}"
+    assert s.uses[0].span.start == 2
+    assert s.uses[0].span.text(input) == "{{v}}"
+    assert !s.uses[4].resolved
+    assert !s.uses[6].resolved
+}
+
+test "layer order, disabled values and raw or pre-escaped JSON strings" {
+    let s = Scope {}
+    for level in [model.contract.VarLevel.Global, .Collection, .Environment, .Folder, .Request, .Oauth2, .Runtime, .Prompt] {
+        s.layers.push(.{ level, variables: [.{ name: "x", value: "$level" }, .{ name: "x", enabled: false }] })
+        assert s.render("{{x}}", .Text) == "$level"
+    }
+    s.layers.push(.{ level: .Folder, variables: [.{ name: "x", value: "wrong" }, .{ name: "q", value: "\"\n\\" }] })
+    s.layers.push(.{ level: .Request, variables: [.{ name: "escaped", value: r#"one\ntwo"# }] })
+    assert s.render(r#""{{escaped}}""#, .Json) == r#""one\ntwo""#
+    assert s.render(r#"["{{q}}","{{x}}"]"#, .Json) == r#"["\"\n\\","VarLevel.Prompt"]"#
+}
+
+priv fn demo(move key: str, seed: u64, _ms: u64) -> Option<str> {
+    if key == "sample" { return .Some("${seed}") }
+    .None
+}
+
+test "dynamic values are fresh and unknown names stay intact" {
+    let s = Scope { dynamic: demo }
+    let a = s.render("{{$$sample}}", .Text)
+    assert a != s.render("{{$$sample}}", .Text)
+    assert s.render("{{$$missing}}", .Text) == "{{$$missing}}"
+    assert !s.uses[2].resolved
+}
+
+test "placeholder free throughput" {
+    let s = Scope {}
+    let input = "http://localhost/long-enough-to-need-heap".replace("long", "plain")
+    let samples: Vec<u64> = []
+    for _ in 0u64..10 {
+        let start = std.perf.now_ns()
+        let before = std.perf.heap_allocs()
+        for _ in 0u64..10000 { input = s.render(move input, .Text) }
+        let elapsed = std.perf.now_ns() - start
+        assert std.perf.heap_allocs() == before
+        samples.push(elapsed)
+    }
+    assert input == "http://localhost/plain-enough-to-need-heap"
+    samples.sort()
+    provide { std.sys.Host } {
+        std.sys.Stdio.write_out("B1 ns/10000 plain fields, 0 heap allocations: $samples\n")?
+    }
+}
+
+test "bracket keys, prompt whitespace, invalid numbers and repeated folder layers" {
+    let s = Scope { layers: [
+        .{ level: .Folder, variables: [.{ name: "x", value: "outer" }] },
+        .{ level: .Folder, variables: [.{ name: "x", value: "inner" }] },
+        .{ level: .Prompt, variables: [.{ name: "?ask me", value: "yes" }, .{ name: "? no", value: "no" }] },
+        .{ level: .Environment, name: "env", variables: [
+            .{ name: "n", value: "oops", data_type: .Number },
+            .{ name: "obj", value: r#"{"a.b":42}"#, data_type: .Object }
+        ] }
+    ] }
+    assert s.render("{{obj['a.b']}} {{?ask me}} {{? no}} {{x}} {{n}} {{__name__}}", .Text) == "42 yes {{? no}} inner oops env"
+}
+
+test "cycles preserve the placeholder closing the loop" {
+    let s = Scope { layers: [.{ level: .Request, variables: [
+        .{ name: "a", value: "{{b}}" }, .{ name: "b", value: "{{c}}" }, .{ name: "c", value: "{{a}}" }
+    ] }] }
+    assert s.render("{{a}}", .Text) == "{{c}}"
+    assert s.render("{{b}}", .Text) == "{{a}}"
+}
+
+priv fn unlock_test(value: model.Sensitive) -> Option<str> {
+    if value is .Unsaved(secret) && secret == model.Secret.new("{{private}}") { return .Some("{{private}}") }
+    .None
+}
+
+test "secret variables expand without exposing their nested references in diagnostics" {
+    let s = Scope { unlock: unlock_test, layers: [.{ level: .Environment, variables: [
+        .{ name: "token", secret: .Some(.Unsaved(model.Secret.new("{{private}}"))) },
+        .{ name: "token", value: "shadowed" }, .{ name: "private", value: "bad" }
+    ] }] }
+    assert s.render("{{token}}", .Text) == "bad"
+    assert s.uses.len() == 1
+    assert s.uses[0].name == "token"
+}
+
+test "typed values, disabled peers and prompt references" {
+    let s = Scope { layers: [.{ level: .Request, variables: [
+        .{ name: "n", value: " 003 ", data_type: .Number },
+        .{ name: "obj", value: r#"{ "x": false, "y": [null] }"#, data_type: .Object },
+        .{ name: "flag", value: "false", data_type: .Bool }
+    ] }] }
+    assert s.render("{{n}} {{obj}} {{obj.y[0]}} {{flag}}", .Text) == r#"3 {"x":false,"y":[null]} null false"#
+}
+
+priv fn escaped_sample(move _name: str, _seed: u64, _ms: u64) -> Option<str> { .Some(r#"\n"#) }
+
+test "quoted JSON accepts valid escapes and protects raw or generated text" {
+    let s = Scope { dynamic: escaped_sample, layers: [.{ level: .Request, variables: [
+        .{ name: "escaped", value: r#"\n\u00e9\/"# }, .{ name: "raw", value: r#"x\q"# },
+        .{ name: "nested", value: r#"{{$sample}}"# }, .{ name: "quote", value: "a\"b" }
+    ] }] }
+    assert s.render(r#"["{{escaped}}","{{raw}}","{{quote}}","{{$sample}}","{{nested}}"]"#, .Json)
+        == r#"["\n\u00e9\/","x\\q","a\"b","\\n","\\n"]"#
+}
+
+test "generated slots are shared through nested variables only within one field" {
+    let s = Scope { dynamic: demo, layers: [.{ level: .Request, variables: [
+        .{ name: "id", value: r#"{{$sample}} {{$sample}}"# }, .{ name: "nested", value: "{{id}}" }
+    ] }] }
+    let parts = s.render(r#"{{id}} {{nested}} {{$sample}} {{$sample}}"#, .Text).split(" ")
+    assert parts[0] == parts[2] && parts[1] == parts[3]
+    assert parts[0] != parts[1] && parts[4] != parts[5]
+    assert s.render("{{id}}", .Text) != "${parts[0]} ${parts[1]}"
+}
+
+priv fn number(value: str) -> str {
+    let s = Scope { layers: [.{ level: .Request, variables: [.{ name: "n", value: value.clone(), data_type: .Number }] }] }
+    s.render("{{n}}", .Text)
+}
+
+test "a whole number keeps every digit however it is written" {
+    let id = "9007199254740993"
+    for (value, wanted) in [
+        ("9.007199254740993e15", "$id"), ("9007199254740993.0", "$id"), ("9007199254740993.", "$id"), ("900719925474099300E-2", "$id"), ("+0.9007199254740993e+16", "$id")
+        (" 00$id ", "$id"), ("-.9007199254740993e00016", "-$id"), ("1e3", "1000"), ("120e-1", "12"), ("-0", "0"), ("0e99999999999", "0"), ("0.0e-5", "0")
+        ("1e20", "100000000000000000000"), ("1${std.text.repeat("0", 40)}", "1${std.text.repeat("0", 40)}")
+        ("1.23456789012345678901234567e26", "123456789012345678901234567"), ("$id", "$id")
+    ] { assert "$value ${number(value)}" == "$value $wanted" }
+}
+
+test "a number that is too long to write out says so with an exponent" {
+    for (value, wanted) in [
+        ("1e21", "1e+21"), ("1e400", "1e+400"), ("-90071992547409930e999999999", "-9.007199254740993e+1000000015"), (".5e30", "5e+29")
+        ("1e9999999999", "1e9999999999"), ("1.2345678901234567890123e40", "1.2345678901234567890123e+40")
+    ] {
+        assert "$value ${number(value)}" == "$value $wanted"
+        assert (try std.json.Value.parse(number(value))).is_ok()
+    }
+    assert number("1e${std.text.repeat("9", 100_000)}").len() == 100_002
+}
+
+test "what is no whole number goes out as Bruno sends it" {
+    for (value, wanted) in [("0.5", "0.5"), ("1.50", "1.5"), ("5e-1", "0.5"), ("1e-400", "0"), ("e5", "e5"), ("1e", "1e"), (".", "."), ("-", "-"), ("1.2.3", "1.2.3"), ("", "")] {
+        assert "$value ${number(value)}" == "$value $wanted"
+    }
+}
+
+test "a whole number inside an object keeps its digits" {
+    let s = Scope { layers: [.{ level: .Request, variables: [.{ name: "o", value: r#"{"id":9007199254740993,"list":[12345678901234567890123]}"#, data_type: .Object }] }] }
+    assert s.render("{{o.id}} {{o.list[0]}}", .Text) == "9007199254740993 12345678901234567890123"
+}
+
+test "a text does not grow past its room, however deep the variables are" {
+    let long = "x".repeat(1000)
+    let rows: Vec<model.Variable> = [.{ name: "a", value: long.clone() }, .{ name: "b", value: "{{a}}".repeat(100) }]
+    let s = Scope { layers: [.{ level: .Runtime, variables: move rows }], room: 10_000 }
+    assert s.render("-{{a}}-", .Text).len() == 1002 && !s.overflown
+    let out = s.render("{{b}} {{b}} end {{a}}", .Text)
+    assert s.overflown && out.len() < 21_000 && out.ends_with("end {{a}}")
+    let quoted = Scope { layers: [.{ level: .Runtime, variables: [.{ name: "q", value: "\"".repeat(600) }] }], room: 1000 }
+    assert quoted.render("[\"{{q}}\"]", .Json) == "[\"{{q}}\"]" && quoted.overflown
+}
+
+priv fn open_any(value: model.Sensitive) -> Option<str> { if value is .Unsaved(secret) { .Some(secret.open().to_owned()) } else { .None } }
+
+test "a part of an object that is a secret is filled in, and is a secret too" {
+    let me = model.Variable { name: "me", data_type: .Object, secret: .Some(.Unsaved(model.Secret.new(r#"{"key":"made-up-9271","id":7}"#))) }
+    let s = Scope { unlock: open_any, layers: [.{ level: .Runtime, variables: [me.clone()] }] }
+    assert s.render("{{me.key}} {{me.id}} {{me.none}}", .Text) == "made-up-9271 7 {{me.none}}"
+    // An id is an ordinary number elsewhere.
+    assert s.revealed == 2 && s.filled == [model.Secret.new("made-up-9271")]
+    // Characters count, not bytes.
+    assert is_long("ภาษาไทยๆ") && is_long("abcdefgh") && !is_long("ภาษาไทย") && !is_long("")
+    let closed = Scope { layers: [.{ level: .Runtime, variables: [me] }] }
+    assert closed.render("{{me.key}}", .Text) == "{{me.key}}" && closed.revealed == 0
+}
+
+test "a part of an object in the store asks for the object" {
+    let s = Scope { folder: "/shop", layers: [.{ level: .Environment, name: "local", variables: [.{ name: "me", data_type: .Object, secret: .Some(.Stored("me")) }] }], unlock: open_any }
+    assert s.render("{{me.id}}", .Text) == "{{me.id}}" && s.lacking == [model.contract.SecretKey { folder: "/shop", environment: "local", name: "me" }]
+    s.secrets = [(s.lacking[0].clone(), model.Secret.new(r#"{"id":7}"#))]
+    assert s.render("{{me.id}}", .Text) == "7"
+}

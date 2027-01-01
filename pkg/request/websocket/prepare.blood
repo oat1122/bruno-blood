@@ -1,0 +1,158 @@
+namespace request.websocket
+
+/// Expand one message at send time, escaping inside JSON strings only.
+pub fn fill(message: model.Message, mut scope: request.vars.Scope) -> str {
+    scope.render(message.content.clone(), if message.format is .Json { .Json } else { .Text })
+}
+
+priv fn invalid(detail: str) -> model.contract.Failure { .{ kind: .InvalidRequest, detail: detail.clone() } }
+
+priv fn as_http(address: str) -> str {
+    let at = std.bytes.find(address, 0, address.len(), "://")
+    if at == address.len() { return address.clone() }
+    match std.text.ascii_lower_str(address[..at].clone()) {
+        "ws" | "http" => "http${address[at..]}"
+        "wss" | "https" => "https${address[at..]}"
+        _ => address.clone()
+    }
+}
+
+priv fn local_name(host: str) -> bool {
+    let name = std.text.ascii_lower_str(host)
+    name == "localhost" || name.ends_with(".localhost")
+}
+
+priv fn normalize(address: str) -> str fails { model.contract.Failure } {
+    let first = std.bytes.find_byte3(address, 0, address.len(), 47, 63, 35)
+    if first > 0 && first < address.len() && address.byte(first - 1) == 58 && address[first..].starts_with("//") { return as_http(address) }
+    let url = std.url.parse("http://$address") ?? fail invalid("Invalid WebSocket address.")
+    let host = url.host
+    if local_name(host) || host == "127.0.0.1" || host == "[::1]" || host == "::1" {
+        return "http://$address"
+    }
+    "https://$address"
+}
+
+/// The address of the opening request, for people: nothing in it is encoded. `scope` is the one that `prepare.wire` got, as it
+/// was before that, so everything that is made up comes out the same.
+priv fn shown(r: model.Request, mut scope: request.vars.Scope) -> str {
+    let plain = model.Request { url: r.url.clone(), path_params: r.path_params.clone(), query_params: r.query_params.clone(), settings: r.settings.clone() }
+    plain.settings.encode_url = false
+    let full = request.prepare.address(plain, mut scope) ?? return r.url.clone()
+    if full.starts_with("http") { "ws${full[4..]}" } else { full }
+}
+
+priv fn reveal(value: model.Sensitive) -> Option<str> {
+    if value is .Unsaved(s) { return .Some(s.open().to_owned()) }
+    .None
+}
+
+priv fn secret(job: request.send.Job, key: model.contract.SecretKey) -> Option<model.Secret> needs { model.contract.Secrets } {
+    for (k, value) in job.secrets { if k == key { return .Some(value.clone()) } }
+    if job.sealed { return .None }
+    model.contract.Secrets.get(key) ?? .None
+}
+
+/// The secret values that these variables hold themselves.
+priv fn secrets_in(layers: Vec<model.contract.VarLayer>) -> Vec<model.Secret> {
+    let out: Vec<model.Secret> = []
+    for layer in layers {
+        for row in layer.variables {
+            if row.secret is .Some(.Plain(value)) { out.push(model.Secret.new(value.clone())) }
+            if row.secret is .Some(.Unsaved(value)) { out.push(value.clone()) }
+        }
+    }
+    out
+}
+
+priv struct Plan {
+    wire: model.contract.WireRequest
+    scope: request.vars.Scope
+    trail: request.redirect.Trail
+    origin: str
+    /// Where it goes, as `shown` gives it.
+    address: str
+    signer: Option<request.auth.sign.Signer>
+}
+
+priv fn sign_in(mut w: model.contract.WireRequest, job: request.send.Job, mut scope: request.vars.Scope)
+    -> request.redirect.Private needs { model.contract.Secrets, std.sys.Clock } fails { model.contract.Failure } {
+    let auth = request.prepare.effective(job.request, job.context)
+    let own = request.redirect.Private { headers: scope.secret_headers.clone() }
+    let password: Option<model.Sensitive> = match auth.mode {
+        .Basic => .Some(auth.basic.password.clone())
+        .Digest => .Some(auth.digest.password.clone())
+        .Wsse => .Some(auth.wsse.password.clone())
+        _ => Option<model.Sensitive>.None
+    }
+    if password is .Some(value) && scope.credential(value) is .Some(text) {
+        if value is .Plain(_) && !request.vars.is_long(text) {
+            scope.filled.retain { s => s.open() != text }
+        } else { scope.filled.push(model.Secret.new(text.clone())) }
+    }
+    if auth.mode is .ApiKey {
+        let name = scope.render(auth.api_key.name.clone(), .Text)
+        let key = scope.credential(auth.api_key.value) ?? fail invalid("Missing API key.")
+        scope.filled.push(model.Secret.new(key.clone()))
+        if auth.api_key.place is .Header { own.headers.push(name) } else { own.param = name; own.value = key }
+    }
+    if auth.mode is .Oauth2 {
+        let config = auth.oauth2
+        let p = request.auth.oauth2.plan(config, mut scope) ?? fail invalid("Incomplete OAuth 2.0 settings.")
+        let key = request.auth.oauth2.slot(p, job.context.root)
+        let needed = model.contract.Failure { kind: .SignIn, detail: "Sign in with OAuth 2.0 before opening this socket." }
+        let kept = secret(job, key) ?? fail needed.clone()
+        let token = request.auth.oauth2.Token.unpack(kept) ?? fail needed.clone()
+        if !token.is_fresh(std.time.wall_ns() / 1000000) { fail needed.clone() }
+        if !(request.auth.oauth2.place(mut w, config, token, mut scope) ?? false) { fail needed.clone() }
+        scope.filled.append_move(token.secrets())
+        if config.token_place is .Query {
+            own.param = request.auth.oauth2.query_name(config, mut scope)
+            own.value = token.chosen(config.token_source)
+        }
+    }
+    own
+}
+
+priv fn prepare(mut job: request.send.Job) -> Plan needs { model.contract.Secrets, std.sys.Random, std.sys.Clock }
+    fails { model.contract.Failure } {
+    job.request.kind = .Http
+    job.request.method = .Get
+    job.request.body = model.Body {}
+    job.context.collection.config.http_version = .Http1
+    job.request.settings.http_version = .Http1
+    if job.request.settings.timeout is .Inherit && job.context.options.timeout_ms == 0 { job.context.options.timeout_ms = 30000 }
+    loop {
+        let missing = job.inputs().lacking
+        if missing.is_empty() { break }
+        for key in missing {
+            let value = secret(job, key) ?? fail model.contract.Failure { kind: .MissingSecret, detail: "Missing WebSocket credential." }
+            job.secrets.push((key.clone(), move value))
+        }
+    }
+    let scope = request.vars.Scope {
+        layers: request.send.levels(job), folder: job.context.root.clone(), workspace: job.workspace.clone()
+        secrets: job.secrets.clone(), sealed: job.sealed, unlock: reveal
+    }
+    request.prepare.wind(mut scope) ?? fail invalid("Cannot prepare the WebSocket handshake.")
+    let raw = scope.render(job.request.url.clone(), .Text)
+    job.request.url = normalize(raw)?
+    let before = scope.clone()
+    scope.layers = job.layers.clone()
+    let w = request.prepare.wire(job.request, job.context, mut scope) ?? fail invalid("Cannot prepare the WebSocket handshake.")
+    if !scope.lacking.is_empty() { fail model.contract.Failure { kind: .MissingSecret } }
+    scope.layers = request.send.levels(job)
+    before.unix_ms = scope.unix_ms
+    let address = shown(job.request, mut before)
+    let own = sign_in(mut w, job, mut scope)?
+    let auth = request.prepare.effective(job.request, job.context)
+    let signer = request.auth.sign.plan(auth, mut scope)
+    scope.filled.append_move(job.private_values.clone())
+    scope.filled.append_move(secrets_in(scope.layers))
+    for h in w.headers {
+        if request.send.written_out(scope, h.value) { own.headers.push(h.name.clone()) }
+    }
+    let settings = job.request.settings
+    let trail = request.redirect.Trail.new(settings.max_redirects, settings.forward_auth, move own)
+    Plan { origin: w.url.clone(), address, wire: move w, scope: move scope, trail, signer }
+}

@@ -1,0 +1,127 @@
+/// Many https sends side by side: cancels at random moments, and what waiting costs.
+namespace mac.tls
+
+/// Like `stage`, with eight workers.
+@inline
+priv fn crowded(act: |request.send.Hub| -> ()) needs {
+    System, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.tasks.Tasks
+    model.contract.Secrets, request.cookie.Cookies
+} {
+    let hub = request.send.Hub.new(8)
+    defer hub.release()
+    scope {
+        let names = fork { request.send.resolve(hub) }
+        let workers = [fork { sender(hub) } for _ in 0u64..8]
+        act(hub)
+        hub.stop()
+        names.join_ok()
+        for worker in move workers { worker.join_ok() }
+    }
+}
+
+/// How many of 100 sends did not end exactly once, and the slowest cancel in milliseconds.
+priv fn storm(hub: request.send.Hub, urls: Vec<str>, ca: str, mut rng: std.rand.Rng) -> (u64, u64) needs { std.sys.Clock } {
+    let ids: Vec<model.contract.SendId> = []
+    for _ in 0u64..100 {
+        let options = model.contract.WireOptions { ca_path: ca.clone(), verify_tls: rng.next() % 2 == 0, timeout_ms: 2000 }
+        ids.push(begin(hub, get(urls[rng.next() % urls.len()], options)))
+    }
+    let wrong: u64 = 0
+    let slowest: u64 = 0
+    while !ids.is_empty() {
+        let .Some(id) = ids.try_remove(rng.next() % ids.len()) else { break }
+        nap((rng.next() % 5).to_i64())
+        let since = std.perf.now_ns()
+        cancel(hub, id)
+        let events = follow(hub, id)
+        slowest = std.num.max(slowest, std.perf.now_ns() - since)
+        if events.count({ e => e.is_last() }) != 1 || !last(events).is_last() { wrong += 1 }
+    }
+    (wrong, slowest / 1_000_000)
+}
+
+@timeout(ms: 120000)
+test "a storm of cancelled https sends leaves no second end, slow cancel, open file or memory behind" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, std.Unsafe } {
+        provide { System } {
+            let dir = std.r#test.TempDir.new()?
+            defer { let _ = try dir.close() }
+            let d = dir.path()
+            material(d)?
+            put_file("$d/big", pattern(4_000_000))?
+            std.sys.Fs.write("$d/early", std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\ngone"))?
+            let first = serve(d, "server", "-HTTP")?
+            defer stop(move first)
+            let second = serve(d, "server", "-tls1_2 -HTTP")?
+            defer stop(move second)
+            let mute = serve(d, "server", "-tls1_3")?
+            defer stop(move mute)
+            let rng = std.rand.seeded(7)
+            let wrong: u64 = 0
+            let slowest: u64 = 0
+            let files: Vec<u64> = []
+            let size: Vec<u64> = []
+            let held = beside("", { deaf =>
+                let urls = ["https://127.0.0.1:$port/$path" for (port, path) in [
+                    (first.port, "ok"), (second.port, "ok"), (first.port, "big"), (second.port, "early"), (mute.port, "never"), (deaf, "")
+                ]]
+                // The first half only warms up: the system keeps some memory and one file of its own.
+                for _ in 0u64..2 {
+                    crowded({ hub =>
+                        for _ in 0u64..20 {
+                            let (bad, slow) = storm(hub, urls, "$d/ca.pem", mut rng)
+                            wrong += bad
+                            slowest = std.num.max(slowest, slow)
+                        }
+                    })
+                    files.push(open_files())
+                    size.push(std.perf.rss_bytes() ?? 0)
+                }
+            })?
+            assert wrong == 0
+            assert slowest < 50
+            assert held && files[1] == files[0]
+            assert size[1] < size[0] + 16_000_000
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "eight waiting https sends take next to no processor time" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, std.Unsafe } {
+        provide { System } {
+            let dir = std.r#test.TempDir.new()?
+            defer { let _ = try dir.close() }
+            let d = dir.path()
+            material(d)?
+            let mute = serve(d, "server", "-tls1_3")?
+            defer stop(move mute)
+            let before: Option<u64> = .None
+            let after: Option<u64> = .None
+            let ends: u64 = 0
+            crowded({ hub =>
+                let ids = [begin(hub, get("https://127.0.0.1:${mute.port}/$i", .{ ca_path: "$d/ca.pem" })) for i in 0u64..8]
+                nap(500)
+                before = spent()
+                nap(5000)
+                after = spent()
+                for id in ids {
+                    cancel(hub, id)
+                    if last(follow(hub, id)) is .Cancelled { .. } { ends += 1 }
+                }
+            })
+            assert ends == 8
+            assert before is .Some(from) && after is .Some(to) && to - from <= 10
+        }
+    }
+}
+
+/// Processor time of this process so far in milliseconds, in steps of 10.
+priv fn spent() -> Option<u64> needs { std.sys.Process } {
+    let command = std.sys.command("/bin/sh")
+    command.args = ["-c", "ps -o time= -p $$PPID"]
+    let .Ok(done) = try std.sys.Process.run_status(command) else { return .None }
+    // Minutes, seconds and hundredths, as in 0:01.23.
+    let figures = std.num.parse_u64(done.stdout.trim().replace(":", "").replace(".", "")) ?? { return .None }
+    .Some((figures / 10_000 * 6000 + figures % 10_000) * 10)
+}

@@ -1,0 +1,163 @@
+/// The blocks above 2 MB of all VMs that share a `Pool`.
+///
+/// The system keeps such a block when it is given back, and uses it whole for a later request of more
+/// than half its size, no matter whose: the smallest that is large enough. `Pool.large` knows them all,
+/// so that a VM counts the block that it gets. What its script asked for counts in every limit, what
+/// the block has on top of that only in the pool.
+namespace lua
+
+priv const PAGE: u64 = 16_384
+/// With the 8 bytes that Blood adds. Smaller ones are not kept as a whole, see `paged.blood`.
+priv const LARGE_BLOCK: u64 = 2_097_152
+/// The most pages that a slot can tell. A larger block counts each time that it is asked for.
+priv const MOST_PAGES: u64 = 65_535
+
+priv const IN_USE: u64 = 1
+priv const SPARE: u64 = 2
+/// Spare for its owner, but the system gave it to another VM.
+priv const GONE: u64 = 3
+
+/// What a slot of `Pool.large` says, or nothing when all is 0. Sizes are in pages.
+@derive(Copy)
+priv struct Large {
+    state: u64 = 0
+    /// The VM that counts it, or 0 when that one has ended.
+    owner: u64 = 0
+    asked: u64 = 0
+    /// What counts in the limits of the script.
+    own: u64 = 0
+    size: u64 = 0
+}
+
+/// In one word, so that a slot changes at once.
+priv fn Large.word(l: Large) -> u64 {
+    l.state | (l.owner << 2) | (l.asked << 16) | (l.own << 32) | (l.size << 48)
+}
+
+priv fn large_at(pool: Pool, i: u64) -> Large {
+    let word: u64 = read_slot(pool.large[i])
+    Large {
+        state: word & 3,
+        owner: (word >> 2) & 0x3fff,
+        asked: (word >> 16) & 0xffff,
+        own: (word >> 32) & 0xffff,
+        size: word >> 48,
+    }
+}
+
+priv fn read_slot(slot: std.sync.Atomic<u64>) -> u64 { slot.load(.Acquire) }
+
+priv fn swap_slot(pool: Pool, i: u64, seen: Large, next: Large) -> bool {
+    let (_, won) = pool.large[i].compare_exchange(seen.word(), next.word(), .AcqRel, .Acquire)
+    won
+}
+
+/// A name for a VM or a compiler in `Large.owner`.
+priv fn new_owner(pool: Pool) -> u64 { pool.owners.fetch_add(1, .Relaxed) % 0x3fff + 1 }
+
+/// As `budget_take_block`, for `asked` pages.
+priv fn budget_take_large(mut b: Budget, pool: Pool, asked: u64) fails { LuaErr } {
+    if asked > MOST_PAGES { return budget_take_room(mut b, asked * PAGE)? }
+    if b.owner == 0 { b.owner = new_owner(pool) }
+    budget_settle(mut b, pool)
+    while best_spare(pool, asked, b.owner) is .Some((i, seen)) {
+        if budget_reuse_large(mut b, pool, i, seen, asked)? { return }
+    }
+    budget_take_room(mut b, asked * PAGE)?
+    let _ = keep_large(pool, Large { state: IN_USE, owner: b.owner, asked, own: asked, size: asked })
+}
+
+/// Count the spare block of slot `i`, or nothing when another VM was faster. Nothing can fail once
+/// the slot has changed.
+priv fn budget_reuse_large(mut b: Budget, pool: Pool, i: u64, seen: Large, asked: u64) -> bool fails { LuaErr } {
+    let mine: bool = seen.owner == b.owner
+    let paid: u64 = if mine { seen.own } else { 0 }
+    let own: u64 = std.num.max(paid, asked)
+    let rest: u64 = if mine { 0 } else { (seen.size - own) * PAGE }
+    budget_take_room(mut b, (own - paid) * PAGE)?
+    if !take(pool, rest) { fail limit_err(shared_memory_text()) }
+    let got = Large { state: IN_USE, owner: b.owner, asked, own, size: seen.size }
+    let counted: bool = !mine && seen.owner != 0
+    if !swap_slot(pool, i, seen, if counted { Large { state: GONE, ..seen } } else { got }) {
+        give(pool, rest)
+        b.room += (own - paid) * PAGE
+        return false
+    }
+    if mine { give(pool, (own - paid) * PAGE) }
+    if counted && !keep_large(pool, got) { give(pool, rest) }
+    true
+}
+
+/// The spare block that the system uses for `asked` pages. Of two alike it is the one of `owner`.
+priv fn best_spare(pool: Pool, asked: u64, owner: u64) -> Option<(u64, Large)> {
+    let best: Option<(u64, Large)> = .None
+    for i in 0..pool.large.len() {
+        let l = large_at(pool, i)
+        if l.state != SPARE || l.size < asked || l.size >= asked * 2 { continue }
+        if best is .Some((_, b)) && (b.size < l.size || (b.size == l.size && l.owner != owner)) { continue }
+        best = .Some((i, l))
+    }
+    best
+}
+
+/// Find a slot, if need be that of a block whose VM has ended. Without one a block is never spare.
+priv fn keep_large(pool: Pool, l: Large) -> bool {
+    for any in [false, true] {
+        for i in 0..pool.large.len() {
+            let seen = large_at(pool, i)
+            if (seen.state == 0 || (any && seen.owner == 0)) && swap_slot(pool, i, seen, l) { return true }
+        }
+    }
+    false
+}
+
+/// Count `pages` in the pool only, until `b` ends. One slot has them all, as if it was a block that
+/// nobody asked for.
+priv fn budget_take_rest(mut b: Budget, pool: Pool, pages: u64) fails { LuaErr } {
+    if b.owner == 0 { b.owner = new_owner(pool) }
+    if !take(pool, pages * PAGE) { fail limit_err(shared_memory_text()) }
+    for i in 0..pool.large.len() {
+        let l = large_at(pool, i)
+        if l.state != IN_USE || l.owner != b.owner || l.asked != 0 || l.size + pages > MOST_PAGES { continue }
+        if swap_slot(pool, i, l, Large { size: l.size + pages, ..l }) { return }
+    }
+    if !keep_large(pool, Large { state: IN_USE, owner: b.owner, size: pages }) { give(pool, pages * PAGE) }
+}
+
+/// Whoever got a spare block of `b` counts it now.
+priv fn budget_settle(mut b: Budget, pool: Pool) {
+    for i in 0..pool.large.len() {
+        let l = large_at(pool, i)
+        if l.state == GONE && l.owner == b.owner && swap_slot(pool, i, l, Large {}) {
+            give(pool, (l.size - l.own) * PAGE)
+            b.room += l.own * PAGE
+        }
+    }
+}
+
+/// As `budget_give_block`, for `asked` pages.
+priv fn give_large(pool: Pool, owner: u64, asked: u64) {
+    for i in 0..pool.large.len() {
+        let l = large_at(pool, i)
+        if l.state == IN_USE && l.owner == owner && l.asked == asked && swap_slot(pool, i, l, Large { state: SPARE, ..l }) {
+            return
+        }
+    }
+}
+
+/// The VM has ended. The system still has its blocks, but nobody counts them.
+priv fn leave_large(pool: Pool, owner: u64) {
+    if owner == 0 { return }
+    for i in 0..pool.large.len() {
+        loop {
+            let l = large_at(pool, i)
+            if l.owner != owner { break }
+            let gone: bool = l.state == GONE || l.asked == 0
+            let next = if gone { Large {} } else { Large { state: SPARE, size: l.size, ..Large {} } }
+            if swap_slot(pool, i, l, next) {
+                give(pool, (l.size - l.own) * PAGE)
+                break
+            }
+        }
+    }
+}

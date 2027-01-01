@@ -1,0 +1,142 @@
+namespace runner.batch
+
+priv fn rejected(a: Attempt) -> bool {
+    let .Some(result) = a.result else { return false }
+    let review = a.checked
+    if !result.passed() || review.outcome.error.is_some() || review.outcome.tests.any({ t => t.status is .Failed }) ||
+        a.before.tests.any({ t => t.status is .Failed }) || review.assertions.any({ t => t.status is .Failed }) { return true }
+    let .Answered(answer) = result.outcome else { return false }
+    let status = answer.head.status
+    if status != 429 && (status < 500 || status >= 600) { return false }
+    let tests = a.before.tests
+    let after = review.outcome.tests
+    (tests.is_empty() && after.is_empty() && review.assertions.is_empty()) ||
+        tests.any({ t => !(t.status is .Passed) }) || after.any({ t => !(t.status is .Passed) }) ||
+        review.assertions.any({ t => !(t.status is .Passed) })
+}
+
+priv fn cancelled(a: Attempt) -> bool {
+    a.result is .Some(r) && r.outcome is .Failed(f) && f.kind is .Cancelled
+}
+
+/// Whether the proxy is to blame. Each wrong password counts there, and enough of them lock the account.
+priv fn barred(a: Attempt) -> bool {
+    a.result is .Some(r) && r.outcome is .Failed(f) && f.kind is .Proxy
+}
+
+priv fn examine(mut a: Attempt, run: Run) needs { Steps } {
+    if !a.scripted && !a.needs.access.checks_only && a.result is .Some(r) && r.outcome is .Answered(answer) {
+        a.checked = Steps.after(a.job, Reply { answer, captures: a.needs.captures }, step(run, a.at))
+    }
+}
+
+priv fn retry(mut a: Attempt, run: Run, mut s: State) -> Option<Wait> needs {
+    request.cookie.Cookies, request.send.Sends, Reports, Steps
+} {
+    if cancelled(a) { return .None }
+    if !(a.strayed is .Nothing) { return .Some(.Barrier) }
+    if a.kept || barred(a) { return .None }
+    if stale(a) { return .Some(.Cookies) }
+    // What writes is not sent twice.
+    if outdated(a) { problem(mut s.summary, a.at, "ส่งไปก่อนที่คำตอบของตัวก่อนหน้าจะเปลี่ยน cookie ผลอาจไม่เหมือนตอนส่งทีละตัว ให้เอาป้ายส่งพร้อมกันออก") }
+    examine(mut a, run)
+    if !a.job.request.method.is_safe() || !rejected(a) { return .None }
+    // The server took its token. Seen a second time, that can end all of them.
+    if a.needs.turns && !turned_down(a) { return .None }
+    if !s.slots[s.index].overlap { drain_all(run, mut s) }
+    if s.slots[s.index].overlap { .Some(.Retry) } else { .None }
+}
+
+priv struct Retry { attempt: Attempt, why: Wait }
+
+/// The same request for another try.
+priv fn renewed(a: Attempt, run: Run, s: State) -> Attempt needs { Steps } {
+    if a.needs.access.checks_only || a.scripted {
+        let fresh = candidate(run, s, a.at.index)
+        fresh.host = a.host
+        return fresh
+    }
+    Attempt { at: a.at, job: a.job.clone(), needs: a.needs.clone(), before: a.before.clone(), host: a.host }
+}
+
+/// No answer, or one that says no.
+priv fn turned_down(a: Attempt) -> bool { !(a.result is .Some(r) && r.outcome is .Answered(answer) && answer.head.status < 400) }
+
+priv fn again(mut s: State, workers: Workers, move next: Retry) -> Attempt needs {
+    request.send.Sends, Reports, request.cookie.Cookies, Steps
+} {
+    let Retry { attempt: first, why } = move next
+    let Workers { run, work } = workers
+    let i = first.at.index
+    if why is .Barrier { held(first.at, why, i, .{ why: first.strayed, by: i }) } else { waiting(first.at, why, i) }
+    if why is .Retry { drain_all(run, mut s) } else { drain(run, mut s, first.host) }
+    while s.live.len() >= 96 { receive(run, mut s) }
+    s.slots[i].overlap = false
+    if why is .Barrier { s.slots[i].whole = true }
+    let a = renewed(first, run, s)
+    if run.stop.requested() {
+        finish_cookies(first, .Discard)
+        a.before = model.contract.ScriptOutcome {}
+        a.result = .Some(.{ request: a.at.request, outcome: .Failed(.{ kind: .Cancelled }) })
+        return move a
+    }
+    if why is .Cookies { s.summary.resent += 1 }
+    if why is .Retry { s.summary.retried += 1 }
+    if led_away(mut a, run, s) {
+        finish_cookies(first, .Discard)
+        return move a
+    }
+    take_along(mut a, s.bare)
+    launch(move a, mut s, work)
+    while s.slots[i].answer.is_none() { receive(run, mut s) }
+    let .Some(item) = s.slots[i].answer.take() else { assert false; return move first }
+    s.bytes -= body_size(item.view())
+    let final = item.take()
+    examine(mut final, run)
+    let refused = rejected(final)
+    if why is .Retry && refused && !cancelled(final) && turned_down(final) && !turned_down(first) {
+        // It goes only once, as a link with a token does. One by one there would be no second try.
+        finish_cookies(final, .Discard)
+        s.slots[i].overlap = true
+        return move first
+    }
+    finish_cookies(first, .Discard)
+    if why is .Retry && !refused && !s.summary.alone.contains(final.at.request) { s.summary.alone.push(final.at.request) }
+    move final
+}
+
+priv fn final_answer(move a: Attempt, mut s: State, workers: Workers) -> Attempt needs {
+    Steps, Reports, request.send.Sends, request.cookie.Cookies
+} {
+    let i = a.at.index
+    if !(s.book.slots[i] is .Answer) { return move a }
+    let run = workers.run
+    let reason = retry(mut a, run, mut s)
+    let changes = s.slots[i].changes_cookie
+    if changes { s.hosts.with_value_mut(a.host) { mut h => h.changes -= 1 } }
+    if reason is .Some(why) { a = again(mut s, workers, .{ attempt: move a, why }) }
+    let fresh = doubtful(run, a)
+    vouch(run, a)
+    let probe = reason is .Some(.Cookies) && !cancelled(a)
+    let changed = if reason.is_none() { !cancelled(a) && changes } else { !cancelled(a) && a.cookie is .Some(key) && request.cookie.Cookies.changes(key) }
+    let rotated = changed && a.cookie is .Some(key) && request.cookie.Cookies.rotates(key)
+    s.hosts.with_value_mut(a.host) { mut h =>
+        h.pending -= 1
+        if changed { h.session = true }
+        // A new value goes alone first, and a change by that one does no harm.
+        if rotated && !fresh && (probe || h.pending > 0) && h.rotations < ENOUGH { h.rotations += 1 }
+    }
+    let host = s.hosts.values_view()[a.host]
+    if changed && host.rotations < 2 && host.pending > 1 {
+        finish_cookies(a, if a.deferred { .Ordered } else { .Merge })
+        a.cookie = .None
+        refresh(mut s, workers, .{ host: a.host, changed })
+    } else if probe && !changed && host.rotations < 2 {
+        refresh(mut s, workers, .{ host: a.host, changed })
+    }
+    if !cancelled(a) {
+        s.slots[i].countable = true
+        if s.slots[i].overlap { s.summary.overlapped += 1 }
+    }
+    move a
+}

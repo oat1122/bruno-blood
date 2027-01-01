@@ -1,0 +1,206 @@
+namespace request.send
+
+priv fn aws_for(s: Stage, path: str) -> model.Request {
+    let out = asking(s, path)
+    out.auth = model.Auth { mode: .AwsV4, aws: model.AwsV4 {
+        access_key_id: "AKID{{n}}", secret_access_key: .Unsaved(model.Secret.new("made-up-secret")), session_token: .Plain("made-up-session")
+        service: "execute-api", region_name: "eu-west-1"
+    } }
+    out.pre_vars = [.{ name: "n", value: "7" }]
+    out
+}
+
+priv fn oauth_for(s: Stage, path: str, place: model.Oauth1Place) -> model.Request {
+    let out = asking(s, path)
+    out.auth = model.Auth { mode: .Oauth1, oauth1: model.Oauth1 {
+        consumer_key: "shop", consumer_secret: .Stored("consumer"), access_token: "made-up-access", token_secret: .Stored("token"), place
+    } }
+    out
+}
+
+/// What a server read, as a request without its signature.
+priv fn read_back(heard: str) -> model.contract.WireRequest {
+    let head = heard[..std.bytes.find(heard, 0, heard.len(), "\r\n\r\n")].clone()
+    let words = head[..std.bytes.find(head, 0, head.len(), "\r\n")].clone().split(" ")
+    let headers = written(head)
+    model.contract.WireRequest {
+        method: model.Method.from_text(words[0]), url: "http://${field_of(headers, "host")}${words[1]}", headers
+        body: .Whole(.Bytes(std.bytes.of_str(after_head(heard))))
+    }
+}
+
+priv fn field_of(headers: Vec<model.contract.Header>, name: str) -> str {
+    for h in headers { if std.text.eq_ignore_ascii_case(h.name, name) { return h.value.clone() } }
+    ""
+}
+
+/// Whether AWS would take the signature: worked out again over what arrived, it is the same.
+priv fn aws_takes(heard: str) -> bool needs { std.sys.Random, std.sys.Clock } {
+    let w = read_back(heard)
+    let sent = field_of(w.headers, "authorization")
+    let signer = request.auth.sign.Signer.Aws(.{ id: "AKID7", secret: model.Secret.new("made-up-secret"), service: "execute-api", place: "eu-west-1" })
+    let hash = std.crypto.sha256(after_head(heard))
+    let again = provide { model.contract.Keys.None } { signer.sign(.{ request: w, headers: w.headers, hash }) ?? { return false } }
+    !sent.is_empty() && field_of(again.headers, "authorization") == sent
+}
+
+test "what is signed for AWS is what arrives, also from a file and at the next address of the site" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let dir = std.r#test.TempDir.new()?
+        defer { let _ = try dir.close() }
+        let path = dir.join("big.bin")?
+        std.sys.Fs.write(path, std.bytes.of_str("0123456789abcdef".repeat(20_000)))?
+        let script = Script { connections: [[
+            reply("302 Found", "Location: /next?b=2&a=1\r\nSet-Cookie: shop=1\r\n", ""), reply("200 OK", "", "in"), reply("200 OK", "", "in")
+        ]] }
+        let heard = stage(1, script, { s =>
+            let first = aws_for(s, "/a%20b//c?q=ก&q=a+b")
+            first.method = .Post
+            first.body = model.Body { mode: .Json, json: "{\"a\": 1}" }
+            let done = whole_send(s, Job { request: first })
+            assert answer_of(done).head.status == 200
+            assert done.timeline.exchanges.len() == 2
+            let text = shown(done)
+            assert text.contains("X-Amz-Date") && !text.contains("made-up-secret") && !text.contains("made-up-session")
+            let file = aws_for(s, "/up")
+            file.method = .Put
+            file.body = model.Body { mode: .File, files: [model.BodyFile { path: path.clone(), selected: true }] }
+            assert answer_of(whole_send(s, Job { request: file })).head.status == 200
+        })?
+        assert heard.len() == 3
+        for request in heard {
+            assert aws_takes(request)
+            assert request.contains("X-Amz-Security-Token: made-up-session\r\n")
+        }
+        assert heard[1].starts_with("GET /next?b=2&a=1 ") && after_head(heard[2]).len() == 320_000
+        assert !aws_takes(heard[0].replace("{\"a\": 1}", "{\"a\": 2}"))
+    }
+}
+
+test "another site gets no signature for AWS whatever is allowed, and one of OAuth 1.0 only when it is" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        for name in ["consumer", "token"] { model.contract.Secrets.put(.{ folder: "/c", name: name.clone() }, model.Secret.new("made-up-$name"))? }
+        for allowed in [false, true] {
+            let away = reply("302 Found", "Location: http://localhost:PORT/b\r\n", "")
+            let heard = stage(1, Script { connections: [[away.clone()], [reply("200 OK", "", "")], [away.clone()], [reply("200 OK", "", "")]] }, { s =>
+                for made in [aws_for(s, "/a"), oauth_for(s, "/a", .Header)] {
+                    let one = made.clone()
+                    one.settings.forward_auth = allowed
+                    assert answer_of(whole_send(s, Job { request: one, context: .{ root: "/c" } })).head.status == 200
+                }
+            })?
+            assert heard.len() == 4
+            assert heard[0].contains("Authorization: AWS4") && heard[2].contains("Authorization: OAuth ")
+            assert !heard[1].contains("Authorization") && !std.text.ascii_lower_str(heard[1]).contains("x-amz-")
+            assert heard[3].contains("Authorization: OAuth ") == allowed
+        }
+    }
+}
+
+test "OAuth 1.0 in the header, the address and the form" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        for name in ["consumer", "token"] { model.contract.Secrets.put(.{ folder: "/c", name: name.clone() }, model.Secret.new("made-up-$name"))? }
+        let heard = stage(1, Script { connections: [[reply("200 OK", "", ""), reply("200 OK", "", ""), reply("200 OK", "", "")]] }, { s =>
+            for place in [model.Oauth1Place.Header, .Query, .Body] {
+                let one = oauth_for(s, "/a?x=1", place)
+                one.method = .Post
+                one.body = model.Body { mode: .Form, form: [.{ name: "b", value: "two words" }] }
+                let done = whole_send(s, Job { request: one, context: .{ root: "/c" } })
+                assert answer_of(done).head.status == 200
+                let sent = done.timeline.exchanges[0].sent
+                let text = "${shown(done)} ${std.text.from_utf8_lossy(sent.body)}"
+                assert !text.contains("made-up")
+                if !(place is .Header) { assert text.contains("oauth_consumer_key=shop&") && text.contains("oauth_signature=<hidden>") }
+            }
+        })?
+        assert heard[0].contains("oauth_token=\"made-up-access\"") && after_head(heard[0]) == "b=two+words"
+        assert heard[1].starts_with("POST /a?x=1&oauth_consumer_key=shop&oauth_nonce=") && after_head(heard[1]) == "b=two+words"
+        assert heard[2].starts_with("POST /a?x=1 HTTP/1.1\r\n") && after_head(heard[2]).starts_with("b=two+words&oauth_consumer_key=shop&")
+        assert heard[2].contains("Content-Length: ${after_head(heard[2]).len()}\r\n")
+    }
+}
+
+test "a circle is still noticed when the signature changes the address every time" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        for name in ["consumer", "token"] { model.contract.Secrets.put(.{ folder: "/c", name: name.clone() }, model.Secret.new("made-up-$name"))? }
+        let heard = stage(1, Script { connections: [[reply("302 Found", "Location: /b\r\n", ""), reply("302 Found", "Location: /a\r\n", "")]] }, { s =>
+            assert answer_of(whole_send(s, Job { request: oauth_for(s, "/a", .Query), context: .{ root: "/c" } })).head.status == 302
+        })?
+        assert heard.len() == 2 && heard[1].starts_with("GET /b?oauth_consumer_key=")
+    }
+}
+
+test "what a signature lacks is said before anything is sent" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let heard = stage(1, Script { connections: [] }, { s =>
+            let bare = aws_for(s, "/")
+            bare.auth.aws.access_key_id = ""
+            assert complaint(s, bare).contains("access key ID")
+            let nameless = aws_for(s, "/")
+            nameless.auth.aws.service = ""
+            assert complaint(s, nameless).contains("AWS service")
+            let shop = oauth_for(s, "/", .Body)
+            shop.auth.oauth1.consumer_secret = .Plain("made-up")
+            shop.auth.oauth1.token_secret = .Plain("")
+            shop.method = .Post
+            shop.body = model.Body { mode: .Json, json: "{}" }
+            assert complaint(s, shop).contains("a form")
+            shop.auth.oauth1.consumer_key = ""
+            assert complaint(s, shop).contains("consumer key")
+        })?
+        assert heard.is_empty()
+    }
+}
+
+priv fn complaint(s: Stage, one: model.Request) -> str {
+    let (events, _) = whole_events(s, Job { request: one.clone() })
+    if last(events) is .Failed { failure, .. } { failure.detail.clone() } else { "" }
+}
+
+test "the keys come from an AWS profile when one is named" {
+    provide { std.sys.Host, model.contract.Secrets.Fake } {
+        let dir = std.r#test.TempDir.new()?
+        defer { let _ = try dir.close() }
+        let folder = dir.join(".aws")?
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.write("$folder/credentials", std.bytes.of_str("[shop]\naws_access_key_id = AKID7\naws_secret_access_key = made-up-secret\n[old]\nregion = x\n"))?
+        let home = folder[..folder.len() - 5].clone()
+        for (name, complaint) in [("shop", ""), ("old", "no access key of its own"), ("none", "no AWS profile named none")] {
+            let one = model.Request { url: "http://127.0.0.1/" }
+            one.auth = model.Auth { mode: .AwsV4, aws: model.AwsV4 { service: "execute-api", profile: name.clone() } }
+            let trip = depart(Job { request: one })?
+            match try furnish(mut trip, home, "") {
+                .Ok(_) => { assert complaint.is_empty() && trip.signer is .Some(.Aws(keys)) && keys.id == "AKID7"
+                    assert masked(trip.mask, "it was made-up-secret") == "it was <hidden>"
+                }
+                .Err(failure) => { assert !complaint.is_empty() && failure.detail.contains(complaint) }
+            }
+        }
+    }
+}
+
+test "the private key of OAuth 1.0 comes from a file in the collection, and what is wrong with it is told" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let dir = std.r#test.TempDir.new()?
+        defer { let _ = try dir.close() }
+        let file = dir.join("shop.pem")?
+        std.sys.Fs.write(file, std.bytes.of_str("made-up key"))?
+        let root = file[..file.len() - 9].clone()
+        let one = model.Request { url: "http://127.0.0.1/" }
+        one.auth = model.Auth { mode: .Oauth1, oauth1: model.Oauth1 { consumer_key: "shop", method: .RsaSha1, private_key: .File("shop.pem") } }
+        let trip = depart(Job { request: one.clone() })?
+        furnish(mut trip, "", root)?
+        assert trip.signer is .Some(.Oauth1(o)) && o.key.open() == "made-up key"
+        one.auth.oauth1.private_key = .File("other.pem")
+        let lost = depart(Job { request: one })?
+        let missing = try furnish(mut lost, "", root)
+        assert missing is .Err(failure) && failure.detail.contains("$root/other.pem")
+        let said = ""
+        let heard = stage(1, Script { connections: [] }, { s =>
+            let r = asking(s, "/a")
+            r.auth = model.Auth { mode: .Oauth1, oauth1: model.Oauth1 { consumer_key: "shop", method: .RsaSha1, private_key: .Text(.Plain("x")) } }
+            said = failure_of(whole_send(s, Job { request: r })).detail
+        })?
+        assert heard.is_empty() && said == "Signing with a private key is not possible here."
+    }
+}

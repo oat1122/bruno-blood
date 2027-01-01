@@ -1,0 +1,245 @@
+namespace desktop.shell
+
+priv fn execute(mut s: State, intent: desktop.notice.Intent, mut c: ui.Cmds<Msg>) {
+    match intent {
+        .Quit => leave(mut s, mut c)
+        .Environments => leave_environments(mut s, mut c)
+        .Close(id) => shut(mut s, id)
+        .CloseAll => for id in [tab.id for tab in s.tabs.opened] { shut(mut s, id) }
+        .Delete(id) => if !is_opening(s, mut c) { change(mut s, .Delete(id)) }
+        .Rename(id) => {
+            let name = s.notices.name.value.trim().clone()
+            if s.tree.item(id) is .Some(item) && item.name != name && !is_opening(s, mut c) { change(mut s, .Rename { id, name }) }
+        }
+        .Choose(.Clone) => open_clone(mut s, mut c)
+        .Choose(action) => scoped(mut c, workspace_msg) { mut child => desktop.workspace.on(mut s.workspace, action, mut child) }
+    }
+}
+
+priv fn dialog(mut s: State, d: desktop.notice.Dialog, mut c: ui.Cmds<Msg>) {
+    scoped(mut c, notice_msg) { mut child => desktop.notice.push(mut s.notices, d, s.focus, mut child) }
+}
+
+priv fn ask_name(mut s: State, id: model.Id, mut c: ui.Cmds<Msg>) {
+    let .Some(item) = s.tree.item(id) else { return }
+    let name = item.name.clone()
+    scoped(mut c, notice_msg) { mut child => desktop.notice.rename(mut s.notices, id, name, s.focus, mut child) }
+}
+
+priv fn guard_close(mut s: State, intent: desktop.notice.Intent, mut c: ui.Cmds<Msg>) {
+    let ask = if intent is .Close(id) { is_touched(s, id) }
+        else if intent is .CloseAll { s.tabs.opened.any({ tab => is_touched(s, tab.id) }) }
+        else if intent is .Environments { s.environments.is_dirty() }
+        else { dirty(s) || !unread(s).is_empty() || intent is .Quit && (desktop.mock.is_stuck(s.mocks) || s.cookies.open && desktop.cookie.is_changed(s.cookies) || desktop.openapi.spec.is_dirty(s.spec)) }
+    if ask { dialog(mut s, .Discard(intent), mut c) } else { execute(mut s, intent, mut c) }
+}
+
+priv fn tree_action(mut s: State, move m: desktop.sidebar.Msg, mut c: ui.Cmds<Msg>) {
+    let before: Option<Vec<model.Item>> = if m is .Up { .. } && (is_changing(s) || s.loading != 0) { .Some(s.tree.items.clone()) } else { .None }
+    let action = scoped(mut c, tree_msg) { mut child => desktop.sidebar.on(mut s.tree, move m, mut child) }
+    match action {
+        .None => {}
+        .Moved(_) if before.is_some() => {
+            desktop.sidebar.replace(mut s.tree, before ?? [])
+            if !is_opening(s, mut c) { c.send(.Notice(.Show(.Error("ยังบันทึกการเปลี่ยนก่อนหน้าอยู่ ลากใหม่อีกครั้ง")))) }
+        }
+        .Moved(id) => { s.revision += 1; change(mut s, .Arrange(id)) }
+        .Menu { id, point } => show_menu(mut s, .Row(id), .Mouse(point), mut c)
+        .Open(id) => open_item(mut s, id, mut c)
+    }
+}
+
+/// Opens the tab of an item, or says why its file cannot be read.
+priv fn open_item(mut s: State, id: model.Id, mut c: ui.Cmds<Msg>) {
+    if s.tree.item(id) is .Some(item) && item.problem is .Some(p) {
+        c.send(.Notice(.Show(.Error("${item.name} · ${p.kind} · ${p.line}"))))
+    } else { open_tab(mut s, id) }
+}
+
+priv fn http(mut s: State, id: model.Id, move msg: desktop.request.http.Msg, mut c: ui.Cmds<Msg>) {
+    let .Some(i) = document(s, id) else { return }
+    if msg is .Rpc(_) { if move msg is .Rpc(m) { rpc_event(mut s, id, move m, mut c) }; return }
+    if s.documents[i].editor.rpc.is_empty() && takes_paste(mut s, i, msg) { return }
+    if msg is .Graph(_) { if move msg is .Graph(m) { schema_event(mut s, id, move m, mut c) }; return }
+    let action = scoped(mut c, |move m: desktop.request.http.Msg| -> Msg { .Http { id, msg: m } }) {
+        mut child => desktop.request.http.on(mut s.documents[i].editor, move msg, mut child)
+    }
+    let .Some(at) = s.tabs.find(id) else { return }
+    let running = s.tabs.opened[at].run != 0
+    match action {
+        .Changed => edited(mut s, id)
+        .Visit(address) if is_clear(s) => s.links.push(move address)
+        // A dialog is above the request, and the request may have ended before the click on Cancel.
+        .Send if !running && is_clear(s) => c.send(.Send(id))
+        .Cancel if running && rpc_at(s, id).is_some() => stop(mut s, id)
+        .Cancel if running => c.send(.Send(id))
+        .Say if is_clear(s) => if rpc_at(s, id) is .Some(index) { rpc_send(mut s, id, index, mut c) } else { say_message(mut s, id, mut c) }
+        .Try if !running && is_clear(s) => c.send(.Try(id))
+        .Token(aim) if !running && is_clear(s) => set_off(mut s, id, aim, mut c)
+        _ => {}
+    }
+}
+
+priv fn reply(mut s: State, id: model.Id, move msg: desktop.response.Msg, mut c: ui.Cmds<Msg>) {
+    if rpc_at(s, id).is_some() && msg is .Stream(_) {
+        if move msg is .Stream(m) { rpc_stream(mut s, id, move m, mut c) }
+        return
+    }
+    let action = scoped(mut c, |move m: desktop.response.Msg| -> Msg { .Reply { id, msg: move m } }) {
+        mut child => desktop.response.on(mut s.replies, id, move msg, mut child)
+    }
+    let .Some(at) = s.tabs.find(id) else { return }
+    match move action {
+        .None => {}
+        .Cancel => if s.tabs.opened[at].run != 0 { c.send(.Send(id)) } else if is_checking(s, id) { stop(mut s, id) }
+        .Trust => {
+            trust(mut s, true)
+            c.send(.Notice(.Show(.Success("เชื่อถือ collection นี้แล้ว กดส่งอีกครั้ง"))))
+        }
+        .Script { phase, line } => if document(s, id) is .Some(i) {
+            if desktop.request.http.jump(mut s.documents[i].editor, phase, line) { c.focus(code_id(s)) }
+            else { c.send(.Notice(.Show(.Error("ไม่พบบรรทัดนี้ในสคริปต์ของ request")))) }
+        }
+        .Locate(item) => if document(s, id) is .Some(i) {
+            desktop.request.http.locate(mut s.documents[i].editor, item)
+            if item.place is .Address { c.focus(address_place().child("url").child("value").child("text")) }
+        }
+        .Visit(address) => s.visits.push(move address)
+        .Keep(entry) => if document(s, id) is .Some(i) { s.pending.push(.Sample { tab: id, born: s.documents[i].born, entry: move entry }) }
+        .Tell(why) => c.send(.Notice(.Show(.Error(move why))))
+        .Bring(address) => if s.tabs.opened[at].job is .Some(job) { s.brought.push((job, move address)) }
+    }
+}
+
+priv fn set_off(mut s: State, id: model.Id, aim: request.send.Aim, mut c: ui.Cmds<Msg>) { go_out(mut s, id, aim, .None, mut c) }
+
+/// Checks what can be checked before a send, and says why it stays here.
+priv fn go_out(mut s: State, id: model.Id, aim: request.send.Aim, move instead: Option<model.Request>, mut c: ui.Cmds<Msg>) {
+    if is_opening(s, mut c) { return }
+    if is_crowded(s, id) { c.send(.Notice(.Show(.Error("ต่อ WebSocket พร้อมกันได้ $SOCKETS สาย ตัดสายอื่นก่อน")))); return }
+    if unapplied(s, id) { c.send(.Notice(.Show(.Error("ยังไม่ได้ส่ง · $UNREAD")))) } else { start(mut s, id, aim, move instead) }
+}
+
+/// Route by document id, leaving I/O to the host.
+pub fn on(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) {
+    if spare_key(s, msg) is .Some(key) { handle(mut s, move key, mut c) } else { handle(mut s, move msg, mut c) }
+}
+
+/// Nothing that this calls may call it again. Of functions that call each other 0.0.26 keeps 256 changed places, and
+/// then refuses every `mut` of a local State.
+priv fn handle(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) {
+    // Keys for the text of a description follow each other within a turn.
+    if !(msg is .Spec(.Text(_)) && s.held.is_empty()) && waits(s, msg) { s.held.push(move msg); return }
+    if msg is .Http { .. } | .Defaults { .. } | .Environment(_) { s.assist.stir() }
+    card_meets(mut s, msg, mut c)
+    if ai_key(mut s, msg) { return }
+    if is_typing(msg) || msg is .Spec(.Text(_)) { s.typing = true }
+    let active = s.tabs.active
+    match move msg {
+        .Workspace(action) => guard_close(mut s, .Choose(action), mut c)
+        .Tree(m) => tree_action(mut s, move m, mut c)
+        .Tabs(.More) => show_menu(mut s, .Tabs, .Under(ui.Rect.new(s.session.width.to_f32() - 220.0, 40.0, 208.0, 36.0)), mut c)
+        .Tabs(m) => {
+            let closed = scoped(mut c, tabs_msg) { mut child => desktop.tabs.on(mut s.tabs, m, mut child) }
+            if closed is .Some(id) { guard_close(mut s, .Close(id), mut c) }
+            else if m is .Select(_) | .Drop(_) | .Step(_) { s.tree.current = s.tabs.active }
+        }
+        .Defaults { id, msg: event } => {
+            if after_removal(s, id, event) is .Some(next) { c.focus(next) }
+            defaults_event(mut s, id, move event)
+        }
+        .Http { id, msg } => http(mut s, id, move msg, mut c)
+        .Reply { id, msg } => reply(mut s, id, move msg, mut c)
+        .Frame(m) => scoped(mut c, frame_msg) { mut child => desktop.request.on(mut s.frame, m, mut child) }
+        .Side { id, choice } => side(mut s, id, choice)
+        .Environments => edit_environments(mut s, OWN, mut c)
+        .Environment(m) => environment(mut s, move m, mut c)
+        .Ask(m) => asked(mut s, move m, mut c)
+        .Assist(m) => assist_event(mut s, m, mut c)
+        .Curl { id, text } => paste_command(mut s, id, text, mut c)
+        .Ai(m) => ai_event(mut s, move m, mut c)
+        .Settings => { desktop.ai.stop(mut s.assistant); edit_settings(mut s, mut c) }
+        .Setting(m) => { setting(mut s, move m, mut c); follow_ai(mut s) }
+        .LoadTest if rpc_at(s, s.tabs.active).is_some() => c.send(.Notice(.Show(.Error("หน้ายิงโหลดใช้กับ gRPC ไม่ได้"))))
+        .LoadTest => open_load(mut s, mut c)
+        .Load(m) => load_event(mut s, move m, mut c)
+        .RunAll(id) => open_runner(mut s, id, mut c)
+        .Runner(m) => if waits_to_run(s, m) { s.wishes.push(.Run(move m)) } else { runner_event(mut s, move m, mut c) }
+        .ShowCode => { s.grpcurl = ""; open_code(mut s, mut c) }
+        .Code(.Copy) if rpc_at(s, s.code.request).is_some() => s.rpc_copy = .Some(s.grpcurl.clone())
+        .Code(m) => code_event(mut s, move m, mut c)
+        .ShowCookies => open_cookies(mut s, mut c)
+        .Cookies(m) => cookies_event(mut s, move m, mut c)
+        .ShowGit => open_git(mut s, mut c)
+        .ShowMocks => open_mocks(mut s, mut c)
+        .Mock(m) => mock_event(mut s, move m, mut c)
+        .ShowSync => open_sync(mut s, mut c)
+        .Sync(m) => sync_event(mut s, move m, mut c)
+        .ShowSpecs => open_specs(mut s, mut c)
+        .Spec(m) => spec_event(mut s, move m, mut c)
+        .ShowScripts => open_scripts(mut s, mut c)
+        .Scripts(m) => scripts_event(mut s, m, mut c)
+        .Export(outlet) => export(mut s, outlet, mut c)
+        .ToggleTerminal => if is_clear(s) && s.workspace.collection.id.exists() {
+            if desktop.terminal.visible(s.terminal) { c.send(.Terminal(.Hide)) } else { show_terminal(s, mut c) }
+        }
+        .Terminal(m) => terminal_event(mut s, move m, mut c)
+        .Devtools(m) => devtools_event(mut s, move m, mut c)
+        .ToggleDevtools => toggle_devtools(mut s, mut c)
+        .Git(m) => git_event(mut s, move m, mut c)
+        .Clone(m) => clone_event(mut s, move m, mut c)
+        .ShowVariables => flip_variables(mut s, mut c)
+        .Variables(m) => variables_event(mut s, m, mut c)
+        .Card(m) => card_event(mut s, move m, mut c)
+        .Search => open_search(mut s, mut c)
+        .Start(m) => start_event(mut s, move m, mut c)
+        .Exchange(m) => exchange_event(mut s, move m, mut c)
+        .Searching(m) => search_event(mut s, move m, mut c)
+        .Zoom(larger) => change_zoom(mut s, larger)
+        .AutoSave(due) => auto_save(mut s, due, mut c)
+        .Notice(m) => {
+            overhear_notice(mut s, m)
+            let action = scoped(mut c, notice_msg) { mut child => desktop.notice.on(mut s.notices, move m, mut child) }
+            if action is .Some(intent) {
+                if intent is .Quit | .Choose(_) { give_up(mut s) }
+                if intent is .Quit { desktop.openapi.spec.give_up(mut s.spec) }
+                if intent is .Quit && s.wishes.any({ wish => wish is .Environments { .. } }) { leave_environments(mut s, mut c) }
+                execute(mut s, intent, mut c)
+            }
+        }
+        .Popup { owner, anchor } => show_menu(mut s, owner, anchor, mut c)
+        .Menu(m) => menu_action(mut s, move m, mut c)
+        .Find => { s.frame.folded = false; c.focus(desktop.sidebar.root().child("find").child("query")) }
+        .Bar(command) => choose(mut s, command, mut c)
+        .Help => { desktop.ai.stop(mut s.assistant); edit_settings(mut s, mut c); let _ = desktop.settings.on(mut s.settings, .Section(.Keys)) }
+        .Theme => {
+            s.settings.values.look = if is_light(s) { .Dark } else { .Light }
+            s.settings.unsaved = true
+            remember(mut s)
+        }
+        .SaveClose(id) => save_close(mut s, id, mut c)
+        .Save => save_all(mut s, mut c)
+        .Close => if !desktop.terminal.asking(s.terminal) { guard_close(mut s, .Quit, mut c) }
+        .Resize(size) => { s.unsure = true; if s.spec.open { desktop.openapi.spec.peek(mut s.spec) }; s.session.width = size.w.to_u32(); s.session.height = size.h.to_u32() }
+        .Send(id) => {
+            if is_opening(s, mut c) { return }
+            let .Some(i) = s.tabs.find(id) else { return }
+            if rpc_at(s, id) is .Some(index) { rpc_send(mut s, id, index, mut c); return }
+            if s.tabs.opened[i].run != 0 { hang_up(mut s, id) } else { set_off(mut s, id, .Send, mut c) }
+        }
+        .Try(id) => try_out(mut s, id, mut c)
+        .Complete(box) => finish(mut s, box.take(), mut c)
+        .Ready => s.ready = true
+        .Tick => {}
+    }
+    if active != s.tabs.active || s.assistant.open { follow_ai(mut s) }
+}
+
+// 0.0.26 refuses Cmds.scope with an owning parent Msg (block_expand).
+@inline
+priv fn scoped<Child, R>(mut c: ui.Cmds<Msg>, wrap: |move Child| -> Msg, body: |mut ui.Cmds<Child>| -> R) -> R {
+    let child = ui.Cmds.new<Child>()
+    let result = body(mut child)
+    child.drain { move effect => c.push(effect.map { move msg => wrap(move msg) }) }
+    result
+}

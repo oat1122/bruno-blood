@@ -1,0 +1,143 @@
+namespace collection.edit
+
+priv layer RaceAtReturn(target: str, seen: Shared<Mutex<str>>): store.disk.Renames needs { store.disk.Renames, std.sys.Fs } {
+    fn place(from: str, to: str) fails { std.sys.IoError } {
+        if to == target { fail std.sys.io_of(std.os.ENOTSUP, to) }
+        store.disk.Renames.place(from, to)?
+    }
+    fn over(from: str, to: str) fails { std.sys.IoError } {
+        if to == target {
+            std.sys.write_text(target, "late writer")?
+            let text = std.sys.Fs.read_text(target) ?? "missing"
+            seen.with_mutex { mut before => before = text.clone() }
+        }
+        store.disk.Renames.over(from, to)?
+    }
+    ..
+}
+
+test "a recovery move without exclusive rename cannot write over a late arrival" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks, store.disk.LibSystem, HandsOnDisk } {
+        let temp = std.r#test.TempDir.with_prefix("return")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let top = temp.path()
+        found(top)
+        let shop = "$top/shop"
+        let target = "$shop/One.lua"
+        let seen = Shared.new_mutex("")
+        defer Shared.release_mutex(move seen)
+        provide { AtticOnDisk("$top/bin"), store.disk.Renames.Mac, RaceAtReturn(target, seen) } {
+            provide { store.disk.Volume, store.disk.Journal("$top/plans") } {
+                model.contract.Files.enter(shop)?
+                assert (provide { Dying(1) } { try move_into("$shop/One.api", "$shop/Sub") }).is_err()
+                assert !std.sys.Fs.exists(target)? && std.sys.Fs.read_text("$shop/Sub/One.lua")? == SCRIPT
+                let left = left_in(shop)?
+                let source = std.sys.Fs.read_text("$shop/Sub/One.lua") ?? "absent"
+                let dest = std.sys.Fs.read_text(target) ?? "absent"
+                let bin = [std.sys.Fs.read_text("$top/bin/${f.name}")? for f in std.sys.Fs.list("$top/bin")?]
+                let before = seen.with_mutex { mut text => text.clone() }
+                let safe = source == SCRIPT && dest == (if before.is_empty() { "absent" } else { "late writer" })
+                if !safe { std.r#test.fail_msg("before=[$before] from=[$source] to=[$dest] bin=$bin left=$left") }
+                assert !left.is_empty()
+            }
+        }
+    }
+}
+
+priv layer SwitchBeforeLock(plans: str): model.contract.Files needs { model.contract.Files, std.sys.Fs } {
+    fn claim(name: str) -> bool fails { model.contract.FileError } {
+        try { std.sys.write_text("$plans/$name", "outside")? } catch {
+            e => fail model.contract.FileError { kind: .Other, path: e.path.clone() }
+        }
+        model.contract.Files.claim(name)?
+    }
+    ..
+}
+
+test "another file at the journal name between listing and locking survives" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks, store.disk.Trash.Missing } {
+        let temp = std.r#test.TempDir.with_prefix("lock")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let plans = "${temp.path()}/plans"
+        let shop = "${temp.path()}/shop"
+        std.sys.Fs.make_dir_all(shop)?
+        provide { store.disk.Disk, store.disk.Journal(plans) } {
+            model.contract.Files.enter(shop)?
+            let name = stop_after_notes(new_pair("$shop/Copy.api", ONE, SCRIPT), 1)?
+            let left = provide { SwitchBeforeLock(plans) } { left_in(shop)? }
+            let bytes = std.sys.Fs.read_text("$plans/$name") ?? "absent"
+            if bytes != "outside" || left.is_empty() { std.r#test.fail_msg("journal=[$bytes] left=[$left]") }
+        }
+    }
+}
+
+priv layer ReplaceStaged(shop: str, staged: Shared<Mutex<str>>): store.disk.Trash needs { std.sys.Fs } {
+    fn put(path: str) fails { model.contract.FileError } {
+        try {
+            for item in std.sys.Fs.list(shop)? {
+                if item.name.contains(".blood-tmp-") {
+                    let file = "$shop/${item.name}"
+                    std.sys.write_text(file, "outside")?
+                    let bytes = std.sys.Fs.read_text(file)?
+                    staged.with_mutex { mut written => written = bytes.clone() }
+                }
+            }
+        } catch { _ => fail model.contract.FileError { kind: .Other, path: path.clone() } }
+        fail model.contract.FileError { kind: .Denied, path: path.clone() }
+    }
+}
+
+test "a failed recovery replacement leaves another programs file at the staging path" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("staging")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let shop = "${temp.path()}/shop"
+        std.sys.Fs.make_dir_all(shop)?
+        std.sys.write_text("$shop/One.api", ONE)?
+        std.sys.write_text("$shop/One.lua", "old")?
+        let staged = Shared.new_mutex("")
+        defer Shared.release_mutex(move staged)
+        provide { ReplaceStaged(shop, staged) } { provide { store.disk.Disk, store.disk.Journal("${temp.path()}/plans") } {
+            model.contract.Files.enter(shop)?
+            let _ = stop_after_notes(pending_save(shop), 1)?
+            assert left_in(shop)? == "One.lua false"
+            assert staged.with_mutex({ mut written => written.clone() }) == "outside"
+            assert std.sys.Fs.read_text("$shop/One.lua")? == "old"
+            let found = [std.sys.Fs.read_text("$shop/${item.name}")? for item in std.sys.Fs.list(shop)? if item.name.starts_with(".")]
+            assert std.text.join(found, ",") == "outside"
+        } }
+    }
+}
+
+test "recovery preserves the exact inode even for a writer still holding the old script open" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("inodes")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let shop = "${temp.path()}/shop"
+        let bin = "${temp.path()}/bin"
+        let plans = "${temp.path()}/plans"
+        let script = "$shop/One.lua"
+        std.sys.Fs.make_dir_all(shop)?
+        std.sys.Fs.make_dir_all(bin)?
+        std.sys.write_text("$shop/One.api", ONE)?
+        std.sys.write_text(script, "old")?
+        let fd = std.sys.Fs.open(script, .Append)?
+        defer std.sys.close_quiet(move fd)
+        let old = std.sys.Fs.stat_fd(fd)?
+        provide { store.disk.Trash.Missing } { provide { store.disk.Disk, store.disk.Journal(plans) } {
+            model.contract.Files.enter(shop)?
+            let _ = stop_after_notes(pending_save(shop), 1)?
+            assert left_in(shop)? == "One.lua false" && std.sys.Fs.stat(script)?.file_id() == old.file_id()
+            assert std.sys.Fs.read_text(script)? == "old" && names_in(shop)? == "One.api One.lua"
+        } }
+        provide { AtticOnDisk(bin) } { provide { store.disk.Disk, store.disk.Journal(plans) } {
+            assert left_in(shop)? == "One.lua replaced"
+            std.sys.Fs.write_all(fd, " appended")?
+            let entries = std.sys.Fs.list(bin)?
+            assert entries.len() == 1
+            let moved = "$bin/${entries[0].name}"
+            assert std.sys.Fs.stat(moved)?.file_id() == old.file_id() && std.sys.Fs.read_text(moved)? == "old appended"
+            assert std.sys.Fs.read_text(script)? == "app" && left_in(shop)? == ""
+        } }
+    }
+}

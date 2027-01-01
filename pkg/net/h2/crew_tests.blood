@@ -1,0 +1,202 @@
+/// Workers and a carrier against the server of `net.h2.peer`. Clear text, so HTTP/2 has to be forced; `Chosen` plays
+/// the part of TLS where the server chooses.
+namespace net.h2
+
+priv struct Call {
+    path: str = "/bytes/2"
+    method: str = "GET"
+    body: Vec<u8> = []
+    /// So many pieces of 16 KiB in place of `body`.
+    pieces: u64 = 0
+    headers: Vec<(str, str)> = []
+    only: bool = true
+    timeout_ms: u64 = 10_000
+    /// Cancels so many milliseconds after the start.
+    stop_ms: u64 = 0
+    /// Refuses the answer after so many bytes.
+    abort_at: u64 = std.u64.MAX
+    /// Milliseconds the reader takes for every 16 KiB.
+    slow: u64 = 0
+}
+
+/// What a worker heard.
+priv struct Paper {
+    call: Call
+    ended: str = ""
+    outcome: net.h1.Outcome = net.h1.Outcome {}
+    status: u16 = 0
+    fields: str = ""
+    size: u64 = 0
+    body: str = ""
+    notes: Vec<str> = []
+    given: u64 = 0
+    /// Nanoseconds from the cancel to the end.
+    late: u64 = 0
+}
+
+impl net.h1.Stream for Paper {
+    fn event(mut s: Self, event: net.h1.Event) -> bool {
+        match event {
+            .Status(status) => { s.status = status }
+            .Header(h) | .Trailer(h) => {
+                if event is .Trailer(_) { s.fields.push("+") }
+                s.fields.push("${std.text.from_utf8_lossy(h.name)}=${std.text.from_utf8_lossy(h.value)}|")
+            }
+            .Headers(_) => {}
+            .Body(data) => {
+                s.size += data.len
+                if s.body.len() < 64 { s.body.push(std.text.from_utf8_lossy(data[0..std.num.min(data.len, 64)])) }
+                let until = std.perf.now_ns() + s.call.slow * 1_000_000
+                while s.call.slow > 0 && std.perf.now_ns() < until {}
+                if s.size >= s.call.abort_at { return false }
+            }
+        }
+        true
+    }
+
+    fn upload(mut s: Self, mut chunk: std.bytes.Bytes) -> bool {
+        if s.given < s.call.pieces { chunk.push_bytes(Vec.filled<u8>(16_384, 'u')) }
+        s.given += 1
+        true
+    }
+}
+
+impl Follow for Paper {
+    fn note(mut s: Self, note: Note) {
+        let text = match note {
+            .Riding { before, made, .. } => "riding $before $made"
+            .Sent { bytes } => if bytes > 0 { "sent" } else { "nothing" }
+            .Leaving { last, code, text } => "leaving $last $code $text"
+            .Again { .. } => "again"
+            .Over { end } => ended(end)
+        }
+        s.notes.push(text)
+    }
+    fn place(_s: Self) -> str { "here" }
+}
+
+/// A connection on which the other side chose HTTP/2, or did not.
+priv layer Chosen(h2: bool, dials: std.sync.Atomic<u64>): net.r#loop.Transport needs { net.r#loop.Transport } {
+    fn start(mut io: net.r#loop.Connections, id: std.sys.Token) -> bool {
+        let _ = dials.fetch_add(1, .AcqRel)
+        let route = io.route.clone()
+        io.route = route.clone().map { move k => net.pool.Key { scheme: .Http, ..k } }
+        let on = net.r#loop.Transport.start(mut io, id)
+        io.route = move route
+        on
+    }
+    fn speaks_h2(mut _io: net.r#loop.Connections, _id: std.sys.Token) -> bool { h2 }
+    ..
+}
+
+/// Everything the threads of one crew share.
+priv struct Shop {
+    lines: Lines
+    names: net.r#loop.Resolver
+    calls: Vec<Call>
+    port: u16
+    next: std.sync.Atomic<u64>
+    papers: std.sync.Mutex<Vec<(u64, Paper)>>
+    /// For each worker: its stop flag, when it is raised, and when it was.
+    stops: Vec<std.sync.Atomic<bool>>
+    due: Vec<std.sync.Atomic<u64>>
+    raised: Vec<std.sync.Atomic<u64>>
+}
+
+priv fn open_shop(port: u16, calls: Vec<Call>, workers: u64) -> Shop {
+    let stops: Vec<std.sync.Atomic<bool>> = []
+    let due: Vec<std.sync.Atomic<u64>> = []
+    let raised: Vec<std.sync.Atomic<u64>> = []
+    for _ in 0u64..workers {
+        stops.push(std.sync.Atomic.new(false))
+        due.push(std.sync.Atomic.new(0u64))
+        raised.push(std.sync.Atomic.new(0u64))
+    }
+    Shop {
+        lines: Lines.new(workers), names: net.r#loop.Resolver.new(), calls: calls.clone(), port, next: std.sync.Atomic.new(0u64)
+        papers: std.sync.Mutex.new<Vec<(u64, Paper)>>([]), stops: move stops, due: move due, raised: move raised
+    }
+}
+
+/// Sends `calls` with so many workers at once, and gives what they heard in the order of `calls`.
+priv fn crew(port: u16, calls: Vec<Call>, workers: u64) -> Vec<Paper>
+    needs { net.r#loop.Transport, std.sys.Net, std.sys.Poll, std.sys.Dns, std.tasks.Tasks, std.sys.Clock } {
+    let shop = open_shop(port, calls, workers)
+    scope {
+        let resolver = fork { shop.names.serve() }
+        let carrier = fork { let _ = try carry(shop.lines) }
+        let guard = fork { watch_over(shop) }
+        let hands = [fork { let _ = try hand(shop, i) } for i in 0u64..workers]
+        for h in move hands { h.join_ok() }
+        shop.lines.stop()
+        shop.names.stop()
+        guard.join_ok()
+        carrier.join_ok()
+        resolver.join_ok()
+    }
+    let Shop { lines, names, papers, .. } = move shop
+    lines.release()
+    names.release()
+    let done = std.sync.Mutex.into_inner(move papers)
+    let out: Vec<Paper> = []
+    for i in 0u64..done.len() { for (n, paper) in done { if n == i { out.push(paper.clone()) } } }
+    out
+}
+
+/// Raises the stop flags that are due.
+priv fn watch_over(shop: Shop) needs { std.sys.Clock } {
+    while !shop.lines.over.load(.Acquire) {
+        std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+        for i in 0u64..shop.due.len() {
+            let at = shop.due[i].load(.Acquire)
+            if at == 0 || std.perf.now_ns() < at { continue }
+            shop.due[i].store(0, .Release)
+            shop.raised[i].store(std.perf.now_ns(), .Release)
+            shop.stops[i].store(true, .Release)
+            ring(shop.lines.bells[i])
+        }
+    }
+}
+
+priv fn hand(shop: Shop, i: u64) needs { net.r#loop.Transport, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let client = net.h1.Client.open(shop.names, shop.stops[i])?
+    let seat = Seat { lines: shop.lines, number: i }
+    sit(seat, client.waker()?)
+    loop {
+        let n = shop.next.fetch_add(1, .AcqRel)
+        if n >= shop.calls.len() { break }
+        shop.stops[i].store(false, .Release)
+        let paper = issue(mut client, seat, shop, n)
+        shop.papers.with { mut p => p.push((n, move paper)) }
+    }
+    rise(seat)
+    client.close()?
+}
+
+priv fn issue(mut c: net.h1.Client, seat: Seat, shop: Shop, n: u64) -> Paper needs { net.r#loop.Transport, std.sys.Net, std.sys.Poll } {
+    let call = shop.calls[n].clone()
+    let i = seat.number
+    let s = Paper { call: call.clone() }
+    let headers = [net.h1.Header { name: k, value: v } for (k, v) in call.headers]
+    let r = net.h1.Request {
+        key: net.pool.Key { host: "127.0.0.1", port: shop.port, scheme: if call.only { .Http } else { .Https } }
+        method: call.method.clone(), target: call.path.clone(), headers
+        body: if call.pieces > 0 { .Chunks } else if call.body.is_empty() { .Empty } else { .Memory(call.body) }
+        timeout_ns: call.timeout_ms * 1_000_000
+    }
+    shop.raised[i].store(0, .Release)
+    if call.stop_ms > 0 { shop.due[i].store(std.perf.now_ns() + call.stop_ms * 1_000_000, .Release) }
+    c.begin(r.timeout_ns)
+    match send(mut c, seat, r, call.only, mut s) {
+        .Done(outcome) => {
+            s.ended = if outcome.fault is .Some(why) { "$why" } else { "done" }
+            s.outcome = outcome.clone()
+        }
+        .Old => { s.ended = "old" }
+        .Again => { s.ended = "again" }
+    }
+    let raised = shop.raised[i].load(.Acquire)
+    if raised > 0 { s.late = std.perf.now_ns() - raised }
+    shop.due[i].store(0, .Release)
+    s
+}

@@ -1,0 +1,140 @@
+namespace script.api.http
+
+priv fn answered(body: str) -> State {
+    let s = sample()
+    s.response = .Some(.{
+        head: .{ status: 200, status_text: "OK", headers: [.{ name: "X", value: "a" }] },
+        body: std.bytes.of_str(body), url: "http://localhost/", timing: .{ total: 15_000_000 },
+    })
+    s
+}
+
+test "response fields, header list and byte sizes" {
+    let s = answered("hello")
+    assert exercise(mut s,r#"
+assert(res.getStatus()==200 and res.status==200 and res.getStatusText()=="OK" and res.statusText=="OK")
+assert(res.responseTime==15 and res.getResponseTime()==15 and res.url==res.getUrl())
+assert(res.headers.x=="a" and res.getHeaders().X==nil and res.getHeader("X")=="a" and res.getHeader(1)==nil)
+assert(res.headerList.get("X")=="a" and res.headerList.idx(1).key=="x")
+for _,op in ipairs({"add","upsert","remove","clear","populate","repopulate","assimilate"}) do
+ local ok,msg=pcall(res.headerList[op],"x","y")
+ assert(not ok and string.find(msg,"HeaderList is read%-only"))
+end
+assert(res.body=="hello" and res.getBody()==res.body and res.getDataBuffer()=="hello")
+local size=res.getSize() assert(size.header==25 and size.body==5 and size.total==30)
+"#)? == ""
+    assert s.replacement == .Original
+}
+
+test "replacement updates the cached body and bytes, but subsequent edits of the argument do not" {
+    let s = answered(r#"{"items":[{"id":42}]}"#)
+    assert exercise(mut s, r#"
+assert(res.body==res.getBody() and res.body.items[1].id==res('items[0].id'))
+local t={x=42} res.setBody(t) t.x=13
+assert(res.body.x==42 and res("x")==42 and res.getDataBuffer()=='{"x":42}')
+res.setBody(null) assert(res.body==null and res.getSize().body==0)
+res.setBody('{"x":1}') assert(res.body=='{"x":1}')
+res.setBody({n=false}) assert(res.getBody().n==false)
+"#)? == ""
+    assert s.replacement == .Json
+    assert exercise(mut s, "assert(res.body.n==false and res('n')==false)")? == ""
+}
+
+test "invalid UTF-8 and disabled response parsing preserve bytes" {
+    let s = answered("")
+    s.response = .Some(.{ head: .{ status: 200 }, body: [255,0,254] })
+    assert exercise(mut s, "assert(res.body==string.char(255,0,254) and res.body==res.getDataBuffer())")? == ""
+    s = answered(r#"{"a":1}"#)
+    assert exercise(mut s, "req.disableParsingResponseJson() assert(res.body=='{\"a\":1}' and res('a')==nil)")? == ""
+}
+
+test "paths and headers do not build the response body in the VM" {
+    let s = answered("{\"items\":[{\"id\":1}],\"big\":\"${"a".repeat(1000000)}\"}")
+    assert exercise(mut s, "assert(res.status==200 and res.getHeader('x')=='a' and res('items[0].id')==1)", .{ memory: 180000 })? == ""
+    assert exercise(mut s, "local b=res.body", .{ memory: 180000 })?.contains("memory")
+}
+
+test "a missing field and a filtered deep search after an index leave large siblings outside the VM" {
+    let s = answered("{\"items\":[{\"id\":1},{\"big\":\"${"b".repeat(1000000)}\"}]}")
+    assert exercise(mut s, "assert(res('items[0].missing')==nil)", .{ memory: 180000 })? == ""
+    assert exercise(mut s, "assert(res('items[0]..id[?]',function(n) return n==1 end)[1]==1)", .{ memory: 240000 })? == ""
+}
+
+test "bruno-query paths, filters and mappers" {
+    let s = answered(r#"{"customer":{"address":{"city":"bangalore"},"orders":[
+        {"id":"order-1","items":[{"id":1,"amount":10},{"id":2,"amount":20}]},
+        {"id":"order-2","items":[{"id":3,"amount":30},{"id":4,"amount":40}]}]},
+        "nested":[[null,1],[false,[],[2]]],"clear":[null,[]]}"#)
+    assert exercise(mut s, r#"
+local cases={
+ {"customer.address.city",'"bangalore"'},{"customer.orders.items.amount","[10,20,30,40]"},
+ {"customer.orders.items.amount[0]","10"},{"..items.amount","[10,20,30,40]"},
+ {"..amount","[10,20,30,40]"},{"..items.amount[0]","10"},{"..items[0].amount","10"},
+ {"..id",'["order-1",1,2,"order-2",3,4]'},{"..address",'[{"city":"bangalore"}]'},
+ {"..address[0]",'{"city":"bangalore"}'},{"nested","[1,false,2]"},
+ {"..items[?].amount","[40]",function(i) return i.amount>30 end},
+ {"..items[?].amount","[40]",{id=4,amount=40}},
+ {"..items..amount[?][0]","40",function(n) return n>30 end},
+ {"..items..amount[?]","[11,21,31,41]",function(n) return n+1 end},
+ {"..items..amount[0][?]","11",function(n) return n+1 end},
+ {"customer.orders[0]..items[?].amount[?]","[21]",{id=2},function(x) return x+1 end}
+}
+
+for _,row in ipairs(cases) do
+ local got=json.encode(res(row[1],row[3],row[4]))
+ assert(got==row[2],row[1].." -> "..got)
+end
+for _,path in ipairs({"clear","..items[5].amount","customer.orders.foo","..customer.foo"}) do assert(res(path)==nil,path) end
+assert(res("..items[?].amount",{id=5,amount=40})==nil)
+assert(res("..items..amount[0][?]",function(x) return x>30 end)==nil)
+local ok,msg=pcall(function() res("..items[?]") end)
+assert(not ok and msg=="missing function for items")
+"#)? == ""
+}
+
+test "array indexes are applied after flattening and skipping nulls" {
+    let s = answered(r#"{"items":[null,[{"id":1},null],[[],{"id":2}]]}"#)
+    assert exercise(mut s, "assert(res('items[0].id')==1 and res('items[1].id')==2 and res('items[2]')==nil)")? == ""
+}
+
+test "deep projection only walks unselected branches and captures builtins before user code" {
+    let s = answered(r#"{"a":{"b":[{"left":{"c":[1,2]},"right":{"c":3}}]}}"#)
+    assert exercise(mut s, r#"
+local function bad() error("replaced") end
+type,pairs,ipairs,next,rawget,setmetatable,require=bad,bad,bad,bad,bad,bad,bad
+string.match,string.lower=bad,bad
+string=nil
+local result=res("a.b[0]..c[?]",function(n) return n>1 end)
+assert(result[1]==2 and result[2]==3)
+assert(res.headerList.get("X")=="a")
+"#)? == ""
+}
+
+test "multi-line response header values are consistent across all readers" {
+    let s = sample()
+    s.response = .Some(.{ head: .{ status: 200, headers: [
+        .{ name: "Set-Cookie", value: "a=1" }, .{ name: "set-cookie", value: "b=2" },
+        .{ name: "X", value: "cat" }, .{ name: "x", value: "dog" },
+    ] } })
+    assert exercise(mut s, r#"
+assert(res.getHeader('SET-COOKIE')[1]=='a=1' and res.headers['set-cookie'][2]=='b=2')
+assert(res.headerList.get('Set-Cookie')[2]=='b=2' and res.headerList.count()==2)
+assert(res.headerList.toString()=='set-cookie: a=1,b=2\nx: cat, dog\n')
+assert(res.getHeader('X')=='cat, dog' and res.getHeaders().x=='cat, dog')
+"#)? == ""
+}
+
+test "a body of nothing is nil, and null stays null" {
+    let s = answered("{}")
+    assert exercise(mut s, "res.setBody(nil) assert(res.body==nil and res.getBody()==nil and res('a')==nil and res.getSize().body==0)")? == ""
+    assert s.replacement == .Undefined
+    assert exercise(mut s, "assert(res.getBody()==nil) res.setBody(null)")? == ""
+    assert exercise(mut s, "assert(res.getBody()==null) res.setBody({1,null,{[true]=false,[false]=false},{a=null}})")? == ""
+    assert s.undefined == [1]
+    assert exercise(mut s, "local b=res.getBody() assert(#b==4 and b[2]==null and b[3]==null and b[4].a==null)")? == ""
+}
+
+test "the answer finds a header in any letter case" {
+    let s = answered("")
+    assert exercise(mut s, "assert(res.getHeader('x')=='a' and res.getHeader('X')=='a')")? == ""
+}

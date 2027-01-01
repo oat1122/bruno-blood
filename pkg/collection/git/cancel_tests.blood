@@ -1,0 +1,117 @@
+namespace collection.git
+
+priv fn cancel_when_started(t: Transfer, marker: str) -> u64 needs { std.sys.Clock, std.sys.Fs } {
+    let start = std.perf.now_ns()
+    while !(std.sys.Fs.exists(marker) ?? false) {
+        if std.perf.now_ns() - start > 4_000_000_000 { break }
+        std.sys.Clock.sleep(std.time.nanos(1_000_000))
+    }
+    let now = std.perf.now_ns()
+    t.stop.store(true, .Release)
+    now
+}
+
+priv fn blocking_command(file: str, marker: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(file), .ReadWriteCreateNew, 0o755)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, "#!/bin/sh\nsleep 1 &\necho $$! > '$marker'\nwait\necho survived > '$marker.alive'\n")?
+}
+
+priv fn group_gone(marker: str) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let pid = std.num.parse_u64(std.sys.Fs.read_text(marker)?.trim())?
+    let start = std.perf.now_ns()
+    while std.perf.now_ns() - start < 150_000_000 {
+        std.sys.Process.kill(pid, 0) catch { std.os.Errno { code } => return code == std.os.ESRCH }
+        std.sys.Clock.sleep(std.time.nanos(1_000_000))
+    }
+    false
+}
+
+@timeout(ms: 20000)
+test "cancel live clone and push, preserve existing destinations and retry" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("stop")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let installation = isolated(dir)?
+        provide { Mac(installation) } {
+            let (a, b) = pair(dir)?
+            let src = "$dir/remote.git"
+            assert (try clone(src, b.root, Transfer {})).is_err()
+            assert std.sys.Fs.read_text("${b.root}/doc")? == "base"
+            std.sys.write_text("${a.root}/.gitattributes", "doc filter=slow\n")?
+            let _ = commit(a, "attrs", [".gitattributes"])?
+            push(a, Transfer {})?
+            blocking_command("$dir/delay", "$dir/started")?
+            std.sys.write_text("$dir/global", "[filter \"slow\"]\n smudge = $dir/delay\n")?
+            let t = Transfer {}
+            scope {
+                let watch = fork { cancel_when_started(t, "$dir/started") }
+                let result = try clone(src, "$dir/new", t)
+                let end = std.perf.now_ns()
+                let start = watch.join_ok()
+                assert result is .Err(e) && e.reason is .Stopped
+                assert end >= start && end - start < 200_000_000
+                std.sys.Stdio.eprintln("clone stop ns=${end - start}")
+            }
+            assert std.sys.Fs.exists("$dir/started")? && !std.sys.Fs.exists("$dir/new")?
+            std.sys.write_text("$dir/global", "")?
+            let _ = clone(src, "$dir/new", Transfer {})?
+            let hook = git_path(a.root, "hooks/pre-push")?
+            blocking_command(hook, "$dir/pushing")?
+            let tx = Transfer {}
+            scope {
+                let watch = fork { cancel_when_started(tx, "$dir/pushing") }
+                let result = try push(a, tx)
+                let end = std.perf.now_ns()
+                let start = watch.join_ok()
+                assert result is .Err(e) && e.reason is .Stopped
+                assert end >= start && end - start < 200_000_000
+                std.sys.Stdio.eprintln("push stop ns=${end - start}")
+            }
+            assert std.sys.Fs.exists("$dir/pushing")?
+            std.sys.Fs.remove_tree(hook)?
+            push(a, Transfer {})?
+            assert group_gone("$dir/started")? && group_gone("$dir/pushing")?
+            assert !std.sys.Fs.exists("$dir/started.alive")? && !std.sys.Fs.exists("$dir/pushing.alive")?
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "blocked fetch and pull stop the upload pack group and can retry" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("stop")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let installation = isolated(dir)?
+        provide { Mac(installation) } {
+            let (a, b) = pair(dir)?
+            let _ = edit(a, "after")?
+            push(a, Transfer {})?
+            for op in ["fetch", "pull"] {
+                let marker = "$dir/$op-pid"
+                blocking_command("$dir/$op", marker)?
+                change(b.root, ["config", "remote.origin.uploadpack", "$dir/$op"])?
+                let t = Transfer {}
+                scope {
+                    let watch = fork { cancel_when_started(t, marker) }
+                    let outcome = try {
+                        if op == "fetch" { fetch(b, "origin", t)? } else { let _ = pull(b, .FastForward, t)? }
+                    }
+                    let end = std.perf.now_ns()
+                    let start = watch.join_ok()
+                    assert outcome is .Err(e) && e.reason is .Stopped
+                    assert group_gone(marker)?
+                    assert end >= start && std.perf.now_ns() - start < 200_000_000
+                    std.sys.Stdio.eprintln("$op stop ns=${end - start}")
+                }
+                change(b.root, ["config", "--unset", "remote.origin.uploadpack"])?
+                assert std.sys.Fs.read_text("${b.root}/doc")? == "base"
+                fetch(b, "origin", Transfer {})?
+            }
+            assert pull(b, .FastForward, Transfer {})? is .Updated
+            assert std.sys.Fs.read_text("${b.root}/doc")? == "after"
+        }
+    }
+}

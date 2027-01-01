@@ -1,0 +1,133 @@
+namespace collection.git
+
+test "diff numbers and binary, rename, linked checkout and detached HEAD" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("x6")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let installation = isolated(dir)?
+        provide { Mac(installation) } {
+            let repo = init(dir)?
+            let path = ":ก\n-file"
+            std.sys.write_text("$dir/$path", "one\ntwo")?
+            let d = diff(repo, path, .Working)?
+            assert d.added && d.hunks.len() == 1
+            assert d.hunks[0].lines[1].no_newline
+            assert d.hunks[0].lines[1].new == 2 && d.hunks[0].lines[1].old == 0
+            stage(repo, [path.clone()])?
+            assert diff(repo, path, .Staged)?.added
+            let first = commit(repo, "initial", [path.clone()])?
+            std.sys.write_text("$dir/$path", "one\nchanged\n")?
+            let lines = diff(repo, path, .Working)?.hunks[0].lines.clone()
+            assert lines[1].old == 2 && lines[1].no_newline && lines[2].new == 2
+            let _ = commit(repo, "update", [path.clone()])?
+            assert log(repo, 1, 1)?.entries[0].oid == first.oid
+            change(dir, ["mv", "--", path.clone(), "renamed"])?
+            let s = status(repo)?
+            assert s.files[0].previous == path && s.files[0].staged == "R"
+            let _ = commit(repo, "rename", ["renamed"])?
+            std.sys.Fs.write("$dir/bin", [0, 1, 2, 255])?
+            assert diff(repo, "bin", .Working)?.binary
+            create_branch(repo, "topic")?
+            switch_branch(repo, "topic")?
+            assert status(repo)?.branch == "topic"
+            change(dir, ["worktree", "add", "--detach", "$dir/link", "HEAD"])?
+            let linked = opened("$dir/link")?
+            assert linked.root != repo.root
+            assert status(linked)?.detached
+        }
+    }
+}
+
+priv fn trap_file(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 0o755)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, "#!/bin/sh\necho ran >> touched\necho 'hook says no https://user:fake@localhost/test' >&2\nexit 1\n")?
+}
+
+test "hostile local settings inert for reads and hook refusal leaves staged work" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("x6")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let installation = isolated(dir)?
+        provide { Mac(installation) } {
+            let repo = init(dir)?
+            std.sys.write_text("$dir/.gitattributes", "doc filter=trap diff=trap\n")?
+            std.sys.write_text("$dir/doc", "one")?
+            let _ = commit(repo, "initial", ["doc", ".gitattributes"])?
+            std.sys.write_text("$dir/doc", "two")?
+            std.sys.write_text("$dir/other", "saved")?
+            stage(repo, ["other"])?
+            let hook = git_path(dir, "hooks/pre-commit")?
+            trap_file(hook)?
+            let settings: Vec<str> = ["core.fsmonitor", "diff.external", "diff.trap.textconv", "diff.trap.command", "filter.trap.clean", "filter.trap.process", "filter.trap.smudge"]
+            for k in settings { change(dir, ["config", k.clone(), hook.clone()])? }
+            change(dir, ["config", "filter.trap.required", "true"])?
+            let found = opened(dir)?
+            let list = risks(found)?
+            for k in settings { assert list.contains(.Setting(k.clone())) }
+            assert list.contains(.Hook("pre-commit"))
+            assert log(found, 0, 10)?.entries.len() == 1
+            assert status(found)?.files.len() == 2
+            assert diff(found, "doc", .Working)?.hunks.len() == 1
+            assert !std.sys.Fs.exists("$dir/touched")?
+            for k in settings { change(dir, ["config", "--unset", k.clone()])? }
+            change(dir, ["config", "--unset", "filter.trap.required"])?
+            let result = try commit(repo, "blocked", ["doc"])
+            let .Err(e) = result else { assert false; return }
+            assert e.message.contains("hook says no") && !e.message.contains("fake")
+            assert std.sys.Fs.read_text("$dir/doc")? == "two"
+            assert status(repo)?.files.any({ f => f.path == "other" && f.staged == "A" })
+            assert log(found, 0, 10)?.entries.len() == 1
+        }
+    }
+}
+
+test "separate index content cannot be overwritten by file selection" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mixed")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let installation = isolated(dir)?
+        provide { Mac(installation) } {
+            let repo = init(dir)?
+            let _ = edit(repo, "original")?
+            std.sys.write_text("$dir/doc", "staged only")?
+            stage(repo, ["doc"])?
+            std.sys.write_text("$dir/doc", "latest")?
+            assert (try stage(repo, ["doc"])).is_err()
+            assert (try unstage(repo, ["doc"])).is_err()
+            assert (try commit(repo, "lose", ["doc"])).is_err()
+            assert read(repo, ["cat-file", "blob", ":doc"])? == "staged only"
+            assert std.sys.Fs.read_text("$dir/doc")? == "latest"
+            assert (try commit(repo, "empty", [])).is_err()
+            assert (try stage(repo, ["../doc"])).is_err()
+        }
+    }
+}
+
+test "included settings and different effective remote endpoints" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("inspect")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let installation = isolated(dir)?
+        provide { Mac(installation) } {
+            let repo = init(dir)?
+            std.sys.write_text("$dir/local", "[alias]\n demo = status\n[credential]\n helper = test\n")?
+            std.sys.write_text("$dir/.gitmodules", "")?
+            change(dir, ["config", "include.path", "$dir/local"])?
+            let list = risks(repo)?
+            for k in ["alias.demo", "credential.helper", "include.path"] { assert list.contains(.Setting(k.clone())) }
+            assert list.contains(.Submodules)
+            change(dir, ["remote", "add", "--", "origin", "https://fake:made-up@localhost/a"])?
+            change(dir, ["config", "remote.origin.pushurl", "http://fake@localhost/b"])?
+            let r = remotes(repo)?
+            assert r[0].fetch.url == "https://localhost/a"
+            assert r[0].push.url == "http://localhost/b" && r[0].push.privacy is .PlainHttp
+            change(dir, ["config", "remote.origin.pushurl", "ext::invalid"])?
+            assert (try remotes(repo)) is .Err(e) && e.reason is .Invalid
+        }
+    }
+}

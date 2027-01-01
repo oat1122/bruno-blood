@@ -1,0 +1,98 @@
+namespace script.api.bru
+
+test "runner decisions, edits and variables survive a failure but globals do not" {
+    let s = empty()
+    s.context.collection = "Sample"
+    s.context.folder = "/sample"
+    s.response = .Some(.{ head: .{ status: 201 }, body: std.bytes.of_str(r#"{"token":"made-up"}"#) })
+    let f = fixture()?
+    assert s.outcome.next == .Following
+    provide { std.tasks.PoolTasks } {
+        assert script_text(f, mut s, r#"assert(bru.isSafeMode() and bru.cwd()=='/sample' and bru.getCollectionName()=='Sample')
+bru.setVar('token',res.body.token)
+bru.setNextRequest('another')
+req.setHeader('X-Test',bru.getVar('token'))
+bru.runner.skipRequest()
+res.setBody({id=4})
+bru.setVar=nil
+error('late')"#)? == "run.lua:8: late"
+        assert s.outcome.next == .Named("another") && s.outcome.skip && !s.outcome.stop
+        assert script_text(f, mut s, r#"
+assert(req.getHeader('X-Test')==bru.getVar('token') and res.body.id==4)
+bru.setVar('x',3)
+bru.runner.setNextRequest(nil)
+bru.runner.stopExecution()
+"#)? == ""
+    }
+    assert s.outcome.next == .Stop && s.outcome.stop && s.outcome.changes.len() == 2
+    assert s.replacement == .Json
+}
+
+test "null for the next request ends the run, and a later name takes that back" {
+    let s = empty()
+    let f = fixture()?
+    provide { std.tasks.PoolTasks } {
+        assert script_text(f, mut s, "bru.setNextRequest(null)")? == "" && s.outcome.next == .Stop
+        assert script_text(f, mut s, "bru.runner.setNextRequest(null) bru.runner.setNextRequest('b')")? == "" && s.outcome.next == .Named("b")
+    }
+}
+
+test "secret reads across get, getAll and interpolation are recorded before a failure" {
+    let s = empty()
+    let f = fixture()?
+    s.context.layers = [
+        .{ level: .Global, variables: [.{ name: "global", secret: .Some(.Unsaved(model.Secret.new("made-up-g"))) }] },
+        .{ level: .Environment, variables: [.{ name: "private", secret: .Some(.Unsaved(model.Secret.new("made-up-e"))) }] },
+        .{ level: .Collection, variables: [.{ name: "k", secret: .Some(.Plain("made-up-c")) }] },
+        .{ level: .Process, variables: [.{ name: "P", value: "{{private}}" }] },
+    ]
+    provide { std.tasks.PoolTasks } {
+        assert script_text(f, mut s, "assert(not pcall(bru.getVar,'private') and not pcall(bru.getAllEnvVars))")? == ""
+        assert s.secrets.is_empty()
+        s.context.trusted = true
+        assert script_text(f, mut s, r#"assert(bru.getVar('private')=='made-up-e' and bru.getProcessEnv('P')=='{{private}}')
+assert(bru.getAllCollectionVars().k=='made-up-c')
+print(bru.interpolate('{{global}}'))
+error(bru.getEnvVar('private'))"#)? == "run.lua:4: made-up-e"
+        assert s.secrets.len() == 3
+        assert s.secrets[0].open() == "made-up-e" && s.secrets[1].open() == "made-up-c" && s.secrets[2].open() == "made-up-g"
+        assert script_text(f, mut s, "bru.setEnvVar('private','made-up-new')")? == ""
+    }
+    assert s.outcome.changes[0].value is .Some(.Unsaved(_))
+}
+
+test "test and assertion results include summaries and original fields" {
+    let s = empty()
+    let f = fixture()?
+    s.outcome.tests = [.{ name: "pass", status: .Passed }, .{ name: "broken", status: .Failed, message: "bad" },
+        .{ name: "later", status: .Skipped }]
+    s.assertions = [.{ id: model.Id.none(), expression: "res.status", operator: .Eq, expected: "200", status: .Passed }]
+    provide { std.tasks.PoolTasks } {
+        assert script_text(f, mut s, r#"
+local t=bru.getTestResults()
+assert(t.summary.total==3 and t.summary.passed==1 and t.summary.failed==1 and t.summary.skipped==1)
+assert(t.results[2].description=='broken' and t.results[2].status=='fail' and t.results[2].error=='bad')
+local a=bru.getAssertionResults()
+assert(a.summary.total==1 and a.results[1].lhsExpr=='res.status' and a.results[1].operator=='eq')
+"#)? == ""
+    }
+}
+
+test "minify utilities do not lose number digits, strings, comments or CDATA" {
+    let f = fixture()?
+    let s = empty()
+    provide { std.tasks.PoolTasks } {
+        assert script_text(f, mut s, r#"
+local j,x=bru.utils.minifyJson,bru.utils.minifyXml
+assert(j('  ')=='' and j(' { "a": [9007199254740993, "x y"] } ' )=='{"a":[9007199254740993,"x y"]}')
+assert(j({a=null,b=json.array()})=='{"a":null,"b":[]}')
+assert(not pcall(j,'{') and not pcall(j,42) and not pcall(j,null))
+for _,row in ipairs({
+  {' <a>\n  <b> text </b> \n </a>', '<a><b>text</b></a>'},
+  {'<a b=">">  <!-- hi -->\n <![CDATA[  a < b  ]]></a>', '<a b=">"><!-- hi --><![CDATA[  a < b  ]]></a>'},
+  {'<a xml:space="preserve"> b </a>', '<a xml:space="preserve"> b </a>'}
+}) do assert(x(row[1])==row[2]) end
+assert(not pcall(x,'<bad>') and not pcall(x,'<a></b>') and not pcall(x,23))
+"#)? == ""
+    }
+}

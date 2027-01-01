@@ -1,0 +1,207 @@
+/// One HTTP/2 connection and the gRPC calls on it. It knows no socket: a `Post` or a test moves the bytes.
+namespace net.grpc.call
+
+/// Bytes that wait for the connection before more of a message is put in, and of one message at a time.
+priv const WAITING: u64 = 262_144
+priv const PIECE: u64 = 16_384
+/// Bytes of our messages that are kept until the server has said something, in case the call has to begin again.
+priv const KEPT: u64 = 4_194_304
+/// Bytes and nanoseconds for the body of an answer that is not gRPC.
+priv const PAGE: u64 = 4096
+priv const PAGE_TIME: u64 = 2_000_000_000
+
+/// A call from its first header to its status. It can move to another road as long as no server has looked at it.
+pub struct Call {
+    pub owner: u64
+    priv fields: Vec<http.H2Field>
+    priv deadline: u64 = std.u64.MAX
+    /// 0 while the line has no room for it.
+    priv stream: u32 = 0
+    /// Our messages in their envelopes. The first `at` bytes are in the line.
+    priv up: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv at: u64 = 0
+    /// Whether `up` still begins with the first message.
+    priv whole: bool = true
+    /// Where each message ends in `up`, and how many of them are in the line altogether.
+    priv marks: Vec<u64> = []
+    priv marked: u64 = 0
+    /// Where they end in the line, for those that are not written yet.
+    priv on_way: std.VecDeque<u64> = std.VecDeque.new<u64>()
+    /// Messages of ours that were written, and how many of them the caller knows of.
+    priv written: u64 = 0
+    priv told: u64 = 0
+    priv finished: bool = false
+    priv ended: bool = false
+    priv head: Option<Head> = .None
+    priv answer: Answer = .Nothing
+    priv encoding: str = ""
+    priv pile: Pile = Pile {}
+    priv page: Vec<u8> = []
+    priv page_until: u64 = std.u64.MAX
+    priv http: u16 = 0
+    priv over: Option<Status> = .None
+    priv again: Option<net.h2.End> = .None
+}
+
+/// What the server said before its messages.
+pub struct Head { pub status: u16, pub metadata: Vec<Pair> }
+
+@derive(Copy, Eq)
+priv enum Answer { Nothing, Grpc, Page }
+
+/// What happened to a call, in order. Nothing follows `Over`.
+pub enum News {
+    Head(Head)
+    /// So many more of our messages were written, the oldest ones first.
+    Written(u64)
+    Message(Message)
+    /// The server says that it did not look at the call. `lift` it and start it on another road, or let it be.
+    Refused(net.h2.End)
+    Over(Status)
+}
+
+pub struct Road {
+    pub line: net.h2.Line
+    priv calls: Vec<Call> = []
+}
+
+/// A call without messages yet. `owner` is any number that no other call on the same road has.
+pub fn Call.new(owner: u64, ask: Ask) -> Call {
+    let deadline = if ask.timeout_ns == 0 { std.u64.MAX } else { std.u64.checked_add(std.perf.now_ns(), ask.timeout_ns) ?? std.u64.MAX }
+    Call { owner, fields: fields_of(ask), deadline }
+}
+
+/// Adds a message of at most `LARGEST` bytes. It goes out as soon as the server takes it.
+pub fn Call.put(mut c: Call, message: [u8]) {
+    wrap(mut c.up, message)
+    c.marks.push(c.up.len())
+}
+
+/// Says that no message follows.
+pub fn Call.finish(mut c: Call) { c.finished = true }
+
+/// Bytes of messages that the server has not taken yet.
+pub fn Call.waiting(c: Call) -> u64 { c.up.len() - c.at }
+
+pub fn Road.open(line: std.sys.Token) -> Road { Road { line: net.h2.Line.open(line) } }
+
+/// Puts a call on the road. It waits there when the server takes no more at the moment.
+pub fn Road.start(mut r: Road, move c: Call) { r.calls.push(move c) }
+
+/// Changes a call: `put` and `finish`. False when it is not here.
+pub fn Road.with(mut r: Road, owner: u64, change: (mut Call) -> ()) -> bool {
+    let .Some(i) = r.calls.find_index({ c => c.owner == owner }) else { return false }
+    change(mut r.calls[i])
+    true
+}
+
+/// Calls that are not over.
+pub fn Road.active(r: Road) -> u64 { r.calls.len() }
+
+/// Whether another call can be put on it, now or once others are over.
+pub fn Road.is_open(r: Road) -> bool { !r.line.mute && !r.line.session.leaving }
+
+/// Ends a call and tells the server so. Nothing is told about it any more.
+pub fn Road.cancel(mut r: Road, owner: u64) {
+    let .Some(i) = r.calls.find_index({ c => c.owner == owner }) else { return }
+    if r.calls[i].stream != 0 && r.calls[i].over.is_none() { r.line.session.cancel(r.calls[i].stream, .Cancel) }
+    let _ = r.calls.try_remove(i)
+}
+
+/// Takes a call that was `Refused` off the road, as it was before it began.
+pub fn Road.lift(mut r: Road, owner: u64) -> Option<Call> {
+    let i = r.calls.find_index({ c => c.owner == owner })?
+    let c = r.calls.try_remove(i)?
+    c.stream = 0
+    c.at = 0
+    c.marked = 0
+    c.written = 0
+    c.ended = false
+    c.on_way.clear()
+    .Some(move c)
+}
+
+/// The next thing that happened to a call. A message is taken out only here, so whoever does not ask keeps the server waiting.
+pub fn Road.next(mut r: Road, owner: u64) -> Option<News> {
+    let i = r.calls.find_index({ c => c.owner == owner })?
+    if r.calls[i].head.is_some() { return std.mem.replace(mut r.calls[i].head, .None).map({ move h => News.Head(move h) }) }
+    if r.calls[i].written > r.calls[i].told {
+        let count = r.calls[i].written - r.calls[i].told
+        r.calls[i].told = r.calls[i].written
+        return .Some(.Written(count))
+    }
+    if r.calls[i].answer == .Grpc {
+        let encoding = r.calls[i].encoding.clone()
+        match draw(mut r.calls[i].pile, encoding) {
+            .One(message) => {
+                make_room(mut r, i, message.size + 5)
+                return .Some(.Message(move message))
+            }
+            .Bad(status) => {
+                let http = r.calls[i].http
+                r.cancel(owner)
+                return .Some(.Over(Status { http, ..status }))
+            }
+            // The rest can only come when there is room for it.
+            .Partly => make_room(mut r, i, std.u64.MAX)
+        }
+    }
+    if r.calls[i].again.is_some() { return std.mem.replace(mut r.calls[i].again, .None).map({ move end => News.Refused(end) }) }
+    if r.calls[i].over.is_none() { return .None }
+    let done = r.calls.try_remove(i)?
+    let Call { over, http, page, pile, .. } = move done
+    let status = move over?
+    status.http = http
+    status.page = move page
+    if status.said && status.code == OK && has_rest(pile) {
+        status = Status { code: INTERNAL, said: false, message: "The server ended the call in the middle of a message.", ..status }
+    }
+    .Some(.Over(move status))
+}
+
+/// Lets the server send as many bytes more, of those it has not been given back yet.
+priv fn make_room(mut r: Road, i: u64, bytes: u64) {
+    let n = std.num.min(bytes, r.calls[i].pile.owed)
+    if n == 0 { return }
+    r.calls[i].pile.owed -= n
+    if r.calls[i].over.is_none() { r.line.session.release(r.calls[i].stream, n) }
+}
+
+/// When something has to happen without a word from the server.
+pub fn Road.due(r: Road) -> u64 {
+    let next = std.u64.MAX
+    for c in r.calls { if c.over.is_none() { next = std.num.min(next, std.num.min(c.deadline, c.page_until)) } }
+    next
+}
+
+/// Ends the calls whose time is over.
+pub fn Road.expire(mut r: Road, now: u64) {
+    for i in 0u64..r.calls.len() {
+        if r.calls[i].over.is_some() { continue }
+        if now >= r.calls[i].page_until { close_page(mut r, i) }
+        else if now >= r.calls[i].deadline {
+            if r.calls[i].stream != 0 { r.line.session.cancel(r.calls[i].stream, .Cancel) }
+            r.calls[i].over = .Some(made_up(DEADLINE_EXCEEDED, "The time limit of the call is over."))
+        }
+    }
+}
+
+/// The start of a body that is not gRPC is enough. Nobody waits for the rest.
+priv fn close_page(mut r: Road, i: u64) {
+    if r.calls[i].over.is_some() { return }
+    r.line.session.cancel(r.calls[i].stream, .Cancel)
+    r.calls[i].over = .Some(not_grpc(r.calls[i]))
+}
+
+priv fn not_grpc(c: Call) -> Status {
+    let words = net.h2.words_of(c.http)
+    let what = if c.http == 200 { "an answer that is not gRPC" } else { "HTTP ${c.http}${if words.is_empty() { "" } else { " $words" }}" }
+    made_up(code_of_http(c.http), "The server gave $what and no gRPC status.")
+}
+
+/// Changes when a call has news that did not come from the server.
+priv fn told(r: Road) -> u64 {
+    let sum: u64 = 0
+    for c in r.calls { sum += c.written + (if c.over.is_some() || c.again.is_some() { 1 } else { 0 }) }
+    sum
+}

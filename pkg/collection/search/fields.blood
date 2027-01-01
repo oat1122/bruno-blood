@@ -1,0 +1,143 @@
+namespace collection.search
+
+/// Section shown in the editor, including the subtab for tables and GraphQL.
+@derive(Copy, Eq, Show)
+pub enum Section { Headers, Query, Path, Pre, Post, Body, Form, GraphVariables, Docs, Script, Example, Message, App }
+
+/// A zero-based row and the field within it.
+@derive(Copy, Eq, Show)
+pub struct Field { section: Section, row: u64 = 0, name: bool = false }
+
+/// Searchable fields of a tab. Carries no auth, secrets, source file or example response.
+pub struct Draft { priv fields: Vec<(Field, str)> = [] }
+
+priv fn add(mut draft: Draft, field: Field, text: str) {
+    if !text.is_empty() { draft.fields.push((field, text.clone())) }
+}
+
+priv fn marked(notes: Vec<model.Note>) -> bool { notes.any { n => n.name == "secret" } }
+
+priv fn pairs(mut d: Draft, section: Section, rows: Vec<model.Pair>) {
+    for i in 0..rows.len() {
+        let r = rows[i]
+        if marked(r.notes) { continue }
+        add(mut d, .{ section, row: i, name: true }, r.name)
+        if section is .Headers && masked(r.name) { continue }
+        add(mut d, .{ section, row: i }, r.value)
+    }
+}
+
+priv fn masked(name: str) -> bool {
+    match name.trim().lower() {
+        "authorization" | "proxy-authorization" | "cookie" | "set-cookie" | "x-api-key" | "api-key" => true
+        "password" | "client_secret" | "token" | "access_token" | "refresh_token" | "id_token" | "client_assertion" => true
+        _ => false
+    }
+}
+
+priv fn variables(mut d: Draft, section: Section, rows: Vec<model.Variable>) {
+    for i in 0..rows.len() {
+        let r = rows[i]
+        if r.secret.is_some() || marked(r.notes) { continue }
+        add(mut d, .{ section, row: i, name: true }, r.name)
+        add(mut d, .{ section, row: i }, r.value)
+    }
+}
+
+// A URL without a [query] table still has rows. The editor keeps escapes and skips separators in {{names}}.
+priv fn in_address(mut d: Draft, url: str) {
+    if !url.contains("?") { return }
+    let i = 0u64
+    let start = 0u64
+    let row = 0u64
+    let name = true
+    while i <= url.len() {
+        let b = if i == url.len() { '#' } else { url.byte(i) }
+        if b == '{' && url[i..].starts_with("{{") {
+            let limit = std.num.min(i + 257, url.len())
+            let end = std.bytes.find(url, i + 2, limit, "}}")
+            if end < limit { i = end + 2; continue }
+        }
+        if start == 0 {
+            if b == '?' { start = i + 1 }
+        } else if b == '&' || b == '#' || b == '=' && name {
+            if start < i { d.fields.push((Field { section: .Query, row, name }, url[start..i].clone())) }
+            if b == '&' { row += 1 }
+            name = b != '='
+            start = i + 1
+        }
+        if b == '#' { break }
+        i += 1
+    }
+}
+
+priv fn body(mut d: Draft, b: model.Body) {
+    match b.mode {
+        .Json => add(mut d, .{ section: .Body }, b.json)
+        .Text => add(mut d, .{ section: .Body }, b.text)
+        .Xml => add(mut d, .{ section: .Body }, b.xml)
+        .Sparql => add(mut d, .{ section: .Body }, b.sparql)
+        .Graphql => {
+            add(mut d, .{ section: .Body }, b.graphql.query)
+            add(mut d, .{ section: .GraphVariables }, b.graphql.variables)
+        }
+        .Form => pairs(mut d, .Form, b.form)
+        .Multipart => for i in 0..b.parts.len() {
+            let part = b.parts[i]
+            if marked(part.notes) { continue }
+            add(mut d, .{ section: .Form, row: i, name: true }, part.name)
+            match part.value {
+                .Text(value) => add(mut d, .{ section: .Form, row: i }, value)
+                .Files(paths) => add(mut d, .{ section: .Form, row: i }, std.text.join(paths, " ␞ "))
+            }
+        }
+        .File => for i in 0..b.files.len() {
+            if !marked(b.files[i].notes) { add(mut d, .{ section: .Form, row: i, name: true }, b.files[i].path) }
+        }
+        .None => {}
+    }
+}
+
+/// Takes the edited fields of a request in the window.
+pub fn draft(r: model.Request) -> Draft {
+    let d = Draft {}
+    pairs(mut d, .Headers, r.headers)
+    pairs(mut d, .Query, r.query_params)
+    if r.query_params.is_empty() && !(r.kind is .Grpc) { in_address(mut d, r.url) }
+    pairs(mut d, .Path, r.path_params)
+    body(mut d, r.body)
+    for i in 0..r.messages.len() { add(mut d, .{ section: .Message, row: i }, r.messages[i].content) }
+    add(mut d, .{ section: .Script }, r.script.lua)
+    add(mut d, .{ section: .Docs }, r.docs)
+    variables(mut d, .Pre, r.pre_vars)
+    variables(mut d, .Post, r.post_vars)
+    for i in 0..r.examples.len() { add(mut d, .{ section: .Example, row: i }, r.examples[i].name) }
+    add(mut d, .{ section: .App }, r.app.code)
+    d
+}
+
+priv fn defaults(r: model.Defaults, docs: str) -> Draft {
+    let d = Draft {}
+    pairs(mut d, .Headers, r.headers)
+    add(mut d, .{ section: .Script }, r.script.lua)
+    add(mut d, .{ section: .Docs }, docs)
+    variables(mut d, .Pre, r.pre_vars)
+    variables(mut d, .Post, r.post_vars)
+    d
+}
+
+priv fn read(path: str) -> Draft needs { model.contract.Files } {
+    let ids = model.Ids.new()
+    if path.ends_with(".lua") {
+        let .Ok(module) = try collection.open.load_script(path, mut ids) else { return Draft {} }
+        return Draft { fields: [(Field { section: .Script }, module.code)] }
+    }
+    let .Ok(file) = try collection.open.load(path, mut ids) else { return Draft {} }
+    match file.document {
+        .Request(r) => draft(r)
+        .Folder(f) => defaults(f.defaults, f.docs)
+        .Collection(c) => defaults(c.defaults, c.docs)
+        .App(a) => Draft { fields: [(Field { section: .App }, a.code.clone())] }
+        _ => Draft {}
+    }
+}

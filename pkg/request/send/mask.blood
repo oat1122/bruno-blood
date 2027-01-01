@@ -1,0 +1,203 @@
+namespace request.send
+
+/// What stands in the place of a secret.
+pub const HIDDEN: str = "<hidden>"
+
+/// What must not be shown: texts, and the places where a sign-in put its key.
+priv struct Mask {
+    secrets: Tree = Tree {}
+    /// The bytes that something hidden may begin with, so that a search skips all others.
+    first: [bool; 256] = [false; 256]
+    headers: Vec<str> = []
+    /// The secrets as texts, for those who need them in one more spelling.
+    words: Vec<str> = []
+    /// How many of them are hidden in Base64 as well.
+    coded: u64 = 0
+    /// Cookies are not among the words, because nobody marked them as secret.
+    cookies: Vec<str> = []
+    /// A parameter of the query.
+    param: Tree = Tree {}
+    /// What stands in the place of a secret.
+    mark: str = HIDDEN
+}
+
+priv fn hide(mut m: Mask, secret: str) {
+    for text in move texts_of(secret) {
+        plant_text(mut m, text)
+        m.words.push(move text)
+    }
+}
+
+priv fn plant_text(mut m: Mask, secret: str, coded: Option<u64> = .None) {
+    plant(mut m.secrets, secret, coded)
+    // The character itself, or the start of an escape that stands for it.
+    for b in [secret.byte(0), 37, 92] { m.first[b.to_u64()] = true }
+    if secret.byte(0) == 32 { m.first[43] = true }
+}
+
+/// Hides the value of a query parameter, whatever it is.
+priv fn hide_param(mut m: Mask, name: str) {
+    if name.is_empty() { return }
+    plant(mut m.param, name)
+    for b in [38u8, 59, 63, 37, 92] { m.first[b.to_u64()] = true }
+}
+
+/// Hides a text that nobody marked as secret, unless it is so short that ordinary words and numbers would go too.
+priv fn hide_long(mut m: Mask, text: str) { if request.vars.is_long(text) { hide(mut m, text) } }
+
+priv fn masked(m: Mask, text: str) -> str {
+    if m.secrets.nodes.is_empty() && m.param.nodes.is_empty() { return text.clone() }
+    std.text.from_utf8_lossy(masked_bytes(m, text))
+}
+
+priv fn masked_bytes(m: Mask, data: [u8]) -> Vec<u8> { masked_part(m, .{ data }) }
+
+/// Data to hide secrets in.
+@derive(Copy)
+priv struct Part {
+    data: [u8]
+    /// More of it follows that is not here, so what may be the beginning of a secret at its end is hidden too.
+    cut: bool = false
+    /// Once this is raised, only a moment is left. What was not looked through by then is not shown.
+    stop: Option<view std.sync.Atomic<bool>> = .None
+}
+
+priv const LAST_MOMENT: u64 = 10_000_000
+
+/// Where something hidden begins and ends, from the first on. What comes after `seen` was not looked through.
+priv struct Stretches { list: Vec<(u64, u64)>, seen: u64 }
+
+priv fn stretches(m: Mask, part: Part) -> Stretches {
+    let data = part.data
+    let list: Vec<(u64, u64)> = []
+    let end = 0u64
+    // The value of the parameter found last, until its start is reached.
+    let value = (0u64, 0u64)
+    let covered = Covered {}
+    let memory = Memory {}
+    let until = std.u64.MAX
+    let at = 0u64
+    while at < data.len {
+        at = candidate(m, data, at)
+        if value.1 > 0 { at = std.num.min(at, value.0) }
+        if at >= data.len { break }
+        if memory.work >= 4096 && part.stop is .Some(stop) && raised(stop) {
+            let now = std.perf.now_ns()
+            if until == std.u64.MAX { until = now + LAST_MOMENT }
+            if now > until { data = data[..at]; break }
+            memory.work = 0
+        }
+        let spot = Spot { data, at }
+        let far = 0u64
+        if !m.secrets.nodes.is_empty() {
+            let found = trace_secret(m.secrets, mut memory, spot)
+            far = if found.open && part.cut { data.len } else { found.end }
+        }
+        if value.1 > 0 && value.0 == at {
+            far = std.num.max(far, value.1)
+            value = (0, 0)
+        }
+        if !m.param.nodes.is_empty() && value_at(m, mut memory, spot, mut covered) is .Some(next) && next.1 > value.1 { value = next }
+        if far > at {
+            if end > at { list[list.len() - 1].1 = std.num.max(end, far) } else { list.push((at, far)) }
+            end = std.num.max(end, far)
+        }
+        at += 1
+    }
+    Stretches { list, seen: data.len }
+}
+
+priv fn masked_part(m: Mask, part: Part) -> Vec<u8> { drawn(m.mark, part.data, stretches(m, part)) }
+
+priv fn drawn(mark: str, data: [u8], s: Stretches) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let from = 0u64
+    for (start, end) in s.list {
+        out.push_bytes(data[from..start])
+        out.push_bytes(mark)
+        from = end
+    }
+    out.push_bytes(data[std.num.min(from, s.seen)..s.seen])
+    out
+}
+
+/// The next place, from `at` on, where something hidden may begin.
+priv fn candidate(m: Mask, data: [u8], at: u64) -> u64 {
+    let i = at
+    while i < data.len && !m.first[data[i].to_u64()] { i += 1 }
+    i
+}
+
+/// Up to where a value was looked through, and how often the address around it was encoded. A value in it that was encoded
+/// as often or more often ends no later.
+@derive(Copy)
+priv struct Covered { end: u64 = 0, rounds: u64 = 0 }
+
+/// Where the value of the parameter of a sign-in lies whose name begins after a spot, also in an address that was written
+/// into another one.
+priv fn value_at(m: Mask, mut memory: Memory, spot: Spot, mut covered: Covered) -> Option<(u64, u64)> {
+    let data = spot.data
+    let ways = recall(mut memory, spot)
+    for w in 0u64..ways.count {
+        let u = ways.all[w]
+        if u.len != 1 || !(u.bytes[0] is 38 | 59 | 63) || u.end >= data.len { continue }
+        let name = trace_secret(m.param, mut memory, Spot { data, at: u.end })
+        if name.end == 0 || name.end >= data.len { continue }
+        for rounds in 0u64..=DEEPEST {
+            let equals = unit(Spot { data, at: name.end }, rounds)
+            if equals.len != 1 || equals.bytes[0] != 61 { continue }
+            if equals.end < covered.end && rounds >= covered.rounds { return .None }
+            covered = Covered { end: value_end(data, equals.end, rounds), rounds }
+            memory.work += covered.end - equals.end
+            return .Some((equals.end, covered.end))
+        }
+    }
+    .None
+}
+
+/// Where a value ends in an address that was encoded `rounds` times.
+priv fn value_end(data: [u8], start: u64, rounds: u64) -> u64 {
+    let at = start
+    while at < data.len && !ends_value(data[at]) {
+        let u = unit(Spot { data, at }, rounds)
+        if rounds > 0 && u.len == 1 && ends_value(u.bytes[0]) { break }
+        at = u.end
+    }
+    at
+}
+
+priv fn ends_value(b: u8) -> bool { b <= 32 || b is 34 | 35 | 38 | 39 | 60 | 62 | 92 }
+
+priv fn masked_failure(m: Mask, f: model.contract.Failure) -> model.contract.Failure {
+    model.contract.Failure { kind: f.kind, phase: f.phase, detail: masked(m, f.detail) }
+}
+
+priv fn masked_head(m: Mask, move h: model.contract.ResponseHead) -> model.contract.ResponseHead {
+    model.contract.ResponseHead {
+        status_text: masked(m, h.status_text), headers: masked_headers(m, h.headers), remote: masked(m, h.remote), ..h
+    }
+}
+
+/// Headers for the timeline. A sign-in keeps only its first word, also when nobody marked it as a secret.
+priv fn masked_headers(m: Mask, headers: Vec<model.contract.Header>) -> Vec<model.contract.Header> {
+    let out: Vec<model.contract.Header> = []
+    for h in headers {
+        let value = masked(m, h.value)
+        if m.headers.any({ n => std.text.eq_ignore_ascii_case(n, h.name) }) { value = m.mark.clone() }
+        else if signs(h.name) { value = "${value[..key_at(value)]}${m.mark}" }
+        out.push(.{ name: masked(m, h.name), value })
+    }
+    out
+}
+
+/// Whether this header always holds a sign-in.
+priv fn signs(name: str) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    lower == "authorization" || lower == "proxy-authorization" || lower == "x-wsse"
+}
+
+/// Where the key starts in the value of such a header, after a first word such as `Bearer`.
+priv fn key_at(value: str) -> u64 {
+    let space = std.bytes.find_byte(value, 0, value.len(), 32)
+    if space < value.len() { space + 1 } else { 0 }
+}

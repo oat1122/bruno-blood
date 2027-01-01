@@ -1,0 +1,142 @@
+namespace widget.assist
+
+priv const ROWS: u64 = 8
+
+/// How well a name fits what was typed, 0 being best.
+priv fn rank(name: str, word: str) -> Option<u8> {
+    if word.is_empty() { return .Some(0) }
+    let (low, wanted) = (name.lower(), word.lower())
+    if low.starts_with(wanted) { return .Some(0) }
+    let .Ok(at) = try low.find(wanted) else { return .None }
+    let before = if at <= name.len() && at > 0 { low.byte(at - 1) } else { 0 }
+    .Some(if before == '_' || before == '-' || before == '.' || before == '$' { 1 } else { 2 })
+}
+
+priv fn State.filter(mut s: State) {
+    let found: [Vec<u64>; 3] = [[], [], []]
+    for i in 0..s.entries.len() {
+        if rank(s.entries[i].name, s.word) is .Some(r) { found[r.to_u64()].push(i) }
+    }
+    s.shown = []
+    s.current = 0
+    s.first = 0
+    // A script goes on behind a whole name, with Enter for a new line.
+    if s.span.code && s.entries.any({ e => e.name == s.word }) { return }
+    for group in found { for i in group { s.shown.push(i) } }
+}
+
+/// Returns the field that gets the keyboard back after a click.
+pub fn on(mut s: State, msg: Msg) -> Option<ui.Id> {
+    if msg is .Offer { s.offered = true; return .None }
+    let count = s.shown.len()
+    if !s.is_open() || count == 0 { return .None }
+    match msg {
+        .Down => s.current = (s.current + 1) % count
+        .Up => s.current = (s.current + count - 1) % count
+        .Take | .Indent => s.taken = .Some(if s.stale { .Best } else { .Name(s.entries[s.shown[s.current]].name.clone()) })
+        .Pick(row) => {
+            if row >= count { return .None }
+            s.taken = .Some(.Name(s.entries[s.shown[row]].name.clone()))
+            return .Some(s.field)
+        }
+        .Close => { s.refused = .Some((s.field, s.span.from)); s.close(); return .None }
+        .Wheel(dy) => {
+            let most = count.saturating_sub(ROWS)
+            let rows = std.num.max(1.0, std.f32.abs(dy) / HEIGHT).to_u64()
+            s.first = if dy > 0.0 { std.num.min(most, s.first + rows) } else { s.first.saturating_sub(rows) }
+            return .None
+        }
+        .Offer => {}
+    }
+    if s.current < s.first { s.first = s.current }
+    if s.current >= s.first + ROWS { s.first = s.current + 1 - ROWS }
+    .None
+}
+
+/// Follows the text that has the keyboard. Call it once a turn, after the edits of the turn. `entries` is asked only when
+/// the list opens, with whether it is for a name of a script. None of them means that nothing is offered there. What was
+/// chosen comes back once, for the caller to put in. So does the `{{` for a list that was asked for where no name is.
+pub fn State.follow(mut s: State, now: Option<Typing>, entries: |bool| -> Vec<Entry>) -> Option<Edit> {
+    let offered = std.mem.take(mut s.offered)
+    // The caret of a field can be older than its text, and then lie inside a letter.
+    if now is .Some(t) && !t.text.is_char_boundary(t.caret) { return s.follow(.None, entries) }
+    if std.mem.take(mut s.taken) is .Some(taken) {
+        let edit = match taken { .Best => s.best(now), .Name(name) => s.chosen(name, now) }
+        s.close()
+        return edit
+    }
+    s.stale = false
+    let .Some(now) = now else {
+        s.close()
+        s.seen = .None
+        return .None
+    }
+    let was = s.seen
+    s.seen = .Some((now.field, now.stamp))
+    if now.busy { s.close(); return .None }
+    let .Some(span) = s.place(was, now, offered) else {
+        s.close()
+        s.refused = .None
+        let at = now.base + now.caret
+        return if offered { .Some(Edit { field: now.field, from: at, to: at, with: "{{" }) } else { .None }
+    }
+    let place = Span { from: now.base + span.from, to: now.base + span.to, ..span }
+    let open = s.field == now.field && s.span.from == place.from && s.span.code == place.code
+    if offered { s.refused = .None }
+    else if !open && (!typed(was, now) || s.refused == .Some((now.field, place.from))) {
+        s.close()
+        return .None
+    }
+    let word = std.text.trim_view(now.text[span.from..now.caret]).to_owned()
+    if !open {
+        s.close()
+        s.field = now.field
+        s.entries = entries(place.code)
+    }
+    s.at = now.at
+    s.caret = now.base + now.caret
+    s.span = place
+    if !open || word != s.word { s.word = word; s.filter() }
+    .None
+}
+
+/// The name at the caret. A list that was asked for in a script stays while its word grows, also without a dot.
+priv fn State.place(s: State, was: Option<(ui.Id, u64)>, now: Typing, offered: bool) -> Option<Span> {
+    let found = place_at(now, offered)
+    if found.is_some() || !s.span.code || s.field != now.field { return found }
+    let at = place_at(now, true)?
+    if now.base + at.from != s.span.from || (at.from == now.caret && typed(was, now)) { return .None }
+    .Some(at)
+}
+
+/// Whether the text of the same field is another one than last turn.
+priv fn typed(was: Option<(ui.Id, u64)>, now: Typing) -> bool { was is .Some(last) && last.0 == now.field && last.1 != now.stamp }
+
+/// The edit for the name that fits best what is there now.
+priv fn State.best(mut s: State, now: Option<Typing>) -> Option<Edit> {
+    let t = now?
+    let at = place_at(t, s.span.code)?
+    let from = t.base + at.from
+    // A second `{` after the one that opened the list.
+    let doubled = s.span.lone && !at.lone && from == s.span.from + 1
+    if t.field != s.field || !(from == s.span.from || doubled) { return .None }
+    s.word = std.text.trim_view(t.text[at.from..t.caret]).to_owned()
+    s.filter()
+    if s.shown.is_empty() { return .None }
+    .Some(Edit { field: s.field, from, to: t.base + at.to, with: filled(at, s.entries[s.shown[0]].name) })
+}
+
+/// The edit for `name`. What was typed after the choice stays behind it.
+priv fn State.chosen(s: State, name: str, now: Option<Typing>) -> Option<Edit> {
+    let (rest, to) = ("", s.span.to)
+    if now is .Some(t) && t.field == s.field && s.seen != .Some((t.field, t.stamp)) {
+        let caret = t.base + t.caret
+        if s.span.from < t.base || s.caret < s.span.from || caret < s.caret { return .None }
+        let (from, was) = (s.span.from - t.base, s.caret - t.base)
+        if !t.text.is_char_boundary(from) || !t.text.is_char_boundary(was) || std.text.trim_view(t.text[from..was]) != s.word { return .None }
+        rest = t.text[was..t.caret].clone()
+        to += caret - s.caret
+        if !t.text.is_char_boundary(to - t.base) { return .None }
+    }
+    .Some(Edit { field: s.field, from: s.span.from, to, with: "${filled(s.span, name)}$rest" })
+}

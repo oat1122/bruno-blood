@@ -1,0 +1,135 @@
+namespace ai.provider
+
+priv const JSON_LIMIT: u64 = 8_000_000
+
+/// An exchange that is open, and the head of its answer.
+priv struct Line { wire: model.contract.SendId, head: model.contract.ResponseHead }
+
+/// One request to a provider. The key goes into its headers and nowhere else.
+priv fn request_to(p: Provider, path: str, body: Option<str>, key: model.Secret, route: model.contract.WireOptions) -> model.contract.WireRequest {
+    let headers: Vec<model.contract.Header> = [.{ name: "User-Agent", value: "bruno" }]
+    if p.format is .Messages { headers.push(.{ name: "anthropic-version", value: "2026-10-21" }) }
+    if !key.is_empty() {
+        if p.format is .Messages { headers.push(.{ name: "x-api-key", value: key.open().to_owned() }) }
+        else { headers.push(.{ name: "Authorization", value: "Bearer ${key.open()}" }) }
+    }
+    if body.is_some() {
+        headers.push(.{ name: "Content-Type", value: "application/json" })
+        headers.push(.{ name: "Accept", value: "text/event-stream" })
+    }
+    let options = model.contract.WireOptions {
+        // A proxy would read what goes to this computer in the clear.
+        proxy: if p.place.near { .Direct } else { route.proxy.clone() }
+        proxy_auth: route.proxy_auth.clone(), proxy_bypass: route.proxy_bypass.clone()
+        ca_path: route.ca_path.clone(), system_cas: route.system_cas
+    }
+    model.contract.WireRequest {
+        method: if body.is_some() { .Post } else { .Get }, url: "${p.place.base}$path", headers
+        body: if body is .Some(text) { .Whole(.Bytes(std.bytes.of_str(text))) } else { .Empty }, options
+    }
+}
+
+/// Sends until somebody answers with 200, at most twice again and only where that is allowed. Nothing of an answer was given
+/// out before, so nobody sees the difference.
+priv fn reach(desk: Desk, id: u64, request: model.contract.WireRequest, cover: Cover) -> Line
+    needs { model.contract.Transport, std.sys.Clock } fails { Failure } {
+    let tries = 0u64
+    loop {
+        if is_cancelled(desk, id) { fail Failure { kind: .Cancelled } }
+        let (failure, wait) = match move once(desk, id, request) {
+            .Open(line) => return line
+            .Closed { failure, wait } => (move failure, if tries < RETRIES { wait } else { Option<u64>.None })
+            .Refused { head, body } => {
+                let failure = refused(head, body)
+                let wait = again_after(head, failure, tries)
+                (move failure, wait)
+            }
+        }
+        let .Some(ms) = wait else { fail covered_failure(cover, move failure) }
+        rest(desk, id, ms)
+        tries += 1
+    }
+}
+
+priv enum Attempt {
+    Open(Line)
+    Refused { head: model.contract.ResponseHead, body: Vec<u8> }
+    Closed { failure: Failure, wait: Option<u64> }
+}
+
+priv fn once(desk: Desk, id: u64, request: model.contract.WireRequest) -> Attempt needs { model.contract.Transport } {
+    let wire = dial(desk, id, request.clone())
+    let head: Option<model.contract.ResponseHead> = .None
+    let body: Vec<u8> = []
+    while pull(desk, id, wire) is .Some(event) {
+        match move event {
+            .Headers(h) => {
+                if h.status == 200 { return .Open(Line { wire, head: move h }) }
+                head = .Some(move h)
+            }
+            .Body(data) => if body.len() < JSON_LIMIT { body.append_move(move data) }
+            .Failed { failure, .. } => {
+                hang_up(desk, id, wire)
+                let wait: Option<u64> = if never_left(failure) { .Some(usual_wait(0)) } else { .None }
+                let why = ended(desk, id, failure)
+                return .Closed { wait: if why.kind is .Network(_) { wait } else { .None }, failure: move why }
+            }
+            .Cancelled { .. } => {
+                hang_up(desk, id, wire)
+                return .Closed { failure: ended(desk, id, .{ kind: .Cancelled }), wait: .None }
+            }
+            _ => {}
+        }
+    }
+    hang_up(desk, id, wire)
+    let .Some(h) = move head else { return .Closed { failure: Failure { kind: .Broken }, wait: .None } }
+    .Refused { head: move h, body: move body }
+}
+
+/// Starts an exchange that `cancel` and `watch` can find.
+priv fn dial(desk: Desk, id: u64, move request: model.contract.WireRequest) -> model.contract.SendId needs { model.contract.Transport } {
+    let wire = model.contract.Transport.start(move request)
+    let gone = desk.board.with { mut b =>
+        let .Some(i) = seat_of(b, id) else { return true }
+        b.asks[i].wire = .Some(wire)
+        b.asks[i].cancelled
+    }
+    if gone { model.contract.Transport.cancel(wire) }
+    wire
+}
+
+/// The next event, with the clock of `watch` running while it is waited for.
+priv fn pull(desk: Desk, id: u64, wire: model.contract.SendId) -> Option<model.contract.SendEvent> needs { model.contract.Transport } {
+    time(desk, id, .Some(std.perf.now_ns()))
+    let event = model.contract.Transport.next(wire)
+    time(desk, id, .None)
+    event
+}
+
+priv fn time(desk: Desk, id: u64, since: Option<u64>) {
+    desk.board.with { mut b => if seat_of(b, id) is .Some(i) { b.asks[i].since = since } }
+}
+
+/// Stops an exchange and reads it to its end, which the network asks for.
+priv fn hang_up(desk: Desk, id: u64, wire: model.contract.SendId) needs { model.contract.Transport } {
+    model.contract.Transport.cancel(wire)
+    while model.contract.Transport.next(wire).is_some() {}
+    desk.board.with { mut b => if seat_of(b, id) is .Some(i) { b.asks[i].wire = .None } }
+}
+
+/// Why an exchange ended without an answer. A stop looks the same to the network, whoever wanted it.
+priv fn ended(desk: Desk, id: u64, failure: model.contract.Failure) -> Failure {
+    let (cancelled, silent) = desk.board.with { b =>
+        if seat_of(b, id) is .Some(i) { (b.asks[i].cancelled, b.asks[i].silent) } else { (true, false) }
+    }
+    if cancelled { return Failure { kind: .Cancelled } }
+    if silent { return Failure { kind: .Silent } }
+    if failure.kind is .Cancelled { return Failure { kind: .Cancelled } }
+    Failure { kind: .Network(failure.kind), detail: failure.detail.clone(), left: may_have_left(failure) }
+}
+
+/// Waits before the next try, in steps, so that a cancel is felt.
+priv fn rest(desk: Desk, id: u64, ms: u64) needs { std.sys.Clock } {
+    let until = std.perf.now_ns() + ms * 1_000_000
+    while std.perf.now_ns() < until && !is_cancelled(desk, id) { std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000 }) }
+}

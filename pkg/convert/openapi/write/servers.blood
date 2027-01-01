@@ -1,0 +1,118 @@
+namespace convert.openapi.write
+
+priv struct Variables {
+    values: std.BTreeMap<str, str> = std.BTreeMap.new()
+    base: str = ""
+}
+
+priv struct Roots {
+    vars: Variables
+    urls: std.BTreeSet<str> = std.BTreeSet.new()
+}
+
+priv fn variables(rows: Vec<model.Variable>) -> Variables {
+    let v = Variables {}
+    let secret = false
+    for row in rows {
+        if !row.enabled || row.name.is_empty() { continue }
+        if row.name == "baseUrl" {
+            if row.secret.is_some() { secret = true } else { v.base = row.value.clone() }
+        }
+        if row.secret.is_none() { v.values.insert(row.name.clone(), row.value.clone()) }
+    }
+    if secret { v.base = "{{baseUrl}}" }
+    v
+}
+
+priv fn servers(mut w: Writer, envs: Vec<model.Environment>, mut roots: Roots) -> std.json.Value {
+    let list = std.buf.new<std.json.Value>()
+    if !roots.vars.base.is_empty() {
+        roots.urls.insert(without_slash(roots.vars.base))
+        list.push(server(mut w, roots.vars, .{ url: roots.vars.base, description: "Base Server" }))
+    }
+    for env in envs {
+        let vars = variables(env.variables)
+        if env.provider.secrets.any({ s => s.name == "baseUrl" }) { vars.base = "{{baseUrl}}" }
+        if vars.base.is_empty() { continue }
+        roots.urls.insert(without_slash(vars.base))
+        list.push(server(mut w, vars, .{ url: vars.base, description: env.name }))
+    }
+    .List(move list)
+}
+
+priv fn without_slash(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end-1) == '/' { end -= 1 }
+    s[..end].clone()
+}
+
+@derive(Copy)
+priv struct Server { url: view str, description: view str = "" }
+
+priv fn server(mut w: Writer, vars: Variables, s: Server) -> std.json.Value {
+    let o = std.json.object()
+    let defaults = std.json.object()
+    let url = without_slash(endpoint(mut w, s.url))
+    let seen = std.BTreeSet.new<str>()
+    let t = template(url)
+    field(mut o, "url", if t.path.is_empty() { "/" } else { t.path })
+    if !s.description.is_empty() { field(mut o, "description", clean(mut w, s.description.to_owned())) }
+    for p in t.params {
+        if !seen.insert(p.name.clone()) { continue }
+        let value = if private_name(w.hidden, p.name) { "{{${p.name}}}" } else { clean(mut w, vars.values.get_cloned(p.name) ?? "") }
+        put(mut defaults, p.name, one("default", .Str(value)))
+    }
+    if !seen.is_empty() { put(mut o, "variables", finish(move defaults)) }
+    finish(move o)
+}
+
+priv fn expand(w: Writer, vars: Variables, raw: str) -> str {
+    let text = raw.clone()
+    let limit = std.num.max(raw.len()*4, 65536)
+    for _ in 0..12 {
+        let out = ""
+        let i: u64 = 0
+        while i < text.len() {
+            let start = std.bytes.find(text, i, text.len(), "{{")
+            if start == text.len() { break }
+            let end = std.bytes.find(text, start+2, text.len(), "}}")
+            if end == text.len() { break }
+            out.push(text[i..start])
+            let key = text[start+2..end]
+            if !private_name(w.hidden, key) && vars.values.get_view(key) is .Some(value) {
+                if value.len() + out.len() > limit { return raw.clone() }
+                out.push(value)
+            } else { out.push(text[start..end+2]) }
+            i = end+2
+        }
+        if i == 0 { break }
+        out.push(text[i..])
+        if out == text { break }
+        text = out
+    }
+    text
+}
+
+priv fn endpoint(mut w: Writer, url: str) -> str {
+    let end = convert.find_open(url, 0, url.len(), ['?', '#'])
+    let start = host_start(url[..end])
+    let slash = convert.find_open(url, start, end, ['/'])
+    let first = start
+    let it = convert.outside(start)
+    loop {
+        let at = it.next(url, slash, ['@'])
+        if at == slash { break }
+        first = at+1
+    }
+    if first != start || end != url.len() { note(mut w, "Credentials, query or fragment omitted from server URL.") }
+    let host = "${url[..start]}${url[first..slash]}"
+    if copied(w.hidden, host) { return masked(mut w) }
+    let path = safe_path(mut w, url[slash..end])
+    "$host$path"
+}
+
+priv fn host_start(url: str) -> u64 {
+    if url.starts_with("//") { return 2 }
+    let colon = convert.find_open(url, 0, url.len(), [':', '/'])
+    if url[colon..].starts_with("://") { colon+3 } else { 0 }
+}

@@ -1,0 +1,118 @@
+// Loads the file behind an address, without a sign-in, cookies or a proxy.
+namespace cli.import
+
+priv const MOST: u64 = 33_554_432
+
+priv fn fetched(address: str, insecure: bool) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.Clock, std.tasks.Tasks, mac.tls.System } fails { cli.Refusal } {
+    let at = try { collection.exchange.source.address(address)? } catch {
+        collection.exchange.source.Refusal.Credentials => fail cli.refusal(1, "ที่อยู่ใน --source มีรหัสอยู่ข้างใน คำสั่งนี้ไม่เข้าสู่ระบบให้ ให้โหลดไฟล์เองแล้วใช้ --source FILE")
+        _ => fail cli.refusal(1, "ที่อยู่ใน --source ใช้ไม่ได้ ต้องขึ้นต้นด้วย http:// หรือ https:// หรือเป็นไฟล์ในเครื่องนี้")
+    }
+    let plan = match at {
+        .Git(_) => fail cli.refusal(1, "ที่อยู่ใน --source เป็น Git repository ให้ clone ก่อน แล้วใช้ --source กับโฟลเดอร์ที่ได้")
+        .File(plan) => plan
+    }
+    let hub = request.send.Hub.with_lines(1)
+    defer hub.release()
+    let got = loaded(hub, plan, insecure)
+    match move got { .Ok(bytes) => move bytes, .Err(r) => fail move r }
+}
+
+priv fn loaded(hub: request.send.Hub, plan: collection.exchange.source.Fetch, insecure: bool) -> Result<Vec<u8>, cli.Refusal>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.Clock, std.tasks.Tasks, mac.tls.System } {
+    scope {
+        let crew = fork { hands(hub) }
+        let got = try through(hub, plan, insecure)
+        hub.stop()
+        crew.join_ok()
+        got
+    }
+}
+
+priv fn hands(hub: request.send.Hub) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.Clock, std.tasks.Tasks, mac.tls.System } {
+    provide { collection.exchange.any.NoKeys, request.cookie.Cookies.Memory } {
+        scope {
+            let names = fork { request.send.resolve(hub) }
+            // One more, which carries the connection of HTTP/2.
+            let couriers = [fork { courier(hub) } for _ in 0..2]
+            for task in move couriers { task.join_ok() }
+            names.join_ok()
+        }
+    }
+}
+
+priv fn courier(hub: request.send.Hub) needs {
+    mac.tls.System, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, model.contract.Secrets, request.cookie.Cookies
+} {
+    let link = request.send.Link.new()
+    defer link.release()
+    provide { net.r#loop.Tcp, mac.tls.Tls(link.options, link.report), mac.tls.Keys } {
+        if (try request.send.work(hub, link)) is .Err(_) { hub.stop() }
+    }
+}
+
+priv fn through(hub: request.send.Hub, first: collection.exchange.source.Fetch, insecure: bool) -> Vec<u8> fails { cli.Refusal } {
+    provide { request.send.Sends.Live(hub) } {
+        let plan = first.clone()
+        loop {
+            let to = match answer(request.send.Sends.send(asked(plan, insecure)))? { .File(bytes) => return bytes, .Elsewhere(to) => to }
+            plan = collection.exchange.source.redirect(plan, to) ?? fail cli.refusal(1, "ที่อยู่ใน --source ส่งต่อไป ${elsewhere(plan.url, to)} ถ้าเชื่อถือให้ใช้ที่อยู่นั้นแทน")
+        }
+    }
+}
+
+/// Where a redirect leads, without the query, which may hold a sign-in.
+priv fn elsewhere(from: str, to: str) -> str {
+    let url = std.url.resolve(from, to) ?? return "ที่อยู่ที่ใช้ไม่ได้"
+    let port = if url.port is .Some(n) { ":$n" } else { "" }
+    cli.plain("${url.scheme}://${url.host}$port${url.path}")
+}
+
+priv fn asked(plan: collection.exchange.source.Fetch, insecure: bool) -> request.send.Job {
+    let request = model.Request {
+        url: plan.url.clone(), auth: .{ mode: .None }
+        headers: [model.Pair { name: h.name.clone(), value: h.value.clone() } for h in plan.headers]
+        settings: .{ encode_url: false, follow_redirects: false, timeout: .Millis(60_000) }
+    }
+    let options = model.contract.WireOptions { proxy: .Direct, verify_tls: !insecure }
+    .{ request: move request, context: .{ options: move options }, sealed: true, own_question: true, send_cookies: false, store_cookies: false }
+}
+
+priv enum Answer { File(Vec<u8>), Elsewhere(str) }
+
+priv fn answer(id: model.contract.SendId) -> Answer needs { request.send.Sends } fails { cli.Refusal } {
+    let head = model.contract.ResponseHead { status: 0 }
+    let body: Vec<u8> = []
+    let wrong = "การเชื่อมต่อขาด"
+    while request.send.Sends.next(id) is .Some(event) {
+        match move event {
+            .Headers(h) => head = move h
+            .Body(bytes) => {
+                if body.len() + bytes.len() <= MOST { body.append_move(move bytes); continue }
+                request.send.Sends.cancel(id)
+                wrong = "ใหญ่เกิน 32 MB ให้โหลดไฟล์เองแล้วใช้ --source FILE"
+            }
+            .Finished { .. } => wrong = ""
+            .Failed { failure, .. } => wrong = trouble(failure)
+            _ => {}
+        }
+    }
+    let _ = request.send.Sends.timeline(id)
+    let _ = request.send.Sends.veil(id)
+    if !wrong.is_empty() { fail cli.refusal(1, "โหลดจาก --source ไม่ได้: $wrong") }
+    if head.status >= 300 && head.status < 400 && head.header("location") is .Some(to) { return .Elsewhere(to.to_owned()) }
+    if head.status < 200 || head.status >= 300 { fail cli.refusal(1, "โหลดจาก --source ไม่ได้: เว็บตอบ ${head.status}") }
+    .File(move body)
+}
+
+priv fn trouble(f: model.contract.Failure) -> str {
+    match f.kind {
+        .Resolve => "หาชื่อเครื่องไม่พบ"
+        .Refused => "ไม่มีอะไรรออยู่ที่ที่อยู่นี้"
+        .Unreachable => "ไปไม่ถึงที่อยู่นี้"
+        .Timeout => "รอเกิน 1 นาที"
+        .Tls(_) => "ใบรับรองของเว็บใช้ไม่ได้ ถ้าเชื่อถือเว็บนี้ให้ใส่ --insecure"
+        _ => f.detail.clone()
+    }
+}

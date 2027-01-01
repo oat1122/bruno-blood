@@ -1,0 +1,118 @@
+namespace request.send
+
+// Both versions run over loopback TCP so the peer can record every body.
+priv layer FirstH2: net.r#loop.Transport needs { net.r#loop.Transport } {
+    fn start(mut io: net.r#loop.Connections, id: std.sys.Token) -> bool {
+        let route = io.route.clone()
+        io.route = route.clone().map { move k => net.pool.Key { scheme: .Http, ..k } }
+        let on = net.r#loop.Transport.start(mut io, id)
+        io.route = move route
+        on
+    }
+    fn speaks_h2(mut _io: net.r#loop.Connections, _id: std.sys.Token) -> bool { true }
+    ..
+}
+
+priv fn auto_worker(hub: Hub) needs {
+    std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks
+    model.contract.Secrets, request.cookie.Cookies
+} {
+    let link = Link.new()
+    defer link.release()
+    provide { net.r#loop.Tcp, FirstH2, model.contract.Keys.None } { let _ = try work(hub, link) }
+}
+
+priv fn posted(fd: std.os.Fd, over: std.sync.Atomic<bool>) -> str needs { std.sys.Net, std.sys.Clock } {
+    let rx = std.bytes.Bytes.new()
+    while !raised(over) && rx.len() < 8192 {
+        match try std.sys.Net.recv_upto(fd, mut rx, 8192) {
+            .Ok(n) if n > 0 => {
+                if std.bytes.find(rx.view_of(), 0, rx.len(), "order-42") < rx.len() {
+                    if std.bytes.starts_with(rx.view_of(), "POST /buy HTTP/1.1") { return "HTTP/1.1" }
+                    if std.bytes.starts_with(rx.view_of(), "PRI * HTTP/2.0") { return "HTTP/2" }
+                    return "unexpected"
+                }
+            }
+            .Err(e) if e.kind is .WouldBlock => nap(1)
+            _ => break
+        }
+    }
+    "incomplete"
+}
+
+priv fn after_post(listener: std.os.Fd, over: std.sync.Atomic<bool>, replies: Vec<Vec<u8>>) -> str needs { std.sys.Net, std.sys.Clock } {
+    let log: Vec<str> = []
+    while !raised(over) && log.len() < replies.len() + 2 {
+        let .Ok(fd) = try std.sys.Net.accept_nonblocking(listener) else { nap(1); continue }
+        defer std.sys.Net.close_quiet(move fd)
+        log.push(posted(fd, over))
+        if log.len() <= replies.len() { let _ = try std.sys.Net.send(fd, replies[log.len() - 1]) }
+        else { let _ = try std.sys.Net.send(fd, OK) }
+    }
+    std.text.join(log, " + ")
+}
+
+priv fn closing(last_id: u32, code: u32) -> Vec<u8> fails { std.Malformed } {
+    let reply = std.bytes.Bytes.new()
+    reply.push_bytes(std.enc.hex_decode_vec("000000040000000000000008070000000000")?)
+    reply.push_u32_be(last_id)
+    reply.push_u32_be(code)
+    reply.into_vec()
+}
+
+priv fn post_receipt(replies: Vec<Vec<u8>>) -> (str, str) needs {
+    std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.tasks.Tasks
+    model.contract.Secrets, request.cookie.Cookies
+} fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let port = std.sys.Net.local_port(listener)?
+    let hub = Hub.with_lines(1)
+    defer hub.release()
+    let over = std.sync.Atomic.new(false)
+    let r = model.contract.WireRequest {
+        url: "https://127.0.0.1:$port/buy", method: .Post, options: .{ timeout_ms: 1500 }
+        body: .Whole(.Bytes(std.bytes.of_str("order-42")))
+    }
+    scope {
+        let peer = fork { after_post(listener, over, replies) }
+        let names = fork { resolve(hub) }
+        let workers = [fork { auto_worker(hub) } for _ in 0u64..2]
+        let result = words_of(send(Stage { hub, port }, move r))
+        over.store(true, .Release)
+        hub.stop()
+        names.join_ok()
+        for w in move workers { w.join_ok() }
+        (peer.join_ok(), result)
+    }
+}
+
+test "B17 HTTP_1_1_REQUIRED must not replay a POST covered by last stream id on EOF" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let wrong: Vec<str> = []
+        for last_id in [1u32, 3] {
+            let (seen, events) = post_receipt([closing(last_id, 13)?])?
+            if seen != "HTTP/2" || !events.contains("FailureKind.") { wrong.push("last=$last_id $seen ($events)") }
+        }
+        assert std.text.join(wrong, ", ") == ""
+    }
+}
+
+test "B17 POST fallback when last id is below ours and no repeat after ordinary GOAWAY" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let (seen, events) = post_receipt([closing(0, 13)?])?
+        assert seen == "HTTP/2 + HTTP/1.1" && events.contains("Protocol.Http11 200 OK")
+        let (once, lost) = post_receipt([closing(1, 0)?])?
+        assert once == "HTTP/2" && lost.contains("FailureKind.Closed")
+    }
+}
+
+test "B17 changing to HTTP/1.1 after two GOAWAY retries must respect the three attempt limit" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let older = std.enc.hex_decode_vec("0000000400000000000000040300000000010000000d")?
+        let (seen, events) = post_receipt([closing(0, 0)?, closing(0, 0)?, move older])?
+        assert seen == "HTTP/2 + HTTP/2 + HTTP/2"
+        assert events.contains("FailureKind.")
+    }
+}

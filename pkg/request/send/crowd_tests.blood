@@ -1,0 +1,118 @@
+/// A hundred sends at once against a server that misbehaves in every way, cancelled at random moments.
+namespace request.send
+
+priv fn misbehave(fd: std.os.Fd, path: str) -> bool needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let kind = path.byte(1)
+    let raw: str = match kind {
+        97 => OK
+        98 => ""
+        99 => "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhalf"
+        100 => "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokmore"
+        101 => "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 4\r\n\r\nnope"
+        102 => "HTTP/1.1 200 OK\r\nContent-Encoding: br\r\nContent-Length: 4\r\n\r\nnope"
+        103 => "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\nzz\r\n"
+        104 => "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+        105 => "HTTP/1.1 302 Found\r\nLocation: /a\r\nContent-Length: 0\r\n\r\n"
+        _ => {
+            nap(3000)
+            ""
+        }
+    }
+    if !raw.is_empty() { let _ = std.sys.Net.send(fd, raw)? }
+    kind == 97 || kind == 105 || kind == 104
+}
+
+priv fn crowd(listener: std.os.Fd, over: std.sync.Atomic<bool>) needs { std.sys.Net, std.sys.Clock } {
+    while !raised(over) {
+        let .Ok(fd) = try std.sys.Net.accept_nonblocking(listener) else {
+            nap(1)
+            continue
+        }
+        defer std.sys.Net.close_quiet(move fd)
+        while !raised(over) {
+            let .Some(request) = hear_soon(fd, over) else { break }
+            let text = std.text.from_utf8_lossy(request)
+            let from = std.bytes.find_byte(text, 0, text.len(), 47)
+            let more = try misbehave(fd, text[from..].clone())
+            if !(more is .Ok(true)) { break }
+        }
+    }
+}
+
+priv fn hear_soon(fd: std.os.Fd, over: std.sync.Atomic<bool>) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Clock } {
+    let rx = std.bytes.Bytes.new()
+    while !raised(over) {
+        match try std.sys.Net.recv_upto(fd, mut rx, 65536) {
+            .Ok(n) if n > 0 => { if std.bytes.find(rx.view_of(), 0, rx.len(), "\r\n\r\n") < rx.len() { return .Some(rx.view_of().to_vec()) } }
+            .Err(e) if e.kind is .WouldBlock => nap(1)
+            _ => return .None
+        }
+    }
+    .None
+}
+
+/// What each send ended with, one letter each, and how long the slowest cancelled one took in milliseconds.
+priv fn storm(seed: u64, count: u64) -> (str, u64, u64) needs {
+    std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.tasks.Tasks
+    model.contract.Secrets, request.cookie.Cookies
+} fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let port = std.sys.Net.local_port(listener)?
+    let over = std.sync.Atomic.new(false)
+    let hub = Hub.new(8)
+    defer hub.release()
+    let out = ""
+    let slowest: u64 = 0
+    let wrong: u64 = 0
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        tasks.push(fork { resolve(hub) })
+        for _ in 0u64..16 { tasks.push(fork { crowd(listener, over) }) }
+        for _ in 0u64..8 { tasks.push(fork { staff(hub) }) }
+        let rng = std.rand.seeded(seed)
+        let ids: Vec<model.contract.SendId> = []
+        let kinds: [str; 10] = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "z"]
+        for i in 0u64..count {
+            let job = Job { request: model.Request { url: "http://127.0.0.1:$port/${kinds[rng.next() % 10]}$i" } }
+            ids.push(begin_on(hub, "$i", .Whole(move job)))
+        }
+        // Half are cancelled at some moment; those nobody answers always.
+        let left = [id for id in ids]
+        while !left.is_empty() {
+            let at = rng.next() % left.len()
+            let id = left[at]
+            let _ = left.try_remove(at)
+            nap((rng.next() % 4).to_i64())
+            let began = std.perf.now_ns()
+            if rng.next() % 4 != 0 { cancel_on(hub, id) }
+            else { continue }
+            let rest = follow(hub, id)
+            slowest = std.num.max(slowest, std.perf.now_ns() - began)
+            if endings(rest) != 1 || !last(rest).is_last() { wrong += 1 }
+            out.push("x")
+            if next_on(hub, id) is .Some(_) { wrong += 1 }
+        }
+        hub.stop()
+        for id in ids {
+            let rest = follow(hub, id)
+            if rest.is_empty() { continue }
+            if endings(rest) != 1 || !last(rest).is_last() { wrong += 1 }
+            out.push("y")
+        }
+        over.store(true, .Release)
+        tasks.drain_with { move t => t.join_ok() }
+    }
+    (move out, slowest / 1_000_000, wrong)
+}
+
+@timeout(ms: 120000)
+test "a hundred sends at once end exactly once each, whatever the server does and whenever they are cancelled" (seed: u64) {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let (ends, slowest, wrong) = storm(seed, 100)?
+        assert ends.len() == 100
+        assert wrong == 0
+        assert slowest < 50
+    }
+}

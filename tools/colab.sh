@@ -1,0 +1,59 @@
+#!/bin/sh
+# รัน check และ test บนเครื่อง Linux ของ Colab แทนเครื่องนี้ ส่งไฟล์ที่ยังไม่ commit ไปด้วย
+# tools/colab.sh up | down | check | test <ไฟล์หรือโฟลเดอร์ …> | get <ไฟล์ที่เทสต์สร้าง>
+# COLAB_SESSION = ชื่อเครื่อง · ผลเต็มอยู่ที่ build/colab/ · ออกด้วย 75 = เครื่องไม่พร้อม ไม่ใช่เทสต์ไม่ผ่าน
+set -u
+vm=${COLAB_SESSION:-blood}
+root=$(cd "$(dirname "$0")/.." && pwd)
+name=$(basename "$root")
+line=${TMPDIR:-/tmp}/bruno-blood-colab-$vm.lock
+out=$root/build/colab
+cd "$root" || exit 1
+
+# Colab รับ ssh ได้ทีละสาย
+on() { lockf -s -k "$line" colab ssh -s "$vm" -- "$1" </dev/null; }
+say() { echo "colab: $*" >&2; }
+alive() { for _ in 1 2 3; do colab status -s "$vm" 2>&1 | grep -q "Hardware:" && return; sleep 3; done; return 1; }
+
+up() {
+    alive || colab new -s "$vm" --high-mem >&2 || { say "เปิดเครื่องไม่ได้ ดู colab sessions"; exit 75; }
+    lockf -s -k "$line" colab ssh -s "$vm" -- bash <"$root/tools/colab/vm.sh" >&2 || exit 75
+}
+
+send() {
+    mkdir -p "$out"
+    index=$(mktemp -u); pack=$(mktemp)
+    (export GIT_INDEX_FILE="$index"; git read-tree HEAD && git add -A && git archive --format=tar.gz -o "$pack" "$(git write-tree)") || exit 1
+    lockf -s -k "$line" colab upload -s "$vm" "$pack" "/content/in/$name.tgz" >/dev/null || exit 75
+    rm -f "$index" "$pack"
+}
+
+run() {
+    alive || { say "ยังไม่มีเครื่อง $vm เปิดด้วย tools/colab.sh up"; exit 75; }
+    send
+    id=$(date +%H%M%S)-$$
+    args=""
+    for a in "$@"; do args="$args '$(printf %s "$a" | sed "s/'/'\\\\''/g")'"; done
+    on "nohup /content/job.sh '$name' $id $args >/dev/null 2>&1 &" || exit 75
+    say "เริ่มแล้ว $name $id"
+    while :; do
+        sleep "${COLAB_POLL:-6}"
+        code=$(on "cat /content/log/$id.rc 2>/dev/null") || continue
+        [ -n "$code" ] && break
+    done
+    on "cat /content/log/$id.txt" >"$out/$id.txt"
+    /usr/bin/grep -nE '^error|^refused |fail cases|timeout cases|listed=|^ok: |panicked' "$out/$id.txt" | cut -c1-600 | tail -60
+    mac=$(/usr/bin/grep -cE '^refused .*(os = "macos"|undefined symbol: (nw_|k?Sec|kCF|CF))' "$out/$id.txt")
+    [ "$mac" = 0 ] || say "$mac เทสต์ต้องรันบน Mac ด้วย tools/blood.sh test"
+    say "ออกด้วย $code · ผลเต็ม build/colab/$id.txt"
+    exit "$code"
+}
+
+case "${1:-}" in
+up) up ;;
+down) colab stop -s "$vm" ;;
+check) run check --all-errors . ;;
+test) shift; [ $# -gt 0 ] || { say "ระบุไฟล์หรือโฟลเดอร์ ไม่รันชุดเต็ม"; exit 64; }; run test --show-output "$@" --skip-tag slow ;;
+get) mkdir -p "$out"; lockf -s -k "$line" colab download -s "$vm" "/content/w/$name/$2" "$out/$(basename "$2")" ;;
+*) sed -n 2,4p "$0"; exit 64 ;;
+esac

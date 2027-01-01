@@ -1,0 +1,174 @@
+namespace ai.provider
+
+/// The longest answer. Whoever sends more is broken or means harm.
+priv const ANSWER_LIMIT: u64 = 64_000_000
+
+/// A question and how far its answer has come. Belongs to the thread that reads it.
+priv struct Talk {
+    question: Question
+    route: model.contract.WireOptions
+    wire: Option<model.contract.SendId> = .None
+    cover: Cover = Cover { veil: .None }
+    sieve: Sieve = Sieve { key: "" }
+    sse: net.decode.Sse = net.decode.Sse.new()
+    draft: Draft = Draft {}
+    gauge: Gauge = Gauge {}
+    total: u64 = 0
+    ready: std.VecDeque<Event> = std.VecDeque.new<Event>()
+    /// The last event is among the ready ones, or was given out.
+    over: bool = false
+    told: bool = false
+}
+
+/// The next event of a question, `None` after the last. Does the work of the call on the thread that waits for it.
+priv fn advance(desk: Desk, id: u64) -> Option<Event>
+    needs { model.contract.Transport, model.contract.Secrets, std.sys.Clock } {
+    let .Some(talk) = take_talk(desk, id) else { return .None }
+    while !talk.told {
+        if is_cancelled(desk, id) { broke(mut talk, .{ kind: .Cancelled }) }
+        if talk.ready.pop_front() is .Some(event) {
+            talk.told = event.is_last()
+            give_back(desk, id, move talk)
+            return .Some(event)
+        }
+        if talk.wire.is_none() { open(desk, id, mut talk) } else { listen(desk, id, mut talk) }
+    }
+    if talk.wire is .Some(wire) { hang_up(desk, id, wire) }
+    leave(desk, id)
+    .None
+}
+
+/// Ends the answer without what was still to be given out.
+priv fn broke(mut t: Talk, move failure: Failure) {
+    t.ready.clear()
+    t.ready.push_back(.Failed(covered_failure(t.cover, move failure)))
+    t.over = true
+}
+
+/// Sends the question.
+priv fn open(desk: Desk, id: u64, mut t: Talk) needs { model.contract.Transport, model.contract.Secrets, std.sys.Clock } {
+    let result = try {
+        check(t.question)?
+        let p = t.question.provider
+        let key = key_for(p)?
+        t.cover = cover_of(key)
+        t.sieve = sieve_for(key)
+        let body = body_of(desk, t.question)?
+        keep_out(t.cover, p.place.base)?
+        keep_out(t.cover, body)?
+        reach(desk, id, request_to(p, path_of(p.format), .Some(body), key, t.route), t.cover)?
+    }
+    match move result {
+        .Ok(line) => { t.wire = .Some(line.wire) }
+        .Err(failure) => broke(mut t, move failure)
+    }
+}
+
+priv fn path_of(format: Format) -> str {
+    match format {
+        .Messages => "/messages"
+        .ChatCompletions => "/chat/completions"
+        .Responses => "/responses"
+    }
+}
+
+priv fn body_of(desk: Desk, q: Question) -> str fails { Failure } {
+    let written = try {
+        match q.provider.format {
+            .Messages => messages_body(q, most_of(desk, q))?
+            .ChatCompletions => chat_body(q)?
+            .Responses => responses_body(q)?
+        }
+    }
+    match move written {
+        .Ok(body) => body
+        .Err(_) => { fail Failure { kind: .Rejected, detail: "The question cannot be written as JSON." } }
+    }
+}
+
+/// Takes the next event of the network in.
+priv fn listen(desk: Desk, id: u64, mut t: Talk) needs { model.contract.Transport } {
+    let .Some(wire) = t.wire else { return }
+    match move pull(desk, id, wire) {
+        .Some(.Body(data)) => take_in(mut t, data)
+        .Some(.Finished { .. }) => {
+            let sse = std.mem.replace(mut t.sse, net.decode.Sse.new())
+            for event in net.decode.Sse.finish(move sse) { understand(mut t, event.data) }
+            // Not every compatible endpoint sends the mark at the end.
+            if t.question.provider.format is .ChatCompletions && t.draft.end.is_some() { t.draft.over = true }
+            if !t.draft.over && t.draft.trouble.is_none() { t.draft.trouble = .Some(Failure { kind: .Broken, detail: "The answer broke off." }) }
+            hand_out(mut t)
+        }
+        .Some(.Failed { failure, .. }) => fall(mut t, ended(desk, id, failure))
+        .Some(.Cancelled { .. }) | .None => fall(mut t, ended(desk, id, .{ kind: .Cancelled }))
+        _ => {}
+    }
+}
+
+/// The connection ended too early. What had arrived is still given out.
+priv fn fall(mut t: Talk, move failure: Failure) {
+    t.draft.trouble = .Some(move failure)
+    hand_out(mut t)
+}
+
+priv fn take_in(mut t: Talk, data: [u8]) {
+    t.total += data.len
+    if !fits(mut t.gauge, data) || t.total > ANSWER_LIMIT {
+        t.draft.trouble = .Some(Failure { kind: .Broken, detail: "The answer is too long to be one." })
+    } else {
+        for event in t.sse.push(data) { understand(mut t, event.data) }
+    }
+    hand_out(mut t)
+}
+
+priv fn understand(mut t: Talk, data: str) {
+    if !t.draft.over && t.draft.trouble.is_none() { read(t.question.provider.format, mut t.draft, data) }
+}
+
+/// Makes events of what the draft has gained.
+priv fn hand_out(mut t: Talk) {
+    if t.over { return }
+    let last = t.draft.over || t.draft.trouble.is_some()
+    if t.draft.thinking {
+        t.draft.thinking = false
+        t.ready.push_back(.Thinking)
+    }
+    if last || t.draft.given < t.draft.text.len() {
+        let piece = sift(mut t.sieve, t.draft.text.view_of()[t.draft.given..], last)
+        t.draft.given = t.draft.text.len()
+        if !piece.is_empty() { t.ready.push_back(.Text(move piece)) }
+    }
+    if last {
+        t.over = true
+        conclude(mut t)
+    }
+}
+
+priv fn conclude(mut t: Talk) {
+    let failure = std.mem.replace(mut t.draft.trouble, .None)
+    if failure.is_none() && t.draft.end.is_none() { failure = .Some(Failure { kind: .Broken, detail: "The answer has no end." }) }
+    if failure.is_none() && !t.draft.refusal.is_empty() { failure = .Some(Failure { kind: .Declined, detail: t.draft.refusal.clone() }) }
+    if t.draft.usage.input + t.draft.usage.output > 0 { t.ready.push_back(.Usage(t.draft.usage)) }
+    if move failure is .Some(f) {
+        t.ready.push_back(.Failed(covered_failure(t.cover, move f)))
+        return
+    }
+    let why = t.draft.end ?? .Other
+    let whole = why is .Tools || (why is .Done && !t.draft.blocks.any({ b => b.kind is .Call }))
+    // Without its thinking the answer would look fine here and be refused with the next question.
+    let .Ok(raw) = (try { if whole { raw_of(t.question.provider.format, t.draft)? } else { "" } }) else {
+        t.ready.push_back(.Failed(.{ kind: .Broken, detail: "The answer cannot be sent back." }))
+        return
+    }
+    let calls: Vec<ToolCall> = if why is .Tools { [covered_call(t.cover, c) for c in calls_of(t.draft)] } else { [] }
+    for call in calls { t.ready.push_back(.Call(call.clone())) }
+    let reply = Reply {
+        text: covered(t.cover, std.text.from_utf8_lossy(t.draft.text)), calls: move calls
+        raw: covered(t.cover, raw), from: mark_of(t.question.provider)
+    }
+    t.ready.push_back(.Finished { why, reply })
+}
+
+priv fn covered_call(c: Cover, call: ToolCall) -> ToolCall {
+    ToolCall { id: covered(c, call.id), name: covered(c, call.name), arguments: covered(c, call.arguments), damaged: call.damaged }
+}

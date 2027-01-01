@@ -1,0 +1,94 @@
+namespace request.auth.oauth2
+
+@timeout(ms: 5000)
+test "a local error with no state cannot end the browser wait" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let e = evening(.AuthorizationCode, [get("/back?error=access_denied&error_description=other+tab")], 350)?
+        assert e.heard.len() == 1 && e.heard[0].starts_with("HTTP/1.1 400")
+        let why = if e.landing is .Err(no) { no.cause } else { Cause.Answer }
+        assert why == Cause.Late
+    }
+}
+
+@timeout(ms: 5000)
+test "a duplicated state cannot turn a different answer into ours" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let e = evening(.AuthorizationCode, [get("/back?code=made-up-other&state=other&state=s1")], 350)?
+        assert !(e.landing is .Ok(.Code(_)))
+    }
+}
+
+@timeout(ms: 5000)
+test "a pasted answer must match the original redirect even with a manually reused state" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let e = evening(.Implicit, [.Pastes("http://localhost:9000/another#access_token=made-up-other&state=s1")], 350)?
+        assert !(e.landing is .Ok(.Token(_)))
+    }
+}
+
+test "the registered query is part of the callback address" {
+    provide { std.sys.Clock.Fixed } {
+        let e = Errand { grant: .AuthorizationCode, redirect: "http://localhost:9000/back?team=red", address: "", state: "s1" }
+        let (_, ok) = greet(e, "/back?team=red&code=made-up-right&state=s1")
+        assert ok is .Ok(.Code(code)) && code == "made-up-right"
+        let (_, other) = greet(e, "/back?team=blue&code=made-up-wrong&state=s1")
+        assert !(other is .Ok(.Code(_)))
+    }
+}
+
+priv fn pieces(at: std.sys.SocketAddr) -> str needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(at, .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    for piece in ["GET /back?q=a&code=made-up%2", "Bok&stat", "e=s1 HTTP/1.1\r\nHo", "st: localhost\r\n\r", "\n"] {
+        std.sys.Net.send(fd, piece)?
+        std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+    }
+    let rx = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv(fd, mut rx)?
+    std.text.from_utf8_lossy(rx.view_of())
+}
+
+@timeout(ms: 10000)
+test "localhost accepts a split request on either family including a fixed query" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        for index in 0u64..2 {
+            let d = Door.open("http://localhost:0/back?q=a")?
+            defer d.close()
+            assert d.listeners.len() == 2
+            let fd = std.os.from_raw(d.listeners[index])
+            defer { let _ = std.os.into_raw(move fd) }
+            let port = std.sys.Net.local_port(fd)?
+            let at = if index == 0 { std.sys.SocketAddr.localhost(port) } else { std.sys.SocketAddr.localhost_v6(port) }
+            let e = Errand { grant: .AuthorizationCode, address: "", redirect: "http://localhost:$port/back?q=a", state: "s1" }
+            let pasted = std.sync.Channel.new<str>(2)
+            defer pasted.release()
+            let stop = std.sync.Atomic.new(false)
+            scope {
+                let visitor = fork { pieces(at)? }
+                let extra = fork { 0u64 }
+                let landing = try d.answer(Watch { errand: e, pasted, stop, until: std.perf.now_ns() + 2_000_000_000 })
+                let _ = extra.join_ok()
+                let page = visitor.join()?
+                assert landing is .Ok(.Code(value)) && value == "made-up+ok"
+                assert page.starts_with("HTTP/1.1 200") && !page.contains("made-up")
+            }
+        }
+    }
+}
+
+test "neither missing state nor a wrong one authenticates and an unrelated path is left alone" {
+    provide { std.sys.Clock.Fixed } {
+        let e = Errand { grant: .AuthorizationCode, redirect: "http://localhost:9000/back", address: "", state: "here" }
+        for path in ["/favicon.ico", "/back?code=other", "/back?code=other&state=there", "/different?code=other&state=here"] {
+            let (_, result) = greet(e, path)
+            assert result is .Ok(.Elsewhere)
+        }
+    }
+}
+
+test "the login scheme has to be a web address" {
+    for url in ["file:///tmp/fake", "data:text/plain,demo", "bruno://localhost/back", "mailto:made-up", "https:///"] {
+        let c = model.Oauth2 { grant: .Implicit, authorization_url: url.clone(), client_id: "shop" }
+        assert (try plan(c, mut request.vars.Scope {})) is .Err(_)
+    }
+}

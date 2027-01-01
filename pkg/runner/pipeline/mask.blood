@@ -1,0 +1,144 @@
+// Hides secrets in everything of scripts that a person gets to see. Texts are cut to their length only after this, so that
+// no half of a secret is left.
+namespace runner.pipeline
+
+/// The secrets known so far. Scripts can open more of them while they run, and give them new values.
+priv struct Cover {
+    veil: Option<request.send.Veil> = .None
+    /// How many of those that scripts opened are in there, and how many changes of this phase were looked at.
+    opened: u64 = 0
+    written: u64 = 0
+    /// How many came in while scripts ran.
+    learned: u64 = 0
+}
+
+@derive(Copy)
+priv struct Shade {
+    cover: view std.sync.Mutex<Cover>
+    /// What the send learned by itself.
+    heard: Option<view request.send.Veil>
+    stop: view std.sync.Atomic<bool>
+}
+
+priv fn cover_of(secrets: Vec<model.Secret>) -> Cover {
+    Cover { veil: if secrets.is_empty() { .None } else { .Some(request.send.Veil.new(secrets)) } }
+}
+
+/// Both lists only grow while a phase runs.
+priv fn learn(s: Shade, known: script.api.http.State) {
+    s.cover.with { mut c =>
+        let changes = known.outcome.changes
+        if c.opened == known.secrets.len() && c.written == changes.len() { return }
+        let fresh = [known.secrets[i].clone() for i in c.opened..known.secrets.len()]
+        for i in c.written..changes.len() { if changes[i].value is .Some(.Unsaved(secret)) { fresh.push(secret.clone()) } }
+        c.opened = known.secrets.len()
+        c.written = changes.len()
+        c.learned += fresh.len()
+        if fresh.is_empty() { return }
+        let veil = c.veil.take() ?? request.send.Veil.new([])
+        for secret in fresh { veil.add(secret) }
+        c.veil = .Some(move veil)
+    }
+}
+
+/// What a send of a script had to hide. `cookies` says that its cookies belong to this send alone and may be told apart by it.
+priv fn cover_more(s: Shade, veil: request.send.Veil, cookies: bool) {
+    s.cover.with { mut c =>
+        let own = c.veil.take() ?? request.send.Veil.new([])
+        own.join(veil, cookies)
+        c.veil = .Some(move own)
+        c.learned += 1
+    }
+}
+
+priv fn learned(s: Shade) -> u64 { s.cover.with { c => c.learned } }
+
+/// `cut` says that the text went on.
+priv fn shaded(s: Shade, text: str, cut: bool) -> str {
+    let out = if s.heard is .Some(v) { v.shown(text, cut, s.stop) } else { text.clone() }
+    s.cover.with { c => if c.veil is .Some(v) { v.shown(out, cut, s.stop) } else { out.clone() } }
+}
+
+/// Once more over what is there already, for secrets that were not known when it was shown.
+priv fn conceal(mut o: model.contract.ScriptOutcome, s: Shade) {
+    for line in mut o.printed { line = shaded_again(s, line) }
+    for t in mut o.tests {
+        t.name = shaded_again(s, t.name)
+        t.message = shaded_again(s, t.message)
+        t.expected = shaded_again(s, t.expected)
+        t.actual = shaded_again(s, t.actual)
+    }
+    if o.error.take() is .Some(e) {
+        e.message = shaded_again(s, e.message)
+        o.error = .Some(move e)
+    }
+}
+
+priv fn conceal_checks(mut rows: Vec<model.contract.AssertionResult>, s: Shade) {
+    for a in mut rows {
+        a.expression = shaded_again(s, a.expression)
+        a.expected = shaded_again(s, a.expected)
+        a.actual = shaded_again(s, a.actual)
+        a.message = shaded_again(s, a.message)
+    }
+}
+
+/// A body that a script wrote is one of its texts. Once they are stopped, what was not looked through yet is left out.
+priv fn conceal_body(mut r: model.contract.Response, s: Shade) {
+    let text = std.text.from_utf8_lossy(r.body)
+    let safe = shaded(s, text, false)
+    if safe != text { r.body = std.bytes.of_str(safe) }
+}
+
+priv const CUT: str = "…"
+
+priv fn shaded_again(s: Shade, text: str) -> str {
+    if !text.ends_with(CUT) { return shaded(s, text, false) }
+    let start = text[..text.len() - CUT.len()].clone()
+    "${shaded(s, start, true)}$CUT"
+}
+
+/// A variable that got the text of a secret is one too.
+priv fn close(mut changes: Vec<model.contract.VarChange>, s: Shade) {
+    for change in mut changes {
+        let .Some(.Plain(text)) = change.value else { continue }
+        if finds(s, text) { change.value = .Some(.Unsaved(model.Secret.new(text.clone()))) }
+    }
+}
+
+priv fn finds(s: Shade, text: str) -> bool {
+    if s.heard is .Some(v) && v.finds(text) { return true }
+    s.cover.with { c => c.veil is .Some(v) && v.finds(text) }
+}
+
+/// What must not be shown of a job: the secrets that it holds and those in its variables. Of the variables that the program
+/// was started with, only the ones that it reads count, because hundreds of them can hold harmless words and numbers.
+priv fn secrets_of(job: request.send.Job, layers: Vec<model.contract.VarLayer>, reads: Vec<str>) -> Vec<model.Secret> {
+    let out: Vec<model.Secret> = [pair.1.clone() for pair in job.secrets]
+    out.append_move(job.private_values.clone())
+    let sign_in = request.send.sensitives(request.prepare.effective(job.request, job.context))
+    for value in move sign_in {
+        if move value is .Unsaved(secret) { out.push(move secret) }
+    }
+    for layer in layers {
+        for row in layer.variables {
+            if layer.level is .Process && !reads.contains(row.name) { continue }
+            if secret_in(row) is .Some(secret) { out.push(move secret) }
+        }
+    }
+    // One with `{{variables}}` in it is also hidden the way it is sent.
+    let scope = request.vars.Scope { layers: layers.clone(), unlock: opened, room: ROOM }
+    for i in 0..out.len() {
+        if !out[i].open().contains("{{") { continue }
+        out.push(model.Secret.new(scope.render(out[i].open().to_owned(), .Text)))
+    }
+    out
+}
+
+priv fn secret_in(row: model.Variable) -> Option<model.Secret> {
+    match row.secret {
+        .Some(.Unsaved(secret)) => .Some(secret.clone())
+        .Some(.Plain(text)) => .Some(model.Secret.new(text.clone()))
+        _ => .None
+    }
+}

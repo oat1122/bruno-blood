@@ -1,0 +1,167 @@
+// A send takes its secrets along when its folders are read, so a save right behind it cannot give it half of another login.
+namespace desktop.catalog
+
+/// Why the Keychain kept back the secret with this name.
+priv struct Refusal { name: str, error: model.contract.SecretError }
+
+/// The password of the app's own proxy belongs to no collection.
+priv fn proxy_login() -> model.contract.SecretKey { .{ folder: "", name: "proxy" } }
+
+/// Adds the password to the sign-in of the app's own proxy, of which the window knows only the name. Answers why it could not.
+pub fn admit(mut context: request.prepare.Context) -> str needs { model.contract.Secrets } {
+    if !(context.collection.config.proxy.mode is .Inherit) || !(context.options.proxy is .Through(_)) || context.options.proxy_auth.is_empty() { return "" }
+    match try model.contract.Secrets.get(proxy_login()) {
+        .Ok(.Some(password)) => context.options.proxy_auth = model.Secret.new("${context.options.proxy_auth.open()}${password.open()}")
+        // A proxy may want a name only.
+        .Ok(.None) => {}
+        .Err(e) => return "อ่านรหัสของ proxy ไม่ได้ เพราะ${refused(e)}"
+    }
+    ""
+}
+
+/// `equipped` for a WebSocket request, which takes the kept token of its sign-in along as well.
+priv fn equipped_socket(mut job: request.send.Job) -> str needs { model.contract.Secrets } {
+    let plain = if job.request.kind is .Grpc { request.grpc.plain(job) } else { request.websocket.plain(job) }
+    let barred = equipped(mut plain)
+    if !barred.is_empty() { return barred }
+    job.context.options.proxy_auth = plain.context.options.proxy_auth.clone()
+    job.secrets = move plain.secrets
+    job.sealed = true
+    let token = if job.request.kind is .Grpc { request.grpc.token_key(job) } else { request.websocket.token_key(job) }
+    if token is .Some(key) {
+        match try model.contract.Secrets.get(key) {
+            .Ok(.Some(token)) => job.secrets.push((move key, move token))
+            // The handshake says that it needs a sign-in.
+            .Ok(.None) => {}
+            .Err(e) => return "ยังไม่ได้ต่อ · อ่าน token ไม่ได้ เพราะ${refused(e)}"
+        }
+    }
+    ""
+}
+
+/// Gives the send its secrets once and for all. Answers why it must not go out when the Keychain keeps one of them back.
+priv fn equipped(mut job: request.send.Job) -> str needs { model.contract.Secrets } {
+    let barred = admit(mut job.context)
+    if !barred.is_empty() { return "ยังไม่ได้ส่ง · $barred" }
+    let refusal = std.sync.Mutex.new<Option<Refusal>>(.None)
+    let scope = pinned_until(job, refusal)
+    if std.sync.Mutex.into_inner(move refusal) is .Some(first) {
+        return "ยังไม่ได้ส่ง · อ่านค่าลับ ${first.name} ไม่ได้ เพราะ${refused(first.error)}"
+    }
+    if scope.uses.any({ u => !u.resolved && u.name.starts_with("?") }) {
+        let later = std.sync.Mutex.new<Option<Refusal>>(.None)
+        pin_all(mut scope, job.context.collection.config.certificates, later)
+        let _ = later.into_inner()
+    }
+    let request.vars.Scope { secrets, .. } = move scope
+    job.secrets = move secrets
+    job.sealed = true
+    ""
+}
+
+priv fn pinned_until(job: request.send.Job, refusal: std.sync.Mutex<Option<Refusal>>) -> request.vars.Scope needs { model.contract.Secrets } {
+    provide { UntilRefused(refusal) } { pinned(job) }
+}
+
+/// After the first refusal nothing more is asked, because each question can put a window of macOS before the person.
+priv layer UntilRefused(refusal: std.sync.Mutex<Option<Refusal>>): model.contract.Secrets needs { model.contract.Secrets } {
+    fn get(key: model.contract.SecretKey) -> Option<model.Secret> fails { model.contract.SecretError } {
+        if refusal.with({ r => r.clone() }) is .Some(first) { fail first.error.clone() }
+        match try model.contract.Secrets.get(key) {
+            .Ok(found) => found.clone()
+            .Err(e) => {
+                refusal.with { mut r => r = .Some(Refusal { name: key.name.clone(), error: e.clone() }) }
+                fail e.clone()
+            }
+        }
+    }
+    ..
+}
+
+/// The scope of the send with the secrets that it will ask for, and no others. One that cannot be read is left out.
+priv fn pinned(job: request.send.Job) -> request.vars.Scope needs { model.contract.Secrets } {
+    let config = job.context.collection.config
+    let scope = request.vars.Scope {
+        layers: job.layers.clone(), folder: job.context.root.clone(), workspace: job.workspace.clone()
+        secrets: job.secrets.clone(), unlock: typed_in
+    }
+    let auth = request.prepare.effective(job.request, job.context)
+    let named = passwords(auth)
+    if config.proxy.mode is .Custom { named.push(config.proxy.password.clone()) }
+    for value in named { if value is .Stored(name) { let _ = pin(mut scope, .{ folder: scope.folder.clone(), name: name.clone() }) } }
+    let all = request.prepare.visible(job.request, job.context, job.layers)
+    if config.certificates.is_empty() && !all.any({ layer => layer.variables.any({ v => v.enabled && v.secret is .Some(.Stored(_)) }) }) {
+        return scope
+    }
+    let hosts: Vec<str> = []
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        // A value can name further ones, so it goes on until nothing new turns up.
+        let more = true
+        while more {
+            more = false
+            if (try request.prepare.wire(job.request, job.context, mut scope)) is .Ok(ready) { hosts = [ready.url.clone()] }
+            for key in std.mem.take(mut scope.lacking) { if pin(mut scope, key) { more = true } }
+        }
+    }
+    scope.layers = move all
+    // A person can sign in before the rest of the request is filled in, and the server of the token can want a certificate.
+    while auth.mode is .Oauth2 {
+        for text in [auth.oauth2.token_prefix.clone(), auth.oauth2.token_query.clone()] { let _ = scope.render(text.clone(), .Text) }
+        let made = try request.auth.oauth2.plan(auth.oauth2, mut scope)
+        let more = false
+        for key in std.mem.take(mut scope.lacking) { if pin(mut scope, key) { more = true } }
+        if more { continue }
+        if made is .Ok(plan) { for url in [plan.token_url.clone(), plan.refresh_url.clone()] { hosts.push(url.clone()) } }
+        break
+    }
+    let more = true
+    while more {
+        more = false
+        request.send.proxy_inputs(mut scope, config.proxy)
+        for key in std.mem.take(mut scope.lacking) { if pin(mut scope, key) { more = true } }
+    }
+    let options = model.contract.WireOptions {}
+    for url in hosts { let _ = try request.send.offer(mut options, .{ url, root: job.context.root, certificates: config.certificates }, mut scope) }
+    scope
+}
+
+/// An answer to a question of the request can name any variable and lead to any host. Nobody needs these secrets yet, so
+/// a refusal ends only the questions.
+priv fn pin_all(mut scope: request.vars.Scope, certificates: Vec<model.Certificate>, refusal: std.sync.Mutex<Option<Refusal>>)
+    needs { model.contract.Secrets } {
+    let names: Vec<str> = []
+    for layer in scope.layers { for v in layer.variables { if v.enabled && v.secret is .Some(.Stored(_)) { names.push(v.name.clone()) } } }
+    for name in names { let _ = scope.render("{{$name}}", .Text) }
+    provide { UntilRefused(refusal) } {
+        for key in std.mem.take(mut scope.lacking) { let _ = pin(mut scope, key) }
+        for c in certificates {
+            if c.enabled && c.passphrase is .Stored(name) { let _ = pin(mut scope, .{ folder: scope.folder.clone(), name: name.clone() }) }
+        }
+    }
+}
+
+priv fn pin(mut scope: request.vars.Scope, key: model.contract.SecretKey) -> bool needs { model.contract.Secrets } {
+    if scope.secrets.any({ pair => pair.0 == key }) { return false }
+    let .Ok(.Some(secret)) = try model.contract.Secrets.get(key) else { return false }
+    scope.secrets.push((key.clone(), move secret))
+    true
+}
+
+priv fn passwords(auth: model.Auth) -> Vec<model.Sensitive> {
+    match auth.mode {
+        .Basic => [auth.basic.password.clone()]
+        .Bearer => [auth.bearer.clone()]
+        .ApiKey => [auth.api_key.value.clone()]
+        .Digest => [auth.digest.password.clone()]
+        .Wsse => [auth.wsse.password.clone()]
+        .Oauth2 => match auth.oauth2.grant {
+            .Implicit => []
+            .Password => [auth.oauth2.password.clone(), auth.oauth2.client_secret.clone()]
+            _ => [auth.oauth2.client_secret.clone()]
+        }
+        .EdgeGrid => [auth.edge_grid.access_token.clone(), auth.edge_grid.client_token.clone(), auth.edge_grid.client_secret.clone()]
+        _ => []
+    }
+}
+
+priv fn typed_in(value: model.Sensitive) -> Option<str> { if value is .Unsaved(secret) { .Some(secret.open().to_owned()) } else { .None } }

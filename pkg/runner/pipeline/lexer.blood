@@ -1,0 +1,187 @@
+// The words of a Lua text, cut where the VM cuts them. Its own reader is not open to anybody else.
+namespace runner.pipeline
+
+@derive(Copy, Eq, Show)
+priv enum Sort { Name, Word, Text, Number, Mark }
+
+@derive(Copy)
+priv struct Token { sort: Sort, from: u64, to: u64 }
+
+priv const WORDS: [str; 21] = [
+    "and", "break", "do", "else", "elseif", "end", "false", "for", "function", "if", "in"
+    "local", "nil", "not", "or", "repeat", "return", "then", "true", "until", "while"
+]
+
+/// After so many words a look at the flag that stops it.
+priv const PACE: u64 = 4096
+
+priv fn over(stop: Option<view std.sync.Atomic<bool>>) -> bool { stop is .Some(flag) && raised(flag) }
+
+/// `.None` when the VM cannot read the text either, or when it was stopped.
+priv fn tokens(text: str, stop: Option<view std.sync.Atomic<bool>> = .None) -> Option<Vec<Token>> {
+    let bytes: [u8] = text
+    let out: Vec<Token> = []
+    let at = 0u64
+    while at < bytes.len() {
+        let b = bytes[at]
+        if b == ' ' || (b >= 9 && b <= 13) { at += 1; continue }
+        if b == '-' && at + 1 < bytes.len() && bytes[at + 1] == '-' { at = after_comment(bytes, at + 2)?; continue }
+        let from = at
+        let sort = Sort.Mark
+        if is_letter(b) {
+            while at < bytes.len() && (is_letter(bytes[at]) || std.text.is_ascii_digit(bytes[at])) { at += 1 }
+            sort = if WORDS[0..WORDS.len()].any({ w => w == text[from..at] }) { .Word } else { .Name }
+        } else if b == '"' || b == '\'' {
+            at = after_quote(bytes, at)?
+            sort = .Text
+        } else if b == '[' && after_long(bytes, at)? > at {
+            at = after_long(bytes, at)?
+            sort = .Text
+        } else if std.text.is_ascii_digit(b) || (b == '.' && at + 1 < bytes.len() && std.text.is_ascii_digit(bytes[at + 1])) {
+            at = after_number(bytes, at)?
+            sort = .Number
+        } else {
+            at += mark(bytes[at..])?
+        }
+        out.push(.{ sort, from, to: at })
+        if out.len() % PACE == 0 && over(stop) { return .None }
+    }
+    .Some(out)
+}
+
+priv fn is_letter(b: u8) -> bool { std.text.is_ascii_alpha(b) || b == '_' }
+
+priv fn mark(rest: [u8]) -> Option<u64> {
+    for long in ["...", "..", "==", "~=", "<=", ">="] {
+        if rest.len() >= long.len() && std.bytes.eq(rest[..long.len()], long) { return .Some(long.len()) }
+    }
+    if "+-*/%^#<>=(){}[];:,.".contains(std.text.from_utf8_lossy(rest[..1])) { .Some(1) } else { .None }
+}
+
+/// Where the long text ends that begins at `at`, or `at` when none does. `.None` when it never ends.
+priv fn after_long(text: [u8], at: u64) -> Option<u64> {
+    let open = at + 1
+    while open < text.len() && text[open] == '=' { open += 1 }
+    if open >= text.len() || text[open] != '[' { return .Some(at) }
+    let level = open - at - 1
+    let i = open + 1
+    while i + level + 1 < text.len() {
+        if text[i] == ']' && closes(text, i + 1, level) { return .Some(i + level + 2) }
+        i += 1
+    }
+    .None
+}
+
+priv fn closes(text: [u8], at: u64, level: u64) -> bool {
+    for k in at..at + level { if text[k] != '=' { return false } }
+    text[at + level] == ']'
+}
+
+priv fn after_comment(text: [u8], at: u64) -> Option<u64> {
+    if at < text.len() && text[at] == '[' {
+        let end = after_long(text, at)?
+        if end > at { return .Some(end) }
+    }
+    .Some(std.bytes.find_byte2(text, at, text.len(), 10, 13))
+}
+
+priv fn after_quote(text: [u8], from: u64) -> Option<u64> {
+    let at = from + 1
+    while at < text.len() {
+        let b = text[at]
+        if b == text[from] { return .Some(at + 1) }
+        if b == 10 || b == 13 { return .None }
+        at = if b == '\\' { after_escape(text, at + 1) } else { at + 1 }
+    }
+    .None
+}
+
+/// `at` is behind the backslash.
+priv fn after_escape(text: [u8], at: u64) -> u64 {
+    if at >= text.len() { return at }
+    let b = text[at]
+    let end = at + 1
+    if std.text.is_ascii_digit(b) {
+        while end < text.len() && end < at + 3 && std.text.is_ascii_digit(text[end]) { end += 1 }
+    }
+    std.num.max(end, after_break(text, at))
+}
+
+/// Behind the line break at `at`, if there is one. Two different signs in a row are one break.
+priv fn after_break(text: [u8], at: u64) -> u64 {
+    if at >= text.len() || !(text[at] is 10 | 13) { return at }
+    if at + 1 < text.len() && text[at + 1] is 10 | 13 && text[at + 1] != text[at] { at + 2 } else { at + 1 }
+}
+
+priv fn after_number(text: [u8], from: u64) -> Option<u64> {
+    let at = from
+    if text[at] == '0' && at + 1 < text.len() && (text[at + 1] == 'x' || text[at + 1] == 'X') {
+        at += 2
+        while at < text.len() && std.text.is_ascii_hexdigit(text[at]) { at += 1 }
+    } else {
+        at = after_digits(text, at)
+        // `1..x` joins two texts.
+        if at < text.len() && text[at] == '.' && !(at + 1 < text.len() && text[at + 1] == '.') { at = after_digits(text, at + 1) }
+        if at < text.len() && (text[at] == 'e' || text[at] == 'E') {
+            at += 1
+            if at < text.len() && (text[at] == '+' || text[at] == '-') { at += 1 }
+            at = after_digits(text, at)
+        }
+    }
+    if at < text.len() && is_letter(text[at]) { .None } else { .Some(at) }
+}
+
+priv fn after_digits(text: [u8], from: u64) -> u64 {
+    let at = from
+    while at < text.len() && std.text.is_ascii_digit(text[at]) { at += 1 }
+    at
+}
+
+/// What a text in the script stands for, with its escapes worked out.
+priv fn spelled(text: str, t: Token) -> Vec<u8> {
+    let bytes: [u8] = text
+    let out: Vec<u8> = []
+    if bytes[t.from] == '[' {
+        let open = std.bytes.find_byte(bytes, t.from + 1, t.to, '[')
+        let end = t.to - (open - t.from) - 1
+        // A line break right at the start does not count.
+        let at = after_break(bytes, open + 1)
+        while at < end {
+            let next = after_break(bytes, at)
+            out.push(if next > at { 10 } else { bytes[at] })
+            at = std.num.max(next, at + 1)
+        }
+        return out
+    }
+    let at = t.from + 1
+    while at < t.to - 1 {
+        if bytes[at] != '\\' { out.push(bytes[at]); at += 1; continue }
+        let end = after_escape(bytes, at + 1)
+        out.push(meant(bytes[at + 1..end]))
+        at = end
+    }
+    out
+}
+
+priv fn meant(escape: [u8]) -> u8 {
+    let b = escape[0]
+    if std.text.is_ascii_digit(b) {
+        let n = 0u64
+        for d in escape { n = n * 10 + (d - '0').to_u64() }
+        return n.to_u8()
+    }
+    match b { 'a' => 7, 'b' => 8, 'f' => 12, 'n' | 13 => 10, 'r' => 13, 't' => 9, 'v' => 11, _ => b }
+}
+
+/// The words of a text by their position. Beyond the ends there are empty ones.
+@derive(Copy)
+priv struct Reading { text: view str, list: view Vec<Token> }
+
+priv fn word_at(r: Reading, i: u64) -> view str from { r } {
+    if i >= r.list.len() { return "" }
+    r.text[r.list[i].from..r.list[i].to]
+}
+
+priv fn word_before(r: Reading, i: u64) -> view str from { r } { if i == 0 { "" } else { word_at(r, i - 1) } }
+
+priv fn sort_at(r: Reading, i: u64) -> Option<Sort> { if i < r.list.len() { .Some(r.list[i].sort) } else { .None } }

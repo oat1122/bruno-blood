@@ -1,0 +1,86 @@
+namespace request.grpc
+
+/// Settings, their acknowledgement, and an empty message with its status on stream 1.
+priv fn answer_frames() -> Vec<u8> {
+    let head: Vec<u8> = [0x88u8, 0, 12]
+    head.push_bytes("content-type")
+    head.push(16)
+    head.push_bytes("application/grpc")
+    let tail: Vec<u8> = [0u8, 11]
+    tail.push_bytes("grpc-status")
+    tail.push_bytes([1u8, 48])
+    let out: Vec<u8> = [0u8, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1, 0, 0, 0, 0]
+    push_frame(mut out, 1, 4, head)
+    push_frame(mut out, 0, 0, [0u8, 0, 0, 0, 0])
+    push_frame(mut out, 1, 5, tail)
+    out
+}
+
+priv fn push_frame(mut out: Vec<u8>, kind: u8, flags: u8, data: [u8]) {
+    out.push_bytes([0u8, 0, data.len().to_u8(), kind, flags, 0, 0, 0, 1])
+    out.push_bytes(data)
+}
+
+priv fn secure_worker(hub: Hub) needs {
+    mac.tls.System, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, model.contract.Secrets
+} fails { std.sys.IoError } {
+    let link = request.send.Link.new()
+    defer link.release()
+    provide { net.r#loop.Tcp, mac.tls.Tls(link.options, link.report), mac.tls.Keys } { work(hub, link)? }
+}
+
+priv fn secure_round(hub: Hub, mut server: Server, move job: request.send.Job, schema: Shared<net.grpc.schema.Book>) -> Log needs {
+    mac.tls.System, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, model.contract.Secrets
+} fails { std.sys.IoError } {
+    scope {
+        let worker = fork { secure_worker(hub)? }
+        let log = provide { Calls.Live(hub) } {
+            let id = Calls.open(move job, schema.share())
+            if has_heard(mut server, "PRI * HTTP/2.0") {
+                std.sys.Clock.sleep(.{ ns: 200_000_000 })
+                let _ = try server.child.write_all(answer_frames())
+            }
+            gather_log(id)
+        }
+        hub.stop()
+        worker.join()?
+        log
+    }
+}
+
+@timeout(ms: 60000)
+test "TLS asks for h2, shows its certificate, and says so when the server speaks only HTTP/1.1 or is not trusted" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, std.Unsafe } {
+        provide { mac.tls.System } {
+            let dir = std.r#test.TempDir.new()?
+            defer { let _ = try dir.close() }
+            authority(dir.path(), "ca")?
+            issue(dir.path(), Leaf { name: "server" })?
+            issue(dir.path(), Leaf { name: "me", use: "extendedKeyUsage=clientAuth" })?
+            let schema = Shared.new(notes()?)
+            defer schema.release()
+            let strict = "-tls1_3 -alpn h2 -Verify 2 -CAfile ca.pem -verify_return_error"
+            for (more, trusted, offered, last) in [
+                (strict.clone(), true, true, "ended 0 "), (strict.clone(), true, false, "failed Tls"), ("-alpn http/1.1", true, false, "failed "), ("-alpn h2", false, false, "failed Tls")
+            ] {
+                let server = tls_server(dir.path(), "server", more)?
+                defer stop(move server)
+                let job = call_job("One")
+                job.request.url = "127.0.0.1:${server.port}"
+                job.request.url = "grpcs://${job.request.url}"
+                job.request.messages = []
+                job.context.root = dir.path().clone()
+                if trusted { job.context.options.ca_path = dir.join("ca.pem")? }
+                job.context.options.timeout_ms = 5000
+                if offered { job.context.collection.config.certificates = [.{ domain: "127.0.0.1:${server.port}", files: .Pem { cert: "me.pem", key: "me.key" } }] }
+                let hub = Hub.new(1)
+                defer hub.release()
+                let log = secure_round(hub, mut server, move job, schema)?
+                let said = log.names[log.names.len() - 1].clone()
+                if !said.starts_with(last) { std.test.fail_msg("$more: $said") }
+                if offered { assert log.names.contains("tls") && log.heard == [note_json("", 0)] }
+                if more == "-alpn http/1.1" && !said.contains("h2") { std.test.fail_msg(said) }
+            }
+        }
+    }
+}

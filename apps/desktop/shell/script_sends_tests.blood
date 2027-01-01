@@ -1,0 +1,159 @@
+namespace desktop.shell
+
+/// Writes each request out as the network would get it, and answers from a list.
+priv layer Written: request.send.Sends needs { model.contract.Transport, model.contract.Secrets, std.sys.Random, std.sys.Clock } {
+    fn lookup(key: model.contract.SecretKey, _handle: Option<request.send.RunKeys>, reply: std.sync.Channel<Result<model.Secret, model.contract.Failure>>) {
+        let _ = reply.try_send(match move try model.contract.Secrets.get(key) { .Ok(.Some(secret)) => .Ok(secret.clone()), _ => .Err(.{ kind: .Closed }) })
+    }
+    fn send(move job: request.send.Job) -> model.contract.SendId {
+        let scope = request.vars.Scope { layers: job.layers.clone() }
+        let wire = match move try request.prepare.wire(job.request, job.context, mut scope) { .Ok(made) => made, .Err(_) => model.contract.WireRequest { url: "broken" } }
+        model.contract.Transport.start(move wire)
+    }
+    fn next(id: model.contract.SendId) -> Option<model.contract.SendEvent> { model.contract.Transport.next(id) }
+    fn cancel(id: model.contract.SendId) { model.contract.Transport.cancel(id) }
+    fn timeline(_id: model.contract.SendId) -> model.contract.Timeline { .{} }
+}
+
+/// Gives the open request this script.
+priv fn write_script(mut s: State, lua: str) {
+    let .Some(i) = document(s, s.tabs.active) else { return }
+    s.documents[i].editor.document.script.lua = lua.clone()
+    edited(mut s, s.tabs.active)
+}
+
+/// Sends the open request and waits for everything that follows.
+priv fn sent(mut s: State, mut c: ui.Cmds<Msg>) needs { Folders, desktop.response.SavePanel, desktop.response.body.Pictures, model.contract.Files, desktop.catalog.Catalog, request.send.Sends, std.r#test.Asserts } {
+    on(mut s, .Send(s.tabs.active), mut c)
+    settle(mut s, mut c)
+}
+
+/// What the tab says about its scripts: `name status` of each test, then what was printed.
+priv fn told_of(s: State) -> str {
+    let .Some(r) = s.replies.reply(s.tabs.active) else { return "" }
+    let out = ["${t.name} ${std.text.show(t.status)}" for t in r.found.tests]
+    for text in r.found.printed { out.push(text.clone()) }
+    std.text.join(out, " | ")
+}
+
+priv fn addresses() -> Vec<str> needs { model.contract.TransportControl } { [r.url.clone() for r in model.contract.TransportControl.requests()] }
+
+test "scripts change the request, look at the answer and keep a value for the next request" {
+    provide { model.contract.Files.Fake, model.contract.Secrets.Fake, std.tasks.PoolTasks, desktop.catalog.Catalog.Disk("/cache"), Folders.Fake(.None), std.sys.Random.Fixed, std.sys.Clock.Fixed, model.contract.Transport.Fake, Written, desktop.response.SavePanel.Fake(.None), desktop.response.body.Pictures.Fake } {
+        let c = ui.Cmds.new<Msg>()
+        let s = opened_shop(mut c)
+        model.contract.TransportControl.reply("", model.contract.answer(200, "{\"id\":7}"))
+        edit(mut s, "http://localhost/{{who}}", mut c)
+        write_script(mut s, """
+            function pre_request()
+              bru.setVar("who", "ann")
+              req.setHeader("X-From", "script")
+              print("before")
+            end
+
+            function post_response() bru.setVar("id", res.body.id) end
+
+            function tests()
+              test("is there", function() expect(res.status).to.equal(200) end)
+              test("is eight", function() expect(res.body.id).to.equal(8) end)
+            end
+            """)
+        sent(mut s, mut c)
+        std.r#test.assert_eq_str("sent", std.text.join(addresses(), " "), "http://localhost/ann")
+        assert model.contract.TransportControl.requests()[0].headers.any({ h => h.name == "X-From" && h.value == "script" })
+        std.r#test.assert_eq_str("told", told_of(s), "is there CheckStatus.Passed | is eight CheckStatus.Failed | before")
+        assert [("${v.name}=${v.value}") for v in s.runtime] == ["who=ann", "id=7"]
+        assert s.tabs.opened[0].run == 0 && s.playing.is_empty() && trouble(mut c) == ""
+        write_script(mut s, "")
+        edit(mut s, "http://localhost/{{id}}", mut c)
+        sent(mut s, mut c)
+        assert addresses()[1] == "http://localhost/7" && told_of(s) == ""
+    }
+}
+
+test "a script can keep the request here, and one that breaks says so" {
+    provide { model.contract.Files.Fake, model.contract.Secrets.Fake, std.tasks.PoolTasks, desktop.catalog.Catalog.Disk("/cache"), Folders.Fake(.None), std.sys.Random.Fixed, std.sys.Clock.Fixed, model.contract.Transport.Fake, Written, desktop.response.SavePanel.Fake(.None), desktop.response.body.Pictures.Fake } {
+        let c = ui.Cmds.new<Msg>()
+        let s = opened_shop(mut c)
+        model.contract.TransportControl.reply("", model.contract.answer(200, "{}"))
+        for (lua, why) in [
+            ("function pre_request() bru.setVar('x', 1) bru.runner.skipRequest() end", desktop.response.Held.Skipped)
+            ("function pre_request() bru.setVar('x', 1) local a a.b = 1 end", .Broken(""))
+        ] {
+            s.runtime = []
+            write_script(mut s, lua)
+            sent(mut s, mut c)
+            let .Some(r) = s.replies.reply(s.tabs.active) else { assert false; return }
+            assert r.stage == .Held && !r.checking && s.tabs.opened[0].run == 0
+            assert match (r.held, why) { (.Some(.Skipped), .Skipped) => true, (.Some(.Broken(text)), .Broken(_)) => text.contains("a.b"), _ => false }
+            assert s.runtime.len() == 1
+        }
+        assert addresses().is_empty()
+    }
+}
+
+test "a second press ends a script that runs, and one that did not begin" {
+    provide { model.contract.Files.Fake, model.contract.Secrets.Fake, std.tasks.PoolTasks, desktop.catalog.Catalog.Disk("/cache"), Folders.Fake(.None), std.sys.Random.Fixed, std.sys.Clock.Fixed, model.contract.Transport.Fake, Written, desktop.response.SavePanel.Fake(.None), desktop.response.body.Pictures.Fake } {
+        let c = ui.Cmds.new<Msg>()
+        let s = opened_shop(mut c)
+        model.contract.TransportControl.reply("", model.contract.answer(200, "{}"))
+        write_script(mut s, "function pre_request() while true do end end")
+        let id = s.tabs.active
+        on(mut s, .Send(id), mut c)
+        let queue = departed(mut s, mut c)
+        let run = s.tabs.opened[0].run
+        assert queue.len() == 1 && queue[0] is .Play { .. } && s.playing == [Run { tab: id, run }]
+        on(mut s, .Send(id), mut c)
+        assert s.tabs.opened[0].run == 0
+        let stops = jobs(mut s)
+        assert stops.len() == 1 && stops[0] is .Halt(which) && which == run
+        // The worker takes the job only now, or is in the middle of it.
+        for early in [true, false] {
+            let halts = Halts.new(1)
+            let heard: Vec<Completion> = []
+            let act = Act { folder: "/shop", path: "two.api", job: outgoing(s, 0) }
+            let from = Run { tab: id, run }
+            provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, runner.pipeline.Outside.Nothing } {
+                if early { halts.halt(run) }
+                scope {
+                    let stopper = fork { if !early { while halts.board.with({ mut b => b.runs[0] }) != run {}; halts.halt(run) } }
+                    scripted(.Play { from, act: move act }, halts) { move done => heard.push(move done) }
+                    stopper.join_ok()
+                }
+            }
+            halts.release()
+            assert heard.len() == 2 && heard[0] is .Held { why: .Stopped, .. } && heard[1] is .Checked { .. }
+            for done in move heard { finish(mut s, move done, mut c) }
+            assert s.playing.is_empty()
+        }
+        assert addresses().is_empty() && trouble(mut c) == ""
+    }
+}
+
+test "closing the tab or the folder ends its scripts" {
+    provide { model.contract.Files.Fake, model.contract.Secrets.Fake, std.tasks.PoolTasks, desktop.catalog.Catalog.Disk("/cache"), Folders.Fake(.None), std.sys.Random.Fixed, std.sys.Clock.Fixed, model.contract.Transport.Fake, Written, desktop.response.SavePanel.Fake(.None), desktop.response.body.Pictures.Fake } {
+        let c = ui.Cmds.new<Msg>()
+        let s = opened_shop(mut c)
+        write_script(mut s, "function pre_request() while true do end end")
+        let id = s.tabs.active
+        on(mut s, .Save, mut c)
+        settle(mut s, mut c)
+        on(mut s, .Send(id), mut c)
+        assert departed(mut s, mut c).len() == 1
+        shut(mut s, id)
+        let stops = jobs(mut s)
+        assert stops.any({ job => job is .Halt(_) })
+    }
+}
+
+test "the body that a script puts in the place of the answer is on screen" {
+    provide { model.contract.Files.Fake, model.contract.Secrets.Fake, std.tasks.PoolTasks, desktop.catalog.Catalog.Disk("/cache"), Folders.Fake(.None), std.sys.Random.Fixed, std.sys.Clock.Fixed, model.contract.Transport.Fake, Written, desktop.response.SavePanel.Fake(.None), desktop.response.body.Pictures.Fake } {
+        let c = ui.Cmds.new<Msg>()
+        let s = opened_shop(mut c)
+        model.contract.TransportControl.reply("", model.contract.answer(200, "{\"id\":7}"))
+        write_script(mut s, "function post_response() res.setBody({ made = 'here' }) end")
+        sent(mut s, mut c)
+        let .Some(r) = s.replies.reply(s.tabs.active) else { assert false; return }
+        std.r#test.assert_eq_str("body", r.body.text().to_owned(), "{\n  \"made\": \"here\"\n}")
+    }
+}

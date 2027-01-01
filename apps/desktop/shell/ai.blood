@@ -1,0 +1,151 @@
+namespace desktop.shell
+
+priv fn ai_msg(move msg: desktop.ai.Msg) -> Msg { .Ai(move msg) }
+
+priv fn ai_page(s: State) -> Option<desktop.ai.Page> {
+    let tab = s.tabs.opened[s.tabs.find(s.tabs.active)?]
+    if !tab.is_request() || document(s, tab.id).is_none() { return .None }
+    .Some(.{ folder: s.workspace.folder.clone(), id: tab.id, path: tab.path.clone(), trusted: is_trusted(s) })
+}
+
+priv fn follow_ai(mut s: State) {
+    let page = if s.settings.values.assistant.on { ai_page(s) } else { Option<desktop.ai.Page>.None }
+    desktop.ai.visit(mut s.assistant, move page, s.settings.values.assistant)
+}
+
+priv fn ai_veil(mut s: State, move veil: request.send.Veil) {
+    if s.heard.take() is .Some(old) { veil.join(old, true) }
+    s.heard = .Some(move veil)
+}
+
+priv fn ai_changes(mut s: State, changes: Vec<model.contract.VarChange>) {
+    for change in changes {
+        let .Some(value) = change.value else { continue }
+        let secret = match value {
+            .Plain(text) => model.Secret.new(text.clone())
+            .Unsaved(key) => key.clone()
+            .Stored(_) => continue
+        }
+        if !secret.is_empty() && !s.learned.contains(secret) { s.learned.push(move secret) }
+    }
+}
+
+priv fn ai_input(s: State, i: u64) -> ai.redact.Input {
+    let names = s.settings.values.assistant.hidden.split(",")
+    let layers = in_use(s)
+    layers.push(.{ level: .Collection, variables: s.workspace.collection.defaults.pre_vars.clone() })
+    layers.push(.{ level: .Runtime, variables: s.runtime.clone() })
+    let input = ai.redact.Input {
+        request: s.documents[i].editor.document.clone(), items: s.tree.items.clone(), layers,
+        learned: s.learned.clone(), heard: s.heard.clone(), custom_headers: names.clone(), custom_variables: names
+    }
+    for v in s.runtime { input.learned.push(model.Secret.new(v.value.clone())) }
+    for value in s.given.values_view() { input.learned.push(model.Secret.new(value.clone())) }
+    for shelf in s.workspace.shelves {
+        for v in shelf.local {
+            input.learned.push(model.Secret.new(v.value.clone()))
+            if v.secret is .Some(.Unsaved(key)) { input.learned.push(key.clone()) }
+        }
+    }
+    if s.replies.reply(s.tabs.active) is .Some(r) && r.stage is .Done && r.last.head is .Some(head) {
+        input.last = .Some(.{ head: head.clone(), body: r.body.ready.raw().to_vec() })
+    }
+    input
+}
+
+priv fn ai_event(mut s: State, move msg: desktop.ai.Msg, mut c: ui.Cmds<Msg>) {
+    follow_ai(mut s)
+    let .Some(i) = document(s, s.tabs.active) else { return }
+    if msg is .Toggle | .Mode(_) && s.variables.open { flip_variables(mut s, mut c) }
+    if (msg is .Send && s.assistant.mode is .Complete) || msg is .Mode(.Complete) { c.focus(code_id(s)) }
+    let focus = (msg is .Toggle | .Mode(_)) && !(msg is .Mode(.Complete))
+    let action = scoped(mut c, ai_msg) { mut child => desktop.ai.on(mut s.assistant, move msg, mut child) }
+    match move action {
+        .Configure => {
+            desktop.ai.stop(mut s.assistant)
+            edit_settings(mut s, mut c)
+            setting(mut s, .Section(.Assistant), mut c)
+        }
+        .Prepare => {
+            let context = desktop.ai.Context { input: ai_input(s, i) }
+            if s.assistant.mode is .Complete {
+                let e = s.documents[i].editor.editor
+                if !can_complete(s, i) {
+                    s.assistant.mode = .Chat
+                    s.assistant.note = if !is_trusted(s) || !s.settings.values.assistant.completion { "เติมโค้ดได้เมื่อเปิดใช้และเชื่อถือ collection" }
+                        else { "วางเคอร์เซอร์ใน Lua และปิดรายการชื่อก่อน" }
+                    return
+                }
+                if s.documents[i].editor.tab is .Tests { context.section = .Tests }
+                let at = e.selection().head
+                context.cursor = .Some(.{ before: e.slice(0, at), after: e.slice(at, e.len()) })
+                s.assistant.revision = e.revision()
+                s.assistant.caret = at
+            }
+            desktop.ai.prepare(mut s.assistant, move context)
+        }
+        .Apply(edit) => {
+            if s.documents[i].outside.is_some() || !desktop.ai.apply(mut s.documents[i].editor, edit) {
+                s.assistant.note = "ข้อความเปลี่ยนแล้ว ไม่ได้เขียนทับ ลองขอใหม่"
+                return
+            }
+            let id = s.tabs.active
+            edited(mut s, id)
+            c.focus(code_id(s))
+        }
+        .None => if focus && s.assistant.open { c.focus(desktop.ai.field()) }
+    }
+}
+
+priv fn can_complete(s: State, i: u64) -> bool {
+    let e = s.documents[i].editor
+    let pick = e.editor.selection()
+    s.settings.values.assistant.on && s.settings.values.assistant.completion && is_trusted(s) &&
+        e.is_script() && !e.editor.is_composing() && !e.is_behind() && pick.anchor == pick.head && !s.assist.is_open() && is_clear(s)
+}
+
+priv fn current_ghost(s: State, i: u64) -> bool {
+    let e = s.documents[i].editor.editor
+    can_complete(s, i) && e.revision() == s.assistant.revision && e.selection().head == s.assistant.caret
+}
+
+priv fn ai_key(mut s: State, msg: Msg) -> bool {
+    if s.assistant.ghost.is_empty() && !(s.assistant.mode is .Complete) { return false }
+    if msg is .Http { id, msg: .Code(m) } && id == s.tabs.active {
+        if !(m is .Typed { .. } | .Key { .. } | .Composing { .. } | .Press { .. } | .Select { .. }) { return false }
+        if m is .Key { key: .Tab, mods } && mods == (ui.Mods {}) && !s.assistant.ghost.is_empty() &&
+            document(s, id) is .Some(i) && current_ghost(s, i) && s.focus == code_id(s) {
+            let at = s.assistant.caret
+            desktop.request.http.complete(mut s.documents[i].editor, at, at, s.assistant.ghost)
+            edited(mut s, id)
+            s.assistant.ghost = ""
+            return true
+        }
+        desktop.ai.stop(mut s.assistant)
+    } else if msg is .Bar(_) | .Assist(_) { desktop.ai.stop(mut s.assistant) }
+    false
+}
+
+priv fn settle_ai(mut s: State, mut sh: ui.Window, mut scene: ui.Scene<Msg>) -> bool needs { ui.WindowHost, widget.editor.core.rows.Shape } {
+    follow_ai(mut s)
+    if !s.assistant.ghost.is_empty() {
+        let id = code_id(s)
+        if document(s, s.tabs.active) is .Some(i) && current_ghost(s, i) && s.focus == id &&
+            scene.rect_of(id) is .Some(place) && s.documents[i].editor.editor.caret() is .Some(caret) {
+            let at = caret.offset(place.x, place.y)
+            if s.suggestion.x != at.x || s.suggestion.y != at.y { s.suggestion = at; scene.invalidate(); return true }
+        } else { s.assistant.ghost = ""; scene.invalidate(); return true }
+    }
+    desktop.ai.settle(mut s.assistant, mut sh, mut scene)
+}
+
+priv fn draw_ghost(s: State, mut v: ui.View<Msg>, t: widget.theme.Theme) {
+    if s.assistant.ghost.is_empty() || s.assist.is_open() || !is_clear(s) { return }
+    let at = s.suggestion
+    if at.h <= 0.0 { return }
+    v.col("suggestion", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: at.x + 2.0, top: at.y } }) { mut v =>
+        v.text("ghost", s.assistant.ghost, v.style(ui.Style { font: t.mono(), color: .Some(t.ash), bg: .Some(t.void) }))
+        v.describe_label("กด Tab เพื่อเติมโค้ด ${s.assistant.ghost}")
+    }
+    v.key(.Escape, .{}, .Ai(.Stop))
+}

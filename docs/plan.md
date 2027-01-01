@@ -99,7 +99,7 @@
 | Q3 | จำนวนพร้อมกัน | เริ่มที่ 16 ต่อ host ปรับได้ |
 | Q4 | ยิงโหลดไปเครื่องอื่น | ถ้าไม่ใช่ `localhost` ต้องกดยืนยัน host และจำนวนก่อนทุกครั้ง และต้องมีจำนวนหรือเวลาสิ้นสุด · redirect ไป host อื่นถือเป็นปลายทางใหม่ · command line ใช้ option ยืนยัน |
 | Q5 | รูปแบบไฟล์ใหม่ | ข้อความธรรมดา หนึ่ง request หนึ่งไฟล์ ดู diff ใน Git ง่าย ใส่คอมเมนต์ได้ มีเลขรุ่น และมี `.lua` วางคู่กันตาม `goals.md` · `collection` และ `folder` เป็นชื่อสงวน ถ้านำเข้า request ชื่อนี้ให้เปลี่ยนชื่อไฟล์แต่คงชื่อที่แสดง ชื่อที่ต่างกันแค่ตัวพิมพ์เล็กใหญ่ก็ทำแบบเดียวกัน เพราะ macOS มองเป็นไฟล์เดียว |
-| Q6 | index ความเร็ว | เก็บใน SQLite ของแอป ลบทิ้งแล้วสร้างใหม่ได้เสมอ ไฟล์ข้อความคือของจริง |
+| Q6 | index ความเร็ว | เก็บเป็นไฟล์ของแอปเองในโฟลเดอร์ข้อมูลของแอป ลบทิ้งแล้วสร้างใหม่ได้เสมอ ไฟล์ข้อความคือของจริง (เดิมวางไว้เป็น SQLite เปลี่ยนเพราะไฟล์เดียวอ่านรวดเดียวเร็วกว่า) |
 | Q7 | ข้อมูลของแอป | แยกโฟลเดอร์ของเราเอง ค่าลับเก็บใน Keychain ห้ามลงไฟล์เป็นข้อความเปิด |
 | Q8 | token จริง | ห้ามใช้จนกว่าจะผ่านด่านความปลอดภัยใน M3 หลังจากนั้น user ใช้เองได้ แต่ agent ใช้ข้อมูลทดสอบตลอด |
 | Q9 | server ของ Bruno | ไม่ส่ง telemetry ไม่ดึงข่าวแจ้งเตือน |
@@ -301,7 +301,7 @@ codex exec -C <worktree> -m gpt-6.3-astra --effort high -s workspace-write -c sa
 | D7 | `bru` ส่วนตัวแปรและ runner | `pkg/script/api/bru/` | D2 | 2 | X | `03:P6` |
 | D8 | `bru.sendRequest`, `runRequest`, cookie | `pkg/script/api/net/` | D6, D7 | 3 | C | `03:P7` |
 | D9 | base64, uuid, hash, JWT, XML, `require` | `pkg/script/api/libs/` | D1 | 2 | X | `03:P8` |
-| D10 | assertion 28 แบบ และ Vars หลัง response | `pkg/script/assert/` | J1 | 2 | X | `03:P9` ใช้ตัวอ่าน expression จาก J1 |
+| D10 | assertion 28 แบบ และ Vars หลัง response | `pkg/script/check/` | – | 2 | C | `03:P9` มีตัวอ่าน expression ของตัวเอง ที่เหลือรอตัวรันสคริปต์ |
 | D11 | ลำดับสคริปต์ต่อ request | `pkg/runner/pipeline/` | D4, D6–D8, D10 | 3 | C | `03:P10` |
 | D12 ⚡ | รันทั้ง collection พร้อมกัน | `pkg/runner/batch/` | D11, D20 | 4 | X | `03:P11`, V7 รายงานผลตามลำดับใน collection มี `verify` ของสถานะรัน/ยกเลิก |
 | D13 | รายงาน JSON, JUnit, HTML | `pkg/runner/report/` | – | 1 | X | `03:P12` ปิดบังค่าลับก่อนเขียนลงดิสก์ |
@@ -310,7 +310,7 @@ codex exec -C <worktree> -m gpt-6.3-astra --effort high -s workspace-write -c sa
 | D16 | แท็บ Vars, Assert, Script, Tests | `apps/desktop/request/script/` | U3, U6, D11 | 2 | C | `05:U10` |
 | D17 | แท็บ timeline | `apps/desktop/response/timeline/` | U13, D19 | 2 | X | `05:U13` |
 | D18 | แปลสคริปต์ใน collection ทดสอบเป็น Lua ด้วยมือ | `compat/script/` | D4, D6, D7 | 2 | X | `03:P17` ใช้ตรวจ J2 ด้วย |
-| D19 | ประวัติการส่งใน SQLite | `pkg/store/history/` | A7 | 2 | C | `06:P11` เขียนเป็นชุด ไม่ถ่วงการส่ง ปิดบังค่าลับก่อนเขียนลงดิสก์ |
+| D19 | ประวัติการส่งในไฟล์ไม่มีชื่อ หายเมื่อปิดแอป | `pkg/store/history/` | A7 | 2 | C | `06:P11` เขียนหลังคำตอบขึ้นจอแล้ว ปิดบังค่าลับก่อนเขียนลงดิสก์ ไม่ใช้ SQLite เพราะไม่มีอะไรต้องค้นหรือเก็บข้ามรอบ |
 | D20 | หาว่า request ไหนต้องรอตัวไหน | `pkg/runner/plan/` | D8, B1, B7 | 3 | C | Q1, Q2 เทสต์กับ server ที่จำสถานะ: ล็อกอินด้วย cookie, token หมุนเวียน, ตัวนับ, `--bail` สุ่มลำดับการตอบ 1,000 แบบ แล้วเทียบ request ที่ server ได้รับ ผลเทสต์ ตัวแปร และ cookie กับการรันทีละตัว |
 | L1 ⚡ | เครื่องยนต์ยิงโหลด: จำนวนครั้ง, เวลา, จำนวนการเชื่อมต่อ, อัตราคงที่ | `pkg/runner/load/engine/` | S8, B10, L2 | 4 | X | V8, V9 โหมดอัตราคงที่นับเวลาจากกำหนดส่ง ไม่ใช่เวลาที่ส่งจริง ตรวจ Q4 หลังแทนค่าตัวแปรและทุกครั้งที่ redirect วัดความเร็วโดยเปิดสถิติจริง |
 | L2 ⚡ | สถิติ: req/s, p50, p95, p99, max, error แยกชนิด | `pkg/runner/load/stats/` | – | 2 | C | ใช้ RAM คงที่ไม่ว่ายิงกี่ครั้ง ค่าต่างจากการคำนวณเต็มไม่เกิน 1% |
@@ -367,7 +367,7 @@ codex exec -C <worktree> -m gpt-6.3-astra --effort high -s workspace-write -c sa
 | X7 | หน้า Git ที่ออกแบบเอง | `apps/desktop/git/` | X6, U6 | 3 | C | ดูไฟล์ที่เปลี่ยน, diff, เลือกไฟล์, commit, push, pull และแสดง conflict โดยไม่ทำงานหาย |
 | X8 | terminal | `apps/desktop/terminal/` | S3 | 2 | X | `06:P12` |
 | X9 | Devtools รวมกราฟ RAM และ CPU ของแอปเอง | `apps/desktop/devtools/` | X8, D19 | 2 | C | `04:U16` |
-| X10 ⚡ | ค้นหาทั้งแอป และหา collection ในเครื่อง | `pkg/store/search/`, `pkg/collection/discover/` | U16 | 2 | X | `06:P9`, `06:P10` |
+| X10 ⚡ | ค้นหาทั้งแอป และหา collection ในเครื่อง | `apps/desktop/search/`, `pkg/store/search/`, `pkg/collection/discover/` | U16 | 2 | X | `06:P9`, `06:P10` หน้าค้นหา ⌘K จากชื่อ โฟลเดอร์ URL เสร็จแล้ว (C) เหลือค้นในเนื้อไฟล์และหา collection ในเครื่อง |
 | X11 | AI: เชื่อมต่อผู้ให้บริการและรับคำตอบแบบไหล | `pkg/ai/provider/` | A8, B10 | 3 | C | `06:P14`, Q18 |
 | X16 | AI: ปิดบังค่าลับและเครื่องมือที่ AI เรียกได้ | `pkg/ai/redact/`, `pkg/ai/tools/` | X11, B10 | 3 | X | `06:P14` ค่าลับทดสอบต้องไม่อยู่ในข้อมูลที่ส่งออก |
 | X17 | AI: Copilot | `pkg/ai/copilot/` | X11 | 2 | C | `06:P14`, Q18 |

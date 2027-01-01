@@ -1,0 +1,154 @@
+// A server on localhost that tells what it heard, and a single send as an app does it.
+namespace runner.pipeline
+
+priv struct Street { heard: std.sync.Mutex<Vec<str>>, logins: std.sync.Atomic<u64> }
+
+@derive(Copy)
+priv struct Town { kit: view Kit, hub: view request.send.Hub, street: view Street, port: u16 }
+
+priv fn hear(fd: std.os.Fd) -> Option<str> needs { std.sys.Net } {
+    let rx = std.bytes.Bytes.new()
+    loop {
+        let data = rx.view_of()
+        let head = std.bytes.find(data, 0, data.len, "\r\n\r\n") + 4
+        if head <= data.len {
+            let length = std.num.parse_u64(line_after(std.text.from_utf8_lossy(data[..head]), "content-length:")) ?? 0
+            if data.len >= head + length { return .Some(std.text.from_utf8_lossy(data)) }
+        }
+        let n = std.sys.Net.recv_upto(fd, mut rx, 65_536) ?? return .None
+        if n == 0 { return .None }
+    }
+}
+
+priv fn line_after(text: str, name: str) -> str {
+    for row in text.split("\r\n") { if std.text.lower(row).starts_with(name) { return row[name.len()..].trim().clone() } }
+    ""
+}
+
+priv fn path_of(text: str) -> str { text.split("\r\n")[0].split(" ")[1].clone() }
+
+priv fn answer(status: u64, body: str, more: str = "") -> str {
+    "HTTP/1.1 $status Done\r\nContent-Type: application/json\r\nX-Echo: heard\r\n${more}Content-Length: ${body.len()}\r\n\r\n$body"
+}
+
+/// Repeats the header `X-Key` wherever an answer has room for it, also in Base64.
+priv fn mirrored(text: str) -> str {
+    let key = line_after(text, "x-key:")
+    let own = std.json.encode(key)
+    let body = "{\"copy\":$own,\"coded\":\"${std.enc.base64_str("id:$key", .Standard)}\",\"me\":{\"key\":$own,\"id\":101},\"id\":101}"
+    let head = "Content-Type: application/json\r\nX-Copy: $key\r\nSet-Cookie: n=1; Path=/\r\nSet-Cookie: lang=th; Path=/\r\n"
+    "HTTP/1.1 200 Fine $key\r\n${head}Content-Length: ${body.len()}\r\n\r\n$body"
+}
+
+/// `/login` gives a new token, `/item` wants one, `/slow/20` waits, `/status/404` has that status, `/session/a` sets the
+/// cookie `sid=cookie-of-a`, `/mirror` repeats a secret, `/half` never ends, and all others say what arrived.
+priv fn respond(street: Street, text: str) -> str needs { std.sys.Clock } {
+    let path = path_of(text)
+    if path.starts_with("/mirror") { return mirrored(text) }
+    if path == "/half" { return "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhalf" }
+    if path == "/login" { return answer(200, "{\"token\":\"made-up-${street.logins.fetch_add(1, .AcqRel) + 1}\",\"n\":5}") }
+    if path.starts_with("/item") && !text.contains("X-Token: made-up-") { return answer(401, "{}") }
+    let plain = path.split("?")[0].clone()
+    if path.starts_with("/slow/") {
+        std.sys.Clock.sleep(std.time.millis(std.num.parse_i64(plain[6..]) ?? 0))
+    }
+    let status = if path.starts_with("/status/") { std.num.parse_u64(path[8..]) ?? 500 } else { 200 }
+    let body = std.json.encode(text.split("\r\n\r\n")[1])
+    let list = std.json.encode(text.split("\r\n\r\n")[0])
+    let more = if path.starts_with("/session/") { "Set-Cookie: sid=cookie-of-${plain[9..]}; Path=/\r\n" } else { "" }
+    answer(status, "{\"path\":${std.json.encode(path)},\"head\":$list,\"body\":$body,\"items\":[{\"id\":7}],\"flag\":false}", more)
+}
+
+priv fn attend(listener: std.os.Fd, street: Street) needs { std.sys.Net, std.sys.Clock } {
+    while true {
+        let .Ok(fd) = try std.sys.Net.accept(listener) else { return }
+        defer std.sys.Net.close_quiet(move fd)
+        while hear(fd) is .Some(text) {
+            street.heard.with { mut list => list.push(text.clone()) }
+            if (try std.sys.Net.send(fd, respond(street, text))) is .Err(_) { break }
+        }
+    }
+}
+
+priv fn courier(hub: request.send.Hub) needs {
+    std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, model.contract.Secrets, request.cookie.Cookies
+} {
+    let link = request.send.Link.new()
+    defer link.release()
+    provide { net.r#loop.Tcp, model.contract.Keys.None } { let _ = try request.send.work(hub, link) }
+}
+
+/// Runs `act` with the server, a hub with `workers` workers and a kit.
+@inline
+priv fn town(workers: u64, act: |Town| -> ()) needs {
+    std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.tasks.Tasks
+    model.contract.Secrets, request.cookie.Cookies
+} fails { std.sys.IoError, script.engine.Failure } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let kit = Kit.new()?
+    let street = Street { heard: std.sync.Mutex.new(Vec.new<str>()), logins: std.sync.Atomic.new(0u64) }
+    let hub = request.send.Hub.new(workers)
+    scope {
+        let searches = fork { kit.serve() }
+        let names = fork { request.send.resolve(hub) }
+        let team = [fork { courier(hub) } for _ in 0u64..workers]
+        let hands = [fork { attend(listener, street) } for _ in 0u64..workers + 1]
+        act(Town { kit, hub, street, port })
+        hub.stop()
+        kit.stop()
+        for t in move team { t.join_ok() }
+        names.join_ok()
+        searches.join_ok()
+        for t in move hands { t.cancel() }
+    }
+    hub.release()
+    kit.release()
+    let Street { heard, .. } = move street
+    let _ = heard.into_inner()
+}
+
+/// What arrived at the server since the last call.
+priv fn heard(t: Town) -> Vec<str> { t.street.heard.with { mut list => std.mem.take(mut list) } }
+
+priv struct Sent { review: runner.batch.Review, result: model.contract.SendResult }
+
+priv fn send_with(t: Town, move job: request.send.Job, v: Visit) -> Sent needs { Outside, std.tasks.Tasks } {
+    let id = job.request.id
+    let p = before(t.kit, mut job, v)
+    let result = if p.refused is .Some(why) { model.contract.SendResult { request: id, outcome: why.clone() } }
+        else { through(t.hub, move job) }
+    let review = after(t.kit, move p, mut result, v)
+    Sent { review: move review, result: move result }
+}
+
+priv fn through(hub: request.send.Hub, move job: request.send.Job) -> model.contract.SendResult {
+    let id = job.request.id
+    provide { request.send.Sends.Live(hub) } { request.send.collect(id, request.send.Sends.send(move job)) }
+}
+
+priv fn send(t: Town, move job: request.send.Job) -> Sent needs { Outside, std.tasks.Tasks, std.sys.Clock } {
+    let stop = std.sync.Atomic.new(false)
+    send_with(t, move job, .{ path: "outer/inner/get.api", stop, time: now() })
+}
+
+/// `lua` beside the request `GET /echo` of a collection with two folders.
+priv fn job(t: Town, lua: str) -> request.send.Job {
+    let ids = model.Ids.new()
+    let out = request.send.Job { request: .{ id: ids.next(), name: "get", url: "http://127.0.0.1:${t.port}/echo", script: .{ lua: lua.clone() } } }
+    out.context.root = "/made/up"
+    out.context.collection.name = "Shop"
+    out.context.folders = [.{ id: ids.next(), name: "outer" }, .{ id: ids.next(), name: "inner" }]
+    out.context.environment = .{ id: ids.next(), name: "local", variables: [.{ name: "place", value: "here" }] }
+    out
+}
+
+priv fn body(s: Sent) -> str { if s.result.outcome is .Answered(a) { std.text.from_utf8_lossy(a.body) } else { "no answer" } }
+
+/// One line for each test: how it went, its name and why.
+priv fn tests_of(s: Sent) -> str {
+    std.text.join(["${std.text.show(t.status)} ${t.name}${if t.message.is_empty() { "" } else { ": ${t.message}" }}" for t in s.review.outcome.tests], "\n")
+}
+
+priv fn printed(s: Sent) -> str { std.text.join(s.review.outcome.printed, "\n") }

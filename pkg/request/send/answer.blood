@@ -1,0 +1,99 @@
+namespace request.send
+
+priv struct Answer {
+    heads: u64 = 0
+    head: model.contract.ResponseHead = model.contract.ResponseHead { status: 0 }
+    complete: bool = false
+    turn: request.redirect.Turn = .Stay
+    /// The server asks for a sign-in the sender can still give.
+    challenged: bool = false
+    /// Events that come for as long as the server likes.
+    lasting: bool = false
+    /// The answer is for the sender itself.
+    quiet: bool = false
+    charset: Option<str> = .None
+    decoder: Option<net.decode.Decoder> = .None
+    body: Vec<u8> = []
+    size: u64 = 0
+    trailers: Vec<model.contract.Header> = []
+    failure: Option<model.contract.Failure> = .None
+}
+
+/// Turns what HTTP hears into events. Views only: the compiler refuses `net.h1` a stream that also owns something.
+@derive(Copy)
+priv struct Ear {
+    post: view Post
+    answer: view std.sync.Mutex<Answer>
+    step: view Step
+    deadline: u64
+    pieces: Option<view std.sync.Channel<Vec<u8>>> = .None
+}
+
+impl net.h1.Stream for Ear {
+    fn event(mut s: Self, event: net.h1.Event) -> bool {
+        let ear = s
+        ear.answer.with { mut a =>
+            match event {
+                .Status(status) => {
+                    ear.post.trace.with { mut t => first_heard(mut t, std.perf.now_ns()) }
+                    a.heads += 1
+                    a.head = model.contract.ResponseHead { status }
+                }
+                .Header(h) => a.head.headers.push(header(h))
+                .Headers(status) => { if status >= 200 { headed(mut a, ear) } }
+                .Body(data) => {
+                    let until = if a.lasting { std.u64.MAX } else { ear.deadline }
+                    return hear_body(mut a, ear.post, until, data)
+                }
+                .Trailer(h) => a.trailers.push(header(h))
+            }
+            true
+        }
+    }
+
+    fn upload(mut s: Self, mut chunk: std.bytes.Bytes) -> bool {
+        let .Some(pieces) = s.pieces else { return true }
+        loop {
+            match pieces.recv_timeout(10_000_000) {
+                .Ok(data) => {
+                    chunk.push_bytes(data)
+                    return true
+                }
+                .Err(.Timeout) => { if stopped(s.post) || std.perf.now_ns() >= s.deadline { return false } }
+                .Err(_) => return true
+            }
+        }
+    }
+}
+
+/// The head is complete: name the protocol, prepare the decoding and show it, unless the send goes on elsewhere.
+priv fn headed(mut a: Answer, ear: Ear) {
+    a.complete = true
+    let (nth, status) = (a.heads, a.head.status)
+    let (line, remote) = ear.post.trace.with { mut t =>
+        t.head_open = false
+        (if t.h2 { (model.contract.Protocol.Http2, net.h2.words_of(status)) } else { status_line(t.head, nth) }, remote(t))
+    }
+    a.head.protocol = line.0
+    a.head.status_text = line.1
+    a.head.remote = remote
+    let challenge = ear.step.ntlm is .Some(n) && !(n.phase is .Final)
+    a.challenged = status == 401 && (challenge || (ear.step.sign_in && request.auth.basic.select_digest(a.head) is .Some(_)))
+    if ear.step.trail is .Some(trail) { a.turn = trail.turn(ear.step.before ?? ear.step.request, a.head) }
+    a.lasting = ear.step.lasting && status < 300 && a.head.header("content-type") is .Some(kind) && net.h1.is_event_stream(std.bytes.of_str(kind))
+    if !a.lasting && a.head.header("content-type") is .Some(kind) { a.charset = net.decode.native(kind) }
+    let encoding = ""
+    for h in a.head.headers {
+        if !std.text.eq_ignore_ascii_case(h.name, "content-encoding") { continue }
+        if !encoding.is_empty() { encoding.push(",") }
+        encoding.push(h.value)
+    }
+    // A coding nobody here knows is shown as it came.
+    if !encoding.is_empty() && (try net.decode.Decoder.new(encoding, BODY_LIMIT)) is .Ok(decoder) {
+        a.decoder = .Some(move decoder)
+    }
+    if !aside(a) { tell(ear.post, .Headers(a.head.clone())) }
+}
+
+/// Whether the send goes on after this answer, so nobody is shown it.
+priv fn aside(a: Answer) -> bool { a.quiet || a.challenged || a.turn is .Go(_) }

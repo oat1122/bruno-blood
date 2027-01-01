@@ -1,0 +1,104 @@
+namespace desktop.shell
+
+@repr(C) @derive(Copy) priv struct Timebase { numer: u32 = 0, denom: u32 = 0 }
+@repr(C) priv struct Usage { words: [u64; 12] = [0u64; 12] }
+@repr(C) priv struct Times { words: [i64; 18] = [0i64; 18] }
+
+/// Process counters for V1–V3, enabled by the benchmark entry point.
+pub extern service Darwin {
+    priv fn pid() -> i32 = "getpid"
+    priv fn usage(pid: i32, flavor: i32, mut out: Usage) -> i32 = "proc_pid_rusage"
+    priv fn cpu(who: i32, mut out: Times) -> i32 = "getrusage"
+    priv fn ticks() -> u64 = "mach_absolute_time"
+    priv fn timebase(mut out: Timebase) -> i32 = "mach_timebase_info"
+}
+
+@derive(Copy)
+priv struct Counters { us: u64 = 0, bytes: u64 = 0, cpu: u64 = 0 }
+
+priv fn counters() -> Counters needs { Darwin } {
+    let now = Darwin.ticks()
+    let info = Usage {}
+    let times = Times {}
+    let tb = Timebase {}
+    if Darwin.usage(Darwin.pid(), 0, mut info) != 0 || Darwin.cpu(0, mut times) != 0 || Darwin.timebase(mut tb) != 0 {
+        return Counters {}
+    }
+    // rusage_info_v0 starts with a 16-byte UUID.
+    let us = (now - info.words[10]) * tb.numer.to_u64() / tb.denom.to_u64() / 1000
+    let cpu = (times.words[0] + times.words[2]) * 1000000 + times.words[1] + times.words[3]
+    Counters { us, bytes: info.words[9], cpu: cpu.to_u64() }
+}
+
+/// Measure the built app with the same worker and a deterministic panel selection.
+pub struct Measurement {
+    enabled: bool
+    priv frame: u64 = 0
+    priv click: u64 = 0
+    priv start: Counters = Counters {}
+    priv count: u64 = 0
+    priv shots: Shots = Shots {}
+    priv shot: bool = false
+    priv volley: Volley = Volley {}
+    priv idle: bool = false
+}
+
+/// Normal launches do not post events or sample the process. With an address it also times sends to it, and with a
+/// number of connections load runs.
+pub fn measurement(enabled: bool, url: str, connections: str) -> Measurement {
+    Measurement { enabled, shots: Shots { url: url.clone() }, volley: Volley { connections: connections.clone() } }
+}
+
+priv fn press(mut r: ui.app.Runner<ui.app.Main, Msg>, key: ui.Id) -> bool needs { ui.WindowHost } {
+    let .Some(slot) = r.take_slot(0) else { return false }
+    defer r.restore_slot(0, move slot)
+    let rect = slot.session.scene.rect_of(key) ?? ui.Rect.zero()
+    if rect.w <= 0.0 || rect.h <= 0.0 { return false }
+    let x = ((rect.x+rect.w*0.5)*16.0).to_i32()
+    let y = ((rect.y+rect.h*0.5)*16.0).to_i32()
+    slot.sh.post_event(ui.engine.EV_DOWN, 0, x, y) && slot.sh.post_event(ui.engine.EV_UP, 0, x, y)
+}
+
+/// Return true at the end of the idle interval.
+pub fn Measurement.record(mut m: Measurement, mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State) -> bool
+    needs { Darwin, ui.WindowHost, std.sys.Stdio } fails { std.sys.IoError } {
+    if !m.enabled { return false }
+    if m.shot { return volley(mut m.volley, mut r, mut s)? }
+    if m.idle {
+        m.shot = shoot(mut m.shots, mut r, mut s)?
+        if m.shot { r.wake_now() }
+        return false
+    }
+    let data = counters()
+    if data.us == 0 || data.us > 12_000_000 {
+        std.sys.Stdio.write_out("measurement failed: frame=${m.frame} click=${m.click} elapsed=${data.us}\n")?
+        return true
+    }
+    if m.frame == 0 {
+        m.frame = data.us
+        if !press(mut r, ui.key("root").child("body").child("welcome").child("start").child("actions").child("open")) { std.sys.Stdio.write_out("open button missing\n")?; return true }
+        r.wake_now()
+        return false
+    }
+    if m.click == 0 && s.workspace.choosing.is_some() { m.click = data.us }
+    if data.us < 2600000 || !s.workspace.collection.id.exists() {
+        r.set_idle_wait_ms(500)
+        return false
+    }
+    let .Some(slot) = r.take_slot(0) else { return false }
+    let frames = slot.session.scene.frames
+    r.restore_slot(0, move slot)
+    if m.start.us == 0 {
+        m.start = data
+        m.count = frames
+        r.set_idle_wait_ms(2050)
+        return false
+    }
+    let wall = data.us - m.start.us
+    if wall < 2000000 { return false }
+    let cpu = data.cpu - m.start.cpu
+    std.sys.Stdio.write_out("frame_us=${m.frame} click_us=${m.click} footprint_bytes=${data.bytes} wall_us=$wall cpu_us=$cpu idle_frames=${frames-m.count}\n")?
+    m.idle = true
+    r.wake_now()
+    false
+}

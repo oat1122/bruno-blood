@@ -1,0 +1,111 @@
+namespace collection.exchange
+
+priv fn bruno() needs { model.contract.FilesControl } {
+    model.contract.FilesControl.put("/new/other.txt", "")
+    model.contract.FilesControl.put("/old/bruno.json", r#"{"name":"ร้าน","version":"1"}"#)
+    model.contract.FilesControl.put("/old/environments/local.bru", "vars {\n  host: http://localhost\n}\nvars:secret [\n  password\n]\n")
+    model.contract.FilesControl.put("/old/orders/folder.bru", "meta {\n  name: คำสั่งซื้อ\n  seq: 1\n}\n")
+    model.contract.FilesControl.put("/old/orders/list.bru", "meta {\n  name: รายการ\n  type: http\n  seq: 1\n}\n\nget {\n  url: {{host}}/orders\n  auth: basic\n}\n\nauth:basic {\n  username: somchai\n  password: made-up-1\n}\n")
+    model.contract.FilesControl.put("/old/orders/add.bru", "meta {\n  name: เพิ่ม\n  type: http\n  seq: 2\n}\n\npost {\n  url: {{host}}/orders\n  body: json\n}\n\nbody:json {\n  {\"qty\": 2}\n}\n")
+}
+
+test "an imported collection opens as ours, its password is in the Keychain and in no file" {
+    provide { model.contract.Files.Fake, model.contract.Secrets.Fake, std.tasks.PoolTasks } {
+        bruno()
+        let ids = model.Ids.new()
+        let saved = save(collection.exchange.bruno.read("/old", mut ids)?, "/new")?
+        assert saved.folder == "/new/ร้าน" && saved.requests == 2
+        let tree = collection.open.scan(saved.folder, mut collection.open.Index.empty(), [], mut ids)?
+        assert tree.name == "ร้าน" && [item.name.clone() for item in tree.items] == ["คำสั่งซื้อ", "รายการ", "เพิ่ม"]
+        for item in tree.items { assert item.problem.is_none() }
+        assert tree.environments.len() == 1 && tree.environments[0].problem.is_none()
+        let reading = collection.open.load("${saved.folder}/orders/list.api", mut ids)?
+        let .Request(list) = reading.document else { assert false; return }
+        assert reading.problems.is_empty() && list.url == "{{host}}/orders" && list.auth.basic.username == "somchai"
+        let .Stored(name) = list.auth.basic.password else { assert false; return }
+        let kept = model.contract.Secrets.get(model.contract.SecretKey { folder: saved.folder.clone(), name })?
+        assert kept is .Some(secret) && secret.open() == "made-up-1"
+        for path in ["collection.api", "orders/folder.api", "orders/list.api", "orders/add.api", "environments/local.api"] {
+            let text = model.contract.FilesControl.text_of("${saved.folder}/$path") ?? "made-up-1"
+            assert !text.contains("made-up-1")
+        }
+    }
+}
+
+test "a refused Keychain is in the report, and the collection is still made" {
+    provide { model.contract.Files.Fake, model.contract.Secrets.Fake, std.tasks.PoolTasks } {
+        bruno()
+        model.contract.SecretsControl.fail_next(.Locked)
+        let before = collection.exchange.bruno.read("/old", mut model.Ids.new())?
+        let noted = before.report.len()
+        let saved = save(move before, "/new")?
+        assert saved.report.len() == noted + 1 && !saved.report[noted].problem.detail.contains("made-up-1")
+    }
+}
+
+priv layer FullDisk: model.contract.Files needs { model.contract.Files } {
+    fn create(path: str, content: [u8]) fails { model.contract.FileError } {
+        if path.ends_with("/orders/add.api") { fail model.contract.FileError { path: path.clone(), kind: .NoSpace } }
+        model.contract.Files.create(path, content)?
+    }
+    ..
+}
+
+test "a full disk leaves nothing but what is in the Trash" {
+    provide { model.contract.Files.Fake, model.contract.Secrets.Fake, std.tasks.PoolTasks } {
+        bruno()
+        let found = collection.exchange.bruno.read("/old", mut model.Ids.new())?
+        assert (provide { FullDisk } { try save(move found, "/new") }) is .Err(_)
+        assert model.contract.FilesControl.trashed().len() == 1 && model.contract.Files.unfinished()?.is_empty()
+        assert [info.name.clone() for info in model.contract.Files.list("/new")?] == ["other.txt"]
+        assert model.contract.Secrets.keys("/new/ร้าน")?.is_empty()
+    }
+}
+
+test "environments that want the same file all arrive" {
+    provide { model.contract.Files.Fake, model.contract.Secrets.Fake, std.tasks.PoolTasks } {
+        model.contract.FilesControl.put("/new/other.txt", "")
+        let from = collection.exchange.bruno.Import { collection: model.Collection { name: "shop" } }
+        for (name, value) in [("a/b", "1"), ("a-b", "2"), ("A-b", "3")] {
+            from.environments.push(model.Environment { name: name.clone(), variables: [.{ name: "who", value: value.clone() }] })
+        }
+        let saved = save(move from, "/new")?
+        let tree = collection.open.scan(saved.folder, mut collection.open.Index.empty(), [], mut model.Ids.new())?
+        assert tree.environments.len() == 3 && saved.report.len() == 2
+        for file in ["a-b", "a-b-2", "A-b-3"] { assert model.contract.FilesControl.text_of("${saved.folder}/environments/$file.api") is .Some(_) }
+    }
+}
+
+priv layer StopImport: model.contract.Files needs { model.contract.Files } {
+    fn create(path: str, content: [u8]) fails { model.contract.FileError } {
+        if path.ends_with("/list.api") { fail model.contract.FileError { path: path.clone(), kind: .Other } }
+        model.contract.Files.create(path, content)?
+    }
+    fn trash(path: str) fails { model.contract.FileError } { fail model.contract.FileError { path: path.clone(), kind: .Other } }
+    ..
+}
+
+test "reopening an interrupted import cannot show a healthy partial collection" {
+    provide { model.contract.Files.Fake, model.contract.Secrets.Fake, std.tasks.PoolTasks } {
+        bruno()
+        let found = collection.exchange.bruno.read("/old", mut model.Ids.new())?
+        assert found.entries.len() == 3
+        let _ = provide { StopImport } { try save(move found, "/new") }
+        let .Ok(tree) = try collection.edit.open("/new/ร้าน", mut collection.open.Index.empty(), [], mut model.Ids.new()) else { return }
+        let requests = [i.path.clone() for i in tree.items if i.kind is .Request(_)]
+        assert tree.problem.is_some() || requests.len() == 2
+    }
+}
+
+test "what is left of an interrupted import goes with the next one" {
+    provide { model.contract.Files.Fake, model.contract.Secrets.Fake, std.tasks.PoolTasks } {
+        bruno()
+        let found = collection.exchange.bruno.read("/old", mut model.Ids.new())?
+        let again = collection.exchange.bruno.read("/old", mut model.Ids.new())?
+        assert (provide { StopImport } { try save(move found, "/new") }) is .Err(_)
+        assert model.contract.Files.list("/new")?.len() == 2 && model.contract.Files.info("/new/ร้าน")? is .None
+        let saved = save(move again, "/new")?
+        assert saved.folder == "/new/ร้าน" && saved.report.any { one => one.problem.detail.contains("ถังขยะแล้ว") }
+        assert model.contract.Files.list("/new")?.len() == 2 && model.contract.Files.unfinished()?.is_empty()
+    }
+}

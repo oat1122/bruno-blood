@@ -1,0 +1,124 @@
+namespace ai.provider
+
+priv const UNSAID: str = "{\"type\":\"error\",\"error\":{\"type\":\"KIND\",\"message\":\"Words\"}}"
+
+priv fn error_body(kind: str) -> str { UNSAID.replace("KIND", kind) }
+
+test "each refusal has its kind" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let quiet = "x-should-retry: false\r\n"
+        let table: Vec<(str, str, FailureKind)> = [
+            ("401 Unauthorized", error_body("authentication_error"), .KeyRefused)
+            ("401 Unauthorized", "", .KeyRefused)
+            ("403 Forbidden", error_body("permission_error"), .NotAllowed)
+            ("404 Not Found", error_body("not_found_error"), .UnknownModel)
+            ("404 Not Found", "<html>", .Address)
+            ("404 Not Found", r#"{"error":"model 'x' not found"}"#, .UnknownModel)
+            ("400 Bad Request", r#"{"error":{"message":"Long","type":"invalid_request_error","param":null,"code":"context_length_exceeded"}}"#, .TooLong)
+            ("413 Too Large", error_body("request_too_large"), .TooLong)
+            ("400 Bad Request", error_body("invalid_request_error"), .Rejected)
+            ("402 Payment Required", error_body("billing_error"), .Quota)
+            ("429 Too Many", r#"{"error":{"message":"Pay","type":"insufficient_quota","code":"credit_balance_exhausted"}}"#, .Quota)
+            ("429 Too Many", r#"{"type":"error","error":{"type":"rate_limit_error","message":"Cap","details":{"error_code":"enforced_spend_limit_reached"}}}"#, .Quota)
+            ("500 Oops", error_body("api_error"), .Server)
+            ("529 Overloaded", error_body("overloaded_error"), .Overloaded)
+        ]
+        for (status, body, kind) in table {
+            let (events, heard) = talk_with(.Messages, [no(status, quiet, body)])?
+            if kind_of(events) != .Some(kind) || heard.len() != 1 { std.test.fail_msg("$status $body: $events") }
+        }
+    }
+}
+
+test "too many questions come with the time to wait" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let (events, heard) = talk_with(.Messages, [no("429 Too Many", "retry-after: 75\r\n", error_body("rate_limit_error"))])?
+        assert failure_of(events) == .Some(.{ kind: .RateLimited { wait_ms: .Some(75_000) }, detail: "Words", status: 429 })
+        assert heard.len() == 1
+    }
+}
+
+test "a busy provider is asked twice more, and no more" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let busy = no("529 Overloaded", "retry-after-ms: 30\r\n", error_body("overloaded_error"))
+        let (good, heard) = talk_with(.Messages, [busy.clone(), busy.clone(), [.Say("$STREAM${anthropic_answer()}")]])?
+        assert is_the_sample(good) && heard.len() == 3 && heard[0] == heard[2]
+        let (bad, tries) = talk_with(.Messages, [busy.clone(), busy.clone(), busy.clone(), busy.clone()])?
+        assert kind_of(bad) == .Some(.Overloaded) && tries.len() == 3
+    }
+}
+
+test "a status that may come after an answer was begun is not permission to ask again" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        for status in ["400 Bad Request", "408 Timeout", "409 Conflict", "500 Oops", "502 Bad Gateway", "504 Gateway Timeout"] {
+            let odd = no(status, "x-should-retry: true\r\nretry-after: 0\r\n", error_body("api_error"))
+            let (events, heard) = talk_with(.Messages, [odd, [.Say("$STREAM${anthropic_answer()}")]])?
+            assert heard.len() == 1 && failure_of(events).is_some()
+        }
+    }
+}
+
+test "a break after the question left says that it may cost, one before does not" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        for format in FORMATS {
+            let cut = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\ndata:\r\n"
+            let plans: Vec<Vec<Vec<Act>>> = [[[], []], [[.Say(cut)], []]]
+            for plan in plans {
+                let (events, heard) = talk_with(format, plan)?
+                let .Some(f) = failure_of(events) else { assert false; return }
+                assert heard.len() == 1 && f.kind == .Network(.Closed) && f.may_cost()
+            }
+        }
+        let events: Vec<Event> = []
+        let _ = stage([]) { s => if (try local(1, .Responses)) is .Ok(p) { events = answer(s, plain(p, "Hello"), turned_on()) } }?
+        let .Some(f) = failure_of(events) else { assert false; return }
+        assert f.kind == .Network(.Refused) && !f.may_cost()
+    }
+}
+
+test "only a connection that was never made is tried again" {
+    for phase in [model.contract.Phase.Resolve, .Connect, .Tls] {
+        for kind in [model.contract.FailureKind.Refused, .Unreachable, .Closed] {
+            assert never_left(.{ kind, phase }) && !may_have_left(.{ kind, phase })
+        }
+        assert !never_left(.{ kind: .Tls(.Expired), phase }) && !never_left(.{ kind: .Cancelled, phase })
+    }
+    for phase in [model.contract.Phase.Prepare, .Send, .Wait, .Receive] {
+        assert !never_left(.{ kind: .Closed, phase }) && may_have_left(.{ kind: .Closed, phase })
+    }
+    assert !may_have_left(.{ kind: .InvalidRequest })
+}
+
+test "a redirect is not followed, so the key stays where it was entered" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        for status in ["301 Moved", "302 Found", "307 Temporary", "308 Permanent"] {
+            let there = "Location: http://localhost:1/v1/messages\r\n"
+            let (events, heard) = talk_with(.Messages, [no(status, there, ""), [.Say("$STREAM${anthropic_answer()}")]])?
+            assert kind_of(events) == .Some(.Redirected) && heard.len() == 1
+        }
+    }
+}
+
+test "nobody there" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let events: Vec<Event> = []
+        let _ = stage([]) { s => if (try local(1, .Messages)) is .Ok(p) { events = answer(s, plain(p, "Hello"), turned_on()) } }?
+        assert kind_of(events) == .Some(.Network(.Refused))
+    }
+}
+
+test "how long to wait before the next try" {
+    let head = model.contract.ResponseHead { status: 429 }
+    let busy = Failure { kind: .RateLimited { wait_ms: .None } }
+    let first = again_after(head, busy, 0) ?? 0
+    let second = again_after(head, busy, 1) ?? 0
+    assert first >= 500 && first < 625 && second >= 1000 && second < 1250
+    assert again_after(head, busy, 2).is_none() && again_after(head, .{ kind: .Quota }, 0).is_none()
+    head.headers = [.{ name: "Retry-After", value: "3" }]
+    assert again_after(head, busy, 0) == .Some(3000)
+    head.headers = [.{ name: "Retry-After", value: "11" }]
+    assert again_after(head, busy, 0).is_none()
+    head.headers = [.{ name: "Retry-After", value: "Wed, 21 Oct 2026 07:28:00 GMT" }]
+    assert wait_told(head).is_none()
+    assert again_after(.{ status: 400 }, .{ kind: .Rejected }, 0).is_none()
+}

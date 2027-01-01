@@ -1,0 +1,162 @@
+namespace widget.editor.core.rows
+
+priv const SPACE: u8 = 32u8
+/// A line longer than this is also folded at fixed places, so a jump into it measures one stretch and not the line.
+priv const STRETCH: u64 = 8192u64
+
+/// One row on screen: a run of text inside one piece.
+@derive(Copy, Eq, Show)
+struct Row {
+    chunk: u64
+    /// Bytes in the piece, without the line break.
+    from: u64
+    to: u64
+    /// Starts a line, so it has a line number.
+    opens: bool
+    /// Ends a line.
+    closes: bool
+}
+
+fn Row.start(r: Row, p: widget.editor.core.store.Pages) -> u64 { p.tally(r.chunk).byte + r.from }
+
+fn Row.end(r: Row, p: widget.editor.core.store.Pages) -> u64 { p.tally(r.chunk).byte + r.to }
+
+fn Row.text(r: Row, p: widget.editor.core.store.Pages) -> view str { p.text(r.chunk)[r.from..r.to] }
+
+priv fn is_break(bytes: [u8], at: u64) -> bool {
+    if at >= bytes.len { return false }
+    bytes[at] == widget.editor.core.store.NEWLINE || (bytes[at] == widget.editor.core.store.RETURN && at + 1 < bytes.len && bytes[at + 1] == widget.editor.core.store.NEWLINE)
+}
+
+/// Where the line at `at` starts in this piece.
+fn line_from(bytes: [u8], at: u64) -> u64 {
+    if std.bytes.rfind_byte(bytes[0..at], widget.editor.core.store.NEWLINE) is .Some(found) { found + 1 } else { 0 }
+}
+
+/// Where a row starts.
+@derive(Copy, Eq, Show)
+struct Place { chunk: u64, from: u64, opens: bool }
+
+/// The row from here to `to`.
+fn Place.until(a: Place, p: widget.editor.core.store.Pages, to: u64) -> Row {
+    let bytes: [u8] = p.text(a.chunk)
+    let closes = is_break(bytes, to) || (to == bytes.len && a.chunk + 1 == p.count())
+    Row { chunk: a.chunk, from: a.from, to, opens: a.opens, closes }
+}
+
+/// The row that starts at `a`, which has to be where a row starts.
+fn row_from(p: widget.editor.core.store.Pages, a: Place, mut r: Ruler) -> Row needs { Shape } {
+    let text = p.text(a.chunk)
+    if r.wrap { return a.until(p, fold(text, a.from, a.opens, mut r)) }
+    let bytes: [u8] = text
+    let end = std.bytes.find_byte(bytes, a.from, bytes.len, widget.editor.core.store.NEWLINE)
+    a.until(p, if end > a.from && is_break(bytes, end - 1) { end - 1 } else { end })
+}
+
+/// A row as wide as the room, cut after its last space if it has one. One space may hang over the edge.
+priv fn fold(text: str, from: u64, opens: bool, mut r: Ruler) -> u64 needs { Shape } {
+    let bytes: [u8] = text
+    let far = std.num.min(bytes.len, from + STRETCH * 2)
+    let end = std.bytes.find_byte(bytes, from, far, widget.editor.core.store.NEWLINE)
+    if end > from && is_break(bytes, end - 1) { end -= 1 }
+    let (at, _) = r.walk(text, from, end, 0.0, std.num.max(r.room, r.cell))
+    if at == from && at < end { at = std.text.next_grapheme_bytes(bytes, at) }
+    else if at < end { at = soft_end(bytes, from, at) }
+    let line = if opens { from } else { line_from(bytes, from) }
+    fenced(text, line, from, at)
+}
+
+priv fn soft_end(bytes: [u8], from: u64, limit: u64) -> u64 {
+    if bytes[limit] == SPACE && is_bare(bytes, limit) { return limit + 1 }
+    let end = limit
+    while std.bytes.rfind_byte(bytes[from..end], SPACE) is .Some(at) {
+        end = from + at
+        if is_bare(bytes, end) { return end + 1 }
+    }
+    limit
+}
+
+/// Whether the space at `at` carries no marks, which would be cut off from it.
+priv fn is_bare(bytes: [u8], at: u64) -> bool {
+    at + 1 >= bytes.len || bytes[at + 1] < 128 || std.text.next_grapheme_bytes(bytes, at) == at + 1
+}
+
+/// `at`, or the fixed fold of a long line that comes before it. These lie at or after every whole stretch from the
+/// start of the line, and are looked for only where one may be, because that can take longer than the rest of the row.
+priv fn fenced(text: str, line: u64, from: u64, at: u64) -> u64 {
+    let wanted = line + std.num.max((from - line) / STRETCH, 1) * STRETCH
+    while wanted < at {
+        if from < wanted + widget.editor.core.store.REACH {
+            let fence = widget.editor.core.store.seam_after(text, line, wanted)
+            if fence > from { return std.num.min(at, fence) }
+        }
+        wanted += STRETCH
+    }
+    at
+}
+
+priv fn fence_before(text: str, line: u64, at: u64) -> u64 {
+    let k = (at - line) / STRETCH
+    while k > 0 {
+        let fence = widget.editor.core.store.seam_after(text, line, line + k * STRETCH)
+        // A fold at the very end would leave an empty row.
+        if fence <= at && fence < text.len() { return fence }
+        k -= 1
+    }
+    line
+}
+
+/// The nearest place at or before `at` where a row surely starts.
+priv fn anchor(p: widget.editor.core.store.Pages, chunk: u64, at: u64, wrap: bool) -> Place {
+    let text = p.text(chunk)
+    let line = line_from(text, at)
+    let from = if wrap { fence_before(text, line, at) } else { line }
+    Place { chunk, from, opens: from == line && (line > 0 || !p.continues(chunk)) }
+}
+
+/// The row that shows `offset`.
+fn row_at(p: widget.editor.core.store.Pages, offset: u64, mut r: Ruler) -> Row needs { Shape } {
+    let spot = p.find(offset)
+    let row = row_from(p, anchor(p, spot.chunk, spot.at, r.wrap), mut r)
+    while !row.closes && spot.at >= row.to && row.to < p.text(spot.chunk).len {
+        row = row_from(p, Place { chunk: spot.chunk, from: row.to, opens: false }, mut r)
+    }
+    row
+}
+
+/// Where the row under `row` starts.
+fn below(p: widget.editor.core.store.Pages, row: Row) -> Option<Place> {
+    let bytes: [u8] = p.text(row.chunk)
+    if !row.closes {
+        if row.to < bytes.len { return .Some(Place { chunk: row.chunk, from: row.to, opens: false }) }
+        return .Some(Place { chunk: row.chunk + 1, from: 0, opens: false })
+    }
+    if row.to >= bytes.len { return .None }
+    let at = if bytes[row.to] == widget.editor.core.store.RETURN { row.to + 2 } else { row.to + 1 }
+    if !p.blocks.is_empty() && widget.editor.tools.hidden(p.blocks, p.tally(row.chunk).byte + at) is .Some(b) {
+        if b.past > p.len() { return .None }
+        let spot = p.find(b.past)
+        return .Some(Place { chunk: spot.chunk, from: spot.at, opens: true })
+    }
+    if at < bytes.len || row.chunk + 1 == p.count() { return .Some(Place { chunk: row.chunk, from: at, opens: true }) }
+    .Some(Place { chunk: row.chunk + 1, from: 0, opens: true })
+}
+
+fn next(p: widget.editor.core.store.Pages, row: Row, mut r: Ruler) -> Option<Row> needs { Shape } {
+    let .Some(place) = below(p, row) else { return .None }
+    .Some(row_from(p, place, mut r))
+}
+
+fn previous(p: widget.editor.core.store.Pages, row: Row, mut r: Ruler) -> Option<Row> needs { Shape } {
+    if row.from == 0 && row.chunk == 0 { return .None }
+    if row.opens && !p.blocks.is_empty() && widget.editor.tools.hidden(p.blocks, row.start(p) - 1) is .Some(b) {
+        return .Some(row_at(p, b.body - 1, mut r))
+    }
+    let chunk = if row.from == 0 { row.chunk - 1 } else { row.chunk }
+    let end = if row.from == 0 { p.text(chunk).len } else { row.from }
+    let above = row_from(p, anchor(p, chunk, end - 1, r.wrap), mut r)
+    while !above.closes && above.to < end {
+        above = row_from(p, Place { chunk, from: above.to, opens: false }, mut r)
+    }
+    .Some(above)
+}

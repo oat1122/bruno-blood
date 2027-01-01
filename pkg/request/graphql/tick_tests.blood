@@ -1,0 +1,97 @@
+// What a tick leaves alone, and when it is declined.
+namespace request.graphql
+
+priv fn no(query: str, path: Vec<str>) -> Option<Refusal> { ticked(shop(), query, "", 0, "query", path).err() }
+
+priv fn no_argument(query: str, path: Vec<str>, name: str) -> Option<Refusal> { ticked_argument(shop(), query, "", 0, "query", path, name).err() }
+
+test "a tick that cannot leave the rest alone is declined" {
+    assert no("{ shop { # why\n version } version }", ["shop"]) == .Some(.Comment)
+    assert no("{ shop { # why\n version } version }", ["shop", "version"]) == .Some(.Comment)
+    assert no("# mine\n{ version # beside\n }", ["version"]) == .Some(.Comment)
+    assert no_argument("{ orders(first: # why\n 1, state: OPEN) { id } }", ["orders"], "first") == .Some(.Comment)
+    assert no_argument("query A($$first: # why\n Int) { orders(first: $$first) { id } }", ["orders"], "first") == .Some(.Comment)
+    assert no_argument("{ order(id: 1) { id } }", ["order"], "id") == .Some(.Needed)
+    assert no("{ version shop { ...F } } fragment F on Shop { open }", ["shop"]) == .Some(.Fragment)
+    assert no("{ shop { ...F } } fragment F on Shop { open }", ["shop"]) == .Some(.Fragment)
+    assert no("{ shop", ["version"]) == .Some(.Unread) && no("{ order(id: {bad}) { id } }", ["version"]) == .Some(.Unread)
+    assert no("mutation { removeOrder(id: 1) }", ["version"]) == .Some(.Elsewhere)
+    assert no_argument("{ orders { id } ...F } fragment F on Query { orders { id } }", ["orders"], "first") == .Some(.Conflict)
+}
+
+test "a comment beside what goes stays" {
+    assert after("{\n  version # mine\n  shop { open }\n}\n", ["version"]).query == "{\n  # mine\n  shop { open }\n}\n"
+    assert after("{\n  # above\n  version\n  shop { open }\n}\n", ["version"]).query == "{\n  # above\n  shop { open }\n}\n"
+}
+
+test "a tick and one more tick give the text back, byte for byte" {
+    for q in ["{\n  version\n}\n", "{\r\n  version\r\n}", "{ version }", "{\n  version # c\n}\n", "{\n  version\n\n}\n", "\u{FEFF}{\n\tversion, # ไทย 🥭\n\tshop { open }\n}", "query A { version }"] {
+        let out = after(q, ["orders"]).query
+        assert out.contains("orders") && check(shop(), out).is_empty()
+        same(after(out, ["orders"]).query, q, q)
+    }
+    for q in ["{ orders { id } }", "{\r\n  orders(state: OPEN) { id }\r\n}", "query A($$s: OrderState) { orders(state: $$s) { id } }"] {
+        let one = toggled_argument(shop(), q, "", 0, "query", ["orders"], "first").get()?
+        assert one.query.contains("first: $$first") && check(shop(), one.query).is_empty()
+        let two = toggled_argument(shop(), one.query, "", 0, "query", ["orders"], "first").get()?
+        assert two.query.contains(if q.contains("(") { "orders(state" } else { "orders {" }) && !two.query.contains("first")
+    }
+}
+
+test "a field that is there under its name with other arguments gets a name of its own" {
+    assert after("{ ...F } fragment F on Query { orders(first: 1) { id } }", ["orders"]).query.contains("orders") == false || check(shop(), after("{ ...F } fragment F on Query { orders(first: 1) { id } }", ["orders"]).query).is_empty()
+    let out = toggled(shop(), "{ ...F } fragment F on Query { orders(first: 1) { id } }", "", 0, "query", ["orders"]).get()?
+    assert out.query.starts_with("{ ...F orders2: orders { id } }")
+    let s = read("type Query { item: Item } union Item = A | B type A { value: String value2: Int } type B { value: Int }")?
+    let two = toggled(s, "{ item { ... on A { value value2 } } }", "", 0, "query", ["item", "... on B", "value"]).get()?
+    // `value2` of the other type is a number as well, and the two are never in one answer.
+    assert two.query == "{ item { ... on A { value value2 } ... on B { value2: value } } }"
+    let three = toggled(s, "{ item { ... on A { value value2: value } } }", "", 0, "query", ["item", "... on B"]).get()?
+    assert three.query.contains("... on B { value3: value }")
+}
+
+test "an operation begins behind fragments that wait for one" {
+    let q = "fragment F on Shop { open }\n"
+    assert after(q, ["version"]).query == "$q\nquery Version {\n  version\n}\n"
+}
+
+test "a part is found in any field of its name" {
+    let q = "{ shop { version } shop { open } }"
+    assert outline(q).operations[0].part(["shop", "open"]).is_some()
+    assert after(q, ["shop", "open"]).query == "{ shop { version } }"
+}
+
+test "arguments go into empty brackets and out of lists of any form" {
+    let into = toggled_argument(shop(), "{ orders() { id } }", "", 0, "query", ["orders"], "first").get()?
+    assert into.query == "query ($$first: Int) { orders(first: $$first) { id } }"
+    for (q, name, want) in [
+        ("{ orders(first: 1, state: OPEN) { id } }", "state", "{ orders(first: 1) { id } }"),
+        ("{ orders(first: 1 state: OPEN) { id } }", "first", "{ orders(state: OPEN) { id } }"),
+        ("{ orders(first:1,state:OPEN){id} }", "first", "{ orders(state:OPEN){id} }"),
+        ("{ orders(\n  first: 1\n  state: OPEN\n) { id } }", "state", "{ orders(\n  first: 1\n) { id } }"),
+        ("{ orders( first: 1 ) { id } }", "first", "{ orders { id } }"),
+    ] { same((toggled_argument(shop(), q, "", 0, "query", ["orders"], name).get()?).query, want, q) }
+}
+
+test "a variable that a fragment behind still needs stays declared" {
+    let q = "query Q($$n: Int) { orders(first: $$n) { id } ...F } fragment F on Query { ...G } fragment G on Query { a: orders(first: $$n) { id } }"
+    let out = toggled(shop(), q, "", 0, "query", ["orders"]).get()?
+    same(out.query, q.replace("orders(first: $$n) { id } ...F", "...F"), q)
+}
+
+test "variables keep the form that a person gave them" {
+    for (text, want) in [
+        ("{}", "{\n  \"id\": \"\"\n}"), ("{\"a\":1}", "{\"a\":1, \"id\": \"\"}"), ("{\r\n\t\"a\": [1,\r\n\t2]\r\n}\r\n", "{\r\n\t\"a\": [1,\r\n\t2],\r\n\t\"id\": \"\"\r\n}\r\n"),
+        ("{ \"id\": 7 }", "{ \"id\": 7 }"), ("{ \"a\": {{x}} }", "{ \"a\": {{x}} }"),
+    ] { same(with_value(text, "id", "\"\""), want, text) }
+}
+
+@timeout(ms: 10000)
+test "inputs that need each other come to an end" {
+    let s = read("type Query { f(a: A!): Int } input A { b: B! c: B! } input B { a: A! x: E! = TWO } enum E { ONE TWO }")?
+    let out = toggled(s, "", "", 0, "query", ["f"]).get()?
+    assert std.json.Doc.parse(out.variables)?.root().is_object()
+    let fields = std.text.join(["f$i: ${if true { "N1" } else { "" }}!" for i in 0u64..40], " ")
+    let wide = read("type Query { f(a: N0!): Int } input N0 { $fields } input N1 { ${fields.replace("N1", "N2")} } input N2 { ${fields.replace("N1", "N3")} } input N3 { v: Int! }")?
+    assert toggled(wide, "", "", 0, "query", ["f"]).get()?.variables.len() < 100_000
+}

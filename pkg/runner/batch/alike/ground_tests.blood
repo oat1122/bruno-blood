@@ -1,0 +1,121 @@
+// The server with its sockets, a hub and a kit, and one run on them.
+namespace runner.batch.alike
+
+@derive(Copy)
+priv struct Ground { kit: view runner.pipeline.Kit, hub: view request.send.Hub, memory: view std.sync.Mutex<Memory>, port: u16 }
+
+priv fn hear(fd: std.os.Fd) -> Option<str> needs { std.sys.Net } {
+    let rx = std.bytes.Bytes.new()
+    loop {
+        let data = rx.view_of()
+        let head = std.bytes.find(data, 0, data.len, "\r\n\r\n") + 4
+        if head <= data.len {
+            let length = 0u64
+            for row in std.text.from_utf8_lossy(data[..head]).split("\r\n") {
+                if std.text.lower(row).starts_with("content-length:") { length = std.num.parse_u64(row[15..].trim()) ?? 0 }
+            }
+            if data.len >= head + length { return .Some(std.text.from_utf8_lossy(data)) }
+        }
+        let n = std.sys.Net.recv_upto(fd, mut rx, 65_536) ?? return .None
+        if n == 0 { return .None }
+    }
+}
+
+/// Answers come back in another order than their requests, because each waits for a time of its own.
+priv fn attend(listener: std.os.Fd, memory: std.sync.Mutex<Memory>) needs { std.sys.Net, std.sys.Clock } {
+    while true {
+        let .Ok(fd) = try std.sys.Net.accept(listener) else { return }
+        defer std.sys.Net.close_quiet(move fd)
+        while hear(fd) is .Some(text) {
+            let ask = ask_of(text)
+            let wait = std.crypto.sha1("${ask.line} ${std.perf.now_ns()}")[0]
+            let reply = memory.with { mut m => m.open += 1; answer(mut m, ask, std.perf.now_ns()) }
+            let slow = std.bytes.find(ask.line, 0, ask.line.len(), " | X-Slow: ") + 11
+            let nap = if slow < ask.line.len() { (ask.line.byte(slow) - '0').to_u64() * 10_000_000 } else { [0u64, 0, 300_000, 1_000_000, 2_500_000][(wait % 5).to_u64()] }
+            std.sys.Clock.sleep(std.time.nanos(nap))
+            memory.with { mut m => m.open -= 1 }
+            if (try std.sys.Net.send(fd, reply)) is .Err(_) { break }
+        }
+    }
+}
+
+priv fn courier(hub: request.send.Hub) needs {
+    std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, model.contract.Secrets, request.cookie.Cookies
+} {
+    let link = request.send.Link.new()
+    defer link.release()
+    provide { net.r#loop.Tcp, model.contract.Keys.None } { let _ = try request.send.work(hub, link) }
+}
+
+priv const COURIERS: u64 = 16
+
+@inline
+priv fn ground(act: |Ground| -> ()) needs {
+    std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.tasks.Tasks
+    model.contract.Secrets, request.cookie.Cookies
+} fails { std.sys.IoError, script.engine.Failure } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let kit = runner.pipeline.Kit.new()?
+    let memory = std.sync.Mutex.new(Memory {})
+    let hub = request.send.Hub.new(COURIERS)
+    scope {
+        let searches = fork { kit.serve() }
+        let names = fork { request.send.resolve(hub) }
+        let team = [fork { courier(hub) } for _ in 0u64..COURIERS]
+        // Each of them keeps a line open to both names of this server.
+        let hands = [fork { attend(listener, memory) } for _ in 0u64..2 * COURIERS + 1]
+        act(Ground { kit, hub, memory, port })
+        hub.stop()
+        kit.stop()
+        for t in move team { t.join_ok() }
+        names.join_ok()
+        searches.join_ok()
+        for t in move hands { t.cancel() }
+    }
+    hub.release()
+    kit.release()
+    let _ = std.sync.Mutex.into_inner(move memory)
+}
+
+priv layer Noted(log: std.sync.Mutex<Vec<runner.batch.Event>>): runner.batch.Reports {
+    fn emit(move event: runner.batch.Event) { log.with { mut l => l.push(move event) } }
+}
+
+/// A collection, what the server and the jar know before it runs, and how it runs.
+priv struct Trial {
+    suite: runner.plan.Suite
+    options: runner.batch.Options = runner.batch.Options {}
+    habit: Habit = .Keeps
+    /// The jar has the cookie of a session that an earlier run began.
+    signed: bool = false
+    trusted: bool = false
+}
+
+priv struct Tale {
+    summary: runner.batch.Summary
+    events: Vec<runner.batch.Event>
+    heard: Vec<str>
+    cookies: Vec<request.cookie.Cookie>
+}
+
+priv fn walk(g: Ground, trial: Trial, options: runner.batch.Options) -> Tale needs { runner.pipeline.Outside, request.cookie.Cookies, std.tasks.Tasks, std.sys.Clock } {
+    let good: Vec<str> = if trial.signed { ["earlier"] } else { [] }
+    g.memory.with { mut m => m = Memory { habit: trial.habit, good: move good } }
+    request.cookie.Cookies.clear("")
+    if trial.signed { request.cookie.Cookies.keep("http://127.0.0.1:${g.port}/", ["sid=earlier; Path=/"]) }
+    let log = std.sync.Mutex.new(Vec.new<runner.batch.Event>())
+    let summary = through(g, trial, options, log)
+    let heard = g.memory.with { mut m => std.mem.take(mut m.heard) }
+    Tale { summary, events: std.sync.Mutex.into_inner(move log), heard, cookies: request.cookie.Cookies.all() }
+}
+
+priv fn through(g: Ground, trial: Trial, options: runner.batch.Options, log: std.sync.Mutex<Vec<runner.batch.Event>>) -> runner.batch.Summary
+    needs { runner.pipeline.Outside, request.cookie.Cookies, std.tasks.Tasks, std.sys.Clock } {
+    let stop = runner.batch.Stop.new()
+    defer stop.release()
+    provide { request.send.Sends.Live(g.hub), runner.batch.Steps.Scripts(g.kit, .{ time: runner.pipeline.now(), trusted: trial.trusted }), Noted(log) } {
+        runner.batch.run(trial.suite, options, stop)
+    }
+}

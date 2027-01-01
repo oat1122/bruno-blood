@@ -1,0 +1,183 @@
+/// Requests on their lines: how they get on, how their bodies go out and how they get off.
+namespace net.h2
+
+/// Bytes of a body that go into a line before the next request has its turn.
+priv const PIECE: u64 = 16_384
+
+/// Does what a worker asks for.
+priv fn obey(mut c: Carrier, lines: Lines, move order: Order) needs { net.r#loop.Transport, std.sys.Poll, std.sys.Net } {
+    match move order {
+        .Open { waiter, key } => {
+            let i = site_of(mut c, key)
+            c.sites[i].waiting.push(waiter)
+        }
+        .Nudge { seat } => look_after(mut c, lines, seat)
+        .Settled { waiter, key, how } => conclude(mut c, lines, waiter, key, how)
+        .Arrived { waiter, key, place, parcel } => {
+            let i = site_of(mut c, key)
+            forget(mut c.sites[i], waiter)
+            let id = next_token(mut c)
+            if id is .None { id = make_room(mut c) }
+            if id is .Some(token) && net.r#loop.take(mut c.io, token, parcel) {
+                c.roads.push(Road { line: Line.open(token), key: move key, place: move place, heard: std.perf.now_ns() })
+                let last = c.roads.len() - 1
+                board(mut c, lines, last, waiter, true)
+            } else { tell(mut c, lines, waiter.seat, waiter.turn, .Over { end: .Lost }) }
+        }
+    }
+}
+
+/// Closes the line that has rested longest.
+priv fn make_room(mut c: Carrier) -> Option<std.sys.Token> needs { net.r#loop.Transport } {
+    let oldest: Option<u64> = .None
+    for i in 0u64..c.roads.len() {
+        if c.roads[i].line.session.active() > 0 { continue }
+        if oldest is .Some(x) && c.roads[x].idle <= c.roads[i].idle { continue }
+        oldest = .Some(i)
+    }
+    let i = oldest?
+    net.r#loop.Transport.close(mut c.io, c.roads[i].line.id)
+    let _ = c.roads.try_remove(i)
+    next_token(mut c)
+}
+
+/// Starts the request of a worker on a line that has room. `made`: the worker made that line for it.
+priv fn board(mut c: Carrier, lines: Lines, road: u64, w: Waiter, made: bool) {
+    let ask: Option<Ask> = lines.desks[w.seat].with { mut d =>
+        if d.turn == w.turn { std.mem.replace(mut d.ask, .None) } else { .None }
+    }
+    let .Some(ask) = move ask else { return }
+    let Ask { fields, bare } = move ask
+    let from = end_of(c.roads[road].line)
+    match try c.roads[road].line.session.start(w.seat, move fields, bare) {
+        .Ok(stream) => {
+            let to = end_of(c.roads[road].line)
+            c.rides[w.seat] = Ride { turn: w.turn, road: c.roads[road].line.id.raw, stream, ended: bare, parts: [(from, to)] }
+            let before = c.roads[road].carried
+            c.roads[road].carried += 1
+            c.roads[road].idle = 0
+            c.roads[road].noise = 0
+            let place = c.roads[road].place.clone()
+            tell(mut c, lines, w.seat, w.turn, .Riding { place, before, made })
+        }
+        // The server says goodbye at this moment, or the line has no more numbers. Nobody saw the request.
+        .Err(.Disconnected) => {
+            c.roads[road].line.session.leaving = true
+            tell(mut c, lines, w.seat, w.turn, .Over { end: .Unseen(0) })
+        }
+        .Err(.HeadersTooLarge) => tell(mut c, lines, w.seat, w.turn, .Over { end: .Heavy })
+        .Err(why) => tell(mut c, lines, w.seat, w.turn, .Over { end: .Broken(why) })
+    }
+}
+
+/// A worker took part of its answer, has more of its body or does not wait any more.
+priv fn look_after(mut c: Carrier, lines: Lines, seat: u64) {
+    let (turn, eaten) = lines.desks[seat].with { mut d => (d.turn, std.mem.replace(mut d.eaten, 0)) }
+    for i in 0u64..c.sites.len() {
+        let gone = c.sites[i].waiting.any({ w => w.seat == seat && w.turn != turn }) || c.sites[i].diallers.any({ w => w.seat == seat && w.turn != turn })
+        if gone { forget(mut c.sites[i], Waiter { seat, turn }) }
+    }
+    let .Some(road) = road_of(c, c.rides[seat].road) else { return }
+    let stream = c.rides[seat].stream
+    if c.rides[seat].turn != turn {
+        c.roads[road].line.session.cancel(stream, .Cancel)
+        c.rides[seat] = Ride {}
+        // A connection that died without a word looks like this.
+        if std.perf.now_ns() - c.roads[road].heard >= SILENCE {
+            c.roads[road].line.session.knock()
+            c.roads[road].doubt = true
+        }
+        return
+    }
+    c.rides[seat].starved = false
+    c.roads[road].line.session.release(stream, eaten)
+}
+
+/// Moves bodies into the lines, a piece of each in turn, as far as the servers and the connections take them.
+priv fn pump(mut c: Carrier, lines: Lines) {
+    let moved = true
+    while moved {
+        moved = false
+        for seat in 0u64..c.rides.len() { if step(mut c, lines, seat) { moved = true } }
+    }
+}
+
+priv fn step(mut c: Carrier, lines: Lines, seat: u64) -> bool {
+    if c.rides[seat].road == 0 || c.rides[seat].ended || c.rides[seat].enough { return false }
+    let .Some(road) = road_of(c, c.rides[seat].road) else { return false }
+    if c.roads[road].line.waiting() >= WAITING { return false }
+    if c.rides[seat].at == c.rides[seat].up.len() && !c.rides[seat].last { refill(mut c, lines, seat) }
+    let stream = c.rides[seat].stream
+    let at = c.rides[seat].at
+    let left = c.rides[seat].up.len() - at
+    let n = std.num.min(std.num.min(left, PIECE), c.roads[road].line.session.credit(stream))
+    let end = c.rides[seat].last && n == left
+    if n == 0 && !end { return false }
+    let from = end_of(c.roads[road].line)
+    if !c.roads[road].line.session.push(stream, c.rides[seat].up.view_of()[at..at + n], end) {
+        c.roads[road].line.session.cancel(stream, .Cancel)
+        let turn = c.rides[seat].turn
+        c.rides[seat] = Ride {}
+        tell(mut c, lines, seat, turn, .Over { end: .Broken(.Upload) })
+        return false
+    }
+    let to = end_of(c.roads[road].line)
+    c.rides[seat].at = at + n
+    c.rides[seat].ended = end
+    put_in(mut c.rides[seat].parts, from, to)
+    true
+}
+
+/// Notes where more bytes of a request lie. Without another request in between they are one part with the last ones.
+priv fn put_in(mut parts: Vec<(u64, u64)>, from: u64, to: u64) {
+    let last = parts.len().saturating_sub(1)
+    if last < parts.len() && parts[last].1 == from { parts[last].1 = to } else { parts.push((from, to)) }
+}
+
+/// Takes over what the worker has laid out, and lets it lay out more.
+priv fn refill(mut c: Carrier, lines: Lines, seat: u64) {
+    if c.rides[seat].starved { return }
+    let turn = c.rides[seat].turn
+    let empty = std.mem.replace(mut c.rides[seat].up, std.bytes.Bytes.new())
+    empty.clear()
+    let (up, last) = lines.desks[seat].with { mut d =>
+        if d.turn != turn { return (move empty, false) }
+        (std.mem.replace(mut d.up, move empty), d.up_end)
+    }
+    c.rides[seat].starved = up.is_empty() && !last
+    if !up.is_empty() && !last { c.news[seat] = true }
+    c.rides[seat].up = move up
+    c.rides[seat].at = 0
+    c.rides[seat].last = last
+}
+
+/// Counts what has been written of every request, and tells the workers whose whole request has been.
+priv fn report_sent(mut c: Carrier, lines: Lines, road: u64) {
+    let raw = c.roads[road].line.id.raw
+    let written = c.roads[road].line.gone
+    for seat in 0u64..c.rides.len() {
+        if c.rides[seat].road != raw { continue }
+        let count = take_off(mut c.rides[seat].parts, written)
+        if count == 0 { continue }
+        c.rides[seat].gone += count
+        let turn = c.rides[seat].turn
+        lines.desks[seat].with { mut d => if d.turn == turn { d.gone += count } }
+        let bytes = c.rides[seat].gone
+        if c.rides[seat].ended && c.rides[seat].parts.is_empty() { tell(mut c, lines, seat, turn, .Sent { bytes }) }
+    }
+}
+
+/// Takes off the parts what lies before `written`, and gives how many bytes that is.
+priv fn take_off(mut parts: Vec<(u64, u64)>, written: u64) -> u64 {
+    let (count, kept) = (0u64, 0u64)
+    for i in 0u64..parts.len() {
+        let (from, to) = parts[i]
+        let cut = std.num.max(from, std.num.min(written, to))
+        count += cut - from
+        if cut == to { continue }
+        parts[kept] = (cut, to)
+        kept += 1
+    }
+    parts.truncate(kept)
+    count
+}

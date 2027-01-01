@@ -1,0 +1,119 @@
+namespace runner.pipeline
+
+@timeout(ms: 30000)
+test "a cookie predicate removes just the matching path when two cookies share a name" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, model.contract.Files.Fake, request.cookie.Cookies.Memory } {
+        let got = ""
+        town(2) { t =>
+            let at = "http://127.0.0.1:${t.port}/echo"
+            request.cookie.Cookies.keep(at, ["color=blue; Path=/", "color=red; Path=/echo"])
+            let code = "function pre_request() bru.cookies.remove(function(c) return c.path == '/' end) end"
+            let s = reach_out(t, job(t, code))
+            got = "${said_of(s)}${request.cookie.Cookies.header(at)}"
+        }?
+        std.test.assert_eq_str("remaining cookie", got, "color=red")
+    }
+}
+
+@timeout(ms: 30000)
+test "a saved request inherits the caller runtime but leaves request variables local" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, model.contract.Files.Fake, request.cookie.Cookies.Memory } {
+        let got = ""
+        town(2) { t =>
+            place_request(t, "inner", "/inner", "function pre_request() print(bru.getRequestVar('localName')) bru.setVar('result',bru.getVar('shared')) end")
+            place_file("inner.api", "http 1\nurl: http://127.0.0.1:${t.port}/inner\n[vars.pre]\nlocalName: inner\n")
+            let code = "function pre_request() bru.setVar('shared','yes') bru.runRequest('inner') print(bru.getRequestVar('localName'),bru.getVar('result')) end"
+            let j = job(t, code)
+            j.request.pre_vars = [.{ name: "localName", value: "outer" }]
+            got = said_of(reach_out(t, move j))
+        }?
+        std.test.assert_eq_str("scope", got, "inner\nouter\tyes")
+    }
+}
+
+@timeout(ms: 30000)
+test "the VM starts fresh across phases and sends, and has no coroutine library" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, model.contract.Files.Fake, request.cookie.Cookies.Memory } {
+        let got = ""
+        town(2) { t =>
+            let code = "function pre_request() held = bru.sendRequest end function tests() print(type(held), type(coroutine)) held = bru.runRequest end"
+            let first = reach_out(t, job(t, code))
+            let stop = std.sync.Atomic.new(false)
+            let second = reach_with(t, job(t, "function tests() print(type(held)) end"), .{ path: "other.api", time: now(), stop })
+            got = "${said_of(first)}\n${said_of(second)}"
+        }?
+        std.test.assert_eq_str("globals", got, "nil\tnil\nnil")
+    }
+}
+
+@timeout(ms: 30000)
+test "the 16 MiB send limit also applies to a file body" {
+    let got = ""
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, model.contract.Files.Fake, request.cookie.Cookies.Memory } {
+        let dir = std.r#test.TempDir.new_in(std.sys.Fs.resolve("pkg/runner/pipeline")?, "review-upload")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.Fs.write(dir.join("sample.txt")?, Vec.filled<u8>(16_777_217, 'x'))?
+        town(2) { t =>
+            let code = "function pre_request() bru.sendRequest({url='http://127.0.0.1:${t.port}/login',method='POST',body={mode='file',file={src='sample.txt'}}}) end"
+            let j = job(t, code)
+            j.context.root = dir.path()
+            let s = reach_out(t, move j)
+            let rows = heard(t)
+            got = std.text.join([line_after(row, "content-length:") for row in rows if path_of(row) == "/login"], ",")
+            if got.is_empty() { got = said_of(s) }
+        }?
+    }
+    if !got.contains("16 MB") { std.test.assert_eq_str("upload", got, "refused above 16 MB") }
+}
+
+test "untrusted nested request is refused before its own script or cookie access" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, model.contract.Files.Fake, request.cookie.Cookies.Memory } {
+        let got = ""
+        town(2) { t =>
+            let url = "http://127.0.0.1:${t.port}"
+            request.cookie.Cookies.keep(url, ["color=red; Path=/"])
+            place_request(t, "saved", "/saved", "function pre_request() bru.cookies.clear() bru.sendRequest('$url/extra') end")
+            let j = job(t, "function pre_request() local api=setmetatable({}, {__index=bru}) api.runRequest('saved') end")
+            let stop = std.sync.Atomic.new(false)
+            let s = reach_with(t, move j, .{ path: "one.api", stop, time: now() })
+            got = "${heard(t).len()} ${request.cookie.Cookies.header(url)} ${said_of(s)}"
+        }?
+        assert got.starts_with("0 color=red ") && got.contains(script.api.net.UNTRUSTED)
+    }
+}
+
+priv fn send_redirect(listener: std.os.Fd, dest: u16) -> str needs { std.sys.Net } {
+    let .Ok(fd) = try std.sys.Net.accept(listener) else { return "" }
+    defer std.sys.Net.close_quiet(move fd)
+    let first = hear(fd) ?? ""
+    let _ = try std.sys.Net.send(fd, answer(302, "", "Location: http://127.0.0.1:$dest/final\r\nConnection: close\r\n"))
+    first
+}
+
+@timeout(ms: 30000)
+test "a script redirect uses the destination cookie and leaves Basic at the first host" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, model.contract.Files.Fake, request.cookie.Cookies.Memory } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let initial = ""
+        let final = ""
+        town(2) { t =>
+            let dest = t.port
+            let at = "http://localhost:$port"
+            request.cookie.Cookies.keep("$at/", ["color=red; Path=/"])
+            request.cookie.Cookies.keep("http://127.0.0.1:$dest/", ["color=green; Path=/"])
+            let code = "function pre_request() bru.sendRequest({ url='$at/start', auth={username='sample',password='made-up'} }) end"
+            scope {
+                let server = fork { send_redirect(listener, dest) }
+                let s = reach_out(t, job(t, code))
+                initial = server.join_ok()
+                final = std.text.join([w.clone() for w in heard(t) if path_of(w) == "/final"], "")
+                if s.review.outcome.error is .Some(e) { final = e.message.clone() }
+            }
+        }?
+        assert initial.contains("Authorization: Basic ") && line_after(initial, "cookie:") == "color=red"
+        assert line_after(final, "authorization:").is_empty()
+        std.test.assert_eq_str("destination", line_after(final, "cookie:"), "color=green")
+    }
+}

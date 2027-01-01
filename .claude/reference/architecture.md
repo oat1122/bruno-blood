@@ -75,7 +75,7 @@ apps/desktop                apps/cli
 | `model/` | `contract/` service และ event ที่ใช้ข้าม package · ไฟล์ชนิดข้อมูลอยู่ชั้นบน เช่น `auth.blood` |
 | `net/` | `loop/` วงรอ event และสัญญาของการเชื่อมต่อที่ `mac/tls` ทำตาม · `pool/` ใช้การเชื่อมต่อซ้ำ · `h1/` `h2/` `websocket/` `grpc/schema/` `grpc/call/` · `proxy/` · `decode/` คลายบีบอัดและ charset |
 | `store/` | `disk/` เขียนแบบไม่ทิ้งครึ่งทาง · `secret/` · `history/` · `search/` |
-| `script/` | `engine/` · `value/` JSON ↔ Lua · `trace/` เลขบรรทัด · `expect/` · `schema/` · `api/{http,bru,net,libs,grpc}/` คำสั่งใน Lua · `assert/` · `js/` |
+| `script/` | `engine/` · `value/` JSON ↔ Lua · `trace/` เลขบรรทัด · `expect/` · `schema/` · `api/{http,bru,net,libs,grpc}/` คำสั่งใน Lua · `check/` assertion และตัวแปรจากคำตอบ · `js/` |
 | `request/` | `vars/` · `fake/` · `prepare/` · `auth/{basic,sign,ntlm,oauth2}/` · `cookie/` · `redirect/` · `graphql/` · `send/` รวมทุกขั้น |
 | `convert/` | `bru/` `yml/` `bundle/` · `postman/{read,write}/` · `openapi/{read,write,sync}/` · `insomnia/` `curl/` `swagger2/` `wsdl/` · `js/{lua,api,report}/` · `code/` |
 | `collection/` | `format/` · `open/` สแกนและ index · `edit/` สร้าง ย้าย ลบ · `workspace/` · `environment/` · `watch/` · `exchange/{bruno,source,archive}/` นำเข้าและ zip · `discover/` · `git/` |

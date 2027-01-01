@@ -1,0 +1,145 @@
+// Changing files without losing what another program writes at the same moment.
+//
+// When a person saves, two gaps stay open, and `late_writer_tests` shows them. A program that has the old file open can still
+// write to it after the last look, and those bytes go with that file. And where a volume cannot swap, such as FAT, a file that
+// another program saves between the last look and the rename is replaced. What `edit.open` puts right has neither gap: it
+// deletes nothing.
+namespace store.disk
+
+/// How a change to a file ended.
+priv enum Ending {
+    Done
+    /// Another program wrote first, and the file is as it left it.
+    Changed
+    /// The same, but what was in the file could not be put back and is at `place`.
+    Kept { place: str }
+}
+
+/// Writes `content` to a hidden file beside `place` and answers where. `mode` is that of the file it is going to replace. If
+/// `lasting`, it is on stable storage by then.
+priv fn stage(place: str, mode: Option<u16>, content: [u8], lasting: bool) -> str needs { std.sys.Fs, Renames } fails { std.sys.IoError } {
+    let hidden = spare(place)
+    let fd = Renames.open(hidden, std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL)?
+    let written = try {
+        if mode is .Some(bits) { std.sys.set_file_mode(fd, bits.to_u32() % 0o1000)? }
+        std.sys.Fs.write_all(fd, content)?
+        // `Ordered` takes 2 ms less, but not every disk keeps that order, so the new name could last without the bytes.
+        if lasting { std.sys.Fs.sync(fd, .Stable)? } else { Renames.send(fd)? }
+    }
+    std.sys.close_quiet(move fd)
+    if written is .Err(e) {
+        discard(hidden)
+        fail e
+    }
+    hidden
+}
+
+/// A hidden name beside `place` that nothing has.
+priv fn spare(place: str) -> str needs { std.sys.Fs } {
+    let leaf = std.path.file_name(place) ?? ""
+    let (process, number) = std.sys.Fs.temp_seed(leaf)
+    std.os.temp_name_bytes_in(std.path.host_flavor(), std.path.parent(place) ?? "/", leaf, process, number).to_str_lossy()
+}
+
+priv fn discard(hidden: str) needs { Renames } { let _ = try Renames.unlink(hidden) }
+
+priv fn read_at(place: str) -> Vec<u8> needs { std.sys.Fs, Renames } fails { std.sys.IoError } {
+    let fd = Renames.open(place, std.os.O_NONBLOCK)?
+    defer std.sys.close_quiet(move fd)
+    std.sys.Fs.read_regular_bounded_fd(fd, std.sys.MAX_FILE_LEN)?.into_vec()
+}
+
+/// Deletes what was staged as `id`, and not what another program has put there since.
+priv fn discard_own(hidden: str, id: u64) needs { Renames } { if (try Renames.look(hidden)) is .Ok(stat) && stat.inode == id { discard(hidden) } }
+
+/// The content of the file at `place`, or `None` when that is no file that can be read.
+priv fn content_of(place: str) -> Option<Vec<u8>> needs { std.sys.Fs, Renames } {
+    let Result.Ok(bytes) = try read_at(place) else { return .None }
+    .Some(bytes)
+}
+
+priv fn is_gone(place: str) -> bool needs { Renames } { (try Renames.look(place)) is .Err(e) && e.kind is .NotFound }
+
+priv fn holds(place: str, was: [u8]) -> bool needs { std.sys.Fs, Renames } {
+    content_of(place) is .Some(bytes) && std.bytes.eq(bytes, was)
+}
+
+priv fn is_due(place: str, was: [u8], only: Option<model.contract.FileInfo>) -> bool needs { std.sys.Fs, Renames } {
+    if only is .Some(what) && !((try Renames.look(place)) is .Ok(stat) && stat.inode == what.id) { return false }
+    holds(place, was)
+}
+
+/// Gives something a name that nothing has.
+priv fn rename_new(from: str, to: str) needs { Renames } fails { std.sys.IoError } {
+    let .Err(e) = try Renames.place(from, to) else { return }
+    if !unsupported(e) { fail e }
+    // All that such a volume allows is to look first. Where letter case does not count, `a` is already at `A`.
+    let source = Renames.look(from)?
+    if (try Renames.look(to)) is .Ok(target) {
+        let same = target.inode == source.inode && target.dev == source.dev
+        if !same || (source.kind is .File && source.nlink > 1) { fail std.sys.io(.Exists, to) }
+    }
+    Renames.over(from, to)?
+}
+
+/// Moves what was staged to its name, which nothing has.
+priv fn publish(hidden: str, place: str) needs { Renames } fails { std.sys.IoError } {
+    errdefer discard(hidden)
+    rename_new(hidden, place)?
+}
+
+/// Moves what was staged to its name, whatever file has it.
+priv fn publish_over(hidden: str, place: str) needs { Renames } fails { std.sys.IoError } {
+    errdefer discard(hidden)
+    Renames.over(hidden, place)?
+}
+
+/// Puts what was staged, `mine`, in the place of a file that holds `was`, and is `only` when there is one.
+priv fn exchange(hidden: str, place: str, was: [u8], only: Option<model.contract.FileInfo>, move mine: Vec<u8>) -> Ending
+    needs { std.sys.Fs, Renames } fails { std.sys.IoError } {
+    // Where a volume cannot swap, this look is all there is.
+    if !is_due(place, was, only) {
+        discard(hidden)
+        return .Changed
+    }
+    if (try Renames.swap(hidden, place)) is .Err(e) {
+        if !unsupported(e) {
+            discard(hidden)
+            fail e
+        }
+        publish_over(hidden, place)?
+        return .Done
+    }
+    // macOS says that FAT swapped, but it only renamed, so nothing came out.
+    if is_gone(hidden) { return .Done }
+    if is_due(hidden, was, only) {
+        discard(hidden)
+        return .Done
+    }
+    // Another program wrote in between. It gets its file back, as often as something newer than that comes out.
+    for _ in 0..100 {
+        let theirs = content_of(hidden)
+        if (try Renames.swap(hidden, place)) is .Err(_) { return give_back(hidden, place, mine) }
+        if holds(hidden, mine) {
+            discard(hidden)
+            return .Changed
+        }
+        let .Some(bytes) = theirs else { break }
+        mine = bytes
+    }
+    .Kept { place: hidden.clone() }
+}
+
+/// Puts what came out of `place` back, when the swap that should have done it failed. `mine` is what took its place.
+priv fn give_back(hidden: str, place: str, mine: [u8]) -> Ending needs { std.sys.Fs, Renames } {
+    if holds(place, mine) {
+        if (try Renames.over(hidden, place)) is .Ok(_) { return .Changed }
+    } else if (try rename_new(hidden, place)) is .Ok(_) {
+        return .Changed
+    } else if content_of(place) is .Some(_) {
+        // Something newer, which would have replaced what came out.
+        discard(hidden)
+        return .Changed
+    }
+    .Kept { place: hidden.clone() }
+}

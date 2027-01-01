@@ -1,0 +1,184 @@
+namespace request.send
+
+priv const OFFER: str = "WWW-Authenticate: Negotiate, NTLM\r\n"
+priv const DENIED: str = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: NTLM\r\nContent-Length: 0\r\n\r\n"
+priv const NONCE: str = "0123456789abcdef"
+
+priv fn challenge_line() -> str {
+    let bytes = std.enc.hex_decode_vec("4e544c4d5353500002000000000000003000000001008800${NONCE}0000000000000000040004003000000000000000") ?? []
+    "WWW-Authenticate: NTLM ${std.enc.base64_str(bytes, .Standard)}\r\n"
+}
+
+// MS-NLMP 4.2.4 gives the response key for User, Domain, Password.
+priv fn verify_proof(request: [u8]) -> str {
+    let value = ""
+    for h in written(request) { if h.name == "Authorization" { value = h.value.clone() } }
+    if !value.starts_with("NTLM ") { return DENIED }
+    let data = std.enc.base64_decode_vec(value[5..], .Standard) ?? []
+    if data.len() < 64 || !std.bytes.starts_with(data, "NTLMSSP\0") || std.bytes.load_u32_le(data, 8) != 3 { return DENIED }
+    let start = std.bytes.load_u32_le(data, 24).to_u64()
+    let end = start + std.bytes.load_u16_le(data, 20).to_u64()
+    if end > data.len() || end < start + 52 { return DENIED }
+    let key = std.enc.hex_decode_vec("0c868a403bfd7a93a3001ef22ef02e3f") ?? []
+    let inner = Vec.filled(64, 0x36u8)
+    let outer = Vec.filled(64, 0x5cu8)
+    for i in 0u64..key.len() {
+        inner[i] = key[i] ^ 0x36
+        outer[i] = key[i] ^ 0x5c
+    }
+    inner.push_bytes(std.enc.hex_decode_vec(NONCE) ?? [])
+    inner.push_bytes(data.view_of()[start + 16..end])
+    outer.push_bytes(std.crypto.md5(inner))
+    if std.crypto.ct_eq(std.crypto.md5(outer), data.view_of()[start..start + 16]) { OK } else { DENIED }
+}
+
+priv fn ntlm_job(s: Stage, user: str, password: str) -> Job {
+    let j = Job { request: asking(s, "/private") }
+    j.request.settings.http_version = .Http2
+    j.request.settings.timeout = .Millis(3000)
+    j.request.method = .Post
+    j.request.body = model.Body { mode: .Json, json: "{\"item\":42}" }
+    j.context.collection.defaults.auth = .{ mode: .Ntlm, ntlm: .{ username: user.clone(), password: .Plain(password.clone()) } }
+    j
+}
+
+priv fn handshake() -> Vec<Vec<Act>> {
+    [reply("401 Unauthorized", OFFER, ""), reply("401 Unauthorized", challenge_line(), ""), [.VerifyNtlm]]
+}
+
+test "NTLMv2 checks the proof on one HTTP/1.1 socket, sends the POST once and reuses the signed-in connection" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let steps = handshake()
+        steps.push([.Say(OK.clone())])
+        let status: Vec<u16> = []
+        let timeline = ""
+        let heard = stage(1, Script { connections: [steps] }, { s =>
+            for name in ["Domain\\User", "User@Domain"] {
+                let result = whole_send(s, ntlm_job(s, name, "Password"))
+                status.push(answer_of(result).head.status)
+                timeline.push(shown(result))
+            }
+        })?
+        assert status.len() == 2 && status[0] == 200 && status[1] == 200
+        assert heard.len() == 4 && !heard[0].contains("Authorization")
+        assert heard[1].contains("Authorization: NTLM TlRMTVNTUAAB")
+        assert heard[2].contains("Authorization: NTLM TlRMTVNTUAAD")
+        assert !heard[3].contains("Authorization")
+        for i in 0u64..4 {
+            assert heard[i].contains(" /private HTTP/1.1")
+            assert heard[i].ends_with("{\"item\":42}") == (i >= 2)
+            assert heard[i].starts_with("POST ") == (i >= 2)
+        }
+        for word in ["Password", "Domain", "TlRMTV", "User@", "0c868a40"] { assert !timeline.contains(word) }
+    }
+}
+
+test "NTLMv2 wrong password cannot reuse another account's socket and a final 401 is shown once" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let status: Vec<u16> = []
+        let first = handshake()
+        first.push([.Say(OK.clone())])
+        let heard = stage(1, Script { connections: [first, handshake()] }, { s =>
+            for password in ["Password", "Wrong"] {
+                let (events, _) = whole_events(s, ntlm_job(s, "User@Domain", password))
+                for event in events { if event is .Headers(h) { status.push(h.status) } }
+            }
+        })?
+        assert heard.len() == 6
+        assert status.len() == 2 && status[0] == 200 && status[1] == 401
+    }
+}
+
+test "NTLMv2 restarts after a closed challenge and never posts twice" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let closed: Vec<Vec<Act>> = [reply("401 Unauthorized", OFFER, ""), reply("401 Unauthorized", "Connection: close\r\n${challenge_line()}", "")]
+        let code = 0u16
+        let heard = stage(1, Script { connections: [closed, handshake()] }, { s =>
+            code = answer_of(whole_send(s, ntlm_job(s, "User@Domain", "Password"))).head.status
+        })?
+        assert code == 200 && heard.len() == 5
+        assert !heard[2].contains("Authorization") && heard.count({ h => h.starts_with("POST ") }) == 1
+    }
+}
+
+test "NTLMv2 stays at the first origin across redirects, even with forward_auth enabled" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let away = "Location: http://localhost:PORT/away\r\n"
+        let script = Script { connections: [
+            [reply("401 Unauthorized", OFFER, ""), reply("401 Unauthorized", challenge_line(), ""), reply("302 Found", away, "")]
+            [reply("401 Unauthorized", OFFER, "other")]
+        ] }
+        let code = 0u16
+        let heard = stage(1, script, { s =>
+            let j = ntlm_job(s, "User@Domain", "Password")
+            j.request.settings.forward_auth = true
+            code = answer_of(whole_send(s, move j)).head.status
+        })?
+        assert code == 401 && heard.len() == 4
+        assert heard[3].starts_with("GET /away ") && !heard[3].contains("Authorization")
+    }
+}
+
+test "NTLMv2 does not retry after a POST accepted without a reply" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let steps = handshake()
+        steps[2] = []
+        let failed = false
+        let heard = stage(1, Script { connections: [steps, handshake()] }, { s =>
+            failed = failure_of(whole_send(s, ntlm_job(s, "User@Domain", "Password"))).kind is .Closed
+        })?
+        assert failed && heard.len() == 3 && heard[2].ends_with("{\"item\":42}")
+    }
+}
+
+test "NTLMv2 refuses a legacy challenge before the POST and hides short names and passwords" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let old = std.enc.hex_decode_vec("4e544c4d53535000020000000000000020000000010200000123456789abcdef")?
+        let token = std.enc.base64_str(old, .Standard)
+        let script = Script { connections: [[reply("401 Unauthorized", OFFER, ""), reply("401 Unauthorized", "WWW-Authenticate: NTLM $token\r\n", "ann abc $token")]] }
+        let detail = ""
+        let timeline = ""
+        let heard = stage(1, script, { s =>
+            let done = whole_send(s, ntlm_job(s, "ann", "abc"))
+            detail = failure_of(done).detail.clone()
+            timeline = shown(done)
+        })?
+        assert heard.len() == 2 && detail.contains("NTLMv1 and LM")
+        assert !timeline.contains("ann") && !timeline.contains("abc") && !timeline.contains(token)
+    }
+}
+
+test "NTLMv2 resolves the nearest folder account, variables and stored password before sending" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let code = 0u16
+        let discovered = false
+        let heard = stage(1, Script { connections: [handshake()] }, { s =>
+            let j = ntlm_job(s, "other", "wrong")
+            let folder = model.Folder {}
+            folder.defaults.auth = .{ mode: .Ntlm, ntlm: .{ username: "{{login}}", domain: "{{org}}", password: .Stored("pass") } }
+            folder.defaults.pre_vars = [variable("login", "User"), variable("org", "Domain")]
+            j.context.folders.push(move folder)
+            let inputs = j.inputs()
+            discovered = inputs.lacking.len() == 1 && inputs.lacking[0].name == "pass" && inputs.uses.len() == 2
+            j.secrets.push((model.contract.SecretKey { folder: "", name: "pass" }, model.Secret.new("Password")))
+            j.sealed = true
+            code = answer_of(whole_send(s, move j)).head.status
+        })?
+        assert discovered && code == 200 && heard.len() == 3
+    }
+}
+
+test "NTLMv2 answers a fresh challenge after a same-site redirect without forwarding the old proof" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let steps = handshake()
+        steps[2] = reply("302 Found", "Location: /next\r\n", "")
+        steps.append_move(handshake())
+        let code = 0u16
+        let heard = stage(1, Script { connections: [steps] }, { s =>
+            code = answer_of(whole_send(s, ntlm_job(s, "User@Domain", "Password"))).head.status
+        })?
+        assert code == 200 && heard.len() == 6
+        assert heard[3].starts_with("GET /next ") && !heard[3].contains("Authorization")
+        assert heard[4].contains("NTLM TlRMTVNTUAAB") && heard[5].contains("NTLM TlRMTVNTUAAD")
+    }
+}

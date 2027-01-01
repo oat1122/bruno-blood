@@ -1,0 +1,118 @@
+/// The tabs of the app and a run sign in with the same token of OAuth 2.0. What one of them renews has to serve the other.
+namespace desktop.runner
+
+/// A token server that takes every refresh token once, and an address that takes the newest token only.
+@derive(Copy)
+priv struct Issuer { turn: u64 = 1, refused: u64 = 0 }
+
+priv fn issued(mut s: Issuer, text: str) -> str {
+    if !text.starts_with("POST /token ") { return page(if text.contains("Bearer made-up-access-${s.turn}\r\n") { 200 } else { 401 }, "", "") }
+    let json = "Content-Type: application/json\r\n"
+    if !text.contains("refresh_token=made-up-renew-${s.turn}") {
+        s.refused += 1
+        return page(400, json, "{\"error\":\"invalid_grant\"}")
+    }
+    s.turn += 1
+    page(200, json, "{\"access_token\":\"made-up-access-${s.turn}\",\"refresh_token\":\"made-up-renew-${s.turn}\",\"expires_in\":1}")
+}
+
+priv fn heard_whole(text: str) -> bool {
+    let .Ok(end) = try text.find("\r\n\r\n") else { return false }
+    let length = 0u64
+    for row in text[..end].clone().split("\r\n") {
+        if std.text.lower(row).starts_with("content-length:") { length = std.num.parse_u64(row[15..].trim()) ?? 0 }
+    }
+    text.len() >= end + 4 + length
+}
+
+priv fn issue(listener: std.os.Fd, issuer: std.sync.Mutex<Issuer>) needs { std.sys.Net } {
+    while true {
+        let .Ok(fd) = try std.sys.Net.accept(listener) else { return }
+        defer std.sys.Net.close_quiet(move fd)
+        loop {
+            let rx = std.bytes.Bytes.new()
+            let text = ""
+            while !heard_whole(text) {
+                let .Ok(n) = try std.sys.Net.recv_upto(fd, mut rx, 8192) else { break }
+                if n == 0 { break }
+                text = std.text.from_utf8_lossy(rx.view_of())
+            }
+            if !heard_whole(text) { break }
+            let answer = issuer.with { mut s => issued(mut s, text) }
+            if (try std.sys.Net.send(fd, answer)) is .Err(_) { break }
+        }
+    }
+}
+
+priv fn signed(port: u16) -> runner.plan.Suite {
+    let suite = asked_of(port, port, ["api"])
+    suite.context.root = "/fixture"
+    suite.context.collection.defaults.auth = .{ mode: .Oauth2, oauth2: .{
+        grant: .AuthorizationCode, authorization_url: "http://127.0.0.1:$port/login", token_url: "http://127.0.0.1:$port/token", client_id: "app", auto_refresh: true
+    } }
+    suite.entries[0].request.auth = .{ mode: .Inherit }
+    suite
+}
+
+/// Puts the first token where a sign-in with the browser would have left it.
+priv fn signed_in_before(suite: runner.plan.Suite) needs { model.contract.Secrets, std.sys.Clock, std.r#test.Asserts } {
+    let scope = request.vars.Scope {}
+    let plan = request.auth.oauth2.named(suite.context.collection.defaults.auth.oauth2, mut scope)
+    let token = request.auth.oauth2.Token { asked_at: std.time.wall_ns() / 1_000_000, fields: [
+        .{ name: "access_token", value: "made-up-access-1" }, .{ name: "refresh_token", value: "made-up-renew-1" }, .{ name: "expires_in", value: "1" }
+    ] }
+    assert (try model.contract.Secrets.put(request.auth.oauth2.slot(plan, "/fixture"), token.pack())) is .Ok(_)
+}
+
+priv fn single(hub: request.send.Hub, move job: request.send.Job) -> str {
+    provide { request.send.Sends.Live(hub) } {
+        let of = job.request.id
+        let result = request.send.collect(of, request.send.Sends.send(move job))
+        match result.outcome { .Answered(a) => "${a.head.status}", .Failed(f) => f.detail.clone(), .Skipped => "skipped" }
+    }
+}
+
+priv fn emptied(move issuer: std.sync.Mutex<Issuer>) { let _ = issuer.into_inner() }
+
+/// Sends one request from a tab, waits until its token is over, lets a run go in between when `run` says so, and sends it again.
+priv fn day(run: bool) -> str needs {
+    mac.tls.System, model.contract.Files, model.contract.Secrets, request.cookie.Cookies, std.r#test.Asserts
+    std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Dns, std.sys.Random, std.sys.Clock, std.tasks.Tasks
+} fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let issuer = std.sync.Mutex.new<Issuer>(Issuer {})
+    defer emptied(move issuer)
+    let hub = request.send.Hub.new(2)
+    defer hub.release()
+    let told: Vec<str> = []
+    signed_in_before(signed(port))
+    scope {
+        let servers = [fork { issue(listener, issuer) } for _ in 0u64..8]
+        let names = fork { request.send.resolve(hub) }
+        let couriers = [fork { courier(hub) } for _ in 0u64..2]
+        told.push("tab ${single(hub, signed(port).job(0, []))}")
+        std.sys.Clock.sleep(std.time.nanos(1_100_000_000))
+        if run {
+            told.push("run ${marks(played(signed(port), .{}, 0).page, false)}")
+            std.sys.Clock.sleep(std.time.nanos(1_100_000_000))
+        }
+        told.push("tab ${single(hub, signed(port).job(0, []))}")
+        hub.stop()
+        for t in move couriers { t.join_ok() }
+        names.join_ok()
+        for t in move servers { t.cancel() }
+    }
+    std.text.join(told, ", ")
+}
+
+@timeout(ms: 60000)
+test "after a run has renewed the token of OAuth 2.0, a tab can go on with it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Files.Fake, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, std.os.Libc } {
+        provide { std.Unsafe } { provide { mac.tls.System } {
+            std.test.assert_eq_str("without a run", day(false)?, "tab 200, tab 200")
+            std.test.assert_eq_str("with a run", day(true)?, "tab 200, run 200 passed, tab 200")
+        } }
+    }
+}

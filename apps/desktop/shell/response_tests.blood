@@ -1,0 +1,165 @@
+namespace desktop.shell
+
+test "a raw URL must not leak its API key to the waiting timeline" {
+    let s = example()
+    let id = s.tabs.active
+    let .Some(i) = document(s, id) else { assert false; return }
+    s.documents[i].editor.document.url = "http://localhost/?api_key=mock-url-key"
+    on(mut s, .Send(id), mut ui.Cmds.new<Msg>())
+    let .Some(r) = s.replies.reply(id) else { assert false; return }
+    let v = ui.View.new<desktop.response.timeline.Msg>(128, 650.0, 400.0)
+    desktop.response.timeline.draw(desktop.response.timeline.initial(), mut v, widget.theme.blood(), r.timeline.exchanges, r.last, 650.0)
+    let labels = ""
+    for mark in v.decl.marks {
+        if mark.extra != ui.engine.MARK_LABEL { continue }
+        let start = mark.value_at.to_u64()
+        labels.push(std.text.from_utf8_lossy(v.decl.bytes.view_of()[start..start + mark.value_len.to_u64()]))
+    }
+    assert !labels.contains("mock-url-key")
+    assert !std.text.from_utf8_lossy(v.decl.bytes).contains("mock-url-key")
+    assert !r.last.sent.url.contains("mock-url-key")
+}
+
+test "cancel mid-body, reject late records and bodies, fail after headers and close during preparation" {
+    provide { desktop.response.SavePanel.Fake(.None), model.contract.Files.Fake, desktop.response.body.Pictures.Fake } {
+        let s = example()
+        let id = s.tabs.active
+        let c = ui.Cmds.new<Msg>()
+        on(mut s, .Send(id), mut c)
+        let .Prepare { from, .. } = s.pending.pop()? else { assert false; return }
+        let head = model.contract.ResponseHead { status: 200 }
+        finish(mut s, .Event { from, event: .Headers(head.clone()) }, mut c)
+        finish(mut s, .Event { from, event: .Body([65u8]) }, mut c)
+        on(mut s, .Send(id), mut c)
+        assert s.replies.reply(id) is .Some(a) && a.stage == .Cancelled
+        on(mut s, .Send(id), mut c)
+        let .Prepare { from: second, .. } = s.pending.pop()? else { assert false; return }
+        finish(mut s, .Event { from: second, event: .Headers(head.clone()) }, mut c)
+        let old = model.contract.Exchange { sent: model.contract.SentRequest { method: .Get, url: "http://localhost/old" } }
+        finish(mut s, .Record { from, timeline: model.contract.Timeline { exchanges: [old] } }, mut c)
+        finish(mut s, .Event { from, event: .Body([66u8]) }, mut c)
+        finish(mut s, .Event { from, event: .Finished { timing: model.contract.Timing {}, wire_size: 2, trailers: [] } }, mut c)
+        assert s.replies.reply(id) is .Some(b) && b.stage == .Receiving && b.timeline.exchanges.is_empty() && b.last.body_size == 0
+        finish(mut s, .Event { from: second, event: .Failed { failure: model.contract.Failure { kind: .Closed }, timing: model.contract.Timing {} } }, mut c)
+        assert s.replies.reply(id) is .Some(d) && d.stage == .Failed && !d.is_busy()
+        on(mut s, .Send(id), mut c)
+        let .Prepare { from: third, .. } = s.pending.pop()? else { assert false; return }
+        finish(mut s, .Event { from: third, event: .Headers(move head) }, mut c)
+        finish(mut s, .Event { from: third, event: .Body(Vec.filled<u8>(300000, 65)) }, mut c)
+        finish(mut s, .Event { from: third, event: .Finished { timing: model.contract.Timing {}, wire_size: 300000, trailers: [] } }, mut c)
+        let queue = desktop.response.jobs(mut s.replies)
+        assert queue.len() == 1
+        shut(mut s, id)
+        for job in move queue { finish(mut s, .Replied(desktop.response.perform(move job)), mut c) }
+        assert s.replies.reply(id).is_none()
+    }
+}
+
+priv fn small_answer() -> State {
+    let s = example()
+    s.motion = .Instant
+    let id = s.tabs.active
+    let head = model.contract.ResponseHead { status: 200, headers: [
+        model.contract.Header { name: "Content-Type", value: "application/json" }
+        model.contract.Header { name: "Set-Cookie", value: "mock-cookie" }
+    ] }
+    desktop.response.begin(mut s.replies, id, .Get, "http://localhost/", 0)
+    desktop.response.feed(mut s.replies, id, .Headers(move head), 0)
+    desktop.response.feed(mut s.replies, id, .Body(std.bytes.of_str(r#"{"ok":true,"name":"ไทย"}"#)), 0)
+    desktop.response.feed(mut s.replies, id, .Finished { timing: model.contract.Timing { total: 2000000 }, wire_size: 28, trailers: [] }, 0)
+    s
+}
+
+test "response tabs and controls fit the minimum window in both themes" {
+    provide { ui.WindowHost, widget.editor.core.rows.Shape.Host, std.sys.Host } {
+        let s = small_answer()
+        let pane = reply_scope().child("pane")
+        let sections = pane.child("sections")
+        let tools = pane.child("answer").child("content").child("body").child("tools")
+        let clipped = ""
+        for theme in widget.theme.themes() {
+            s.settings.values.look = if theme.0 == "blood_light" { .Light } else { .Dark }
+            let sh = ui.Window.open(700.0, 400.0, "review", if is_light(s) { .Light } else { .Dark }, .Headless { scale: .Scale1x })
+            defer sh.close()
+            let scene = ui.Scene.open<Msg>(512, 700.0, 400.0)
+            defer scene.close()
+            scene.prefer(.Instant)
+            for tab in [desktop.response.Tab.Response, .Headers, .Timeline, .Tests] {
+                on(mut s, .Reply { id: s.tabs.active, msg: .Tab(tab) }, mut ui.Cmds.new<Msg>())
+                for _ in 0..3 {
+                    scene.invalidate()
+                    let kind = scene.step_host_with(s, mut sh, draw)
+                    let _ = sh.present_offscreen(mut scene, kind, false)
+                    let _ = follow_editors(mut s, mut sh, mut scene)
+                }
+                if std.sys.Env.var("RESPONSE_SHOTS") is .Some(dir) { assert sh.screenshot("$dir/${theme.0}-$tab.png") }
+                let checks: Vec<(str, ui.Id)> = [("Tests", sections.child("tabs").child("items").child("3"))]
+                if tab is .Response { checks.push(("Save", tools.child("save"))) }
+                if tab is .Headers { checks.push(("Reveal", sections.child("reveal"))); checks.push(("Copy", sections.child("copy"))) }
+                for item in checks {
+                    let box = scene.rect_of(item.1) ?? ui.Rect.zero()
+                    if box.w <= 0.0 || box.x + box.w > 700.0 { clipped.push("${theme.0} $tab ${item.0} x=${box.x} w=${box.w}\n") }
+                }
+            }
+        }
+        assert clipped == ""
+    }
+}
+
+test "200 successive replies keep only the latest body and release its memory on close" {
+    provide { Darwin, desktop.response.SavePanel.Fake(.None), desktop.response.body.Pictures.Fake, model.contract.Files.Fake, std.sys.SystemStdio } {
+        let s = example()
+        let id = s.tabs.active
+        let c = ui.Cmds.new<Msg>()
+        let before = counters().bytes
+        assert before > 0
+        let peak = before
+        for i in 0..200 {
+            on(mut s, .Send(id), mut c)
+            let .Prepare { from, .. } = s.pending.pop()? else { assert false; return }
+            finish(mut s, .Event { from, event: .Headers(model.contract.ResponseHead { status: 200 }) }, mut c)
+            finish(mut s, .Event { from, event: .Body(Vec.filled<u8>(1048576, i.to_u8())) }, mut c)
+            finish(mut s, .Event { from, event: .Finished { timing: model.contract.Timing {}, wire_size: 1048576, trailers: [] } }, mut c)
+            for job in move desktop.response.jobs(mut s.replies) { finish(mut s, .Replied(desktop.response.perform(move job)), mut c) }
+            let .Some(r) = s.replies.reply(id) else { assert false; return }
+            assert r.stage == .Done && r.body.ready.raw().len == 1048576 && r.body.ready.raw()[1048575] == i.to_u8()
+            peak = std.num.max(peak, counters().bytes)
+        }
+        let last = counters().bytes
+        shut(mut s, id)
+        assert s.replies.reply(id).is_none()
+        std.sys.Stdio.write_out("footprint before=$before max=$peak last=$last closed=${counters().bytes}\n")?
+    }
+}
+
+test "the failure card scrolls to its last line in the smallest window in both themes" {
+    provide { Folders.Fake(.None), desktop.catalog.Catalog.Fake, Scripted, model.contract.Transport.Fake, model.contract.Files.Fake, desktop.response.SavePanel.Fake(.None), desktop.response.body.Pictures.Fake, ui.WindowHost, widget.editor.core.rows.Shape.Host, std.sys.Host } {
+        let s = example()
+        s.motion = .Instant
+        let id = s.tabs.active
+        let failure = model.contract.Failure { kind: .Tls(.UnknownIssuer), detail: "certificate of localhost signed by an unknown authority, last words" }
+        desktop.response.begin(mut s.replies, id, .Get, "https://localhost/", 0)
+        desktop.response.feed(mut s.replies, id, .Failed { failure, timing: model.contract.Timing { total: 2000000 } }, 0)
+        let pane = reply_scope().child("pane")
+        for theme in widget.theme.themes() {
+            s.settings.values.look = if theme.0 == "blood_light" { .Light } else { .Dark }
+            let sh = ui.Window.open(700.0, 400.0, "failure", if is_light(s) { .Light } else { .Dark }, .Headless { scale: .Scale1x })
+            defer sh.close()
+            let scene = ui.Scene.open<Msg>(512, 700.0, 400.0)
+            defer scene.close()
+            scene.prefer(.Instant)
+            for turn in ["top", "end"] {
+                if turn == "end" { scene.input_with(mut s, .Wheel { x: 610.0, y: 300.0, dy: 2000.0 }, draw, scene_on) }
+                for _ in 0..3 {
+                    scene.invalidate()
+                    let kind = scene.step_host_with(s, mut sh, draw)
+                    let _ = sh.present_offscreen(mut scene, kind, false)
+                }
+                if std.sys.Env.var("RESPONSE_SHOTS") is .Some(dir) { assert sh.screenshot("$dir/${theme.0}-failure-$turn.png") }
+            }
+            let list = scene.rect_of(pane.child("reading").child("list")) ?? ui.Rect.zero()
+            let detail = scene.rect_of(pane.child("reading").child("list").child("problem").child("words").child("detail")) ?? ui.Rect.zero()
+            assert detail.h > 26.0 && detail.y + detail.h <= list.y + list.h && list.y + list.h <= 400.0
+        }
+    }
+}

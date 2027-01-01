@@ -1,0 +1,101 @@
+/// The headers of a request the way RFC 9113 wants them.
+namespace net.h2
+
+/// What a person can type that belongs to one HTTP/1.1 connection and has no place on a shared one.
+priv fn is_hop(name: [u8]) -> bool {
+    ["connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade", "http2-settings"].any { x => std.bytes.eq(name, x) }
+}
+
+/// The names in `Connection`: those headers belong to the connection too.
+priv fn named_hops(r: net.h1.Request) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for h in r.headers {
+        if !is_text(h.name, "connection") { continue }
+        for part in std.text.from_utf8_lossy(h.value).split(",") { out.push(lower(std.bytes.trim_ascii(std.bytes.of_str(part)))) }
+    }
+    out
+}
+
+/// The header list of one request.
+pub struct Head {
+    pub fields: Vec<http.H2Field>
+    /// Names that were left out, as they were typed.
+    pub left_out: Vec<str> = []
+    /// Whether the server is asked before the body goes out.
+    pub expect: bool = false
+    /// The length the request announces.
+    pub length: Option<u64> = .None
+}
+
+/// Whether HTTP/2 can carry the request at all. `CONNECT` means something else there.
+pub fn can_carry(r: net.h1.Request) -> bool { r.method != "CONNECT" }
+
+/// Translates a request: names in small letters, `Host` as `:authority`, and nothing that belongs to HTTP/1.1 only.
+pub fn head(r: net.h1.Request) -> Head fails { net.h1.Fault } {
+    net.h1.approve(r)?
+    let out = Head { fields: [] }
+    let authority = net.h1.authority(r.key)
+    let rest: Vec<http.H2Field> = []
+    let hops = named_hops(r)
+    for h in r.headers {
+        let name = lower(h.name)
+        let value = std.bytes.trim_ascii(h.value)
+        if std.bytes.eq(name, "host") {
+            authority = value.to_str() ?? fail .Request
+            continue
+        }
+        // `TE: trailers` is the one that may stay.
+        let gone = if std.bytes.eq(name, "te") { !is_text(value, "trailers") } else { is_hop(name) || hops.any({ x => std.bytes.eq(name, x) }) }
+        if gone {
+            out.left_out.push(h.name.to_str() ?? "")
+            continue
+        }
+        if std.bytes.eq(name, "expect") && is_text(value, "100-continue") { out.expect = true }
+        if std.bytes.eq(name, "content-length") {
+            // The machine takes the length once. `approve` has seen that they agree.
+            if out.length is .Some(_) { continue }
+            out.length = .Some(std.num.parse_u64(value.to_str() ?? "") ?? fail .Request)
+        }
+        rest.push(field(name, value))
+    }
+    let size = if r.body is .Memory(data) { data.len } else { 0u64 }
+    let body = r.body is .Memory(_) || r.method == "POST" || r.method == "PUT" || r.method == "PATCH"
+    if out.length is .None && body && !(r.body is .Chunks) {
+        out.length = .Some(size)
+        rest.push(field(b"content-length", "$size"))
+    }
+    if size == 0 && !(r.body is .Chunks) { out.expect = false }
+    let scheme = if r.key.scheme is .Https { "https" } else { "http" }
+    let path = if r.target.is_empty() { "/" } else { r.target.clone() }
+    for (name, value) in [(":method", r.method.clone()), (":scheme", scheme), (":authority", authority), (":path", path)] {
+        out.fields.push(field(std.bytes.of_str(name), value))
+    }
+    out.fields.append_move(move rest)
+    out
+}
+
+/// The headers of `r` as HTTP/2 carries them, without the ones that only repeat its method and address, and the names
+/// that are left out. For a person to read.
+pub fn shown(r: net.h1.Request) -> (Vec<(str, str)>, Vec<str>) {
+    let h = head(r) ?? return ([], [])
+    let lines: Vec<(str, str)> = []
+    for f in h.fields {
+        if [":method", ":scheme", ":path"].any({ x => f.named(x) }) { continue }
+        lines.push((std.text.from_utf8_lossy(f.name.view_of()), std.text.from_utf8_lossy(f.value.view_of())))
+    }
+    (lines, h.left_out.clone())
+}
+
+/// What must never stay in the table of a proxy on the way.
+priv fn field(name: Vec<u8>, value: [u8]) -> http.H2Field {
+    let secret = ["authorization", "proxy-authorization", "cookie"].any { x => std.bytes.eq(name, x) }
+    http.H2Field { name: name.clone(), value: value.to_vec(), never_index: secret }
+}
+
+priv fn lower(name: [u8]) -> Vec<u8> {
+    let out = name.to_vec()
+    for b in mut out { if b >= 'A' && b <= 'Z' { b += 32 } }
+    out
+}
+
+priv fn is_text(value: [u8], text: str) -> bool { std.bytes.eq(lower(value), text) }

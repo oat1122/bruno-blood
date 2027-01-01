@@ -1,0 +1,102 @@
+/// What a server can make the jar cost, and which cookies stay when there are too many.
+namespace request.cookie
+
+test "a domain of nothing but dots is refused and costs next to nothing" {
+    let began = std.perf.now_ns()
+    for count in [1u64, 2, 10, 1000, 1500, 2000, 2500, 3000, 3500, 4000, 5000, 6000, 8000, 10_000, 15_000, 20_000, 30_000, 40_000, 60_000] {
+        let dots = ".".repeat(count)
+        for domain in ["co.uk$dots", "$dots", "uk$dots", "${dots}co.uk", "co${dots}uk", "test$dots"] {
+            assert after("https://a.test/", ["a=1; Domain=$domain"]).all { c => c.host_only }
+        }
+    }
+    assert (std.perf.now_ns() - began) / 1_000_000 < 1000
+}
+
+@timeout(ms: 300000)
+test "a server that sets thousands of new cookies with every answer does not slow every send down" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, Cookies.Memory } {
+        let slowest = 0u64
+        // As many answers as one send with the five redirects it may follow gets.
+        for round in 0u64..6 {
+            let lines = ["c$round.$i=" for i in 0u64..3000]
+            let began = std.perf.now_ns()
+            Cookies.keep("http://a.test/", lines)
+            slowest = std.num.max(slowest, (std.perf.now_ns() - began) / 1_000_000)
+            assert Cookies.header("http://b.test/") == ""
+        }
+        assert slowest < 50
+    }
+}
+
+priv fn names(jar: Vec<Cookie>) -> Vec<str> { [c.name.clone() for c in jar] }
+
+priv fn at(url: str) -> Place { place(url) ?? Place { host: "", path: "", trusted: false } }
+
+test "of one site the 180 cookies used last stay, and those that have expired go first" {
+    let jar = Shelves {}
+    let home = at("https://www.a.test/")
+    jar.keep(home, ["short=1; Max-Age=5"], NOW)
+    for i in 0u64..179 { jar.keep(home, ["c$i=1; Path=/$i; Domain=a.test"], NOW + 1 + i.to_i64()) }
+    assert jar.all(NOW + 500).len() == 180
+    // Sent just now, so the second oldest goes when the third new one comes.
+    assert jar.line(at("https://shop.a.test/0"), NOW + 1000) == "c0=1"
+    jar.keep(home, ["new=1"], NOW + 5_000)
+    assert jar.all(NOW + 5_000).len() == 180 && names(jar.all(NOW + 5_000))[..3] == ["c0", "c1", "c2"]
+    jar.keep(at("https://deep.www.a.test/"), ["newer=1"], NOW + 5_001)
+    assert jar.all(NOW + 5_001).len() == 180 && names(jar.all(NOW + 5_001))[..3] == ["c0", "c2", "c3"]
+    // One that takes the place of another needs no room.
+    jar.keep(home, ["c2=2; Path=/2; Domain=a.test"], NOW + 5_002)
+    jar.keep(home, ["newest=1"], NOW + 5_003)
+    assert names(jar.all(NOW + 5_003))[..3] == ["c0", "c2", "c4"]
+}
+
+test "of all sites together 3300 cookies stay" {
+    let jar = Shelves {}
+    for site in 0u64..20 { jar.keep(at("https://s$site.test/"), ["c$i=1" for i in 0u64..170], NOW + site.to_i64()) }
+    assert jar.count == 3300 && jar.all(NOW).len() == 3300
+    assert jar.line(at("https://s0.test/"), NOW).split("; ").len() == 70
+    jar.keep(at("https://other.test/"), ["one=1", "two=2"], NOW + 100)
+    let all = jar.all(NOW)
+    // The first site was sent at the time the second was set, so of both the same number may go, but no more than two.
+    assert all.len() == 3300 && all.count({ c => c.domain == "other.test" }) == 2 && all.count({ c => c.domain == "s19.test" }) == 170
+    jar.keep(at("https://big.test/"), ["c$i=1" for i in 0u64..5000], NOW + 200)
+    assert jar.all(NOW).count({ c => c.domain == "big.test" }) == SITE_LIMIT && jar.count == 3300
+}
+
+test "a site is what somebody owns: the owners of names under a shared ending do not push each other out" {
+    for (host, site) in [
+        ("a.test", "a.test"), ("x.y.a.test", "a.test"), ("shop.co.uk", "shop.co.uk"), ("www.shop.co.uk.", "shop.co.uk."), ("me.github.io", "me.github.io")
+        ("deep.me.github.io", "me.github.io"), ("github.io", "github.io"), ("co.uk", "co.uk"), ("com", "com"), ("localhost", "localhost"), ("app.localhost", "localhost")
+        ("127.0.0.1", "127.0.0.1"), ("2001:db8::1", "2001:db8::1"), ("", ""), ("...", "..."), ("bucket.s3.amazonaws.com", "amazonaws.com")
+    ] { assert site_of(host) == site }
+}
+
+test "a cookie that a person put for a shared ending still goes to every host below it" {
+    let jar = Shelves {}
+    jar.put(Cookie { name: "wide", value: "1", domain: "co.uk", path: "/a", secure: true }, NOW)
+    jar.keep(at("https://shop.co.uk/"), ["own=2; Path=/"], NOW)
+    assert jar.line(at("https://shop.co.uk/a"), NOW) == "wide=1; own=2" && jar.line(at("https://co.uk/a"), NOW) == "wide=1"
+    assert jar.line(at("http://shop.co.uk/a"), NOW) == "own=2" && jar.line(at("https://shop.com/a"), NOW) == ""
+    jar.keep(at("http://shop.co.uk/"), ["wide=evil; Path=/a/b"], NOW)
+    assert jar.line(at("https://shop.co.uk/a/b"), NOW) == "wide=1; own=2"
+    jar.retain("co.uk", { c => c.domain != "co.uk" })
+    assert jar.count == 1 && jar.line(at("https://shop.co.uk/a"), NOW) == "own=2"
+}
+
+test "sends at the same time share one jar without losing cookies" {
+    provide { std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks, Cookies.Memory } {
+        let numbers = [n for n in 0u64..400]
+        let _ = std.tasks.par_map(numbers, { n =>
+            Cookies.keep("https://a${n % 4}.test/", ["c$n=$n", "shared=$n"])
+            Cookies.header("https://a${n % 4}.test/").len()
+        })
+        assert Cookies.all().len() == 404 && Cookies.all().all({ c => c.used == 0 })
+        let one = Cookies.all()[0].clone()
+        Cookies.remove(one)
+        assert Cookies.all().len() == 403
+        Cookies.clear("a1.test")
+        assert Cookies.header("https://a1.test/") == "" && Cookies.all().all({ c => c.domain != "a1.test" })
+        Cookies.clear("")
+        assert Cookies.all().is_empty()
+    }
+}

@@ -1,0 +1,160 @@
+namespace script.check
+
+/// Expressions that may read the body and the stop flag of their run.
+@derive(Copy)
+pub struct Paths {
+    assertions: view Vec<model.Assertion>
+    captures: view Vec<model.Variable>
+    stop: view std.sync.Atomic<bool>
+}
+
+/// Index large response paths without constructing their siblings. Small bodies use the ordinary reader.
+pub fn reading(response: model.contract.Response, move text: str, paths: Paths) -> Answer from {} {
+    let elapsed = response.timing.total / 1_000_000
+    if text.len() < 65_536 { return answer(response.head, text, elapsed, response.url) }
+    let out = answer(response.head, "", elapsed, response.url)
+    out.source = if text.starts_with("\u{feff}") { text[3..].clone() } else { move text }
+    for row in paths.captures {
+        if stopped(paths.stop) { return out }
+        if row.enabled { index_path(mut out, row.value, paths.stop) }
+    }
+    for row in paths.assertions {
+        if stopped(paths.stop) { return out }
+        if row.enabled { index_path(mut out, row.expression, paths.stop) }
+    }
+    out
+}
+
+priv fn index_path(mut a: Answer, expression: str, stop: std.sync.Atomic<bool>) {
+    let text = std.text.trim_view(expression)
+    if !text.starts_with("res") { return }
+    let call = std.text.trim_view(text[3..])
+    if call.starts_with("(") {
+        let .Some(end) = bracket_end(call, 0) else { return }
+        let arg = std.text.trim_view(call[1..end - 1])
+        if !(arg.starts_with("'") || arg.starts_with("\"")) || quote_end(arg, 0) != .Some(arg.len()) { return }
+        let path = unescape(arg[1..arg.len() - 1]).replace(" ", "")
+        if query_start(a.source, path) is .Some((key, _)) { index_step(mut a, key, stop) }
+        return
+    }
+    let .Some(step) = step_of(call) else { return }
+    if step.name != "body" && step.name != "getBody" { return }
+    let rest = std.text.trim_view(call[step.end..])
+    if !rest.is_empty() { index_step(mut a, rest.to_owned(), stop) }
+}
+
+priv fn index_step(mut a: Answer, rest: str, stop: std.sync.Atomic<bool>) {
+    if a.paths.any({ p => p.0 == rest }) { return }
+    let pick = locate(a.source, rest, stop)
+    a.paths.push((rest.clone(), pick))
+}
+
+priv fn query_start(source: str, path: str) -> Option<(str, u64)> {
+    let root = std.text.trim_view(source)
+    if root.starts_with("[") && path.starts_with("[") && closes(path) {
+        let end = std.bytes.find_byte(path, 0, path.len(), ']') + 1
+        return .Some((path[..end].clone(), end))
+    }
+    if root.starts_with("{") {
+        let end = std.bytes.find_byte2(path, 0, path.len(), '.', '[')
+        if end > 0 {
+            let name = std.json.Value.Str { value: path[..end].clone() }
+            return .Some(("[${name.encode()}]", end))
+        }
+    }
+    .None
+}
+
+priv fn body_query(k: Known, path: str) -> Option<std.json.Value> from {} fails { Problem } {
+    let a = k.answer
+    if a.bodiless { return .None }
+    if a.source.is_empty() { return query(a.body, path)? }
+    let text = path.replace(" ", "")
+    if !closes(text) { fail .Unsupported("res(\"$path\")") }
+    if query_start(a.source, text) is .Some((key, end)) {
+        let .Value { start, end: last, .. } = picked(a, key) else { return .None }
+        let item = std.json.Value.parse(a.source[start..last]) ?? { return .None }
+        let .Some(value) = flat(.Some(move item)) else { return .None }
+        return query(value, text[end..])?
+    }
+    let value = std.json.Value.parse(a.source) ?? std.json.Value.Str { value: a.source.clone() }
+    query(value, path)?
+}
+
+@derive(Copy)
+priv enum Pick {
+    Missing(u64)
+    Length { count: u64, rest: u64 }
+    Value { start: u64, end: u64, rest: u64 }
+    Text
+    Stopped
+}
+
+@derive(Copy)
+priv struct Path { expression: view str, stop: view std.sync.Atomic<bool> }
+
+priv fn select(mut p: std.json.Pull, path: Path, at: u64) -> Pick fails { std.json.Bad } {
+    let start = p.offset()
+    let kind = p.peek_kind()?
+    if kind is .Array | .Object && step_of(path.expression[at..]) is .Some(step) && step.argument.is_none() {
+        let rest = at + step.end
+        let found = Pick.Missing(rest)
+        if kind is .Array {
+            let wanted = std.num.parse_u64(step.name) ?? std.u64.MAX
+            let count = 0u64
+            p.enter_array()?
+            while p.next_elem_kind()? is .Some(_) {
+                if count % 1024 == 0 && stopped(path.stop) { return .Stopped }
+                if count == wanted { found = select(mut p, path, rest)? }
+                else { p.skip_value()? }
+                if found is .Stopped { return .Stopped }
+                count += 1
+            }
+            if step.name == "length" { return .Length { count, rest } }
+        } else {
+            p.enter_object()?
+            while p.next_field_key()? is .Some(key) {
+                if stopped(path.stop) { return .Stopped }
+                // Value.get_view uses the last occurrence, including equivalent escaped keys.
+                if std.json.key_eq(key, step.name) { found = select(mut p, path, rest)? }
+                else { p.skip_value()? }
+                if found is .Stopped { return .Stopped }
+            }
+        }
+        return found
+    }
+    p.skip_value()?
+    .Value { start, end: p.offset(), rest: at }
+}
+
+priv fn locate(text: str, rest: str, stop: std.sync.Atomic<bool>) -> Pick {
+    let p = std.json.Pull.new(text)
+    let .Ok(pick) = try select(mut p, .{ expression: rest, stop }, 0) else { return .Text }
+    if pick is .Stopped || p.at_end() { pick } else { .Text }
+}
+
+priv fn picked(a: Answer, path: str) -> Pick {
+    if a.paths.find_index({ item => item.0 == path }) is .Some(i) { a.paths[i].1 }
+        else { locate(a.source, path, std.sync.Atomic.new(false)) }
+}
+
+priv fn body_path(k: Known, rest: str) -> Option<std.json.Value> from {} fails { Problem } {
+    let a = k.answer
+    if a.bodiless { return nothing(rest)? }
+    if a.source.is_empty() { return follow(k, a.body, rest)? }
+    let path = std.text.trim_view(rest)
+    match picked(a, path) {
+        .Missing(at) => return nothing(path[at..])?
+        .Length { count, rest: at } => return follow(k, std.json.Value.from_u64(count), path[at..])?
+        .Value { start, end, rest: at } => {
+            if (try std.json.Value.parse(a.source[start..end])) is .Ok(value) {
+                return follow(k, value, path[at..])?
+            }
+        }
+        .Stopped => return .None
+        .Text => {}
+    }
+    follow(k, .Str { value: a.source.clone() }, path)?
+}
+
+priv fn stopped(stop: std.sync.Atomic<bool>) -> bool { stop.load(.Acquire) }

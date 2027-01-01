@@ -1,0 +1,120 @@
+namespace runner.load.engine
+
+@timeout(ms: 6000)
+test "every fixed rate request is sent after a stall and its latency starts at its due time" {
+    provide { Fixture } {
+        let t = trial(.Delay, .{ connections: 1, count: 100, rate: 200.0, duration_ns: 3 * SECOND })?
+        assert t.result.requests == 100 && t.result.failures == 0
+        assert t.result.duration >= 495_000_000 && t.result.latency.p99 >= 280_000_000
+        assert t.result.latency.p50 > 35_000_000
+    }
+}
+
+@timeout(ms: 6000)
+test "duration cuts off pending work and reports empty seconds" {
+    provide { Fixture } {
+        let t = trial(.Hang, .{ connections: 7, workers: 3, duration_ns: 1_125_000_000 })?
+        assert t.seen == 7 && t.result.requests == 0 && t.result.failures == 0
+        assert t.result.duration == 1_125_000_000 && !t.result.stopped
+        assert t.live.len() == 1 && t.live[0].seconds.len() == 1
+        assert t.live[0].duration == SECOND && t.result.seconds.len() == 2
+    }
+}
+
+@timeout(ms: 6000)
+test "warmup uses the rate but has no place in measured counts or graph" {
+    provide { Fixture } {
+        let t = trial(.Fast, .{ connections: 1, rate: 10.0, count: 4, warmup_ns: 250_000_000 })?
+        assert t.seen == 7 && t.result.requests == 4 && t.result.failures == 0
+        assert t.result.seconds.len() == 1 && t.result.seconds[0].requests == 4
+        assert t.result.duration >= 300_000_000 && t.result.duration < 500_000_000
+    }
+}
+
+@timeout(ms: 9000)
+test "stop with 500 open connections returns within 200 ms and retains completed results only" {
+    provide { Fixture } {
+        let t = trial(.Stop, .{ connections: 500, workers: 4, duration_ns: 5 * SECOND })?
+        assert t.seen == 500 && t.after < 200_000_000 && t.result.stopped
+        assert t.result.requests == 404 && t.result.failures == 0
+    }
+}
+
+@timeout(ms: 6000)
+test "per-send UUIDs arrive whole and distinct" {
+    provide { Fixture } {
+        let t = trial(.Values, .{ connections: 1, count: 200 })?
+        assert t.result.requests == 200 && t.ids.len() == 200
+        let values = Set.new<str>()
+        for text in t.ids {
+            assert text.starts_with("GET /") && text[41..].starts_with(" HTTP/1.1\r\n")
+            let id = text[5..41].clone()
+            assert id.byte(14) == '4' && id.byte(8) == '-' && values.insert(move id)
+        }
+    }
+}
+
+@timeout(ms: 6000)
+test "responses of any status, half replies, lost connections, bad framing, timeout and close count once" {
+    provide { Fixture } {
+        let t = trial(.Mixed, .{ connections: 1, count: 8, timeout_ns: 100_000_000 })?
+        let r = t.result
+        assert r.requests == 4 && r.statuses.len() == 4 && r.failures == 4
+        assert r.statuses[0].status == 200 && r.statuses[1].status == 204 && r.statuses[2].status == 302 && r.statuses[3].status == 404
+        assert r.failure_kinds.any({ k => k.kind == .Closed && k.count == 2 })
+        assert r.failure_kinds.any({ k => k.kind == .Timeout && k.count == 1 })
+        assert r.failure_kinds.any({ k => k.kind == .Protocol && k.count == 1 })
+        let head = trial(.Head, .{ connections: 1, count: 8 })?
+        assert head.result.requests == 8 && head.result.failures == 0
+    }
+}
+
+test "a wrong confirmation or no end refuses before dialing, a refused port consumes one ticket per attempt" {
+    provide { Fixture, net.r#loop.Tcp } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        let port = try std.sys.Net.local_port(listener)
+        std.sys.Net.close_quiet(move listener)
+        let p = fixed(.{ url: "http://127.0.0.1:${port?}/" })?
+        let stop = std.sync.Atomic.new(false)
+        let opts = Options { count: 9, connections: 3 }
+        let consent = p.destination().consent("")?
+        let other = target("http://localhost:1/")?.consent("")?
+        assert (try run(p, other, .{ options: opts, stop })) is .Err(.Consent)
+        let empty = Options {}
+        assert (try run(p, consent, .{ options: empty, stop })) is .Err(.Limits)
+        let r = run(p, consent, .{ options: opts, stop })?
+        assert r.requests == 0 && r.failures == 9 && r.failure_kinds[0].kind == .Refused
+        let timed = Options { count: 10, rate: 4.0, duration_ns: 100_000_000 }
+        let short = run(p, consent, .{ options: timed, stop })?
+        assert short.duration == timed.duration_ns && short.failures == 1 && short.requests == 0
+    }
+}
+
+@timeout(ms: 12000)
+test "slow and very fast rates send exactly what is due" {
+    provide { Fixture, net.r#loop.Tcp } {
+        let listener = door()?
+        defer std.sys.Net.close_quiet(move listener)
+        let p = fixed(.{ url: "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/" })?
+        let (slow, a) = play(p, listener, .{ connections: 1, count: 2, rate: 0.8 }, Script {})?
+        assert slow.requests == 2 && slow.failures == 0 && a.heads.len() == 2
+        assert slow.duration >= 1_250_000_000 && slow.duration < 1_400_000_000 && slow.seconds.len() == 2
+        assert slow.latency.max < 200_000_000
+        let (under, b) = play(p, listener, .{ connections: 1, duration_ns: 1_500_000_000, rate: 0.5 }, Script {})?
+        assert under.requests == 1 && b.heads.len() == 1 && under.duration == 1_500_000_000
+        let (fast, c) = play(p, listener, .{ connections: 1, count: 3000, rate: 1e15 }, Script {})?
+        assert fast.requests == 3000 && c.heads.len() == 3000
+    }
+}
+
+@timeout(ms: 8000)
+test "a server that hangs up an idle connection at a slow rate costs no request" {
+    provide { Fixture, net.r#loop.Tcp } {
+        let listener = door()?
+        defer std.sys.Net.close_quiet(move listener)
+        let p = fixed(.{ url: "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/" })?
+        let (r, heard) = play(p, listener, .{ connections: 1, count: 8, rate: 10.0 }, Script { idle_ms: 25 })?
+        std.test.assert_eq("failures", r.failures, 0u64)
+        assert r.requests == 8 && heard.heads.len() == 8 && heard.connections >= 7
+    }
+}

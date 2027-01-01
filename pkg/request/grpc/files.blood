@@ -1,0 +1,127 @@
+/// Reads `.proto` files and everything they import.
+namespace request.grpc
+
+/// Bytes of all files together, as many as the schema takes.
+priv const SOURCES: u64 = 8_388_608
+
+priv struct Shelf {
+    /// Where the collection is, and the folders that are searched for imports.
+    root: str
+    folders: Vec<str>
+    /// Files outside of both that the settings of the collection name.
+    named: Vec<str> = []
+    files: Vec<net.grpc.schema.File> = []
+    /// For each file the folder its own imports are searched in first.
+    homes: Vec<str> = []
+    size: u64 = 0
+}
+
+/// Read these files. `folders` are searched for imports after the folder of the file itself. All of them may be relative to
+/// `root`, and nothing outside of `root` and `folders` is read.
+pub fn from_files(root: str, paths: [str], folders: [str]) -> net.grpc.schema.Book needs { model.contract.Files } fails { model.contract.Failure } {
+    gathered(Shelf { root: root.clone(), folders: [placed(root, f) for f in folders] }, paths)?
+}
+
+/// The schema of the `.proto` file that this request names, with the folders and files of the settings of its collection.
+pub fn schema_of(job: request.send.Job) -> net.grpc.schema.Book needs { model.contract.Files } fails { model.contract.Failure } {
+    let path = job.request.grpc.proto_path.clone()
+    if path.is_empty() { fail invalid("This request names no .proto file.") }
+    let (root, config) = (job.context.root.clone(), job.context.collection.config.clone())
+    let s = Shelf {
+        root: root.clone(), folders: [placed(root, p.path) for p in config.import_paths if p.enabled && !p.path.trim().is_empty()]
+        named: [placed(root, p) for p in config.proto_files]
+    }
+    gathered(move s, [path])?
+}
+
+priv fn placed(root: str, path: str) -> str { std.path.normalize(std.path.join(root, path)) }
+
+priv fn gathered(move s: Shelf, paths: [str]) -> net.grpc.schema.Book needs { model.contract.Files } fails { model.contract.Failure } {
+    if paths.is_empty() { fail invalid("No .proto file was given.") }
+    for path in paths {
+        let full = placed(s.root, path)
+        if place_in(s, full) is .Some(_) { continue }
+        let text = text_in(s, full)? ?? fail failure(.MissingFile, .Prepare, "There is no file $path.")
+        shelve(mut s, full, text, std.path.parent(full) ?? "")?
+    }
+    let i: u64 = 0
+    while i < s.files.len() {
+        follow_imports(mut s, i)?
+        i += 1
+    }
+    match try net.grpc.schema.read(s.files) {
+        .Ok(book) => book.clone()
+        .Err(why) => { fail invalid(why.detail) }
+    }
+}
+
+priv fn follow_imports(mut s: Shelf, i: u64) needs { model.contract.Files } fails { model.contract.Failure } {
+    let file = s.files[i].clone()
+    let imports = match try net.grpc.schema.imports_of(file) {
+        .Ok(rows) => rows.clone()
+        .Err(why) => { fail invalid(why.detail) }
+    }
+    let here = std.path.parent(placed(s.root, file.path)) ?? ""
+    let folders: Vec<str> = [s.homes[i].clone()]
+    for f in s.folders { if !folders.contains(f) { folders.push(f.clone()) } }
+    if !folders.contains(here) { folders.push(here) }
+    for (wanted, line) in imports {
+        let found = for folder in folders {
+            let full = placed(folder, wanted)
+            if place_in(s, full) is .None {
+                if !is_ours(s, full) { continue }
+                let .Some(text) = text_in(s, full)? else { continue }
+                shelve(mut s, full, text, folder)?
+            }
+            s.files[i].finds.push((wanted.clone(), shown_path(s.root, full)))
+            break true
+        } else { false }
+        if !found {
+            let places = std.text.join([shown_path(s.root, f) for f in folders], ", ")
+            fail failure(.MissingFile, .Prepare, "${file.path}:$line imports $wanted, which is in none of these folders: $places. Add its folder to the import paths of the collection.")
+        }
+    }
+}
+
+priv fn place_in(s: Shelf, full: str) -> Option<u64> {
+    let name = shown_path(s.root, full)
+    s.files.find_index { f => f.path == name }
+}
+
+priv fn shelve(mut s: Shelf, full: str, text: str, home: str) fails { model.contract.Failure } {
+    s.size += text.len()
+    if s.size > SOURCES || s.files.len() >= 2048 { fail invalid("The .proto files are larger than 8 MiB together.") }
+    s.files.push(.{ path: shown_path(s.root, full), text: text.clone() })
+    s.homes.push(home.clone())
+}
+
+/// Short for what is in the collection.
+priv fn shown_path(root: str, full: str) -> str {
+    let base = std.path.normalize(root)
+    if full == base { return "." }
+    if base.len() > 0 && full.starts_with("$base/") { full[base.len() + 1..].clone() } else { full.clone() }
+}
+
+/// Whether a file may be read: in the collection, or where its settings point to.
+priv fn is_ours(s: Shelf, full: str) -> bool {
+    let base = std.path.normalize(s.root)
+    full.starts_with("$base/") || s.folders.any({ f => full.starts_with("$f/") })
+        || s.named.any({ n => full == n || full.starts_with("${std.path.parent(n) ?? "/"}/") })
+}
+
+/// `None` when there is no such file.
+priv fn text_in(s: Shelf, full: str) -> Option<str> needs { model.contract.Files } fails { model.contract.Failure } {
+    if !is_ours(s, full) { fail invalid("$full is outside of the collection. Name it or its folder in the settings of the collection to use it.") }
+    match try model.contract.Files.info(full) {
+        .Ok(.Some(_)) => {}
+        .Ok(.None) => return .None
+        .Err(_) => return .None
+    }
+    match try model.contract.Files.read(full) {
+        .Ok(bytes) => {
+            if !std.bytes.is_valid_utf8(bytes) { fail failure(.MissingFile, .Prepare, "${shown_path(s.root, full)} is not a text file.") }
+            .Some(std.text.from_utf8_lossy(bytes))
+        }
+        .Err(why) => { fail failure(.MissingFile, .Prepare, "${shown_path(s.root, full)} cannot be read (${why.kind}).") }
+    }
+}

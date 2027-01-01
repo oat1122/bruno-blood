@@ -1,0 +1,185 @@
+namespace runner.load.engine
+
+/// Immutable bytes and destination. Keep one per run, including its file cache and variable scope.
+pub struct Prepared {
+    priv to: Target
+    priv method: str
+    priv address: str
+    priv options: model.contract.WireOptions
+    priv bytes: Vec<u8>
+    priv close: bool
+    priv dynamic: Option<Template> = .None
+    priv via: Option<net.proxy.Via> = .None
+}
+
+priv struct Template {
+    job: request.send.Job
+    secrets: Vec<(model.contract.SecretKey, model.Secret)>
+    files: Files
+    token: Option<request.auth.oauth2.Token>
+}
+
+/// Destination for the confirmation dialog.
+pub fn Prepared.destination(p: Prepared) -> view Target from { p } { p.to }
+
+/// Display URL without the login, query, fragment or secret path values.
+pub fn Prepared.address(p: Prepared) -> view str from { p } { p.address }
+
+/// HTTP method used on the wire.
+pub fn Prepared.method(p: Prepared) -> view str from { p } { p.method }
+
+/// Whether to provide a TLS transport for this request. It also opens tunnels. Ask after `route`.
+pub fn Prepared.secure(p: Prepared) -> bool {
+    p.to.scheme is .Https || (p.via is .Some(v) && (v.tunnel || v.server.protocol is .Https))
+}
+
+priv fn build(wire: model.contract.WireRequest, files: Files) -> Prepared fails { Error } {
+    if wire.options.version == .Http2 && wire.method.text() == "CONNECT" { fail .Request }
+    let dest = destination(wire.url)?
+    let (bytes, close) = encode(wire, dest, files)?
+    let Destination { to, parsed } = move dest
+    Prepared { method: wire.method.text().to_owned(), address: "${parsed.origin()}${parsed.path}",
+        options: wire.options.clone(), to, bytes, close }
+}
+
+/// Validate a fixed wire request and load any disk bodies once.
+pub fn fixed(wire: model.contract.WireRequest) -> Prepared needs { std.sys.Fs } fails { Error } {
+    build(wire, read_files(wire.body)?)?
+}
+
+priv fn open_secret(v: model.Sensitive) -> Option<str> {
+    if v is .Unsaved(secret) { .Some(secret.open().to_owned()) } else { .None }
+}
+
+priv fn fetch(mut scope: request.vars.Scope, move k: model.contract.SecretKey)
+    needs { model.contract.Secrets } fails { Error } {
+    if scope.secrets.any({ pair => pair.0 == k }) { return }
+    for layer in scope.layers {
+        if layer.level != .Runtime { continue }
+        for v in layer.variables {
+            if v.enabled && v.name == k.name {
+                scope.secrets.push((move k, model.Secret.new(v.value.clone())))
+                return
+            }
+        }
+    }
+    if scope.sealed { fail .Secret }
+    let held = model.contract.Secrets.get(k) ?? fail .Secret
+    let .Some(value) = move held else { fail .Secret }
+    scope.secrets.push((move k, move value))
+}
+
+priv fn login(mut scope: request.vars.Scope, auth: model.Auth) needs { model.contract.Secrets } fails { Error } {
+    let values: Vec<model.Sensitive> = match auth.mode {
+        .Digest => { fail .Digest }
+        .Basic => [auth.basic.password.clone()]
+        .Bearer => [auth.bearer.clone()]
+        .ApiKey => [auth.api_key.value.clone()]
+        .Wsse => [auth.wsse.password.clone()]
+        .EdgeGrid => [auth.edge_grid.access_token.clone(), auth.edge_grid.client_token.clone(), auth.edge_grid.client_secret.clone()]
+        .AwsV4 => [auth.aws.secret_access_key.clone(), auth.aws.session_token.clone()]
+        .Oauth1 => [auth.oauth1.consumer_secret.clone(), auth.oauth1.token_secret.clone()]
+        _ => []
+    }
+    let folder = scope.folder.clone()
+    for value in values {
+        if value is .Stored(name) { fetch(mut scope, .{ folder: folder.clone(), name: name.clone() })? }
+    }
+}
+
+priv fn fill(job: request.send.Job, mut scope: request.vars.Scope) -> model.contract.WireRequest
+    needs { std.sys.Random, std.sys.Clock, model.contract.Secrets } fails { Error } {
+    loop {
+        scope.uses.clear()
+        scope.filled.clear()
+        let wire = try request.prepare.wire(job.request, job.context, mut scope)
+        if scope.lacking.is_empty() {
+            if scope.uses.any({ u => !u.resolved }) { fail .Request }
+            return wire.ok() ?? fail .Request
+        }
+        for k in move std.mem.take(mut scope.lacking) { fetch(mut scope, move k)? }
+    }
+}
+
+priv fn marker(move _name: str, _seed: u64, _ms: u64) -> Option<str> { .Some("load-variable") }
+
+priv fn hidden(_v: model.Sensitive) -> Option<str> { .Some("load-secret") }
+priv fn alternate(_v: model.Sensitive) -> Option<str> { .Some("redacted") }
+
+priv fn inspect(mut p: Prepared, job: request.send.Job, move scope: request.vars.Scope) -> bool
+    needs { std.sys.Random, std.sys.Clock } fails { Error } {
+    scope.dynamic = marker
+    let expanded = std.mem.take(mut scope.filled)
+    let probe = request.prepare.wire(job.request, job.context, mut scope) ?? fail .Changed
+    let other = destination(probe.url) ?? fail .Changed
+    if !same_target(p.to, other.to) { fail .Changed }
+    let changes = scope.filled != expanded
+    for pass in 0u64..2 {
+        if pass == 0 { scope.unlock = hidden } else { scope.unlock = alternate }
+        let masked = request.prepare.wire(job.request, job.context, mut scope) ?? fail .Secret
+        let safe = destination(masked.url) ?? fail .Secret
+        if !same_target(p.to, safe.to) { fail .Secret }
+        if safe.parsed.path != other.parsed.path { p.address = "${safe.parsed.origin()}/***" }
+        if !safe.to.host.contains("load-secret") && !safe.parsed.path.contains("load-secret") { break }
+    }
+    changes
+}
+
+/// Resolve inherited data and credentials once. Keep the template only for per-send values.
+pub fn prepare(job: request.send.Job) -> Prepared
+    needs { std.sys.Random, std.sys.Clock, std.sys.Fs, model.contract.Secrets } fails { Error } {
+    let auth = request.prepare.effective(job.request, job.context)
+    let scope = request.vars.Scope { layers: job.layers.clone(), folder: job.context.root.clone(),
+        workspace: job.workspace.clone(), secrets: job.secrets.clone(), sealed: job.sealed, unlock: open_secret }
+    login(mut scope, auth)?
+    let wire = fill(job, mut scope)?
+    let token: Option<request.auth.oauth2.Token> = .None
+    let anew = false
+    if auth.mode is .Oauth2 {
+        let own = login_scope(job, scope.secrets)
+        token = kept(auth.oauth2, mut own)?
+        own.uses.clear()
+        sign(mut wire, auth.oauth2, token, mut own)?
+        anew = own.uses.any({ u => u.name.starts_with("$$") })
+        scope.secrets = std.mem.take(mut own.secrets)
+    }
+    let files = read_files(wire.body)?
+    let own = login_scope(job, scope.secrets)
+    seal(mut wire, signer_of(auth, mut own)?, files)?
+    let p = build(wire, files)?
+    request.send.offer(mut p.options, .{ url: wire.url, root: job.context.root,
+        certificates: job.context.collection.config.certificates }, mut scope) ?? fail .Secret
+    let around = login_scope(job, scope.secrets)
+    request.send.settle_proxy(mut p.options, job.context.collection.config.proxy, mut around) ?? fail .Proxy
+    let check = !scope.uses.is_empty() || !scope.filled.is_empty()
+    let secret_changes = check && inspect(mut p, job, scope.clone())?
+    if auth.mode is .Wsse | .EdgeGrid | .AwsV4 | .Oauth1 || anew || scope.uses.any({ u => u.name.starts_with("$$") }) || secret_changes {
+        p.dynamic = .Some(Template { job: job.clone(), secrets: move scope.secrets, files, token })
+    }
+    p
+}
+
+priv fn produce(p: Prepared, out: std.sync.Channel<Vec<u8>>)
+    needs { std.sys.Random, std.sys.Clock } fails { Error } {
+    defer out.close()
+    let .Some(t) = p.dynamic else { return }
+    let scope = request.vars.Scope { layers: t.job.layers.clone(), folder: t.job.context.root.clone(),
+        workspace: t.job.workspace.clone(), secrets: t.secrets.clone(), unlock: open_secret }
+    let auth = request.prepare.effective(t.job.request, t.job.context)
+    let own = login_scope(t.job, t.secrets)
+    while !out.is_closed() {
+        scope.uses.clear()
+        scope.filled.clear()
+        own.uses.clear()
+        own.filled.clear()
+        let wire = request.prepare.wire(t.job.request, t.job.context, mut scope) ?? fail .Request
+        if !scope.lacking.is_empty() || scope.uses.any({ u => !u.resolved }) { fail .Request }
+        sign(mut wire, auth.oauth2, t.token, mut own)?
+        seal(mut wire, signer_of(auth, mut own)?, t.files)?
+        let dest = destination(wire.url)?
+        if !same_target(dest.to, p.to) { fail .Changed }
+        let (bytes, close) = encode(wire, dest, t.files)?
+        if close != p.close { fail .Changed }
+        if out.send(onward(p, move bytes)) is .Err(_) { break }
+    }
+}

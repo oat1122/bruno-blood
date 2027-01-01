@@ -1,0 +1,140 @@
+/// TLS by macOS for `net.loop`: the system makes the connection, checks the certificate and encrypts.
+namespace mac.tls
+
+/// Takes every https connection and every tunnel through a proxy, and leaves the others to the layer below.
+/// `options` say how the next connection is made. `report` gets `TlsDone` when TLS is up and `Failed` with the reason when it is not.
+pub layer Tls(options: view std.sync.Mutex<model.contract.WireOptions>, report: view std.sync.Channel<model.contract.SendEvent>):
+    net.r#loop.Transport needs { net.r#loop.Transport, System, std.sys.Poll, std.sys.Fs } {
+    let shared: std.sync.Mutex<Lane> = open_lane()
+    defer close_lane(shared)
+
+    fn start(mut io: net.r#loop.Connections, id: std.sys.Token) -> bool {
+        let .Some(server) = io.route.clone() else { return net.r#loop.Transport.start(mut io, id) }
+        let via = io.via.clone()
+        let tunnel: Option<net.proxy.Server> = if via is .Some(v) && v.tunnel { .Some(v.server.clone()) } else { .None }
+        if server.scheme is .Http && tunnel is .None { return net.r#loop.Transport.start(mut io, id) }
+        // A route that names a proxy must not go anywhere else.
+        if !server.proxy.is_empty() && via is .None { return false }
+        let wanted = if server.scheme is .Https { options.with { mut o => o.clone() } } else { model.contract.WireOptions {} }
+        let made = shared.with { mut lane => try dial(mut lane, mut io, .{ id: id.raw, server, options: wanted, tunnel }) }
+        if made is .Err(failure) {
+            let _ = report.try_send(.Failed { failure, timing: model.contract.Timing {} })
+            return false
+        }
+        true
+    }
+
+    fn poll(mut io: net.r#loop.Connections, mut events: Vec<std.sys.PollEvent>, wait_ns: u64) fails { std.sys.IoError } {
+        let found = shared.with { mut lane => look(mut lane, report) }
+        net.r#loop.Transport.poll(mut io, mut events, if found.is_empty() { wait_ns } else { 0 })?
+        let all = events.len()
+        events.retain { e => e.token != LANE_TOKEN }
+        if events.len() < all {
+            let later = shared.with { mut lane =>
+                calm(lane)
+                if found.is_empty() { look(mut lane, report) } else { [] }
+            }
+            for e in later { events.push(e) }
+        }
+        for e in found { events.push(e) }
+    }
+
+    fn connected(mut io: net.r#loop.Connections, id: std.sys.Token) -> Option<u64> {
+        let met: Option<(Option<model.contract.SendEvent>, u64)> = shared.with { mut lane => match index_of(lane, id) {
+            .Some(i) => {
+                lane.links[i].met = true
+                let cell = lane.links[i].cell
+                let from = std.num.max(word(cell, OPENED_AT), word(cell, REACHED_AT))
+                let done: Option<model.contract.SendEvent> = if lane.links[i].secure { .Some(agreed(cell)) } else { .None }
+                .Some((done, word(cell, READY_AT).saturating_sub(from)))
+            }
+            .None => .None
+        } }
+        let .Some((done, handshake)) = met else { return net.r#loop.Transport.connected(mut io, id) }
+        if done is .Some(event) { let _ = report.try_send(event) }
+        .Some(handshake)
+    }
+
+    fn read(mut io: net.r#loop.Connections, id: std.sys.Token, mut dst: std.bytes.Bytes) -> net.r#loop.Flow {
+        let room = dst.cap()
+        let got: Option<Got> = shared.with { mut lane =>
+            let .Some(i) = index_of(lane, id) else { return .None }
+            let got = read(mut lane.links[i], room)
+            if got is .Nothing(.Failed) { complain(lane.links[i], report) }
+            .Some(got)
+        }
+        match got {
+            .Some(.Bytes(part)) => {
+                hand_out(part, mut dst)
+                .Bytes(part.count)
+            }
+            .Some(.Nothing(flow)) => flow
+            .None => net.r#loop.Transport.read(mut io, id, mut dst)
+        }
+    }
+
+    fn write(mut io: net.r#loop.Connections, id: std.sys.Token, src: [u8]) -> net.r#loop.Flow {
+        let flow: Option<net.r#loop.Flow> = shared.with { mut lane =>
+            let .Some(i) = index_of(lane, id) else { return .None }
+            let flow = write(mut lane.links[i], src)
+            if flow is .Failed { complain(lane.links[i], report) }
+            .Some(flow)
+        }
+        flow ?? net.r#loop.Transport.write(mut io, id, src)
+    }
+
+    fn speaks_h2(mut io: net.r#loop.Connections, id: std.sys.Token) -> bool {
+        let ours: Option<bool> = shared.with { mut lane =>
+            let .Some(i) = index_of(lane, id) else { return .None }
+            .Some(lane.links[i].secure && agreed(lane.links[i].cell) is .TlsDone { protocol, .. } && protocol == "h2")
+        }
+        ours ?? net.r#loop.Transport.speaks_h2(mut io, id)
+    }
+
+    fn flushed(mut io: net.r#loop.Connections, id: std.sys.Token) -> bool {
+        let ours: Option<bool> = shared.with { mut lane =>
+            let .Some(i) = index_of(lane, id) else { return .None }
+            .Some(has_left(lane.links[i]))
+        }
+        ours ?? net.r#loop.Transport.flushed(mut io, id)
+    }
+
+    fn detach(mut io: net.r#loop.Connections, id: std.sys.Token) -> Option<net.r#loop.Parcel> {
+        let ours: Option<Option<net.r#loop.Parcel>> = shared.with { mut lane =>
+            let .Some(i) = index_of(lane, id) else { return .None }
+            .Some(part_with(mut lane, mut io.queue, i))
+        }
+        match move ours {
+            .Some(parcel) => move parcel
+            .None => net.r#loop.Transport.detach(mut io, id)
+        }
+    }
+
+    fn attach(mut io: net.r#loop.Connections, id: std.sys.Token, parcel: net.r#loop.Parcel) -> bool {
+        if parcel.cell == 0 { return net.r#loop.Transport.attach(mut io, id, parcel) }
+        shared.with { mut lane => adopt(mut lane, mut io.queue, id.raw, parcel) }
+    }
+
+    fn transcode(bytes: [u8], name: str) -> Option<str> { converted(bytes, name) }
+
+    fn proxies() -> net.proxy.Machine { shared.with { mut lane => mac.proxy.read_settings(mut lane.watch) } }
+
+    fn consult(script: str, address: str, stop: std.sync.Atomic<bool>) -> net.proxy.Answer {
+        let asked = shared.with { mut lane => std.mem.take(mut lane.asked) }
+        let answer = mac.proxy.consult(script, address, mut asked, stop)
+        shared.with { mut lane => lane.asked = asked }
+        answer
+    }
+
+    fn close(mut io: net.r#loop.Connections, id: std.sys.Token) {
+        shared.with { mut lane => if index_of(lane, id) is .Some(i) { give_up(lane.links[i], report) } }
+        let ours = shared.with { mut lane =>
+            let .Some(i) = index_of(lane, id) else { return false }
+            if (try lane.links.swap_remove(i)) is .Ok(link) { lane.leaving.push(hang_up(link)) }
+            sweep(mut lane)
+            ignore(mut lane, mut io.queue)
+            true
+        }
+        if !ours { net.r#loop.Transport.close(mut io, id) }
+    }
+}

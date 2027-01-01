@@ -1,0 +1,93 @@
+// From a file to a real WebSocket server and back to the screen, with nothing scripted in between.
+namespace desktop.shell
+
+priv fn telephone(hub: request.websocket.Hub) needs {
+    std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, model.contract.Secrets, request.cookie.Cookies
+} {
+    let link = request.send.Link.new()
+    defer link.release()
+    provide { net.r#loop.Tcp, model.contract.Keys.None } { let _ = try request.websocket.work(hub, link) }
+}
+
+/// Says back what it hears, and goodbye to a goodbye. Answers what it heard.
+priv fn parrot(listener: std.os.Fd) -> Vec<str> needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    let rx = std.bytes.Bytes.new()
+    let heard: Vec<str> = []
+    let end = b"\r\n\r\n"
+    while std.bytes.find(rx.view_of(), 0, rx.len(), end) >= rx.len() { if std.sys.Net.recv_upto(fd, mut rx, 4096)? == 0 { return heard } }
+    let head = std.text.from_utf8_lossy(rx.view_of())
+    let mark = "Sec-WebSocket-Key: "
+    let at = (head.find(mark) ?? 0) + mark.len()
+    let accept = std.enc.base64_str(std.crypto.sha1("${head[at..at + 24]}258EAFA5-E914-47DA-95CA-C5AB0DC85B11"), .Standard)
+    std.sys.Net.send(fd, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n")?
+    rx.clear()
+    loop {
+        // A short masked frame: two bytes, a mask of four and the text.
+        while rx.len() < 2 || rx.len() < 6 + (rx.view_of()[1] & 127).to_u64() { if std.sys.Net.recv_upto(fd, mut rx, 4096)? == 0 { return heard } }
+        let data = rx.view_of().to_vec()
+        let size = (data[1] & 127).to_u64()
+        let words = [data[6 + i] ^ data[2 + i % 4] for i in 0..size]
+        rx.clear()
+        rx.push_bytes(data[6 + size..])
+        let back = std.bytes.Bytes.new()
+        back.push_byte(data[0])
+        back.push_byte(size.to_u8())
+        back.push_bytes(words)
+        std.sys.Net.send(fd, back.view_of())?
+        if data[0] & 15 == 8 { return heard }
+        heard.push(words.into_str_lossy())
+    }
+}
+
+priv fn talk_in_window(mut s: State, mut c: ui.Cmds<Msg>, hub: request.websocket.Hub) needs {
+    std.sys.Clock, ui.WindowHost, widget.editor.core.rows.Shape, Folders, desktop.response.SavePanel, desktop.response.body.Pictures, model.contract.Files, desktop.catalog.Catalog, request.send.Sends, std.r#test.Asserts
+} {
+    provide { request.websocket.Sockets.Live(hub) } {
+        settle(mut s, mut c)
+        choose(mut s, .Send, mut c)
+        let made = dialled(mut s, mut c)
+        assert made.len() == 1
+        let shown = false
+        // The window hangs up when the answer has come.
+        while request.websocket.Sockets.next(made[0].id) is .Some(event) {
+            let wall = std.time.wall_ns()
+            finish(mut s, .Spoken { from: made[0].from, events: [move event], when: .{ wall, ahead: wall - std.perf.now_ns().to_i64() } }, mut c)
+            if messages_of(s) == 2 && !shown {
+                shown = true
+                on(mut s, .Reply { id: s.tabs.active, msg: .Stream(.List { event: .Pick(2), height: 300.0 }) }, mut c)
+                screenshot(mut s, "websocket")
+                on(mut s, .Send(s.tabs.active), mut c)
+                let _ = dialled(mut s, mut c)
+            }
+        }
+        assert shown && s.tabs.opened[0].run == 0 && phase_of(s) == "Ended"
+    }
+}
+
+@timeout(ms: 20000)
+test "a message from a file reaches a real server over a line, and its answer is on the screen" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, widget.editor.core.rows.Shape.Host, model.contract.Files.Fake, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, Scripted, model.contract.Transport.Fake
+        desktop.catalog.Catalog.Disk("/cache"), Folders.Fake(.None), desktop.response.SavePanel.Fake(.None), desktop.response.body.Pictures.Fake } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        model.contract.FilesControl.put("/shop/collection.api", "collection 1\nname: ร้านกาแฟหลังบ้าน\n")
+        model.contract.FilesControl.put("/shop/environments/local.api", "environment 1\nname: เครื่องนี้\n\n[vars]\nhost: ws://127.0.0.1:${std.sys.Net.local_port(listener)?}\ntable: 12\n")
+        model.contract.FilesControl.put("/shop/kitchen.api", socket_file("ห้องครัว", "{{host}}/kitchen", "{\"table\": {{table}}, \"menu\": \"ลาเต้\"}"))
+        let hub = request.websocket.Hub.new(1)
+        defer hub.release()
+        scope {
+            let server = fork { parrot(listener)? }
+            let worker = fork { telephone(hub) }
+            let names = fork { request.websocket.resolve(hub) }
+            let c = ui.Cmds.new<Msg>()
+            let s = initial(desktop.session.Snapshot { folder: "/shop", tabs: ["kitchen.api"], active: "kitchen.api", environment: "เครื่องนี้" })
+            talk_in_window(mut s, mut c, hub)
+            hub.stop()
+            worker.join_ok()
+            names.join_ok()
+            assert server.join()? == ["{\"table\": 12, \"menu\": \"ลาเต้\"}"]
+        }
+    }
+}

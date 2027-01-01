@@ -1,0 +1,205 @@
+namespace desktop.response.body
+
+/// What laying out a JSON text over lines came to.
+pub enum Layout {
+    Laid(Vec<u8>)
+    /// It already is on lines, or is a single value.
+    AsIs
+    Broken { at: u64 }
+    /// Indenting would make it larger than allowed.
+    TooLarge
+}
+
+/// Where a layout goes: counted first, so that the second time nothing has to grow.
+trait Sink {
+    fn full(s: Self) -> bool;
+    fn put(mut s: Self, bytes: [u8]);
+    fn line(mut s: Self, depth: u64);
+}
+
+@derive(Copy)
+struct Count { size: u64 = 0, limit: u64 }
+
+impl Sink for Count {
+    @inline fn full(s: Self) -> bool { s.size > s.limit }
+    @inline fn put(mut s: Self, bytes: [u8]) { s.size += bytes.len }
+    @inline fn line(mut s: Self, depth: u64) { s.size += 1 + depth * 2 }
+}
+
+struct Pour { out: std.bytes.Bytes }
+
+impl Sink for Pour {
+    @inline fn full(_s: Self) -> bool { false }
+    @inline fn put(mut s: Self, bytes: [u8]) { s.out.push_bytes(bytes) }
+    @inline fn line(mut s: Self, depth: u64) {
+        s.out.push_byte('\n')
+        let size = s.out.len() + depth * 2
+        s.out.resize(size, ' ')
+    }
+}
+
+/// Lays out `src` with two spaces per level. Numbers and strings keep their exact bytes. Reads no further than to the
+/// place where the result grows past `limit`.
+pub fn lay_out(src: [u8], limit: u64) -> Layout {
+    lay_out_until(src, limit, std.sync.Atomic.new(false))
+}
+
+/// Leave a superseded query before counting or pouring the remaining lines.
+pub fn lay_out_until(src: [u8], limit: u64, stop: std.sync.Atomic<bool>) -> Layout {
+    let ready = on_lines(src)
+    let count = Count { limit: if ready { std.u64.MAX } else { limit } }
+    match walk(src, mut count, stop) {
+        .Whole => {}
+        .Stops(at) => return .Broken { at }
+        .Full => return .TooLarge
+    }
+    if ready { return .AsIs }
+    let pour = Pour { out: std.bytes.Bytes.with_capacity(count.size) }
+    if walk(src, mut pour, stop) is .Full { return .TooLarge }
+    .Laid(pour.out.into_vec())
+}
+
+priv fn on_lines(src: [u8]) -> bool {
+    let at = blank(src, 0)
+    if at == src.len || src[at] != '{' && src[at] != '[' { return true }
+    at += 1
+    while at < src.len && (src[at] == ' ' || src[at] == '\r' || src[at] == '\t') { at += 1 }
+    at < src.len && src[at] == '\n'
+}
+
+@inline
+priv fn blank(src: [u8], from: u64) -> u64 {
+    let at = from
+    while at < src.len && (src[at] == ' ' || src[at] == '\n' || src[at] == '\r' || src[at] == '\t') { at += 1 }
+    at
+}
+
+@derive(Copy)
+priv enum Next { Value, FirstValue, FirstKey, Key, After }
+
+/// How a text ended: as one whole value, at the place where it stops being JSON, or because the sink is full.
+@derive(Copy)
+priv enum End { Whole, Stops(u64), Full }
+
+priv fn walk<S: Sink>(src: [u8], mut sink: S, stop: std.sync.Atomic<bool>) -> End {
+    // One byte per open bracket: ten million brackets must not overflow the stack.
+    let open: Vec<u8> = []
+    let next = Next.Value
+    let at = blank(src, 0)
+    let check = 0u64
+    while at < src.len {
+        if at >= check {
+            if stop.load(.Acquire) { return .Full }
+            check = at + 32768
+        }
+        if sink.full() { return .Full }
+        let b = src[at]
+        if next is .After {
+            if open.is_empty() { return .Stops(at) }
+            let last = open[open.len() - 1]
+            if b == ',' {
+                sink.put(src[at..at + 1])
+                sink.line(open.len())
+                next = if last == '{' { .Key } else { .Value }
+            } else if b == last + 2 {
+                open.truncate(open.len() - 1)
+                sink.line(open.len())
+                sink.put(src[at..at + 1])
+            } else { return .Stops(at) }
+            at = blank(src, at + 1)
+            continue
+        }
+        if next is .FirstKey | .FirstValue {
+            if b == open[open.len() - 1] + 2 {
+                open.truncate(open.len() - 1)
+                sink.put(src[at..at + 1])
+                next = .After
+                at = blank(src, at + 1)
+                continue
+            }
+            sink.line(open.len())
+        }
+        if next is .FirstKey | .Key {
+            let end = text_end(src, at)
+            if end == 0 { return .Stops(at) }
+            sink.put(src[at..end])
+            at = blank(src, end)
+            if at >= src.len || src[at] != ':' { return .Stops(at) }
+            sink.put(": ")
+            next = .Value
+            at = blank(src, at + 1)
+            continue
+        }
+        if b == '{' || b == '[' {
+            sink.put(src[at..at + 1])
+            open.push(b)
+            next = if b == '{' { .FirstKey } else { .FirstValue }
+            at = blank(src, at + 1)
+            continue
+        }
+        let end = if b == '"' { text_end(src, at) } else { word_end(src, at) }
+        if end == 0 { return .Stops(at) }
+        sink.put(src[at..end])
+        next = .After
+        at = blank(src, end)
+    }
+    if sink.full() { return .Full }
+    if next is .After && open.is_empty() { .Whole } else { .Stops(src.len) }
+}
+
+/// The end of the string that starts at `from`, or 0 when it is not one.
+priv fn text_end(src: [u8], from: u64) -> u64 {
+    if src[from] != '"' { return 0 }
+    let at = from + 1
+    while at < src.len {
+        let b = src[at]
+        if b == '"' { return at + 1 }
+        if b < 32 { return 0 }
+        if b == '\\' {
+            at += 1
+            if at >= src.len { return 0 }
+            if src[at] == 'u' {
+                if at + 4 >= src.len { return 0 }
+                for i in 1..5 { if !is_hex(src[at + i]) { return 0 } }
+                at += 4
+            } else if !std.bytes.find_any2("\"\\/bfnrt", src[at], src[at]).is_some() { return 0 }
+        }
+        at += 1
+    }
+    0
+}
+
+priv fn is_hex(b: u8) -> bool { (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') }
+
+/// The end of the number, `true`, `false` or `null` at `from`, or 0 when there is none.
+priv fn word_end(src: [u8], from: u64) -> u64 {
+    let rest = src[from..src.len]
+    for word in ["true", "false", "null"] {
+        if std.bytes.starts_with(rest, word) { return from + word.len() }
+    }
+    let at = from
+    if src[at] == '-' { at += 1 }
+    let whole = digits(src, at)
+    if whole == at || (src[at] == '0' && whole > at + 1) { return 0 }
+    at = whole
+    if at < src.len && src[at] == '.' {
+        let end = digits(src, at + 1)
+        if end == at + 1 { return 0 }
+        at = end
+    }
+    if at < src.len && (src[at] == 'e' || src[at] == 'E') {
+        at += 1
+        if at < src.len && (src[at] == '+' || src[at] == '-') { at += 1 }
+        let end = digits(src, at)
+        if end == at { return 0 }
+        at = end
+    }
+    at
+}
+
+@inline
+priv fn digits(src: [u8], from: u64) -> u64 {
+    let at = from
+    while at < src.len && src[at] >= '0' && src[at] <= '9' { at += 1 }
+    at
+}

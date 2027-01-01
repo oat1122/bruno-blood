@@ -1,0 +1,126 @@
+namespace runner.batch
+
+priv struct Shop {
+    order: Vec<u64> = []
+    arrived: u64 = 0
+    answered: Vec<u64> = []
+    requests: Vec<str> = []
+    token: u64 = 0
+    counter: u64 = 0
+    item: str = ""
+}
+
+priv struct Server {
+    shop: std.sync.Mutex<Shop>
+    turns: Vec<std.sync.Channel<()>>
+}
+
+priv fn server() -> Server {
+    let turns = Vec.new_linear<std.sync.Channel<()>>()
+    for _ in 0u64..8 { turns.push(std.sync.Channel.new<()>(1)) }
+    Server { shop: std.sync.Mutex.new(Shop {}), turns: move turns }
+}
+
+priv fn close(move server: Server) {
+    let Server { shop, turns } = move server
+    let _ = shop.into_inner()
+    turns.drain_with { move t => t.release() }
+}
+
+priv fn read(fd: std.os.Fd) -> Option<str> needs { std.sys.Net } {
+    let rx = std.bytes.Bytes.new()
+    while rx.len() < 8192 {
+        let n = std.sys.Net.recv_upto(fd, mut rx, 8192) ?? return .None
+        if n == 0 { return .None }
+        let text = rx.to_str() ?? return .None
+        let .Ok(end) = try text.find("\r\n\r\n") else { continue }
+        let length = 0u64
+        for row in text[..end].clone().split("\r\n") {
+            if std.text.lower(row).starts_with("content-length:") { length = std.num.parse_u64(row[15..].trim()) ?? 0 }
+        }
+        if end + 4 + length <= rx.len() { return .Some(move text) }
+    }
+    .None
+}
+
+priv fn reply(status: u16, body: str, headers: str) -> str {
+    "HTTP/1.1 $status OK\r\nContent-Length: ${body.len()}\r\n$headers\r\n$body"
+}
+
+priv fn process(mut shop: Shop, text: str, grouped: bool) -> str {
+    let first = text.split("\r\n")[0].clone()
+    let path = first.split(" ")[1].clone()
+    let body = text.split("\r\n\r\n")[1].clone()
+    shop.requests.push(text.clone())
+    if path == "/0" { return reply(200, "signed", "Set-Cookie: demo=fixture; Path=/1\r\n") }
+    if path == "/1" && !text.contains("demo=fixture") { return reply(401, "missing", "Set-Cookie: discard=yes; Path=/\r\n") }
+    if path == "/2" && grouped { return reply(409, "busy", "Set-Cookie: stale=yes; Path=/\r\n") }
+    if path.starts_with("/token/") {
+        if path != "/token/${shop.token}" { return reply(403, "wrong", "") }
+        shop.token += 1
+        return reply(200, "{\"value\":${shop.token}}", "")
+    }
+    if path == "/counter" {
+        shop.counter += 1
+        return reply(200, "${shop.counter}", "")
+    }
+    if path == "/item" {
+        if first.starts_with("POST") || first.starts_with("PUT") { shop.item = move body }
+        if first.starts_with("DELETE") { shop.item = "" }
+        return reply(200, shop.item, "")
+    }
+    reply(200, "ok", "")
+}
+
+priv fn gate(server: Server, index: u64) -> bool {
+    let (grouped, wake) = server.shop.with { mut shop =>
+        if shop.arrived >= shop.order.len() { return (false, Option<u64>.None) }
+        shop.arrived += 1
+        (true, if shop.arrived == 8 { .Some(shop.order[0]) } else { .None })
+    }
+    if wake is .Some(i) { let _ = server.turns[i].send(()) }
+    if grouped { assert server.turns[index].recv_timeout(5_000_000_000) is .Ok(_) }
+    grouped
+}
+
+priv fn advance(server: Server, index: u64) {
+    let next = server.shop.with { mut shop =>
+        shop.answered.push(index)
+        shop.order.get_cloned(shop.answered.len())
+    }
+    if next is .Some(i) { let _ = server.turns[i].send(()) }
+}
+
+priv fn serve(listener: std.os.Fd, server: Server) needs { std.sys.Net } {
+    let .Ok(fd) = try std.sys.Net.accept(listener) else { return }
+    defer std.sys.Net.close_quiet(move fd)
+    while read(fd) is .Some(text) {
+        let index = if text.starts_with("GET /") && std.text.is_ascii_digit(text.byte(5)) { (text.byte(5) - '0').to_u64() } else { 0u64 }
+        let grouped = gate(server, index)
+        let response = server.shop.with { mut shop => process(mut shop, text, grouped) }
+        if (try std.sys.Net.send(fd, response)) is .Err(_) { return }
+        if grouped { advance(server, index) }
+    }
+}
+
+priv fn staff(hub: request.send.Hub) needs {
+    std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, model.contract.Secrets, request.cookie.Cookies
+} {
+    let link = request.send.Link.new()
+    defer link.release()
+    provide { net.r#loop.Tcp, model.contract.Keys.None } { assert (try request.send.work(hub, link)) is .Ok(_) }
+}
+
+@timeout(ms: 20000)
+test "a request that the server still holds when the next case begins is not counted in that one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, Steps.Checks } {
+        grow(2, [Rule { path: "/held", wait_ms: 120 }, Rule { path: "/free" }]) { p =>
+            let slow = paths(p.port, ["held"])
+            slow.context.options.timeout_ms = 30
+            assert codes(walk(p, slow, .{})) == "failed"
+            assert codes(walk(p, paths(p.port, ["free"]), .{})) == "200"
+            std.sys.Clock.sleep(std.time.nanos(200_000_000))
+            assert p.farm.field.with({ f => f.open }) == 0 && hits(p.farm, "/held") == 0
+        }?
+    }
+}

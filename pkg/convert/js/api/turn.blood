@@ -1,0 +1,116 @@
+/// The scripts of one request, folder or collection as one file.
+namespace convert.js.api
+
+/// Who a script was written for.
+@derive(Copy, Eq, Show)
+pub enum Origin { Bruno, Postman }
+
+/// What could not be turned. Lines start at one: `js_line` in the script, `lua_line` in the whole file.
+/// `script` is the position of the script in the list that was given, `phase` its phase.
+@derive(Show)
+pub struct Issue { phase: Option<model.ScriptPhase>, script: u64, kind: str, reason: str, js_line: u64, lua_line: u64, source: str }
+
+/// The text of a `.lua` file, empty if no script does anything.
+pub struct Turned { lua: str = "", issues: Vec<Issue> = [] }
+
+priv const PHASES: [model.ScriptPhase; 7] = [
+    .PreRequest, .PostResponse, .Tests, .BeforeCallStart, .BeforeMessageSend, .AfterMessageReceive, .AfterCallEnd
+]
+
+/// A file under construction. Lines of issues count in `text`.
+/// `functions` holds the phases in it, each with its first script.
+priv struct Draft { text: str = "", lines: u64 = 0, uses_js: bool = false, like_js: bool = false, issues: Vec<Issue> = [], functions: Vec<(model.ScriptPhase, u64)> = [] }
+
+/// One script turned, without the line that loads `js`.
+priv struct Part { script: u64 = 0, phase: Option<model.ScriptPhase> = .None, lines: Vec<str>, uses_js: bool, like_js: bool, issues: Vec<convert.js.lua.Issue> }
+
+/// Each phase becomes a function of its own. Several scripts of one phase run in their order.
+pub fn turn(scripts: [model.JavaScript], origin: Origin) -> Turned {
+    let d = Draft {}
+    for phase in PHASES {
+        let parts: Vec<Part> = []
+        for i in 0..scripts.len {
+            if scripts[i].phase != phase { continue }
+            let part = Part { script: i, phase: .Some(phase), ..ported(scripts[i], origin) }
+            if !part.lines.is_empty() { parts.push(move part) }
+        }
+        if parts.is_empty() { continue }
+        d.functions.push((phase, parts[0].script))
+        if d.lines > 0 { add_line(mut d, "") }
+        add_line(mut d, "function ${phase.function()}()")
+        for i in 0..parts.len() {
+            if parts.len() > 1 { add_line(mut d, "  local function part${i + 1}()") }
+            add_part(mut d, parts[i], if parts.len() == 1 { "  " } else { "    " })
+            if parts.len() > 1 { add_line(mut d, "  end") }
+        }
+        if parts.len() > 1 { for i in 0..parts.len() { add_line(mut d, "  part${i + 1}()") } }
+        add_line(mut d, "end")
+    }
+    finished(move d)
+}
+
+priv fn ported(script: model.JavaScript, origin: Origin) -> Part {
+    let taken = spare_names(script.code, origin)
+    part_of(match origin {
+        .Bruno => convert.js.lua.port(script.code, bruno, taken)
+        .Postman if script.phase == .PreRequest => convert.js.lua.port(script.code, postman, taken)
+        .Postman => convert.js.lua.port(script.code, postman_after, taken)
+    })
+}
+
+priv fn part_of(move port: convert.js.lua.Port) -> Part {
+    let lines = if port.lua.is_empty() { [] } else { [line.clone() for line in port.lua.split("\n")] }
+    let from = if port.uses_js || port.like_js { 1u64 } else { 0u64 }
+    let out = Part { lines: [line.clone() for line in lines[from..]], uses_js: port.uses_js, like_js: port.like_js, issues: move port.issues }
+    for i in 0..out.issues.len() { out.issues[i].lua_line -= from }
+    out
+}
+
+priv fn add_line(mut d: Draft, line: str) {
+    d.text.push(line)
+    d.text.push("\n")
+    d.lines += 1
+}
+
+/// `depth` is the indentation of the block that the script stands in.
+priv fn add_part(mut d: Draft, part: Part, depth: str) {
+    for i in part.issues {
+        d.issues.push(Issue { phase: part.phase, script: part.script, kind: i.kind.clone(), reason: i.reason.clone()
+            js_line: i.js_line, lua_line: d.lines + i.lua_line, source: i.source.clone() })
+    }
+    if part.uses_js { d.uses_js = true }
+    if part.like_js { d.like_js = true }
+    for line in part.lines { add_line(mut d, if line.is_empty() { "" } else { "$depth$line" }) }
+}
+
+priv const LOADS_JS: str = "local js = require(\"js\")"
+
+/// Puts what the file loads at its top.
+priv fn finished(move d: Draft) -> Turned {
+    if d.lines == 0 { return Turned {} }
+    let (text, loads) = loaded(d.text)
+    let top: Vec<str> = if d.uses_js { [LOADS_JS.clone()] } else if d.like_js { [convert.js.lua.LIKE_JS.clone()] } else { [] }
+    top.append_move(move loads)
+    let more = if top.is_empty() { 0u64 } else { top.len() + 1 }
+    if more > 0 { text = "${std.text.join(top, "\n")}\n\n$text" }
+    if text.len() > script.engine.MAX_TEXT { return too_long(d) }
+    for i in 0..d.issues.len() { d.issues[i].lua_line += more }
+    Turned { lua: text, issues: move d.issues }
+}
+
+/// What stands for a file that the engine would refuse. Not even the script fits into a comment of it.
+priv fn too_long(d: Draft) -> Turned {
+    let reason = "in Lua this is longer than ${script.engine.MAX_TEXT} bytes, the most that one file can hold. Split it into files that the script loads with require."
+    let missing = "js.missing(${convert.js.lua.quote(reason)})"
+    let out = Draft { text: "$LOADS_JS\n", lines: 1 }
+    let issue = Issue { phase: .None, script: 0, kind: "limit", reason, js_line: 1, lua_line: 2, source: "" }
+    if d.functions.is_empty() {
+        add_line(mut out, missing)
+        out.issues.push(issue.clone())
+    }
+    for (phase, script) in d.functions {
+        for row in ["", "function ${phase.function()}()", "  $missing", "end"] { add_line(mut out, row) }
+        out.issues.push(Issue { phase: .Some(phase), script, lua_line: out.lines - 1, ..issue.clone() })
+    }
+    Turned { lua: out.text, issues: out.issues }
+}

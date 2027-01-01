@@ -1,0 +1,109 @@
+namespace cli.load
+
+priv const USAGE: str = "วิธีใช้ bruno-blood load FILE.api [--env NAME] [--global-env NAME] [--var NAME=VALUE]... (-n COUNT | -d TIME) [-c CONNECTIONS] [--rate R] [--warmup TIME] [--timeout TIME] [--json FILE|-] [--p95 TIME] [--p99 TIME] [--min-rate R] [--max-failures PERCENT] [--yes HOST:PORT]\nระบุเวลาเป็น ns, us, ms, s, m หรือ h เช่น 250ms หรือ 10s\nกด Ctrl-C ครั้งแรกเพื่อหยุดและรับรายงาน กดครั้งที่สองเพื่อออกทันที"
+
+priv fn problem(e: runner.load.engine.Error) -> str {
+    match e {
+        .Address => "ที่อยู่ HTTP หรือ HTTPS ไม่ถูกต้อง"
+        .Consent => "ยังไม่ได้ยืนยันปลายทาง ใช้ --yes HOST:PORT ให้ตรงกับปลายทาง"
+        .Changed => "ชื่อเครื่องหรือพอร์ตเปลี่ยนระหว่าง request"
+        .Digest => "ยังไม่รองรับการยืนยันตัวตนแบบ Digest ในการทดสอบโหลด"
+        .SignIn => "ยังไม่มี token ที่ใช้ได้ ส่ง request นี้ในแอปหนึ่งครั้งก่อน"
+        .File => "อ่านไฟล์เนื้อหา request ไม่ได้"
+        .TooLarge => "ไฟล์เนื้อหา request รวมกันเกิน 16 MB"
+        .Secret => "อ่านค่าลับไม่ได้ หรือมีค่าลับในชื่อเครื่องหรือพอร์ต"
+        .Request => "เตรียม request ไม่ได้ ตรวจสอบตัวแปร วิธีลงชื่อเข้าใช้ และรูปแบบ HTTP"
+        .Limits => "จำนวนการเชื่อมต่อ จำนวน request หรือเวลาไม่ถูกต้อง"
+        .Resolve => "หาที่อยู่ของเครื่องปลายทางไม่พบ"
+        .Network => "เปิดระบบเชื่อมต่อไม่ได้"
+        .Sockets => "เครื่องนี้เปิดซ็อกเก็ตหรือจัดสรรพอร์ตไม่ได้ ลองลด -c"
+        .Collection => "อ่าน request ไม่ได้ ตรวจสอบไฟล์ .api และ collection.api ในโฟลเดอร์แม่"
+        .Signature => "เซ็นชื่อ request นี้ไม่ได้ ตรวจ key (ยิงโหลดใช้ AWS profile กับ OAuth 1.0 แบบ RSA ไม่ได้)"
+        .Proxy => "ใช้พร็อกซีที่ตั้งไว้ไม่ได้ ตรวจชนิด เครื่อง พอร์ต และรหัสผ่าน"
+        .ProxyScript => "ยิงโหลดผ่านพร็อกซีที่เลือกด้วยสคริปต์ PAC ยังไม่ได้ ให้ระบุพร็อกซีเอง"
+        .Environment => "ใช้ชุดตัวแปรที่เลือกไม่ได้"
+    }
+}
+
+priv fn confirm(to: runner.load.engine.Target, args: Args) -> runner.load.engine.Consent
+    needs { std.sys.Stdio } fails { runner.load.engine.Error } {
+    if !args.yes.is_empty() || to.local { return to.consent(args.yes)? }
+    if !std.sys.Stdio.is_tty(0) { fail .Consent }
+    let options = args.options
+    let prompt = "ทดสอบโหลดที่ ${to.authority()} ด้วย ${options.connections} การเชื่อมต่อ"
+    if options.count > 0 { prompt.push(" จำนวน ${options.count} ครั้ง") }
+    if options.duration_ns > 0 { prompt.push(" เป็นเวลา ${ms(options.duration_ns)}") }
+    std.sys.Stdio.eprintln("$prompt ยืนยันหรือไม่ [y/N]")
+    let input = std.bytes.Bytes.with_capacity(128)
+    let n = std.sys.Stdio.read_in(mut input) ?? fail .Consent
+    let line = input.to_str() ?? fail .Consent
+    if n == 0 || !std.text.eq_ignore_ascii_case(line.trim(), "y") { fail .Consent }
+    to.consent(to.authority())?
+}
+
+priv fn send(p: runner.load.engine.Prepared, consent: runner.load.engine.Consent, ctl: runner.load.engine.Control)
+    -> model.contract.LoadResult needs { mac.tls.System, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Fs,
+        std.sys.Dns, std.tasks.Tasks, std.sys.Random, std.sys.Clock } fails { runner.load.engine.Error } {
+    if !p.secure() {
+        return provide { net.r#loop.Tcp, net.r#loop.Direct } { runner.load.engine.run(p, consent, ctl)? }
+    }
+    let link = request.send.Link.new()
+    defer link.release()
+    provide { net.r#loop.Tcp, mac.tls.Tls(link.options, link.report) } {
+        runner.load.engine.run(p, consent, runner.load.engine.Control { tls: .Some(link), ..ctl })?
+    }
+}
+
+priv fn load(move a: Args) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, model.contract.Files, model.contract.Secrets,
+    std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, std.tasks.Tasks, mac.tls.System, std.os.Libc,
+    std.sys.Signals } fails { runner.load.engine.Error, std.sys.IoError } {
+    let path = std.sys.Fs.resolve(a.file) ?? fail .Collection
+    let job = try { runner.load.engine.job(path, a.env, std.mem.take(mut a.vars), a.shared, cli.computer())? } catch {
+        e => {
+            if e is .Environment { std.sys.Stdio.eprintln("${problem(e)}${lacking(a, path)}"); return 3 }
+            fail e
+        }
+    }
+    let p = runner.load.engine.prepare(job)?
+    p.route(mac.proxy.now())?
+    let consent = confirm(p.destination(), a)?
+    if (try check_json(a.json)) is .Err(_) {
+        std.sys.Stdio.eprintln("เขียนไฟล์ --json ไม่ได้ ตรวจสอบพาธและสิทธิ์เขียน")
+        return 3
+    }
+    let stop = std.sync.Atomic.new(false)
+    let done = std.sync.Atomic.new(false)
+    let ready = std.sync.Channel.new<bool>(1)
+    defer ready.release()
+    scope {
+        let signal = fork { cli.interrupts(ready, done) { stop.store(true, .Release) }? }
+        let kick = fork { () }
+        let result: Result<model.contract.LoadResult, runner.load.engine.Error> = if ready.recv() ?? false {
+            try send(p, consent, .{ options: a.options, stop })
+        } else { .Err(.Network) }
+        let code = if result is .Ok(r) { output(p, a, r) } else { 3u8 }
+        done.store(true, .Release)
+        kick.join_ok()
+        signal.join()?
+        if result is .Err(e) { fail e }
+        code
+    }
+}
+
+/// Execute load, returning 0 on success, 1 on a missed condition, 2 on misuse or 3 on startup failure.
+pub fn execute(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, model.contract.Files, model.contract.Secrets,
+    std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, std.tasks.Tasks, mac.tls.System, std.os.Libc, std.sys.Signals, mac.limits.Limits } {
+    let .Some(a) = parse(args) else { std.sys.Stdio.eprintln(USAGE); return 2 }
+    let limit = mac.limits.raise_open_files(10240)
+    if a.options.connections.to_u64() >= limit {
+        std.sys.Stdio.eprintln("เปิดการเชื่อมต่อ ${a.options.connections} สายไม่ได้ เครื่องนี้เปิดไฟล์ได้ $limit ไฟล์พร้อมกัน ลองลด -c")
+        return 3
+    }
+    try { load(move a)? } catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("เปิดตัวรับสัญญาณไม่ได้"); 3 }
+        e => {
+            std.sys.Stdio.eprintln(problem(e))
+            if e is .Consent | .Limits { 2 } else { 3 }
+        }
+    }
+}

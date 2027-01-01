@@ -1,0 +1,135 @@
+// What a person put in a request and a merge would take out of it. That never goes without a question.
+namespace convert.openapi.sync
+
+/// All of a row that a person can have changed.
+priv struct Entry { name: str, value: str, on: bool, note: str, is_file: bool = false, media: str = "" }
+
+/// The rows of one list, and the names of those that stay although the description does not list them.
+priv struct Rows { area: Area, theirs: Vec<Entry>, mine: Vec<Entry>, before: Option<Vec<Entry>>, staying: std.BTreeSet<str> = std.BTreeSet.new() }
+
+priv fn pair_entries(rows: Vec<model.Pair>, naming: Naming) -> Vec<Entry> {
+    [Entry { name: named(row.name, naming), value: row.value.clone(), on: row.enabled, note: plain(row.description) } for row in rows]
+}
+
+priv fn part_entries(rows: Vec<model.Part>) -> Vec<Entry> {
+    [Entry { name: row.name.clone(), value: part_text(row.value), on: row.enabled, note: plain(row.description), is_file: is_files(row), media: row.content_type.clone() } for row in rows]
+}
+
+priv fn mark_of(e: Entry) -> str { "${e.name.len()}:${e.name}${e.value.len()}:${e.value}${e.note.len()}:${e.note}${e.on}${e.is_file}${e.media}" }
+
+priv fn entry_slots(rows: Vec<Entry>) -> Vec<Slot> { [Slot { name: row.name.clone(), value: row.value.clone(), on: row.on } for row in rows] }
+
+/// Turns each change of the description that takes something of the person along into one of both, and adds those that no
+/// difference told yet.
+priv fn compare_lost(mut d: Desk, mut out: Vec<Difference>, mine: model.Request, w: Wanted) {
+    if !out.any({ x => !(x.side is .Here) }) { return }
+    let now = w.now
+    let known = w.before
+    lost_rows(mut out, Rows {
+        area: .PathParam, theirs: pair_entries(now.path_params, .Exact), mine: pair_entries(mine.path_params, .Exact)
+        before: if known is .Some(b) { .Some(pair_entries(b.path_params, .Exact)) } else { .None }
+    })
+    lost_rows(mut out, Rows {
+        area: .QueryParam, theirs: pair_entries(now.query_params, .Exact), mine: pair_entries(mine.query_params, .Exact)
+        before: if known is .Some(b) { .Some(pair_entries(b.query_params, .Exact)) } else { .None }
+    })
+    lost_rows(mut out, Rows {
+        area: .Header, theirs: pair_entries(now.headers, .AnyCase), mine: pair_entries(mine.headers, .AnyCase)
+        before: if known is .Some(b) { .Some(pair_entries(b.headers, .AnyCase)) } else { .None }
+    })
+    if mine.auth.mode != now.auth.mode && mine.auth != (if known is .Some(b) { b.auth.clone() } else { model.Auth { mode: mine.auth.mode } }) {
+        blame_both(mut out, .Auth, .Turned, whole())
+    }
+    let last: Option<view model.Body> = if known is .Some(b) && b.body.mode == mine.body.mode { .Some(b.body) } else { .None }
+    if mine.body.mode != now.body.mode {
+        if !is_as_given(mine.body, last) { blame_both(mut out, .Body, .Turned, whole()) }
+        return
+    }
+    match now.body.mode {
+        .Form => lost_rows(mut out, Rows {
+            area: .FormField, theirs: pair_entries(now.body.form, .Exact), mine: pair_entries(mine.body.form, .Exact)
+            before: if last is .Some(b) { .Some(pair_entries(b.form, .Exact)) } else { .None }
+            staying: declared(mut d, w.shape, pair_names(mine.body.form))
+        })
+        .Multipart => lost_rows(mut out, Rows {
+            area: .Part, theirs: part_entries(now.body.parts), mine: part_entries(mine.body.parts)
+            before: if last is .Some(b) { .Some(part_entries(b.parts)) } else { .None }
+            staying: declared(mut d, w.shape, [row.name.clone() for row in mine.body.parts])
+        })
+        _ => {}
+    }
+}
+
+priv fn whole() -> std.BTreeSet<str> { names_of([""]) }
+
+priv fn declared(mut d: Desk, shape: u32, names: Vec<str>) -> std.BTreeSet<str> {
+    let out = std.BTreeSet.new<str>()
+    for name in names { if declares(mut d.schema, shape, name) { out.insert(name.clone()) } }
+    out
+}
+
+/// Whether a body is what the description gave the last time; an empty one when that is not known.
+priv fn is_as_given(mine: model.Body, last: Option<view model.Body>) -> bool {
+    let was = if last is .Some(b) { b.to_owned() } else { model.Body { mode: mine.mode } }
+    same_body(mine, was) && same_entries(pair_entries(mine.form, .Exact), pair_entries(was.form, .Exact)) && same_entries(part_entries(mine.parts), part_entries(was.parts))
+}
+
+priv fn same_entries(a: Vec<Entry>, b: Vec<Entry>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if mark_of(a[i]) != mark_of(b[i]) { return false } }
+    true
+}
+
+/// Follows the same pairs as the merge.
+priv fn lost_rows(mut out: Vec<Difference>, r: Rows) {
+    if r.mine.is_empty() { return }
+    let given = std.BTreeSet.new<str>()
+    let last = std.BTreeMap.new<str, u64>()
+    if r.before is .Some(rows) {
+        for i in 0..rows.len() {
+            given.insert(mark_of(rows[i]))
+            if !last.contains(rows[i].name) { last.insert(rows[i].name.clone(), i) }
+        }
+    }
+    let stays = Vec.filled<bool>(r.mine.len(), false)
+    let removed = std.BTreeSet.new<str>()
+    let turned = std.BTreeSet.new<str>()
+    let before: Option<Vec<Slot>> = if r.before is .Some(rows) { .Some(entry_slots(rows)) } else { .None }
+    for from in matched(Slots { theirs: entry_slots(r.theirs), mine: entry_slots(r.mine), before }) {
+        match from {
+            .Theirs { .. } => {}
+            .Mine(j) => stays[j] = r.staying.contains(r.mine[j].name)
+            .Both { theirs, mine } => {
+                stays[mine] = true
+                let one = r.mine[mine]
+                let was: Option<Entry> = if r.before is .Some(rows) && last.get_cloned(one.name) is .Some(i) { .Some(rows[i].clone()) } else { .None }
+                if r.before.is_some() && replaces(r.theirs[theirs], one, was, given.contains(mark_of(one))) { turned.insert(one.name.clone()) }
+            }
+        }
+    }
+    for j in 0..stays.len() { if !stays[j] && !is_given(r.mine[j], r.before.is_some(), given) { removed.insert(r.mine[j].name.clone()) } }
+    blame_both(mut out, r.area, .Removed, removed)
+    blame_both(mut out, r.area, .Turned, turned)
+}
+
+/// Whether the description put the row there like this. When nobody knows, only a row with nothing in it counts as such.
+priv fn is_given(one: Entry, is_known: bool, given: std.BTreeSet<str>) -> bool {
+    if is_known { given.contains(mark_of(one)) } else { one.value.is_empty() && one.note.is_empty() }
+}
+
+/// Whether the merge puts the description's note or value in the place of the person's.
+priv fn replaces(theirs: Entry, mine: Entry, was: Option<Entry>, is_given: bool) -> bool {
+    let note = if was is .Some(w) { w.note.clone() } else { "" }
+    if mine.note != note && described(theirs.note, mine.note, .Some(note), .Keep) != mine.note && !mine.note.is_empty() { return true }
+    !is_given && mine.is_file != theirs.is_file && was is .Some(w) && w.is_file != theirs.is_file
+}
+
+priv fn blame_both(mut out: Vec<Difference>, area: Area, change: Change, move names: std.BTreeSet<str>) {
+    if names.is_empty() { return }
+    for one in mut out {
+        if one.area != area || !(one.change == change || one.side is .Here) { continue }
+        // What the person did is told already, and beside a change of the description it is a conflict.
+        if names.remove(one.name) && one.side is .There { one.side = .Both }
+    }
+    for name in names.to_vec_cloned() { out.push(.{ area, name: name.clone(), change, side: .Both }) }
+}

@@ -1,0 +1,162 @@
+// A send whose request has scripts, takes something from its answer or checks it. The worker that hears the answer does all
+// of that, and the window only shows what came of it.
+namespace desktop.shell
+
+/// What a worker needs for it.
+pub struct Act {
+    priv folder: str
+    /// The file of the request, relative to the folder.
+    priv path: str
+    priv job: request.send.Job
+    /// Whether the person lets the scripts of this collection read secrets.
+    priv trusted: bool = false
+}
+
+/// Stops scripts from another thread. Every worker has a flag of its own, which its scripts look at while they run.
+pub struct Halts { priv flags: Vec<std.sync.Atomic<bool>>, priv board: std.sync.Mutex<Board> }
+
+priv struct Board {
+    /// The run that each flag is for, or 0.
+    runs: Vec<u64>
+    /// Runs that were stopped before a worker took them.
+    early: Vec<u64> = []
+    closed: bool = false
+}
+
+pub fn Halts.new(workers: u64) -> Halts {
+    let board = std.sync.Mutex.new(Board { runs: [0u64 for _ in 0..workers] })
+    Halts { flags: [std.sync.Atomic.new(false) for _ in 0..workers], board }
+}
+
+pub fn Halts.release(move h: Halts) {
+    let Halts { board, .. } = move h
+    let _ = board.into_inner()
+}
+
+/// Ends the scripts of one press of Send, also when they did not begin yet.
+pub fn Halts.halt(h: Halts, run: u64) {
+    h.board.with { mut b =>
+        if b.runs.find_index({ r => r == run }) is .Some(seat) { h.flags[seat].store(true, .Release) } else { b.early.push(run) }
+    }
+}
+
+/// Ends all scripts, now and from now on.
+pub fn Halts.close(h: Halts) {
+    h.board.with { mut b =>
+        b.closed = true
+        for i in 0..h.flags.len() { h.flags[i].store(true, .Release) }
+    }
+}
+
+/// The flag for a run. There are as many as workers, so one is free.
+priv fn Halts.enter(h: Halts, run: u64) -> u64 {
+    h.board.with { mut b =>
+        let seat = b.runs.find_index({ r => r == 0 }) ?? 0
+        b.runs[seat] = run
+        h.flags[seat].store(b.closed || b.early.contains(run), .Release)
+        b.early.retain { r => r != run }
+        seat
+    }
+}
+
+priv fn is_raised(flag: std.sync.Atomic<bool>) -> bool { flag.load(.Acquire) }
+
+priv fn Halts.leave(h: Halts, seat: u64) { h.board.with { mut b => b.runs[seat] = 0 } }
+
+/// Whether a worker has more to do with a request than to send it.
+priv fn has_more(job: request.send.Job) -> bool {
+    let own = job.context.collection.defaults.script
+    has_code(job.request.script) || has_code(own) || job.context.folders.any({ f => has_code(f.defaults.script) })
+        || job.request.assertions.any({ a => a.enabled }) || !runner.plan.captures(job).is_empty()
+}
+
+priv fn has_code(s: model.Script) -> bool { !s.lua.is_empty() || !s.javascript.is_empty() }
+
+/// Does what waits for a server, on one of the workers that `halts` has a flag for. Without a kit no script can run.
+pub fn carry(kit: Option<view runner.pipeline.Kit>, halts: Halts, move job: Job, post: |move Completion| -> ())
+    needs { request.send.Sends, runner.pipeline.Outside, std.sys.Clock, std.tasks.Tasks } {
+    match move job {
+        .Follow { from, id } => follow(from, id, post)
+        .Learn { from, id } => {
+            let wire: Vec<model.contract.Exchange> = []
+            let own = from.tab.exists()
+            let done = if own { learn(from, id, mut wire) } else { Completion.Downloaded { number: from.run, reply: desktop.exchange.receive(id, mut wire) } }
+            post(.Fetched { errand: if own { .Schema } else { .Import }, tab: from.tab, wire })
+            post(move done)
+        }
+        .Play { from, act } => if kit is .Some(k) { play(k, halts, from, move act, post) } else {
+            let why = "เตรียมตัวรันสคริปต์ไม่สำเร็จ ปิดแล้วเปิดแอปใหม่"
+            post(.Held { from, why: .Broken(why.clone()) })
+            post(.Checked { from, found: .{ folder: act.folder.clone(), problems: [why] } })
+        }
+        _ => {}
+    }
+}
+
+/// Runs the scripts of a request, sends it if they let it go, and looks at the answer. `post` hears of `.Checked` last, or
+/// of `.Sent` when something went over the network. `kit` is being served.
+priv fn play(kit: runner.pipeline.Kit, halts: Halts, from: Run, move act: Act, post: |move Completion| -> ())
+    needs { request.send.Sends, runner.pipeline.Outside, std.sys.Clock, std.tasks.Tasks } {
+    let seat = halts.enter(from.run)
+    defer halts.leave(seat)
+    let Act { folder, path, job, trusted } = move act
+    let environment = job.context.environment.id
+    let v = runner.pipeline.Visit { path, stop: halts.flags[seat], time: runner.pipeline.now(), trusted }
+    runner.batch.unseal(mut job, runner.pipeline.wanted(kit, job, v), v.stop)
+    let p = runner.pipeline.before(kit, mut job, v)
+    let result = model.contract.SendResult { request: from.tab, outcome: .Skipped }
+    if held_back(kit, p, job, v.stop) is .Some(why) {
+        post(.Held { from, why: why.clone() })
+        // `after` gives back what the scripts sent for a request that is not sent itself.
+        let review = runner.pipeline.after(kit, move p, mut result, v)
+        post(.Checked { from, found: found_in(move folder, environment, move review, move result) })
+        return
+    }
+    let id = request.send.Sends.send(move job)
+    post(.Departed { from, id })
+    // The window knew no number to cancel until now.
+    if is_raised(v.stop) { request.send.Sends.cancel(id) }
+    let heard = hear(from, id, true, post)
+    let veil = request.send.Sends.veil(id)
+    if veil is .Some(known) { v.veil = .Some(known) }
+    let start = first_of(heard)
+    result.outcome = outcome_of(mut heard)
+    result.timeline = std.mem.replace(mut heard.timeline, .{})
+    let review = runner.pipeline.after(kit, move p, mut result, v)
+    heard.timeline = result.timeline.clone()
+    post(.Checked { from, found: found_in(move folder, environment, move review, move result) })
+    if past_of(move heard, move start, move veil) is .Some(past) { post(.Sent { from, past: past.clone() }) }
+}
+
+/// Why the request stays here, if so.
+priv fn held_back(kit: runner.pipeline.Kit, p: runner.pipeline.Passage, job: request.send.Job, stop: std.sync.Atomic<bool>) -> Option<desktop.response.Held> {
+    if is_raised(stop) { return .Some(.Stopped) }
+    if p.refused is .Some(outcome) {
+        return .Some(match outcome { .Failed(f) => if f.kind is .Cancelled { .Stopped } else { .Broken(f.detail.clone()) }, _ => .Skipped })
+    }
+    // A script can bring in a question that the request did not have when the person was asked.
+    let access = runner.pipeline.access(kit, job)
+    if !access.opaque && !access.reads.any({ name => name.starts_with("?") }) { return .None }
+    let names = request.prepare.prompts(job.request, job.context, job.layers)
+    if names.is_empty() { .None } else { .Some(.Question(names[0][1..].clone())) }
+}
+
+/// The answer as the scripts read it. It takes the body out of `heard`.
+priv fn outcome_of(mut heard: Heard) -> model.contract.Outcome {
+    if heard.failure is .Some(f) { return .Failed(f.clone()) }
+    let .Some(head) = heard.head else { return .Failed(.{ kind: .Closed }) }
+    .Answered(.{
+        head: head.clone(), url: heard.url.clone(), body: std.mem.take(mut heard.body).into_vec(), wire_size: heard.wire
+        trailers: heard.trailers.clone(), timing: heard.timing
+    })
+}
+
+priv fn found_in(move folder: str, environment: model.Id, move review: runner.batch.Review, move result: model.contract.SendResult) -> Checked {
+    let runner.batch.Review { outcome, assertions, problems, replaced } = move review
+    let model.contract.ScriptOutcome { changes, tests, printed, speakers, .. } = move outcome
+    let body: Option<Vec<u8>> = .None
+    let timeline = std.mem.replace(mut result.timeline, .{})
+    if !timeline.exchanges.any({ x => x.cause is .Script(_) }) { timeline = .{} }
+    if replaced && move result.outcome is .Answered(answer) { body = .Some(move answer.body) }
+    Checked { folder, environment, changes, tests, assertions, printed, speakers, problems, body, timeline }
+}

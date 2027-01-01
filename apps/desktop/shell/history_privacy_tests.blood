@@ -1,0 +1,156 @@
+namespace desktop.shell
+
+priv struct AnswerCase {
+    header: str = ""
+    echo: str = "ok"
+    missing: u64 = 0
+    redirect: bool = false
+    cancel: bool = false
+}
+
+priv fn serve_history(listener: std.os.Fd, answer: AnswerCase) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let wire = ""
+    for i in 0..(if answer.redirect { 2u64 } else { 1u64 }) {
+        let fd = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move fd)
+        let heard = std.bytes.Bytes.new()
+        while !std.text.from_utf8_lossy(heard.view_of()).contains("\r\n\r\n") {
+            if std.sys.Net.recv_upto(fd, mut heard, 4096)? == 0 { break }
+        }
+        let text = std.text.from_utf8_lossy(heard.view_of())
+        let size_line = text.lower().split("content-length: ")
+        if size_line.len() > 1 {
+            let count = std.num.parse_u64(size_line[1].split("\r\n")[0]) ?? 0
+            let start = (text.find("\r\n\r\n") ?? text.len()) + 4
+            while heard.len() < start + count {
+                if std.sys.Net.recv_upto(fd, mut heard, 4096)? == 0 { break }
+            }
+        }
+        wire.push(std.text.from_utf8_lossy(heard.view_of()))
+        let status = if answer.redirect && i == 0 { "302 Found\r\nLocation: /next?copy=made%2Dup%2D9271" } else { "200 OK" }
+        let size = answer.echo.len() + answer.missing
+        let (extra, echo) = (answer.header.clone(), answer.echo.clone())
+        std.sys.Net.send(fd, "HTTP/1.1 $status\r\nConnection: close\r\n${extra}Content-Length: $size\r\n\r\n$echo")?
+        if answer.cancel { let _ = try std.sys.Net.recv_upto(fd, mut heard, 1) }
+    }
+    wire
+}
+
+priv fn keep_history(hub: request.send.Hub, move job: request.send.Job, answer: AnswerCase) -> Option<store.history.Past> needs { store.history.History } {
+    provide { request.send.Sends.Live(hub) } {
+        let id = request.send.Sends.send(move job)
+        let saved: Option<store.history.Past> = .None
+        follow(.{ tab: model.Id.none(), run: 1 }, id) { move result =>
+            if answer.cancel && result is .Event { event: .Body(_), .. } { request.send.Sends.cancel(id) }
+            if keep_sent(move result) is .Listed { entry: .Some(e), .. } { saved = store.history.History.open(e) }
+        }
+        saved
+    }
+}
+
+priv fn on_disk(move r: model.Request, answer: AnswerCase) -> store.history.Past needs { std.r#test.Asserts, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Dns, std.tasks.Tasks } fails { std.sys.IoError, std.NotFound } {
+    provide { model.contract.Secrets.Fake, request.cookie.Cookies.Memory, store.history.Scratch(".") } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        r.url = "http://127.0.0.1:$port/items/{{key}}?q={{key}}"
+        r.headers.push(.{ name: "X-Key", value: "{{key}}" })
+        let key = model.Variable { name: "key", secret: .Some(.Unsaved(model.Secret.new("made-up-9271"))) }
+        let job = request.send.Job { request: move r, attended: true, context: .{ environment: .{ name: "local", variables: [key] } } }
+        let hub = request.send.Hub.new(1)
+        defer hub.release()
+        let back: Option<store.history.Past> = .None
+        let wire = ""
+        scope {
+            let server = fork { serve_history(listener, answer)? }
+            let worker = fork { courier(hub) }
+            let names = fork { request.send.resolve(hub) }
+            back = keep_history(hub, move job, answer)
+            hub.stop()
+            worker.join_ok()
+            names.join_ok()
+            wire = server.join()?
+        }
+        assert wire.contains("made-up-9271")
+        back ?? fail std.NotFound {}
+    }
+}
+
+@timeout(ms: 15000)
+test "history hides both cookie headers and their echoes on a desktop send" {
+    let r = model.Request { headers: [.{ name: "Cookie", value: "sid=mock-login-279" }] }
+    let p = provide { std.sys.Host, std.tasks.PoolTasks } { on_disk(move r, .{ header: "Set-Cookie: new=mock-next-781; Path=/\r\n", echo: "mock-login-279 mock-next-781" })? }
+    let e = p.timeline.exchanges[0]
+    let .Some(head) = e.head else { assert false; return }
+    let sent = [h.value.clone() for h in e.sent.headers if h.name.lower() == "cookie"]
+    let received = [h.value.clone() for h in head.headers if h.name.lower() == "set-cookie"]
+    assert std.text.join([sent[0].clone(), received[0].clone(), std.text.from_utf8_lossy(p.body)], "|") == "<hidden>|<hidden>|<hidden> <hidden>"
+}
+
+@timeout(ms: 15000)
+test "history hides a base64 echo of a secret variable" {
+    let encoded = std.enc.base64_str("made-up-9271", .Standard)
+    let p = provide { std.sys.Host, std.tasks.PoolTasks } { on_disk(.{}, .{ echo: "value=$encoded!" })? }
+    assert std.text.from_utf8_lossy(p.body) == "value=<hidden>!"
+}
+
+@timeout(ms: 15000)
+test "history masks a redirect and mixed percent and JSON escapes in the final answer" {
+    let p = provide { std.sys.Host, std.tasks.PoolTasks } { on_disk(.{}, .{ redirect: true, echo: "made%2Dup%2D9271 \\u006dade-up-9271!" })? }
+    assert p.timeline.exchanges.len() == 2
+    assert std.text.from_utf8_lossy(p.body) == "<hidden> <hidden>!"
+    for e in p.timeline.exchanges {
+        assert !e.sent.url.contains("made") && !e.sent.headers.any({ h => h.value.contains("made") })
+        assert !std.text.from_utf8_lossy(e.body).contains("made")
+        if e.head is .Some(h) { assert !h.headers.any({ line => line.value.contains("made") }) }
+    }
+}
+
+@timeout(ms: 15000)
+test "an interrupted reply hides partial credentials and the bearer token in its error record" {
+    let r = model.Request { auth: .{ mode: .Bearer, bearer: .Unsaved(model.Secret.new("fake-bearer-47")) } }
+    let p = provide { std.sys.Host, std.tasks.PoolTasks } { on_disk(move r, .{ missing: 40, echo: "fake-bearer-47 made-up-92" })? }
+    let e = p.timeline.exchanges[0]
+    let .Some(f) = e.failure else { assert false; return }
+    for text in [std.text.from_utf8_lossy(p.body), std.text.from_utf8_lossy(e.body), f.detail.clone()] {
+        assert !text.contains("fake-bearer") && !text.contains("made-up")
+    }
+}
+
+@timeout(ms: 15000)
+test "cancel after the first bytes cannot persist server cookies or their echoes" {
+    let p = provide { std.sys.Host, std.tasks.PoolTasks } {
+        on_disk(.{}, .{ header: "Set-Cookie: sid=mock-cancel-999; Path=/\r\n", echo: "mock-cancel-999 made-up-92", missing: 500, cancel: true })?
+    }
+    let e = p.timeline.exchanges[0]
+    assert e.failure is .Some(f) && f.kind is .Cancelled
+    let .Some(h) = e.head else { assert false; return }
+    let found = [text.clone() for text in [std.text.from_utf8_lossy(p.body), std.text.from_utf8_lossy(e.body), std.text.join([v.value.clone() for v in h.headers], ",")] if text.contains("mock-cancel") || text.contains("made-up")]
+    assert std.text.join(found, "|") == ""
+}
+
+@timeout(ms: 30000)
+test "history masks variable and password in every request body mode" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.new()?
+        defer { let _ = try temp.close() }
+        let path = temp.join("demo")?
+        std.sys.Fs.write_atomic(path, "made-up-9271")?
+        for mode in [model.BodyMode.Text, .Json, .Xml, .Sparql, .Form, .Multipart, .Graphql, .File] {
+            let body = model.Body {
+                mode, text: "{{key}}", json: "{\"value\":\"{{key}}\"}", xml: "<v>{{key}}</v>", sparql: "SELECT '{{key}}'"
+                form: [.{ name: "v", value: "{{key}}" }], parts: [.{ name: "v", value: .Text("{{key}}") }]
+                graphql: .{ query: "{ item }", variables: "{\"v\":\"{{key}}\"}" }
+                files: [.{ path: path.clone(), selected: true }]
+            }
+            let r = model.Request { method: .Post, body, auth: .{ mode: .Basic, basic: .{ username: "demo", password: .Unsaved(model.Secret.new("fake-pass-789")) } } }
+            let p = on_disk(move r, .{ echo: "made-up-9271 fake-pass-789!" })?
+            let e = p.timeline.exchanges[0]
+            assert e.head is .Some(h) && h.status == 200
+            let sent = std.text.from_utf8_lossy(e.sent.body)
+            assert !sent.contains("made-up-9271") && !e.sent.headers.any({ h => h.value.contains("fake-pass") })
+            if mode != .File { assert sent.contains("<hidden>") }
+            assert std.text.from_utf8_lossy(p.body) == "<hidden> <hidden>!"
+        }
+    }
+}

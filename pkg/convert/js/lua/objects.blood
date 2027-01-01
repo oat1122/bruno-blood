@@ -1,0 +1,129 @@
+namespace convert.js.lua
+
+priv fn array_code(p: script.js.Program, mut w: Writer, items: [script.js.Item]) -> Code from {} {
+    let args: Vec<str> = []
+    let bare = std.mem.replace(mut w.bare, false)
+    let packed = items.is_empty()
+    let spread = false
+    for item in items {
+        match item {
+            .Hole => { packed = true; args.push("js.hole") }
+            .Spread { value } => { spread = true; args.push("js.spread(${expr(p, mut w, value).lua})") }
+            .Value { value } => {
+                w.bare = bare && is_plain(p, value)
+                let x = expr(p, mut w, value)
+                if x.kind is .Unknown | .Undefined | .Json | .Maybe { packed = true }
+                args.push(or_null(x))
+            }
+        }
+    }
+    if spread { return code(invoke("js.expand", args), .List) }
+    if packed { return code(invoke("js.array", args), .Sparse) }
+    let s = std.text.join(args, ", ")
+    if s.len() > 100 { return code(block("{", std.text.join(args, ",\n"), "}"), .List) }
+    code("{$s}", .List)
+}
+
+priv fn is_plain(p: script.js.Program, id: script.js.ExprId) -> bool { p.expr(id).kind is .Object { .. } | .Array { .. } }
+
+priv fn key_code(p: script.js.Program, mut w: Writer, key: script.js.Node<script.js.Key>) -> Code from {} {
+    if key.kind is .Text { value } && !p.halves.is_empty() && value.contains("\u{fffd}") {
+        return string_literal(p, mut w, key.place, value)
+    }
+    let text = match key.kind {
+        .Name { name } => name.clone()
+        .Text { value } => value.clone()
+        .Number { value } => number(value)
+        .BigInt { digits } => digits.clone()
+        .Computed { value } => return Code { method: "", ..expr(p, mut w, value) }
+    }
+    Code { lua: quote(text), method: text, kind: .Text }
+}
+
+priv fn entry_name(key: Code) -> str from {} {
+    if ident(key.method) { key.method.clone() } else if key.method.is_empty() { "[js.str(${key.lua})]" } else { "[${key.lua}]" }
+}
+
+priv fn entry(key: Code, value: Code) -> str from {} {
+    let name = entry_name(key)
+    if value.kind is .Unknown | .Undefined | .Json | .Maybe { return "$name = js.pack(${value.lua})" }
+    "$name = ${or_null(value)}"
+}
+
+priv fn literal(entries: Vec<str>) -> str from {} {
+    if entries.is_empty() { return "{}" }
+    let s = std.text.join(entries, ", ")
+    if s.contains("\n") || s.len() > 96 { return block("{", std.text.join(entries, ",\n"), "}") }
+    "{ $s }"
+}
+
+priv const NO_PROTOTYPE: str = "__proto__: an object takes nothing from another one here. Write its fields down, or make a class."
+
+priv fn object_code(p: script.js.Program, mut w: Writer, members: [script.js.Node<script.js.Member>]) -> Code from {} {
+    let entries: Vec<str> = []
+    let parts: Vec<str> = []
+    let accessors: Vec<str> = []
+    let bare = std.mem.replace(mut w.bare, false)
+    for m in members {
+        match m.kind {
+            .Value { key, value } => {
+                let k = key_code(p, mut w, key)
+                if k.method == "__proto__" { return code(unsupported(mut w, NO_PROTOTYPE)) }
+                w.bare = bare && is_plain(p, value)
+                let v = expr(p, mut w, value)
+                if !bare { entries.push(entry(k, v)) }
+                else if v.lua != "nil" { entries.push("${entry_name(k)} = ${v.lua}") }
+            }
+            .Method { key, kind, function } => {
+                let k = key_code(p, mut w, key)
+                let f = function_code(p, mut w, function.view(), k.method)
+                if kind == .Plain { entries.push(entry(k, f)) }
+                else { accessors.push("{${k.lua}, ${kind == .Get}, ${f.lua}}") }
+            }
+            .Spread { value } => {
+                parts.push(literal(entries))
+                entries.clear()
+                parts.push(expr(p, mut w, value).lua.clone())
+            }
+        }
+    }
+    let text = literal(entries)
+    if !parts.is_empty() {
+        parts.push(move text)
+        text = invoke("js.Object.assign", parts)
+    }
+    if !accessors.is_empty() { text = "js.access($text, {${std.text.join(accessors, ", ")}})" }
+    code(text, .Object)
+}
+
+priv fn class_code(p: script.js.Program, mut w: Writer, c: script.js.Class) -> Code from {} {
+    let parent = if c.parent is .Some(x) { expr(p, mut w, x).lua } else { "nil" }
+    let previous = std.mem.replace(mut w.base, "__super")
+    let methods: Vec<str> = []
+    let statics: Vec<str> = []
+    let fields = ""
+    let getters: Vec<str> = []
+    for m in c.members {
+        match m.kind {
+            .Method { key, kind, is_static, function } => {
+                let k = key_code(p, mut w, key)
+                let f = function_code(p, mut w, function.view(), k.method)
+                if kind != .Plain { getters.push("{${k.lua}, ${kind == .Get}, ${f.lua}}") }
+                else if is_static { statics.push(entry(k, f)) }
+                else { methods.push(entry(k, f)) }
+            }
+            .Field { key, value, is_static } => {
+                let k = key_code(p, mut w, key)
+                let v = if value is .Some(x) { expr(p, mut w, x) } else { code("nil", .Undefined) }
+                if is_static { statics.push(entry(k, v)) }
+                else { line(mut fields, "js.set(__this, ${k.lua}, ${v.lua})") }
+            }
+            .Static { .. } => { let _ = unsupported(mut w, "class static block") }
+        }
+    }
+    w.base = move previous
+    let init = block("function(__this)", fields)
+    let args: Vec<str> = ["__super", literal(methods), literal(statics), init, "{${std.text.join(getters, ", ")}}"]
+    let body = "return ${invoke("js.class", args)}"
+    code("${block("(function(__super)", body, "end)")}($parent)", .Function)
+}

@@ -1,0 +1,177 @@
+namespace desktop.catalog
+
+priv const ROOT: str = "/shop"
+
+priv fn api(name: str, seq: u64) -> str { "http 1\nname: $name\nseq: $seq\nmethod: GET\nurl: http://localhost/$name\n" }
+
+priv fn shop() needs { model.contract.FilesControl } {
+    model.contract.FilesControl.put("$ROOT/collection.api", "collection 1\nname: Shop\n")
+    model.contract.FilesControl.put("$ROOT/environments/local.api", "environment 1\nname: Local\n\n[vars]\nhost: http://localhost\n")
+    model.contract.FilesControl.put("$ROOT/one.api", api("one", 1))
+    model.contract.FilesControl.put("$ROOT/two.api", api("two", 2))
+    model.contract.FilesControl.put("$ROOT/two.lua", "-- after\n")
+    model.contract.FilesControl.put("$ROOT/three.api", api("three", 3))
+    model.contract.FilesControl.put("$ROOT/orders/folder.api", "folder 1\nname: Orders\nseq: 1\n")
+    model.contract.FilesControl.put("$ROOT/orders/list.api", api("list", 1))
+}
+
+priv fn names(items: Vec<model.Item>) -> str { std.text.join([item.name.clone() for item in items], " ") }
+
+priv fn find(items: Vec<model.Item>, name: str) -> model.Item needs { std.r#test.Asserts } {
+    let .Some(i) = items.find_index({ item => item.name == name }) else { assert false; return items[0].clone() }
+    items[i].clone()
+}
+
+test "a sample is a valid file" {
+    let reading = collection.format.read(api("one", 1), mut model.Ids.new())?
+    assert reading.problems.is_empty()
+}
+
+test "opening shows the collection first, then folders, then requests in order" {
+    provide { model.contract.Files.Fake, model.contract.Secrets.Fake, std.tasks.PoolTasks, Catalog.Disk("/cache") } {
+        shop()
+        let .Ok(c) = Catalog.load(ROOT, .Open, model.Ids.new()) else { assert false; return }
+        assert names(c.items) == "Shop Orders list one two three"
+        assert c.items[1].parent == c.items[0].id && c.items[2].parent == c.items[1].id
+        assert c.info.collection.id == c.items[0].id && c.expanded == [c.items[0].id]
+        assert c.info.shelves[0].list.len() == 1 && c.info.shelves[0].list[0].variables[0].name == "host"
+        assert c.info.shelves[0].chosen == c.info.shelves[0].list[0].id
+        let .Ok(two) = Catalog.read(ROOT, "two.api", model.Ids.new()) else { assert false; return }
+        assert two.request.url == "http://localhost/two" && two.lua == "-- after\n" && two.api == api("two", 2)
+    }
+}
+
+test "a moved request keeps its id, takes its script along and stays where it was dropped" {
+    provide { model.contract.Files.Fake, model.contract.Secrets.Fake, std.tasks.PoolTasks, Catalog.Disk("/cache") } {
+        shop()
+        let ids = model.Ids.new()
+        let .Ok(c) = Catalog.load(ROOT, .Open, ids.split(1000)) else { assert false; return }
+        let two = find(c.items, "two")
+        let orders = find(c.items, "Orders")
+        let list = [model.Item { parent: if item.id == two.id { orders.id } else { item.parent }, ..item.clone() } for item in c.items]
+        let open: Vec<Opened> = [Opened { id: two.id, path: two.path.clone(), api: api("two", 2) }]
+        let done = Catalog.change(ROOT, list, .Arrange(two.id), open, ids.split(1000))
+        assert done.problem == ""
+        assert names(done.items) == "Shop Orders list two one three"
+        assert find(done.items, "two").id == two.id && find(done.items, "two").path == "orders/two.api"
+        assert done.opened.len() == 1 && done.opened[0].path == "orders/two.api"
+        assert model.contract.FilesControl.text_of("$ROOT/orders/two.api") == .Some(done.opened[0].api.clone())
+        assert model.contract.FilesControl.text_of("$ROOT/orders/two.lua") == .Some("-- after\n")
+        assert model.contract.FilesControl.text_of("$ROOT/two.api").is_none()
+    }
+}
+
+test "reordering rewrites one file" {
+    provide { model.contract.Files.Fake, model.contract.Secrets.Fake, std.tasks.PoolTasks, Catalog.Disk("/cache") } {
+        shop()
+        let ids = model.Ids.new()
+        let .Ok(c) = Catalog.load(ROOT, .Open, ids.split(1000)) else { assert false; return }
+        let items = c.items.clone()
+        items.swap(3, 5)
+        items.swap(4, 5)
+        assert names(items) == "Shop Orders list three one two"
+        let done = Catalog.change(ROOT, items.clone(), .Arrange(items[3].id), [], ids.split(1000))
+        assert done.problem == "" && names(done.items) == "Shop Orders list three one two"
+        assert model.contract.FilesControl.text_of("$ROOT/one.api") == .Some(api("one", 1))
+        assert model.contract.FilesControl.text_of("$ROOT/two.api") == .Some(api("two", 2))
+    }
+}
+
+test "new things appear in the chosen folder, copies behind the original, and deleted ones go to the Trash" {
+    provide { model.contract.Files.Fake, model.contract.Secrets.Fake, std.tasks.PoolTasks, Catalog.Disk("/cache") } {
+        shop()
+        let ids = model.Ids.new()
+        let .Ok(c) = Catalog.load(ROOT, .Open, ids.split(1000)) else { assert false; return }
+        let made = Catalog.change(ROOT, c.items.clone(), .AddRequest { id: find(c.items, "list").id }, [], ids.split(1000))
+        assert made.problem == "" && names(made.items) == "Shop Orders list New request one two three"
+        assert made.made == find(made.items, "New request").id
+        let copy = Catalog.change(ROOT, made.items.clone(), .Duplicate(find(made.items, "one").id), [], ids.split(1000))
+        assert copy.problem == "" && names(copy.items) == "Shop Orders list New request one one copy two three"
+        let less = Catalog.change(ROOT, copy.items.clone(), .Delete(find(copy.items, "Orders").id), [], ids.split(1000))
+        assert less.problem == "" && names(less.items) == "Shop one one copy two three"
+        assert model.contract.FilesControl.trashed() == ["$ROOT/orders"]
+        let named = Catalog.change(ROOT, less.items.clone(), .Rename { id: find(less.items, "two").id, name: "ยกเลิก" }, [], ids.split(1000))
+        assert named.problem == "" && names(named.items) == "Shop one one copy ยกเลิก three"
+        assert find(named.items, "ยกเลิก").id == find(less.items, "two").id
+    }
+}
+
+test "a copy gets a secret of its own" {
+    provide { model.contract.Files.Fake, model.contract.Secrets.Fake, std.tasks.PoolTasks, Catalog.Disk("/cache") } {
+        shop()
+        let signed = "${api("one", 1)}auth: bearer\n\n[auth.bearer]\n@secret the token\ntoken:\n"
+        model.contract.FilesControl.put("$ROOT/one.api", signed)
+        model.contract.Secrets.put(model.contract.SecretKey { folder: ROOT, name: "the token" }, model.Secret.new("made-up"))?
+        let ids = model.Ids.new()
+        let .Ok(c) = Catalog.load(ROOT, .Open, ids.split(1000)) else { assert false; return }
+        let copy = Catalog.change(ROOT, c.items.clone(), .Duplicate(find(c.items, "one").id), [], ids.split(1000))
+        assert copy.problem == "" && copy.made.exists()
+        let names = [key.name.clone() for key in model.contract.Secrets.keys(ROOT)?]
+        assert names.len() == 2 && names.contains("the token")
+        for key in model.contract.Secrets.keys(ROOT)? { assert model.contract.Secrets.get(key)? is .Some(value) && value.open() == "made-up" }
+    }
+}
+
+test "a refused change says why and shows what is on disk" {
+    provide { model.contract.Files.Fake, model.contract.Secrets.Fake, std.tasks.PoolTasks, Catalog.Disk("/cache") } {
+        shop()
+        let ids = model.Ids.new()
+        let .Ok(c) = Catalog.load(ROOT, .Open, ids.split(1000)) else { assert false; return }
+        model.contract.FilesControl.fail_next("$ROOT/one.api", .Denied)
+        let done = Catalog.change(ROOT, c.items.clone(), .Delete(find(c.items, "one").id), [], ids.split(1000))
+        assert done.problem.contains("one.api") && names(done.items) == names(c.items)
+    }
+}
+
+test "a file another program changed is not taken for ours" {
+    provide { model.contract.Files.Fake, model.contract.Secrets.Fake, std.tasks.PoolTasks, Catalog.Disk("/cache") } {
+        shop()
+        let ids = model.Ids.new()
+        let .Ok(c) = Catalog.load(ROOT, .Open, ids.split(1000)) else { assert false; return }
+        let one = find(c.items, "one")
+        model.contract.FilesControl.put("$ROOT/one.api", api("other", 1))
+        let open: Vec<Opened> = [Opened { id: one.id, path: one.path.clone(), api: api("one", 1) }]
+        let done = Catalog.change(ROOT, c.items.clone(), .Arrange(one.id), open, ids.split(1000))
+        assert done.opened.is_empty()
+        let (written, problem) = Catalog.write([.{ path: "$ROOT/one.api", was: api("one", 1), text: api("mine", 1) }])
+        assert written == 0 && problem.contains("one.api")
+    }
+}
+
+test "a new collection needs a folder that is not one yet" {
+    provide { model.contract.Files.Fake, model.contract.Secrets.Fake, std.tasks.PoolTasks, Catalog.Disk("/cache") } {
+        model.contract.Files.make_folder("/new api")?
+        let .Ok(c) = Catalog.load("/new api", .New, model.Ids.new()) else { assert false; return }
+        assert names(c.items) == "new api"
+        assert Catalog.load("/new api", .New, model.Ids.new()) is .Err(_)
+        model.contract.FilesControl.put("/old/bruno.json", "{}")
+        assert Catalog.load("/old", .Open, model.Ids.new()) is .Err(_)
+        assert Catalog.load("/missing", .Open, model.Ids.new()) is .Err(_)
+    }
+}
+
+test "an import opens the new folder and lists what needs a look" {
+    provide { model.contract.Files.Fake, model.contract.Secrets.Fake, std.tasks.PoolTasks, Catalog.Disk("/cache") } {
+        model.contract.FilesControl.put("/old/bruno.json", r#"{"name":"Old shop","version":"1"}"#)
+        model.contract.FilesControl.put("/old/list.bru", "meta {\n  name: list\n  type: http\n  seq: 1\n}\n\nget {\n  url: http://localhost/list\n}\n")
+        model.contract.FilesControl.put("/old/more.bru", "meta {\n  name: more\n  type: http\n  seq: 2\n}\n\nget {\n  url: http://localhost/more\n}\n")
+        model.contract.FilesControl.put("/old/broken.bru", "meta {\n  name: x\n")
+        model.contract.Files.make_folder("/new")?
+        let .Ok(c) = Catalog.bring("/old", "/new", .{}, model.Ids.new()) else { assert false; return }
+        assert names(c.items) == "Old shop list more" && c.info.folder == "/new/Old shop"
+        assert [note.place.clone() for note in c.notes] == ["broken.bru", "list.bru และอีก 1 ไฟล์"]
+        assert Catalog.bring("/new", "/new", .{}, model.Ids.new()) is .Err(_)
+    }
+}
+
+test "what a cut off change left behind comes first in the notes" {
+    let e = model.contract.FileError { path: "/shop/a.lua", kind: .Denied }
+    let left: Vec<collection.open.Leftover> = [
+        .{ path: "a.lua", error: .Some(e) }, .{ path: "b.api" }, .{ path: "c.api", fate: .Trashed }, .{ path: "d.api", fate: .Replaced }
+        .{ path: "e.api", fate: .Settled }
+    ]
+    let notes = noted(left, [desktop.notice.Note { place: "environments/x.api", text: "x" }])
+    assert [n.place.clone() for n in notes] == ["a.lua", "b.api", "c.api", "d.api", "e.api", "environments/x.api"]
+    assert notes[0].text.contains("ไม่มีสิทธิ์เปิด a.lua") && notes[1].text.contains("ไม่แตะ") && notes[2].text.contains("กู้คืนจากถังขยะ")
+    assert notes[3].text.contains("ฉบับเดิมอยู่ในถังขยะ") && notes[4].text.contains("กลับเข้าที่")
+}

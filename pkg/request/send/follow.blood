@@ -1,0 +1,88 @@
+/// What the timeline learns from HTTP/2.
+namespace request.send
+
+impl net.h2.Follow for Ear {
+    fn note(mut s: Self, note: net.h2.Note) {
+        let post = s.post
+        let now = std.perf.now_ns()
+        match note {
+            .Riding { place, before, made } => {
+                post.trace.with { mut t =>
+                    t.h2 = true
+                    t.phase = .Send
+                    t.sending_since = now
+                    t.before = before
+                    t.connected = true
+                    if !made { t.place = place.clone() }
+                }
+                if !made { tell(post, .Connected { remote: place.clone(), reused: true }) }
+            }
+            .Sent { bytes } => {
+                post.trace.with { mut t =>
+                    t.sent = bytes
+                    t.sent_at = now
+                    if t.phase == .Send { t.phase = .Wait }
+                }
+                tell(post, .RequestSent { bytes })
+            }
+            .Leaving { last, code, text } => {
+                let said = if text.is_empty() { "" } else { ": $text" }
+                remark(post, "The server is closing the connection (GOAWAY, ${net.h2.name_of(code)}, last request $last)$said")
+            }
+            .Again { end } => {
+                if end is .Reset(code) { remark(post, reset_with(code)) }
+                if end.wants_old() { remark(post, "The server wants HTTP/1.1, so the request was sent again over HTTP/1.1") }
+                else if end.unhandled() { remark(post, "The server had not handled the request, so it was sent again") }
+            }
+            .Over { end } => {
+                if end is .Reset(code) { remark(post, reset_with(code)) }
+                let forced = s.step.request.options.version == .Http2
+                post.trace.with { mut t => t.broke = broken_by(end, t.phase, forced) }
+            }
+        }
+    }
+
+    fn place(s: Self) -> str { s.post.trace.with { mut t => remote(t) } }
+}
+
+priv fn remark(post: Post, move text: str) { post.trace.with { mut t => t.remarks.push(move text) } }
+
+/// The first byte of an answer over HTTP/2. For HTTP/1.1 the tap has seen it.
+priv fn first_heard(mut t: Trace, now: u64) {
+    if !t.h2 || t.first_at != 0 { return }
+    t.first_at = now
+    t.phase = .Receive
+}
+
+priv fn reset_with(code: u32) -> str { "The server ended the request (RST_STREAM, ${net.h2.name_of(code)})" }
+
+/// The reason for a person, where `explain` knows less. `forced`: nothing but HTTP/2 was allowed.
+priv fn broken_by(end: net.h2.End, phase: model.contract.Phase, forced: bool) -> Option<model.contract.Failure> {
+    if end.wants_old() {
+        let what = if forced { ". Choose the automatic version or HTTP/1.1." } else { ", but it could not be sent again." }
+        return .Some(.{ kind: .Protocol, phase, detail: "The server wants HTTP/1.1 for this request (HTTP_1_1_REQUIRED)$what" })
+    }
+    let (kind, at, detail): (model.contract.FailureKind, model.contract.Phase, str) = match end {
+        // Without an answer it is sent again as often as is allowed.
+        .Reset(7) if phase != .Receive => (.Closed, phase, "The server refused the request each time it was sent (REFUSED_STREAM).")
+        .Unseen(code) if phase != .Receive => (.Closed, phase, "The server closed every connection before it handled the request (GOAWAY, ${net.h2.name_of(code)}).")
+        .Reset(code) => (.Closed, phase, "${reset_with(code)}.")
+        .Broken(.Length) => (.Protocol, .Receive, "The answer has more or fewer bytes than it announced.")
+        .Failed(code) => (.Protocol, phase, "The server broke a rule of HTTP/2 (${net.h2.name_of(code)}), so the connection was closed.")
+        .Foreign => (.Protocol, phase, "The server does not support HTTP/2. Choose the automatic version or HTTP/1.1.")
+        .Heavy => (.InvalidRequest, .Send, "The headers of the request are larger than the server takes.")
+        _ => return .None
+    }
+    .Some(model.contract.Failure { kind, phase: at, detail })
+}
+
+/// Writes down the headers as they went out, and which ones did not.
+priv fn describe(post: Post, r: net.h1.Request) {
+    if !post.trace.with({ mut t => t.h2 }) { return }
+    let (lines, left_out) = net.h2.shown(r)
+    post.trace.with { mut t =>
+        let usual = t.usual_connection
+        t.lines = [.{ name: name.clone(), value: value.clone() } for (name, value) in lines]
+        t.left_out = [name.clone() for name in left_out if !(usual && std.text.eq_ignore_ascii_case(name, "connection"))]
+    }
+}

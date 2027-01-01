@@ -1,0 +1,68 @@
+namespace desktop.openapi.sync
+
+priv struct Alarm { due: u64 = 0, task: Option<Task> = .None, mark: u64 = 0 }
+
+priv fn schedule(mut alarm: Alarm, memory: store.disk.Shelf, task: Task) needs { model.contract.Files } {
+    alarm.due = 0
+    alarm.task = .None
+    if !task.trusted || task.folder.is_empty() { return }
+    let at = collection.exchange.sync.Place { folder: task.folder.clone(), memory: memory.clone() }
+    let .Ok(w) = try collection.exchange.sync.watch(at) else { return }
+    if !(w.standing is .Approved) || !w.check.auto { return }
+    alarm.task = .Some(Task { number: task.number, folder: task.folder.clone(), trusted: true, options: task.options.clone(), location: w.location.clone(), shown: w.shown.clone(), work: .Fetch })
+    alarm.due = std.perf.now_ns() + w.check.every.to_u64() * 60_000_000_000
+}
+
+priv fn automatic(memory: store.disk.Shelf, task: Task, t: Transfer) -> Option<u64>
+    needs { model.contract.Files, std.tasks.Tasks, request.send.Sends, std.sys.Clock } {
+    if !task.trusted || t.stopped(task.number) { return .None }
+    let at = collection.exchange.sync.Place { folder: task.folder.clone(), memory: memory.clone() }
+    let .Ok(w) = try collection.exchange.sync.watch(at) else { return .None }
+    if !allowed(w, task) || !w.check.auto { return .None }
+    let d = desktop.catalog.desk(memory)
+    let read = Task { number: task.number, folder: task.folder.clone(), work: .Read }
+    if !(desktop.catalog.perform_sync(mut d, read, t) is .Read { .. }) || t.stopped(task.number) { return .None }
+    let .Compared(list) = desktop.catalog.perform_sync(mut d, task, t) else { return .None }
+    if list.current { return .Some(0) }
+    let changes = 0u64
+    for row in list.rows { if row.state is .Both | .There | .New | .Gone | .Missing { changes += 1 } }
+    .Some(changes)
+}
+
+/// Waits on a channel deadline. An unchanged automatic check never wakes the window.
+pub fn work(memory: store.disk.Shelf, inbox: std.sync.Channel<Task>, t: Transfer, post: |move Done| -> ())
+    needs { model.contract.Files, std.tasks.Tasks, request.send.Sends, std.sys.Clock } {
+    let d = desktop.catalog.desk(memory)
+    let alarm = Alarm {}
+    loop {
+        let next: Option<Task> = .None
+        if alarm.due == 0 {
+            let .Ok(task) = try inbox.recv() else { return }
+            next = .Some(move task)
+        } else {
+            match move inbox.recv_timeout(alarm.due.saturating_sub(std.perf.now_ns())) {
+                .Ok(task) => next = .Some(task.clone())
+                .Err(.Timeout) => {
+                    let .Some(task) = std.mem.take(mut alarm.task) else { return }
+                    if automatic(memory, task, t) is .Some(n) && n != alarm.mark && !t.stopped(task.number) {
+                        alarm.mark = n
+                        post(Done { number: task.number, folder: task.folder.clone(), wrote: false, outcome: .Mark(n) })
+                    }
+                    if t.stopped(task.number) { alarm.due = 0 } else { schedule(mut alarm, memory, task) }
+                    continue
+                }
+                .Err(_) => return
+            }
+        }
+        let .Some(task) = next else { continue }
+        if t.stopped(task.number) && !task.work.writes() { continue }
+        if task.work is .Observe | .Release | .Read {
+            alarm.mark = 0
+            schedule(mut alarm, memory, task)
+        }
+        if task.work is .Observe { continue }
+        let outcome = desktop.catalog.perform_sync(mut d, task, t)
+        if task.work is .Release { continue }
+        post(Done { number: task.number, folder: task.folder.clone(), wrote: task.work.writes(), outcome })
+    }
+}

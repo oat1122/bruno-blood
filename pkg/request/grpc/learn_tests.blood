@@ -1,0 +1,136 @@
+namespace request.grpc
+
+priv fn field(key: u8, data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [key]
+    let n = data.len()
+    while n > 127 {
+        out.push((n % 128 + 128).to_u8())
+        n /= 128
+    }
+    out.push(n.to_u8())
+    out.push_bytes(data)
+    out
+}
+
+priv fn joined(parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for p in parts { out.push_bytes(p) }
+    out
+}
+
+/// `note.proto` with `message Note { string text = 1; }`.
+priv fn note_file() -> Vec<u8> {
+    let text = joined([field(10, "text"), [24u8, 1, 32, 1, 40, 9]])
+    joined([field(10, "note.proto"), field(18, "t"), field(34, joined([field(10, "Note"), field(18, text)])), field(98, "proto3")])
+}
+
+/// `s.proto`, which imports it, with `service S { rpc One(Note) returns (Note); }`.
+priv fn service_file() -> Vec<u8> {
+    let rpc = joined([field(10, "One"), field(18, ".t.Note"), field(26, ".t.Note")])
+    joined([field(10, "s.proto"), field(18, "t"), field(26, "note.proto"), field(50, joined([field(10, "S"), field(18, rpc)])), field(98, "proto3")])
+}
+
+priv fn known(version: str) -> net.grpc.call.peer.Known {
+    net.grpc.call.peer.Known { version: version.clone(), services: ["t.S", "grpc.reflection.$version.ServerReflection"], files: [service_file(), note_file()] }
+}
+
+priv fn inquire(hub: Hub, move job: request.send.Job, stop_after_ms: u64) -> Result<Vec<str>, str> needs { std.sys.Clock } {
+    provide { Calls.Live(hub) } {
+        if stop_after_ms > 0 {
+            let id = Calls.learn(move job)
+            std.sys.Clock.sleep(.{ ns: (stop_after_ms * 1_000_000).to_i64() })
+            Calls.cancel(id)
+            paths_of(Calls.learned(id))
+        } else { paths_of(try services(move job)) }
+    }
+}
+
+/// Asks once, and gives the paths of the methods that were found.
+priv fn lesson(move job: request.send.Job, move about: net.grpc.call.peer.Known, stop_after_ms: u64) -> (Vec<str>, Result<Vec<str>, str>) needs {
+    std.sys.Clock, std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Random, std.tasks.Tasks, model.contract.Secrets
+} fails { std.sys.IoError } {
+    let stand = net.grpc.call.peer.Stand.open(.{}, move about)?
+    defer stand.release()
+    let hub = Hub.new(1)
+    defer hub.release()
+    job.request.url = job.request.url.replace("PORT", "${stand.port}")
+    let (served, worked, told) = scope {
+        let peer = fork { stand.serve()? }
+        let worker = fork { sender(hub)? }
+        let told = inquire(hub, move job, stop_after_ms)
+        hub.stop()
+        let worked = worker.join()
+        stand.stop()
+        (peer.join(), move worked, move told)
+    }
+    served?
+    worked?
+    (stand.seen(), move told)
+}
+
+priv fn paths_of(told: Result<net.grpc.schema.Book, model.contract.Failure>) -> Result<Vec<str>, str> {
+    match told {
+        .Ok(book) => {
+            let out: Vec<str> = []
+            for s in book.services { for m in s.methods { out.push("${m.path} ${m.input}") } }
+            .Ok(out)
+        }
+        .Err(why) => .Err("${why.kind}: ${why.detail}")
+    }
+}
+
+@timeout(ms: 20000)
+test "a server tells its schema in the new and the old version, and the questions carry metadata and sign-in" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake } {
+        for version in ["v1", "v1alpha"] {
+            let job = with_metadata(call_job(""), [("X-Mine", "yes")])
+            job.request.auth.mode = .Bearer
+            job.request.auth.bearer = .Unsaved(model.Secret.new("made-up-token"))
+            let (seen, told) = lesson(move job, known(version), 0)?
+            assert told == .Ok(["/t.S/One t.Note"])
+            for line in calls_in(seen) { assert line.contains("x-mine=yes|") && line.contains("authorization=Bearer made-up-token|") }
+            assert calls_in(seen).len() == (if version == "v1" { 2u64 } else { 3 })
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "a server without reflection, or with nothing to tell, says so in words" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake } {
+        let (_, none) = lesson(call_job(""), .{}, 0)?
+        assert none is .Err(why) && why.contains("no gRPC reflection") && why.contains(".proto file")
+        let empty = known("v1")
+        empty.services = ["grpc.reflection.v1.ServerReflection"]
+        let (_, nothing) = lesson(call_job(""), move empty, 0)?
+        assert nothing is .Err(why) && why.contains("no service but reflection")
+        let bare = known("v1")
+        bare.files = []
+        let (_, silent) = lesson(call_job(""), move bare, 0)?
+        assert silent is .Err(why) && why.contains("not found: t.S")
+        let broken = known("v1")
+        broken.files = [[255u8, 255, 255]]
+        let (_, noise) = lesson(call_job(""), move broken, 0)?
+        assert noise is .Err(why) && why.contains("cannot be read")
+        let gap = known("v1")
+        gap.files = [service_file()]
+        let (_, lost) = lesson(call_job(""), move gap, 0)?
+        assert lost is .Err(why) && why.contains("note.proto")
+    }
+}
+
+@timeout(ms: 20000)
+test "a question about the schema has a limit and can be stopped" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake } {
+        let slow = with_metadata(call_job(""), [("x-wait", "9000")])
+        let (seen, stopped) = lesson(slow.clone(), known("v1"), 200)?
+        assert stopped is .Err(why) && why.contains("Cancelled") && seen.any({ l => l.contains(" reset 8") })
+        slow.request.settings.timeout = .Millis(300)
+        let start = std.perf.now_ns()
+        let (_, late) = lesson(move slow, known("v1"), 0)?
+        assert late is .Err(why) && why.contains("Timeout") && std.perf.now_ns() - start < 3_000_000_000
+        let huge = known("v1")
+        huge.files.push(Vec.filled<u8>(9_000_000, 0))
+        let (_, large) = lesson(call_job(""), move huge, 0)?
+        assert large is .Err(why) && why.contains("8 MiB")
+    }
+}

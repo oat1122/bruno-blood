@@ -1,0 +1,128 @@
+namespace convert.bru
+
+priv fn body_mode(value: str) -> model.BodyMode {
+    match value {
+        "json" => .Json
+        "text" => .Text
+        "xml" => .Xml
+        "sparql" => .Sparql
+        "graphql" => .Graphql
+        "formUrlEncoded" | "form-urlencoded" => .Form
+        "multipartForm" | "multipart-form" => .Multipart
+        "file" => .File
+        _ => .None
+    }
+}
+
+priv fn body_fields(mut body: model.Body, b: Block, mut ids: model.Ids) fails { model.Problem } {
+    match b.key {
+        "body" | "body:json" => body.json = b.value.clone()
+        "body:text" => body.text = b.value.clone()
+        "body:xml" => body.xml = b.value.clone()
+        "body:sparql" => body.sparql = b.value.clone()
+        "body:graphql" => body.graphql.query = b.value.clone()
+        "body:graphql:vars" => body.graphql.variables = b.value.clone()
+        "body:form-urlencoded" => body.form.append_move(pairs(b, mut ids))
+        "body:multipart-form" | "body:file" => {
+            for row in b.rows { file_or_part(mut body, Upload { row, kind: body_mode(b.key[5..]) }, mut ids) }
+        }
+        _ => fail syntax(b.line, "unknown body block")
+    }
+}
+
+@derive(Copy)
+priv struct Upload { row: view Block, kind: model.BodyMode }
+
+priv fn file_or_part(mut body: model.Body, upload: Upload, mut ids: model.Ids) {
+    let row = upload.row
+    let p = pair_row(row, mut ids)
+    let text = p.value.clone()
+    let content_type = row.text("contentType")
+    if row.rows.is_empty() && text.ends_with(")") {
+        let i = text.find("@contentType(") ?? text.len()
+        if i < text.len() {
+            content_type = text[i + 13..text.len() - 1].trim()
+            text = std.text.trim_end(text[..i])
+        }
+    }
+    let file = row.rows.is_empty() && text.starts_with("@file(") && text.ends_with(")")
+    if file { text = text[6..text.len() - 1].clone() }
+    if upload.kind == .File {
+        body.files.push(model.BodyFile {
+            id: p.id, path: text, content_type, selected: p.enabled, description: move p.description, notes: move p.notes
+        })
+    } else {
+        let value: model.PartValue = if file { .Files(text.split("|")) }
+            else if has(row, "files") { .Files(values(row.child("files"))) }
+            else { .Text(text) }
+        body.parts.push(model.Part {
+            id: p.id, name: move p.name, value, content_type, enabled: p.enabled, description: move p.description, notes: move p.notes
+        })
+    }
+}
+
+priv fn message(b: Block, mut ids: model.Ids, mut w: Vec<model.Problem>) -> model.Message {
+    unknown(b, "name type content selected", mut w)
+    let format: model.MessageFormat = match b.text("type") {
+        "json" => .Json
+        "xml" => .Xml
+        "text" => .Text
+        "" => if b.key == "body:grpc" { .Json } else { .Text }
+        _ => { warn(mut w, b, "unsupported message format, treated as text"); .Text }
+    }
+    model.Message { id: ids.next(), name: b.text("name"), content: b.text("content"), format, selected: b.text("selected") == "true" }
+}
+
+priv fn rpc(b: Block) -> model.Grpc {
+    let kind: model.GrpcKind = match b.text("methodType") {
+        "unary" => .Unary
+        "server-streaming" => .ServerStream
+        "client-streaming" => .ClientStream
+        "bidi-streaming" => .BidiStream
+        _ => .Unknown
+    }
+    model.Grpc { kind, method: b.text("method"), proto_path: b.text("protoPath") }
+}
+
+priv fn example(b: Block, mut ids: model.Ids, mut w: Vec<model.Problem>) -> model.Example fails { model.Problem } {
+    let req = b.child("request")
+    let res = b.child("response")
+    let status = res.child("status")
+    let body = res.child("body")
+    unknown(b, "name description request response", mut w)
+    unknown(req, "method url headers params:query query params:path mode methodType protoPath body:json body:text body:xml body:sparql body:graphql body:graphql:vars body:form-urlencoded body:multipart-form body:file body:grpc body:ws", mut w)
+    unknown(res, "status headers body", mut w)
+    unknown(status, "code text", mut w)
+    unknown(body, "content type", mut w)
+    let code = status.text("code")
+    let label = fallback(status, "text", "OK")
+    if (std.num.parse_u64(code) ?? 0) == 0 && (std.num.parse_u64(label) ?? 0) > 0 {
+        let old = move code
+        code = move label
+        label = move old
+    }
+    let e = model.Example {
+        id: ids.next(), name: b.text("name"), description: b.text("description")
+        method: model.Method.from_text(fallback(req, "method", "GET")), url: req.text("url")
+        body: model.Body { mode: body_mode(req.text("mode")) }
+        response: model.ExampleResponse {
+            status: std.num.min(std.num.parse_u64(code) ?? 200, 65535).to_u16()
+            status_text: label, body: body.text("content")
+            format: match body.text("type") {
+                "text" => .Text, "xml" => .Xml, "html" => .Html, "binary" => .Binary, _ => .Json
+            }
+        }
+    }
+    for part in req.rows {
+        if part.key == "headers" { e.headers.append_move(pairs(part, mut ids)) }
+        else if part.key == "params:query" || part.key == "query" { e.query_params.append_move(pairs(part, mut ids)) }
+        else if part.key == "params:path" { e.path_params.append_move(pairs(part, mut ids)) }
+        else if part.key == "body:grpc" || part.key == "body:ws" {
+            e.messages.push(message(part, mut ids, mut w))
+            if part.key == "body:grpc" { e.grpc = rpc(req) }
+        } else if part.key.starts_with("body:") { body_fields(mut e.body, part, mut ids)? }
+    }
+    for part in res.rows { if part.key == "headers" { e.response.headers.append_move(pairs(part, mut ids)) } }
+    mark_bare(mut e.query_params, e.url)
+    e
+}

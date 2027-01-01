@@ -1,0 +1,195 @@
+namespace convert.js.lua
+
+priv struct Code {
+    lua: str
+    kind: Kind = .Unknown
+    /// `Json` that is a table for sure.
+    firm: bool = false
+    /// A field of data, which may be missing.
+    open: bool = false
+    priority: u64 = 10
+    path: Vec<str> = []
+    calls: Vec<Call> = []
+    shape: Option<Shape> = .None
+    receiver: str = ""
+    receiver_kind: Kind = .Unknown
+    key: str = ""
+    method: str = ""
+    direct: bool = false
+    /// `lua` starts with the issue that the whole value would be.
+    held: bool = false
+}
+
+priv fn code(text: str, kind: Kind = .Unknown, priority: u64 = 10) -> Code from {} {
+    Code { lua: text.clone(), kind, priority }
+}
+
+priv fn number(x: f64) -> str from {} {
+    if x != x { return "(0 / 0)" }
+    if !std.f64.is_finite(x) { return if x < 0.0 { "(-1 / 0)" } else { "(1 / 0)" } }
+    let s = ""
+    std.text.push_f64_shortest_compact(mut s, x)
+    s
+}
+
+priv fn group(v: Code, min: u64) -> str from {} {
+    if v.priority < min { "(${v.lua})" } else { v.lua.clone() }
+}
+
+priv fn prefix(v: Code) -> str from {} {
+    if v.lua.is_empty() || v.priority < 10 || v.kind is .Undefined | .Bool && v.priority == 10 && (v.lua == "true" || v.lua == "false" || v.lua == "nil")
+        || v.lua.starts_with("function(") || v.lua.starts_with("{") || v.lua.starts_with("\"") || std.text.is_ascii_digit(v.lua.byte(0)) {
+        return "(${v.lua})"
+    }
+    v.lua.clone()
+}
+
+priv fn truth(x: Code) -> str from {} {
+    if x.kind is .Bool | .Optional | .Maybe { return unmarked(x.lua) }
+    "js.truth(${unmarked(x.lua)})"
+}
+
+priv fn numeric(x: Code) -> Code from {} {
+    if x.kind == .Number { return x.clone() }
+    code("js.num(${or_null(x)})", .Number)
+}
+
+priv fn string_of(x: Code) -> str from {} {
+    if x.kind == .Text { return group(x, 5) }
+    "js.str(${or_null(x)})"
+}
+
+/// A value on its way to somewhere that does not know its kind. What a host leaves out is `null` to the script.
+priv fn or_null(x: Code) -> str from {} {
+    if x.kind == .Optional && !x.lua.starts_with("\x02") { "${x.lua} or null" } else { x.lua.clone() }
+}
+
+priv fn thunk(text: str) -> str from {} { "function() return $text end" }
+
+priv fn invoke(name: str, args: Vec<str>) -> str from {} {
+    let short = "$name(${std.text.join(args, ", ")})"
+    if short.len() <= 105 || args.len() < 2 || short.contains("\n") { return short }
+    let lines = ""
+    let part = ""
+    for a in args {
+        if part.len() + a.len() > 96 && !part.is_empty() {
+            line(mut lines, "$part,")
+            part = ""
+        }
+        if !part.is_empty() { part.push(", ") }
+        part.push(a)
+    }
+    line(mut lines, part)
+    block("$name(", lines, ")")
+}
+
+priv fn apply_rule(p: script.js.Program, w: Writer, value: Code, id: Option<script.js.ExprId>, form: Form) -> Decision from {} {
+    if value.path.is_empty() { return .Pass }
+    let f = w.rules
+    let base = value.lua[mark_end(value.lua)..value.lua.len()]
+    let receiver = value.receiver[mark_end(value.receiver)..value.receiver.len()]
+    let q = Query { program: p, source: w.source, id, path: value.path, calls: value.calls, form, base, receiver, unused: id.is_some() && w.alone == id
+        guarded: w.guarded, getters: w.getters }
+    let out = f(q)
+    out.clone()
+}
+
+priv fn data_kind(kind: Kind) -> Kind { if kind == .Record { .Json } else { kind } }
+
+/// Whether it gives data in any case.
+priv fn is_there(text: str) -> bool {
+    text is "res.body" | "req.body" | "res.getBody()" | "req.getBody()" || text.starts_with("json.decode(")
+}
+
+priv fn mapped(mut w: Writer, move v: Code, decision: Decision) -> Code from {} {
+    match decision {
+        .Lua { text, kind } => {
+            if kind == .Promise { w.flush = true }
+            let lua = bare(text)
+            // The text of an answer, with its long numbers. A table that the script wrote itself has none.
+            if w.checks && lua.starts_with("json.encode(") && !lua.starts_with("json.encode({") { w.like_js = true }
+            Code { priority: if lua.len() < text.len() { 1 } else { 10 }, kind: data_kind(kind), firm: kind == .Record, open: kind != .Record && !is_there(lua), lua, direct: true, ..v }
+        }
+        .Checked { text, sure, like_js } => {
+            for id in sure { let _ = w.soft.remove(id) }
+            if like_js { w.like_js = true }
+            Code { lua: text.clone(), kind: .Object, firm: false, priority: 10, direct: true, ..v }
+        }
+        .Root { text, kind, root } => {
+            if kind == .Promise { w.flush = true }
+            let path: Vec<str> = if root.is_empty() { [] } else { [root.clone()] }
+            let lua = bare(text)
+            Code { priority: if lua.len() < text.len() { 1 } else { 10 }, kind: data_kind(kind), firm: kind == .Record, open: kind != .Record && !is_there(lua), lua
+                direct: !path.is_empty() || v.receiver.is_empty(), path, calls: [], ..v }
+        }
+        .Held { text, kind, root, reason } => {
+            w.partial = true
+            if kind == .Promise { w.flush = true }
+            Code { lua: "\x02api\x02$reason\x02$text", kind: data_kind(kind), firm: kind == .Record, direct: true, held: true, path: [root.clone()], calls: [], ..v }
+        }
+        .Partial { kind, reason, root } => {
+            w.partial = true
+            let lua = "\x02$kind\x02$reason\x02${unmarked(v.lua)}"
+            if root.is_empty() { return Code { lua, ..v } }
+            Code { lua, path: [root.clone()], calls: [], ..v }
+        }
+        .Issue { kind, reason } => code(unsupported(mut w, reason, kind))
+        .Arrange { .. } | .Pass => v
+    }
+}
+
+/// Whether `let`, `const` or `class` gives the name its value further down, and nothing can have run that far yet.
+priv fn is_dead(w: Writer, name: str) -> bool {
+    binding(w, name) is .Some(b) && !b.ready && !b.loose && (locate(w, name) ?? 0) >= w.awake
+}
+
+/// Makes a name known to a function that stands above its declaration.
+priv fn reach(mut w: Writer, name: str) {
+    if binding(w, name) is .Some(b) && !b.ready { declare_ahead(mut w, name) }
+}
+
+priv fn name_code(p: script.js.Program, mut w: Writer, id: script.js.ExprId, name: str) -> Code from {} {
+    if is_dead(w, name) { return code("js.dead(${quote(name)})") }
+    let known = binding(w, name)
+    let v = if known is .Some(b) {
+        reach(mut w, name)
+        let captured = !b.steady && (locate(w, name) ?? w.frame) < w.frame
+        let kind: Kind = if captured && b.kind != .Function { .Unknown } else { b.kind }
+        Code { lua: b.text.clone(), kind, firm: b.firm, open: b.open, path: b.path.clone(), shape: if b.steady || b.fixed { b.shape } else { .None } }
+    } else {
+        let builtin = global(name)
+        if name == "setTimeout" || name == "setInterval" || name == "Promise" { w.flush = true }
+        Code { path: [name.clone()], ..builtin }
+    }
+    let decision = apply_rule(p, w, v, .Some(id), if known.is_some() { .Alias } else { .Name })
+    if known is .Some(b) && is_hidden(w, b, decision) {
+        return code(unsupported(mut w, "$name: something else has the name of what this stands for. Give that a name of its own.", "api"))
+    }
+    mapped(mut w, move v, decision)
+}
+
+/// Whether the text for a name starts with one that the script gives to something else here.
+priv fn is_hidden(w: Writer, b: Binding, decision: Decision) -> bool {
+    let text = match decision { .Lua { text, .. } | .Root { text, .. } | .Held { text, .. } => text, _ => return false }
+    let end = 0u64
+    while end < text.len() && word(text.byte(end)) { end += 1 }
+    let first = text[..end]
+    first != b.text && binding(w, first) is .Some(other) && other.text == first
+}
+
+priv fn global(name: str) -> Code from {} {
+    match name {
+        "undefined" => code("nil", .Undefined)
+        "NaN" => code("(0 / 0)", .Number)
+        "Infinity" => code("(1 / 0)", .Number)
+        "arguments" => code("__arguments", .List)
+        "globalThis" => code("_G", .Object)
+        "JSON" | "Math" | "console" | "Date" | "String" | "Number" | "Boolean" | "Array" | "Object" | "Function" |
+        "Set" | "Map" | "BigInt" | "Symbol" | "RegExp" | "Error" | "TypeError" | "RangeError" | "SyntaxError" | "ReferenceError" |
+        "URIError" | "EvalError" | "AggregateError" | "Promise" | "URL" | "URLSearchParams" | "parseInt" | "parseFloat" |
+        "encodeURI" | "decodeURI" | "encodeURIComponent" | "decodeURIComponent" | "btoa" | "atob" | "escape" | "unescape" |
+        "setTimeout" | "clearTimeout" | "setInterval" | "clearInterval" | "structuredClone" | "isNaN" | "isFinite" =>
+            Code { lua: "js.$name", direct: true }
+        _ => code(safe(name))
+    }
+}

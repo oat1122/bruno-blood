@@ -1,0 +1,64 @@
+namespace net.websocket
+
+priv fn fresh() -> [u8; 4] needs { std.sys.Random } fails { model.contract.Failure } {
+    let bytes = std.sys.Random.bytes(4) ?? fail invalid("Cannot generate a frame mask.")
+    if bytes.len() != 4 { fail invalid("Incomplete frame mask.") }
+    [bytes[0], bytes[1], bytes[2], bytes[3]]
+}
+
+priv fn replies(mut ws: WsClient) needs { std.sys.Random } fails { model.contract.Failure } {
+    while (ws.flags & (WS_FLAG_HAS_PONG | WS_FLAG_CLOSE_MASK)) != 0 {
+        let _ = encode_next_reply(mut ws, fresh()?)
+    }
+}
+
+priv struct PendingPing { end: u64, data: Vec<u8> }
+priv struct Pending { end: u64, message: Message }
+
+priv fn outgoing(mut line: Line) needs { Port, std.sys.Random } fails { model.contract.Failure } {
+    let now = std.perf.now_ns()
+    if now >= line.watch.ping && Port.room() {
+        let data = std.bytes.Bytes.new()
+        data.push_u64_be(now)
+        ws_encode_into_vec(mut line.ws.tx, true, WS_OPCODE_PING, data.view_of(), .Some(fresh()?))
+        line.ping = .Some(.{ end: line.ws.tx.len(), data: data.into_vec() })
+        line.watch.ping = std.u64.MAX
+        return
+    }
+    while line.pending.len() < 1024 && line.ws.tx.len() < 65536 && !line.watch.ours {
+        let .Some(command) = Port.take() else { break }
+        let key = fresh()?
+        match move command {
+            .Close { code, reason } => {
+                let buf = std.bytes.Bytes.from_vec(std.mem.take(mut line.ws.tx))
+                ws_queue_close_frame(mut buf, .Status { code, reason }, key) ?? fail invalid("Invalid WebSocket close code or reason.")
+                line.ws.tx = buf.into_vec()
+                line.ws.phase = WS_PHASE_CLOSING
+                line.watch = Watch { ours: true, until: now.saturating_add(CLOSE_NS) }
+            }
+            .Send(message) => {
+                if message.size() > LIMIT { fail invalid("WebSocket message exceeds 64 MiB.") }
+                send_message(mut line.ws, message, key)
+                line.pending.push_back(.{ end: line.ws.tx.len(), message: move message })
+            }
+        }
+    }
+}
+
+priv fn written(mut line: Line) needs { Port } {
+    let now = std.perf.now_ns()
+    let ready = Vec.with_capacity<Update>(line.pending.len())
+    if line.ping is .Some(next) && line.offset >= next.end {
+        let .Some(ping) = line.ping.take() else { return }
+        if line.ws.phase == WS_PHASE_OPEN {
+            line.watch.sent = std.bytes.load_u64_be(ping.data, 0)
+            line.watch.until = now.saturating_add(PONG_NS)
+        }
+        ready.push(.Ping { at: now, data: move ping.data, by_us: true })
+    }
+    while line.pending.front() is .Some(next) && next.end <= line.offset {
+        let .Some(sent) = line.pending.pop_front() else { break }
+        ready.push(.Sent { at: now, message: move sent.message })
+    }
+    if !ready.is_empty() { Port.post(move ready) }
+}

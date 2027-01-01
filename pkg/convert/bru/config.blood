@@ -1,0 +1,190 @@
+namespace convert.bru
+
+/// Reads bruno.json and applies it over collection.bru defaults.
+pub fn configure(text: str, mut result: Read, mut ids: model.Ids) fails { model.Problem } {
+    if text.len() > 8_388_608 { fail syntax(1, "bruno.json exceeds 8 MiB") }
+    let json = std.json.Value.parse(text) ?? { fail syntax(1, "invalid bruno.json") }
+    if !json.is_object() { fail syntax(1, "expected bruno.json object") }
+    let budget = 50000u64
+    let root = from_json(json, 0, mut budget)?
+    root.key = "bruno.json"
+    apply_config(root, mut result, mut ids)?
+}
+
+priv fn from_json(v: std.json.Value, depth: u32, mut budget: u64) -> Block fails { model.Problem } {
+    if depth > 32 || budget == 0 { fail syntax(1, "configuration too deep or large") }
+    budget -= 1
+    let b = Block {}
+    match v {
+        .Object { keys, values } => {
+            for i in 0..v.len() {
+                let row = from_json(values[i], depth + 1, mut budget)?
+                row.key = keys[i].clone()
+                b.rows.push(move row)
+            }
+        }
+        .List(items) => { for i in 0..v.len() { b.rows.push(from_json(items[i], depth + 1, mut budget)?) } }
+        .Null => {}
+        .Str(s) => b.value = s.clone()
+        _ => b.value = v.encode()
+    }
+    b
+}
+
+priv fn version(b: Block, mut w: Vec<model.Problem>) -> model.HttpVersion {
+    match b.text("httpVersion") {
+        "1.1" | "http1" | "http1.1" => .Http1
+        "2" | "2.0" | "http2" => .Http2
+        "auto" => .Auto
+        "" | "inherit" => .Inherit
+        _ => { warn(mut w, b, "unknown HTTP version, inherited"); .Inherit }
+    }
+}
+
+/// The certificates of a `--client-cert-config` file, or none when it says that it is off.
+pub fn certificates(text: str, mut ids: model.Ids) -> Vec<model.Certificate> fails { model.Problem } {
+    if text.len() > 8_388_608 { fail syntax(1, "the file exceeds 8 MiB") }
+    let json = std.json.Value.parse(text) ?? { fail syntax(1, "invalid JSON") }
+    if !json.is_object() { fail syntax(1, "expected a JSON object") }
+    let .Some(.Bool(on)) = json.get_first_view("enabled") else { fail syntax(1, "enabled must be true or false") }
+    if !on { return [] }
+    let .Some(.List(certs)) = json.get_first_view("certs") else { fail syntax(1, "certs must be a list") }
+    let budget = 50000u64
+    let w: Vec<model.Problem> = []
+    let out: Vec<model.Certificate> = []
+    for i in 0..certs.len() {
+        let place = "certs[$i]"
+        well_typed(certs[i], place)?
+        let c = certificate(from_json(certs[i], 0, mut budget)?, mut ids, mut w)
+        let named = match c.files { .Pem { cert, key } => !cert.is_empty() && !key.is_empty(), .Pfx { path } => !path.is_empty() }
+        if c.enabled && c.domain.trim().is_empty() { fail syntax(1, "$place has no domain") }
+        if c.enabled && !named { fail syntax(1, "$place needs certFilePath and keyFilePath, or pfxFilePath for the type pfx") }
+        out.push(move c)
+    }
+    out
+}
+
+/// What is read of a certificate: two switches, then texts.
+priv const NAMES: [str; 11] = [
+    "enabled", "disabled", "domain", "type", "passphrase", "certFilePath", "certificateFilePath", "keyFilePath", "privateKeyFilePath"
+    "pfxFilePath", "pkcs12FilePath"
+]
+
+/// Whether what is read of a certificate has the kind of value that it needs. A name of its own, such as `note`, does no
+/// harm, but a slip in a known one must not switch on a certificate that was meant to be off.
+priv fn well_typed(v: std.json.Value, place: str) fails { model.Problem } {
+    let .Object { keys, .. } = v else { fail syntax(1, "$place must be an object") }
+    for i in 0..v.len() {
+        let key = keys[i].clone()
+        if NAMES.any({ k => k == key }) { continue }
+        for known in NAMES {
+            if std.text.damerau_levenshtein(key.lower(), known.lower(), 2) is .Some(_) { fail syntax(1, "$place.$key looks like $known") }
+        }
+    }
+    for key in NAMES[..2] {
+        if v.get_first_view(key) is .Some(x) && !x.is_bool() { fail syntax(1, "$place.$key must be true or false") }
+    }
+    for key in NAMES[2..] {
+        if v.get_first_view(key) is .Some(x) && !x.is_str() && !x.is_null() { fail syntax(1, "$place.$key must be text") }
+    }
+    if v.get_first_view("type") is .Some(.Str(kind)) && !["", "cert", "pem", "pfx", "pkcs12"][..].any({ k => k == kind }) { fail syntax(1, "$place.type must be cert or pfx") }
+}
+
+/// Applies collection configuration shared by bruno.json and OpenCollection.
+pub fn apply_config(root: Block, mut result: Read, mut ids: model.Ids) fails { model.Problem } {
+    let .Collection(c) = result.document.clone() else { fail syntax(1, "expected collection document") }
+    let w = move result.warnings
+    unknown(root, "name version collectionVersion type ignore scripts presets requestSettings proxy clientCertificates protobuf openapi", mut w)
+    let presets = root.child("presets")
+    let request = presets.child("request")
+    let scripts = root.child("scripts")
+    let settings = root.child("requestSettings")
+    unknown(presets, "requestType requestUrl defaultEnvironment request", mut w)
+    unknown(request, "type url", mut w)
+    unknown(scripts, "additionalContextRoots flow", mut w)
+    unknown(settings, "http graphql", mut w)
+    for protocol in settings.rows {
+        if protocol.key == "http" || protocol.key == "graphql" { unknown(protocol, "httpVersion", mut w) }
+    }
+    let config = model.Config {
+        ignore: values(root.child("ignore")), script_roots: values(scripts.child("additionalContextRoots"))
+        flow: if scripts.text("flow") == "sequential" { .Sequential } else { .Sandwich }
+        http_version: version(settings.child("http"), mut w), graphql_version: version(settings.child("graphql"), mut w)
+        proxy: proxy(root.child("proxy"), mut w)
+        presets: model.Presets {
+            kind: request_kind(fallback(presets, "requestType", request.text("type")))
+            url: fallback(presets, "requestUrl", request.text("url")), environment: presets.text("defaultEnvironment")
+        }
+    }
+    let proto = root.child("protobuf")
+    unknown(proto, "protoFiles importPaths", mut w)
+    for f in proto.child("protoFiles").rows {
+        unmapped(f, "protobuf.protoFiles", ["path"], mut w)
+        config.proto_files.push(f.text("path"))
+    }
+    for f in proto.child("importPaths").rows {
+        unmapped(f, "protobuf.importPaths", ["path","enabled","disabled"], mut w)
+        config.import_paths.push(model.ImportPath { path: f.text("path"), enabled: enabled(f) })
+    }
+    let certs = root.child("clientCertificates")
+    if has(certs, "certs") {
+        unknown(certs, "certs", mut w)
+        certs = certs.child("certs")
+    }
+    for f in certs.rows { config.certificates.push(certificate(f, mut ids, mut w)) }
+    for f in root.child("openapi").rows {
+        unmapped(f, "openapi", ["sourceUrl","lastSyncDate","specHash","groupBy","authPlacement","autoCheck","autoCheckInterval","requestNameSource"], mut w)
+        config.openapi.push(sync(f, mut ids))
+    }
+    c.config = move config
+    if !root.text("name").is_empty() { c.name = root.text("name") }
+    c.version = root.text("collectionVersion")
+    result.document = .Collection(move c)
+    result.warnings = move w
+}
+
+priv fn enabled(b: Block) -> bool { b.text("disabled") != "true" && b.text("enabled") != "false" }
+
+priv fn proxy(b: Block, mut w: Vec<model.Problem>) -> model.Proxy {
+    let legacy = has(b, "enabled")
+    let cfg = if legacy { b.clone() } else { b.child("config") }
+    if legacy { unknown(b, "enabled protocol hostname port auth bypassProxy", mut w) }
+    else {
+        unknown(b, "disabled inherit config", mut w)
+        unknown(cfg, "protocol hostname port auth bypassProxy", mut w)
+    }
+    let auth = cfg.child("auth")
+    unknown(auth, "username password enabled disabled", mut w)
+    let custom = if legacy { b.text("enabled") == "true" } else { b.text("inherit") == "false" }
+    model.Proxy {
+        mode: if !enabled(b) { .Off } else if custom { .Custom } else { .Inherit }
+        protocol: fallback(cfg, "protocol", "http"), host: cfg.text("hostname"), port: cfg.text("port")
+        auth_enabled: has(cfg, "auth") && enabled(auth), username: auth.text("username")
+        password: secret(auth, "password", mut w), bypass: cfg.text("bypassProxy")
+    }
+}
+
+priv fn certificate(b: Block, mut ids: model.Ids, mut w: Vec<model.Problem>) -> model.Certificate {
+    unmapped(b, "clientCertificates", ["domain","enabled","disabled","passphrase","type","pfxFilePath","pkcs12FilePath","certFilePath","certificateFilePath","keyFilePath","privateKeyFilePath"], mut w)
+    model.Certificate {
+        id: ids.next(), domain: b.text("domain"), enabled: enabled(b), passphrase: secret(b, "passphrase", mut w)
+        files: if b.text("type") == "pkcs12" || b.text("type") == "pfx" {
+            .Pfx { path: fallback(b, "pfxFilePath", b.text("pkcs12FilePath")) }
+        } else {
+            .Pem { cert: fallback(b, "certFilePath", b.text("certificateFilePath")), key: fallback(b, "keyFilePath", b.text("privateKeyFilePath")) }
+        }
+    }
+}
+
+priv fn sync(b: Block, mut ids: model.Ids) -> model.OpenapiSync {
+    model.OpenapiSync {
+        id: ids.next(), source: b.text("sourceUrl"), last_sync: b.text("lastSyncDate"), spec_hash: b.text("specHash")
+        group: if b.text("groupBy") == "path" { .Path } else { .Tags }
+        auth: if b.text("authPlacement") == "collection" { .Collection } else { .Request }
+        auto_check: b.text("autoCheck") != "false"
+        check_every: std.num.min(std.num.parse_u64(b.text("autoCheckInterval")) ?? 5, 4294967295).to_u32()
+        name_from: match b.text("requestNameSource") {
+            "operationId" => .OperationId, "description" => .Description, "path" => .Path, _ => .Summary
+        }
+    }
+}

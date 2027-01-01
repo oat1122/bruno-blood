@@ -1,0 +1,75 @@
+namespace runner.batch
+
+priv fn has_code(script: model.Script) -> bool { !script.lua.is_empty() || !script.javascript.is_empty() }
+
+/// Collect post-response variables and check the enabled assertions.
+pub layer Steps.Checks: Steps {
+    fn access(job: request.send.Job) -> runner.plan.Access {
+        let opaque = has_code(job.request.script) || has_code(job.context.collection.defaults.script) ||
+            job.context.folders.any({ f => has_code(f.defaults.script) })
+        .{ opaque, checks_only: true }
+    }
+
+    fn before(mut job: request.send.Job, _step: Step) -> model.contract.ScriptOutcome {
+        model.contract.ScriptOutcome {}
+    }
+
+    fn after(job: request.send.Job, reply: Reply, step: Step) -> Review {
+        let veil: Option<request.send.Veil> = .None
+        let asked: Option<script.check.Asked> = .None
+        checks(job, reply, .{ stop: step.stop, veil, asked })
+    }
+}
+
+@derive(Copy)
+priv struct Checking { stop: view Stop, veil: view Option<request.send.Veil>, asked: view Option<script.check.Asked> }
+
+priv fn checks(job: request.send.Job, reply: Reply, checking: Checking) -> Review {
+    let stop = checking.stop
+    let Reply { answer, captures } = reply
+    if captures.is_empty() && job.request.assertions.is_empty() { return Review {} }
+    let head_only = captures.is_empty() && job.request.assertions.all({ a => a.expression == "res.status" && !a.value.contains("{{") && !a.value.contains("res") })
+    let text = if head_only { "" } else { net.decode.text(answer.body, answer.head.header("content-type") ?? "") }
+    let layers = request.prepare.visible(job.request, job.context, job.layers)
+    let known = script.check.Known {
+        answer: script.check.reading(answer, move text, .{ assertions: job.request.assertions, captures, stop: stop.raised })
+        layers: runner.pipeline.readable(layers), asked: checking.asked.to_owned()
+    }
+    if stop.requested() && answer.body.len() >= 65_536 { return Review {} }
+    let taken = script.check.capture(captures, mut known)
+    taken.changes.retain { change => !captures.any({ row => row.local && row.name == change.name }) }
+    let scope = request.vars.Scope { layers: known.layers.clone() }
+    // Completed small answers still get their checks when another row is cancelled.
+    let finish = std.sync.Atomic.new(false)
+    let signal: view std.sync.Atomic<bool> = if answer.body.len() < 65_536 { finish } else { stop.raised }
+    let input = script.check.Inspection { rows: job.request.assertions, known, stop: signal }
+    let assertions = script.check.review(input, { move piece => runner.pipeline.fill_in(mut scope, layers, move piece) }, { text => preview(checking, text) })
+    Review { outcome: .{ changes: move taken.changes }, assertions: move assertions, problems: move taken.problems }
+}
+
+// Limit decoding buffers. Redacting large bodies at delivery avoids queuing expanded copies.
+priv const SCRATCH: u64 = 64_000_000
+
+priv fn check_reply(mut a: Attempt, mut result: model.contract.SendResult, run: Run) {
+    let stop = run.stop
+    let .Answered(answer) = result.outcome else { return }
+    if a.needs.captures.is_empty() && a.job.request.assertions.is_empty() { return }
+    let size = std.num.min(answer.body.len(), SCRATCH)
+    if size >= 8_000_000 && a.job.request.assertions.any({ row => row.expression == "res.body" || row.expression == "res.getBody()" }) {
+        size = SCRATCH
+    }
+    let large = size >= 65_536
+    if large { stop.space.acquire(size) }
+    defer { if large { stop.space.release(size) } }
+    if !large || !stop.requested() {
+        let mode = if run.tools is .Some(t) { t.rights.mode } else { model.contract.RunMode.Runner }
+        let asked = runner.pipeline.asked_of(a.job, result.timeline, mode)
+        a.checked = checks(a.job, Reply { answer, captures: a.needs.captures }, .{ stop, veil: a.veil, asked })
+        // As the pipeline does it for requests with scripts.
+        if run.tools.is_some() && a.veil is .Some(veil) { spread(mut a.checked.outcome.changes, 0, veil) }
+    }
+    if large && stop.requested() {
+        result.outcome = .Failed(.{ kind: .Cancelled })
+        a.checked = Review {}
+    }
+}

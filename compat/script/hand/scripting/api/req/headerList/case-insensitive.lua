@@ -1,0 +1,25 @@
+-- Resolve mixed-case names and keep the original spelling.
+function tests()
+  local h = req.headerList
+  test("req.headerList.get() is case-insensitive", function()
+    for _,key in ipairs({"x-custom","X-CUSTOM","X-Custom"}) do expect(h.get(key)).to.equal("test-value") end
+  end)
+  test("req.headerList.one() is case-insensitive", function()
+    local row = h.one("x-custom")
+    expect(row).to.Not.be.Undefined()
+    expect(row.key).to.equal("X-Custom")
+    expect(row.value).to.equal("test-value")
+  end)
+  test("req.headerList.has() is case-insensitive", function()
+    expect(h.has("x-custom")).to.be.True()
+    expect(h.has("X-CUSTOM")).to.be.True()
+    expect(h.has("x-custom","test-value")).to.be.True()
+    expect(h.has("X-CUSTOM","wrong")).to.be.False()
+  end)
+  test("req.headerList.indexOf() is case-insensitive with string", function()
+    expect(h.indexOf("x-custom")).to.be.at.least(1)
+    expect(h.indexOf("X-CUSTOM")).to.be.at.least(1)
+    expect(h.indexOf("nonexistent")).to.equal(-1)
+  end)
+  test("req.headerList.indexOf() is case-insensitive with object", function() expect(h.indexOf({key="x-custom",value="test-value"})).to.be.at.least(1) end)
+end

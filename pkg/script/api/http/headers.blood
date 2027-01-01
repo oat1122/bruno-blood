@@ -1,0 +1,183 @@
+namespace script.api.http
+
+priv fn line_break(s: str) -> bool { s.contains("\r") || s.contains("\n") || s.contains("\u{0}") }
+
+priv fn token(name: str) -> bool {
+    if name.is_empty() { return false }
+    let bytes: [u8] = name
+    for b in bytes {
+        if std.text.is_ascii_alnum(b) { continue }
+        match b {
+            '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '-' | '.' | '^' | '_' | '`' | '|' | '~' => {}
+            _ => return false
+        }
+    }
+    true
+}
+
+priv fn header(r: Request, key: str) -> Option<view str> from { r } {
+    for i in 0..r.headers.len() {
+        let h = r.headers[i]
+        if h.enabled && h.name == key { return .Some(h.value) }
+    }
+    .None
+}
+
+/// The header with this very name, or else the first that differs only in letter case.
+priv fn place(r: Request, name: str) -> Option<u64> {
+    let exact = r.headers.find_index({ h => h.enabled && h.name == name })
+    if exact.is_some() { return exact }
+    r.headers.find_index({ h => h.enabled && std.text.eq_fold(h.name, name) })
+}
+
+priv fn valid(name: str, value: str) fails { script.engine.Failure } {
+    if !token(name) || name.len() > 1024 || line_break(value) { fail script.engine.refusal("invalid HTTP header") }
+    size_guard(value.len(), 65536)?
+}
+
+priv fn validate(rows: Vec<model.Pair>, omit: Vec<str>) fails { script.engine.Failure } {
+    if rows.len() > 512 || omit.len() > 512 { fail script.engine.refusal("too many HTTP headers") }
+    let bytes = 0u64
+    for h in rows { bytes += h.name.len() + h.value.len() }
+    for name in omit { bytes += name.len() }
+    size_guard(bytes, 1_048_576)?
+}
+
+priv fn set_headers(mut r: Request, args: [lua.Value]) fails { script.engine.Failure } {
+    if args.is_empty() { fail script.engine.refusal("expected headers") }
+    let .Table(entries) = args[0] else { fail script.engine.refusal("expected headers") }
+    if entries.len() > 512 { fail script.engine.refusal("too many HTTP headers") }
+    let sync = args.len > 1 && args[1] is .Bool(true)
+    let rows: Vec<model.Pair> = []
+    let omit = r.settings.omit_headers.clone()
+    for h in r.headers {
+        if !h.enabled { rows.push(h.clone()); continue }
+        if !sync { continue }
+        if args[0].get_view(h.name) is .Some(v) {
+            let value = header_text(v)?
+            valid(h.name, value)?
+            rows.push(model.Pair { value, ..h.clone() })
+        } else if !omit.contains(h.name) { omit.push(h.name.clone()) }
+    }
+    for e in entries {
+        let name = e.key.to_str() ?? { fail script.engine.refusal("expected header name") }
+        if sync && header(r, name).is_some() { continue }
+        let value = header_text(e.value)?
+        valid(name, value)?
+        rows.push(.{ name, value })
+    }
+    validate(rows, omit)?
+    r.headers = move rows
+    r.settings.omit_headers = move omit
+}
+
+priv fn header_text(v: lua.Value) -> str fails { script.engine.Failure } {
+    if v is .Num(_) | .Bool(_) { return script.value.encode(v)? }
+    v.to_str() ?? fail script.engine.refusal("expected header value")
+}
+
+priv fn put(mut r: Request, name: str, move value: str) {
+    let .Some(i) = place(r, name) else {
+        r.headers.push(.{ name: name.clone(), value })
+        return
+    }
+    r.headers[i].name = name.clone()
+    r.headers[i].value = move value
+}
+
+priv fn remove_enabled(mut r: Request, name: str) {
+    if place(r, name) is .Some(i) {
+        let found = r.headers[i].name.clone()
+        r.headers.retain { h => !h.enabled || h.name != found }
+    }
+    if !r.settings.omit_headers.contains(name) { r.settings.omit_headers.push(name.clone()) }
+}
+
+priv fn edit(mut r: Request, op: str, args: [lua.Value]) -> Vec<lua.Value> fails { script.engine.Failure } {
+    if op == "clear" {
+        for h in r.headers {
+            if h.enabled && !r.settings.omit_headers.contains(h.name) { r.settings.omit_headers.push(h.name.clone()) }
+        }
+        r.headers.clear()
+        return []
+    }
+    if op == "deleteHeaders" && args.len > 0 && args[0] is .Table(entries) {
+        if entries.len() > 512 { fail script.engine.refusal("too many HTTP headers") }
+        let names: Vec<str> = []
+        for e in entries {
+            if e.key is .Bool(true) { continue }
+            let name = e.value.to_str() ?? { fail script.engine.refusal("expected header name") }
+            valid(name, "")?
+            if !names.contains(name) { names.push(move name) }
+        }
+        for name in names { remove_enabled(mut r, name) }
+        return []
+    }
+    let name = text(args, 0)?
+    valid(name, "")?
+    if op == "deleteHeader" { remove_enabled(mut r, name); return [] }
+    let existing = r.headers.find_index({ h => h.enabled && std.text.eq_fold(h.name, name) })
+    if op == "remove" {
+        let which = text(args, 1)?
+        if which != "enabled" { r.headers.retain { h => h.enabled || !std.text.eq_fold(h.name, name) } }
+        if which != "disabled" && existing.is_some() {
+            for h in r.headers {
+                if h.enabled && std.text.eq_fold(h.name, name) {
+                    let key = h.name.clone()
+                    remove_enabled(mut r, key)
+                    break
+                }
+            }
+        }
+        return []
+    }
+    if args.len < 2 { fail script.engine.refusal("missing header value") }
+    let value = header_text(args[1])?
+    valid(name, value)?
+    if op == "upsert" {
+        if existing is .Some(i) && r.headers[i].name != name {
+            let old = r.headers[i].name.clone()
+            r.headers.retain { h => !h.enabled || h.name != old }
+        }
+        r.settings.omit_headers.retain { key => !std.text.eq_fold(name, key) }
+    }
+    put(mut r, name, move value)
+    if op == "upsert" { [.Bool(existing.is_none())] } else { [] }
+}
+
+priv fn entry(key: str, move value: lua.Value, enabled: bool = true) -> lua.Value {
+    let fields: Vec<lua.Entry> = [field("key", lua.Value.from_str(key)), field("value", move value)]
+    if !enabled { fields.push(field("disabled", .Bool(true))) }
+    .Table(move fields)
+}
+
+priv fn headers(mut r: Request, op: str, args: [lua.Value]) -> Vec<lua.Value> fails { script.engine.Failure } {
+    match op {
+        "getHeader" => {
+            let name = text(args, 0)?
+            if header(r, name) is .Some(value) { [lua.Value.from_str(value)] } else { [.Nil] }
+        }
+        "getHeaders" | "entries" => {
+            let out: Vec<lua.Entry> = []
+            if op == "entries" {
+                for disabled in [true, false] {
+                    for h in r.headers {
+                        if h.enabled != disabled { out.push(item(out.len(), entry(h.name, lua.Value.from_str(h.value), h.enabled))) }
+                    }
+                }
+                return [script.value.list(move out)]
+            }
+            for h in r.headers { if h.enabled { out.push(field(h.name, lua.Value.from_str(h.value))) } }
+            [.Table(move out)]
+        }
+        "setHeaders" => { set_headers(mut r, args)?; [] }
+        _ => {
+            let next = Request { headers: r.headers.clone(), settings: r.settings.clone() }
+            let result = edit(mut next, op, args)?
+            validate(next.headers, next.settings.omit_headers)?
+            r.headers = move next.headers
+            r.settings = move next.settings
+            result
+        }
+    }
+}

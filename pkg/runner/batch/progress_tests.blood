@@ -1,0 +1,112 @@
+namespace runner.batch
+
+test "all readers name their variable and the writer, later requests name the barrier" {
+    provide { Trial } {
+        let suite = list(["login", "a/{{key}}", "b/{{key}}", "other", "write", "x", "y"])
+        suite.entries[0].request.post_vars = [.{ name: "key", value: "res.body.key" }]
+        suite.entries[4].request.method = .Post
+        let out = example(suite, Options {})
+        let waits = out.log.waiting
+        for i in 1u64..3 {
+            assert waits.any({ w => w.at.index == i && w.why is .Variable(_) && w.name == "key" && w.index is .Some(0) })
+            assert out.log.rows[i].outcome is .Answered(a) && a.url.ends_with("/42")
+        }
+        for i in 5u64..7 { assert waits.any({ w => w.at.index == i && w.why is .Barrier && w.index is .Some(4) }) }
+        assert out.log.running[1].index == 3
+    }
+}
+
+test "each problem identifies the request and round alongside the original display text" {
+    provide { Trial } {
+        let suite = list(["one", "two"])
+        suite.entries[1].request.post_vars = [.{ name: "missing", value: "res.body.none" }]
+        let s = example(suite, Options { rounds: 2 }).summary
+        assert s.issues.len() == 2 && s.problems.len() == 2
+        for i in 0u64..2 {
+            assert s.issues[i].at.round == i.to_u32() && s.issues[i].at.index == 1
+            assert s.issues[i].at.request == suite.entries[1].request.id && s.issues[i].message == s.problems[i]
+        }
+    }
+}
+
+test "script errors are separate from tests and results give the next name and stop instruction" {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks, request.cookie.Cookies.Memory, Stub, Hooks } {
+        let out = example(list(["broken", "bad", "jump", "skip", "side", "end"]), Options {})
+        let s = out.summary
+        assert s.tests == 1 && s.tests_passed == 1 && s.tests_failed == 0 && s.script_errors == 2
+        assert out.log.next[2] == "side" && !out.log.stops[2] && out.log.stops[5]
+        assert s.issues.is_empty()
+    }
+}
+
+test "reserved places admit a missing first request and one hundred concurrent sends cannot start" {
+    let book = ledger(100)
+    assert advance_run(mut book, .Begin)
+    for i in 1u64..97 { assert advance_run(mut book, .Launch(i)) }
+    assert !advance_run(mut book, .Launch(97))
+    for i in 1u64..97 { assert advance_run(mut book, .Receive(i)) }
+    assert !advance_run(mut book, .Launch(97))
+    assert advance_run(mut book, .Launch(0))
+    assert advance_run(mut book, .Receive(0))
+    for i in 0u64..97 { assert advance_run(mut book, .Report(i)) }
+    assert advance_run(mut book, .Launch(97))
+}
+
+@timeout(ms: 30000)
+test "stopping at a retry discards the first answer and distinguishes cancellations from errors" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, Steps.Checks } {
+        let rules: Vec<Rule> = [
+            .{ path: "/busy", status: 503, wait_ms: 80, headers: "Set-Cookie: nope=stale; Path=/\r\n" }
+            .{ path: "/ok", wait_ms: 20 }
+        ]
+        grow(3, move rules) { p =>
+            let suite = paths(p.port, ["ok", "busy", "ok"])
+            suite.entries[1].request.post_vars = [.{ name: "bad", value: "res.status" }]
+            let out = halted(p, suite, .Retry)
+            std.test.assert_eq_str("rows", codes(out), "200 cancelled 200")
+            assert out.summary.cancelled == 1 && out.summary.errors == 0
+            assert out.summary.layers.is_empty() && request.cookie.Cookies.all().is_empty()
+            assert out.summary.retried == 0
+        }?
+    }
+}
+
+test "retiring captures preserves untouched runtime rows and resolves inherited variables" {
+    provide { Trial } {
+        let suite = list(["capture", "read/{{key}}/{{alias}}"])
+        suite.entries[0].request.post_vars = [.{ name: "key", value: "res.body.key" }]
+        suite.context.folders = [.{ defaults: .{ pre_vars: [.{ name: "alias", value: "{{key}}" }] } }]
+        let empty = model.Variable { name: "", enabled: false }
+        let options = Options { layers: [.{ level: .Runtime, variables: [empty.clone(), .{ name: "key", value: "old" }] }] }
+        let out = example(suite, options)
+        assert out.log.rows[1].outcome is .Answered(a) && a.url.ends_with("/read/42/42")
+        let rows = out.summary.layers[0].variables
+        assert rows.len() == 2 && rows[0] == empty && rows[1].value == "42"
+        assert options.layers[0].variables[1].value == "old"
+    }
+}
+
+@timeout(ms: 120000)
+test "all 200 random stops account for cancellations separately and preserve every completed answer" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, Steps.Checks } {
+        let rules: Vec<Rule> = [.{ path: "/" }]
+        grow(8, move rules) { p =>
+            for seed in 1000u64..1200 {
+                let d = Luck { rng: std.rand.seeded(seed), cookies: seed % 2 == 0 }
+                let suite = mixture(p.port, mut d)
+                let whole = seen(p, suite, Options { serial: true })
+                let (out, took) = cut(p, suite, .After(d.rng.below(40)))
+                let s = out.summary
+                assert took < 200_000 && out.log.states[out.log.states.len() - 1] is .Done
+                assert [r.request for r in out.log.rows] == [e.request.id for e in suite.entries]
+                assert s.passed + s.failed + s.errors + s.cancelled + s.skipped == suite.entries.len()
+                assert s.cancelled == out.log.rows.count({ row => row.outcome is .Failed(err) && err.kind is .Cancelled })
+                let i = 0u64
+                for row in move out.log.rows {
+                    if !d.cookies && row.outcome is .Answered(_) { assert normalize(move row) == whole.rows[i] }
+                    i += 1
+                }
+            }
+        }?
+    }
+}

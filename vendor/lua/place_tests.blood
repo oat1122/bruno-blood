@@ -1,0 +1,179 @@
+namespace lua
+
+// Tests of the changes in CHANGES.md: where an error comes from, apart from what it is.
+
+priv layer Host.Placed(log: view std.sync.Mutex<Vec<str>>): Host {
+    fn call(_name: str, _args: [Value]) -> Vec<Value> fails { Error } { fail Error.host("refused") }
+    fn print(_line: str) {}
+    fn call_at(name: str, _args: [Value], at: Site) -> Vec<Value> fails { Error } {
+        if name == "refuse" { fail Error.host("refused") }
+        std.sync.Mutex.with(log) { mut l => l.push("$name${at_text(at.place)} caught${all_text(at.caught)}") }
+        []
+    }
+    fn print_at(line: str, at: Place) {
+        std.sync.Mutex.with(log) { mut l => l.push("$line${at_text(at)}") }
+    }
+}
+
+priv fn at_text(at: Place) -> str { " ${at.chunk}:${at.line}" }
+
+priv fn all_text(places: [Place]) -> str {
+    let out = ""
+    for p in places { out.push(at_text(p)) }
+    out
+}
+
+priv fn fault_text(f: Fault) -> str { "${f.kind} ${f.message}${all_text(f.places)}" }
+
+priv const SMALL: Limits = Limits { max_steps: 100_000, max_mem_bytes: 1_000_000 }
+
+priv fn with_prelude(src: str) -> Vm fails { Error } {
+    let vm = Vm.with_limits(SMALL)?
+    vm.register_fn("note")?
+    vm.register_fn("refuse")?
+    let _ = vm.run(compile_named(src, "") catch { f => fail Error { kind: f.kind, message: f.message } })?
+    vm
+}
+
+/// Run `src` as `run.lua` after `prelude`, which has no name.
+priv fn placed(src: str, prelude: str = "") -> (str, Vec<str>) fails { Error } {
+    let vm = with_prelude(prelude)?
+    let log = std.sync.Mutex.new<Vec<str>>([])
+    let text = match try { compile_named(src, "run.lua", SMALL)? } {
+        .Err(f) => fault_text(f),
+        .Ok(chunk) => provide { Host.Placed(log) } {
+            match try { vm.run_traced(chunk)? } {
+                .Ok(v) => "ok ${v.type_name()}",
+                .Err(f) => fault_text(f),
+            }
+        },
+    }
+    (move text, std.sync.Mutex.into_inner(move log))
+}
+
+priv fn assert_places(cases: [(str, str)], prelude: str = "") needs { std.r#test.Asserts } fails { Error } {
+    for i in 0..cases.len() {
+        let (src, want) = cases[i]
+        let (got, _) = placed(src, prelude)?
+        assert "$src => $got" == "$src => ErrorKind.$want"
+    }
+}
+
+test "an error has the line that raised it and the calls that led there" {
+    assert_places([
+        ("local a = 1\nlocal b = nil\nprint(b.x)", "Runtime attempt to index a nil value run.lua:3"),
+        ("\n\nerror('boom')", "Runtime boom run.lua:3"),
+        ("\n\nerror('boom', 0)", "Runtime boom run.lua:3"),
+        ("\n\nassert(false, 'bad')", "Runtime bad run.lua:3"),
+        ("\n\nassert(false)", "Runtime assertion failed! run.lua:3"),
+        ("\nstring.rep()", "Runtime bad argument to 'rep' (string expected) run.lua:2"),
+        ("\n\nrefuse()", "Host refused run.lua:3"),
+        ("local function f()\n  error('x')\nend\n\nf()\n", "Runtime x run.lua:2 run.lua:5"),
+        ("local function g()\n  error('x')\nend\nlocal function f()\n  return g()\nend\nf()", "Runtime x run.lua:2 run.lua:5 run.lua:7"),
+        // Of many tail calls in a row only the last one leaves a trace.
+        ("local function f(n)\n  if n == 0 then error('x') end\n  return f(n - 1)\nend\nf(9)", "Runtime x run.lua:2 run.lua:3 run.lua:5"),
+        ("local t = {3, 2}\ntable.sort(t,\n  function(a, b)\n    return a.n < b.n\n  end)",
+            "Runtime attempt to index a number value run.lua:4 run.lua:2"),
+    ])?
+}
+
+test "the level of error picks the caller" {
+    assert_places([
+        ("local function f()\n  error('x', 2)\nend\n\nf()\n", "Runtime x run.lua:5"),
+        ("local function f()\n  error('x', 1)\nend\n\nf()\n", "Runtime x run.lua:2 run.lua:5"),
+        ("local function f()\n  error('x', 99)\nend\n\nf()\n", "Runtime x run.lua:5"),
+        ("local function f()\n  error('x', 0/0)\nend\n\nf()\n", "Runtime x run.lua:2 run.lua:5"),
+    ])?
+}
+
+test "code over several lines blames the line of the operator, name or call" {
+    assert_places([
+        ("local x = 1\nreturn x +\n  {}", "Runtime attempt to perform arithmetic on a table value run.lua:2"),
+        ("local x\nreturn 'a' ..\n  'b'\n  .. x", "Runtime attempt to concatenate a nil value run.lua:4"),
+        ("local x = {}\nreturn 1\n  < x", "Runtime attempt to compare number with table run.lua:3"),
+        ("return 1,\n  #nil", "Runtime attempt to get length of a nil value run.lua:2"),
+        ("local t = {}\nt.go(\n  1,\n  2\n)", "Runtime attempt to call field 'go' (a nil value) run.lua:2"),
+        ("local t = {}\nlocal v = t\n  .a\n  .b\n  .c", "Runtime attempt to index a nil value run.lua:4"),
+        ("local t\n\nt.x\n=\n5", "Runtime attempt to index a nil value run.lua:3"),
+        ("\nlocal t = { 1,\n  2,\n  nil + 1,\n}", "Runtime attempt to perform arithmetic on a nil value run.lua:4"),
+        ("\n\nfor i = 1, {} do\n\nend", "Runtime 'for' limit must be a number run.lua:3"),
+        ("\n\nfor k in nil do\n\nend", "Runtime attempt to call a nil value run.lua:3"),
+    ])?
+}
+
+test "a syntax error has its line and no text of it in the message" {
+    assert_places([
+        ("local a = 1\nlocal = 2", "Syntax expected identifier run.lua:2"),
+        ("\n\nlocal x = 'unfinished", "Syntax unfinished string near <eof> run.lua:3"),
+        ("\n--[[ open", "Syntax unfinished long comment near <eof> run.lua:2"),
+    ])?
+}
+
+test "a limit has the line it stopped at" {
+    assert_places([
+        ("\n\nwhile true do end", "Limit script exceeded maximum execution steps run.lua:3"),
+        ("\n\npcall(function()\n  while true do end\nend)",
+            "Limit script exceeded maximum execution steps run.lua:4 run.lua:3"),
+        ("\nlocal s = 'x'\nwhile true do s = s .. s end", "Limit script exceeded maximum memory limit run.lua:3"),
+    ])?
+    let (deep, _) = placed("local function f()\n  return 1 + f()\nend\nf()")?
+    let calls = std.text.repeat(" run.lua:2", MAX_TRACE)
+    assert deep == "ErrorKind.Limit stack overflow: script exceeded maximum call depth$calls"
+}
+
+test "code without a name is never blamed" {
+    let prelude = "function must(v) if not v then error('must', 2) end end\nfunction go() must(false) end"
+    prelude.push("\nfunction say(...) print(...) end\nfunction tell() note() end")
+    assert_places([
+        ("\n\nmust(false)", "Runtime must run.lua:3"),
+        ("\n\ngo()", "Runtime must run.lua:3"),
+        ("\n\n\nmust(nil + 1)", "Runtime attempt to perform arithmetic on a nil value run.lua:4"),
+        ("\n\nreturn must(false)", "Runtime must run.lua:3"),
+        ("local function f()\n  return go()\nend\n\nf()", "Runtime must run.lua:2 run.lua:5"),
+    ], prelude)?
+    let (_, log) = placed("\nsay('a')\nprint('b')\ntell()\nreturn (function() return say('c') end)()", prelude)?
+    assert log == ["a run.lua:2", "b run.lua:3", "note run.lua:4 caught", "c run.lua:5"]
+}
+
+test "the host learns where the last caught error came from" {
+    let (text, log) = placed("note()\nlocal ok = pcall(function()\n  local x\n  x.y = 1\nend)\nnote()\nerror('later')")?
+    assert log == ["note run.lua:1 caught", "note run.lua:6 caught run.lua:4 run.lua:2"]
+    assert text == "ErrorKind.Runtime later run.lua:7"
+}
+
+test "a caught value is the value that was thrown" {
+    let cases: [(str, i64)] = [
+        ("local _, e = pcall(error, string.char(255)) return #e == 1 and string.byte(e) or 0", 255),
+        ("local t = {} local _, e = pcall(error, t) return e == t and 1 or 0", 1),
+        ("local _, e = pcall(error, 12) return e", 12),
+        ("local _, e = pcall(error, 'a\\nb', 2) return e == 'a\\nb' and 1 or 0", 1),
+        ("local _, e = pcall(assert, false, 7) return e", 7),
+        ("local _, e = xpcall(function() error({n = 4}) end, function(e) return e end) return e.n", 4),
+    ]
+    for i in 0..cases.len() {
+        let (src, want) = cases[i]
+        assert_int(try eval(src), want, src)
+    }
+    let tight = Limits { max_mem_bytes: 262_144, max_steps: 500_000 }
+    let big = "local big = string.rep(string.char(255), 100000) local ok, e = pcall(error, big) "
+    assert_int(try eval("$big return not ok and e == big and 1 or 0", tight), 1, "payload within the memory limit")
+}
+
+test "an uncaught value reaches the host as it was thrown" {
+    let vm = Vm.new()?
+    let cases: [(str, Value, str)] = [
+        ("error({code = 7})", .Table([Entry { key: Value.from_str("code"), value: .Num(7.0) }]), "a table"),
+        ("error(string.char(255))", .Str([255]), UTF8_REPLACEMENT),
+        ("error(5)", .Num(5.0), "5"),
+        ("error()", .Nil, "nil"),
+        ("local x = nil + 1", .Nil, "attempt to perform arithmetic on a nil value"),
+    ]
+    for i in 0..cases.len() {
+        let (src, value, message) = cases[i]
+        let chunk = compile_named(src, "run.lua") catch { f => fail Error { kind: f.kind, message: f.message } }
+        let ran = provide { Host.Null } { try { vm.run_traced(chunk)? } }
+        let .Err(f) = ran else { return std.r#test.fail_msg("no error: $src") }
+        let shown = if f.message.starts_with("table: ") { "a table" } else { f.message }
+        assert "$src ${f.value == value} $shown" == "$src true $message"
+    }
+}

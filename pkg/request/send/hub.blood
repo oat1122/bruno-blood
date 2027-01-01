@@ -1,0 +1,197 @@
+namespace request.send
+
+/// The meeting point of those who send and the workers that do it. Make one per app and share it by view.
+pub struct Hub {
+    priv board: std.sync.Mutex<Board>
+    priv bells: Vec<std.sync.Channel<()>>
+    priv stops: Vec<std.sync.Atomic<bool>>
+    /// Set for a worker whose send asks for a token that was cleared meanwhile.
+    priv lost: Vec<std.sync.Atomic<bool>>
+    /// Addresses that a person brought from the browser, for each worker.
+    priv brought: Vec<std.sync.Channel<str>>
+    priv names: net.r#loop.Resolver
+    /// The connections of HTTP/2, which all workers share. It has no places when this hub speaks HTTP/1.1 only.
+    priv lines: net.h2.Lines
+    /// The proxy scripts that were read lately, and what they answered.
+    priv scripts: std.sync.Mutex<Vec<KnownScript>>
+    priv taken: std.sync.Atomic<u64>
+    /// The home folder, where the tools of AWS keep their profiles.
+    home: str = ""
+}
+
+/// A hub for up to `workers` sends at the same moment, all over HTTP/1.1.
+pub fn Hub.new(workers: u64) -> Hub { open_hub(workers, 0) }
+
+/// A hub that also speaks HTTP/2. Fork `work` once more than `workers`: one of them carries the lines of the others.
+pub fn Hub.with_lines(workers: u64) -> Hub { open_hub(workers, workers) }
+
+priv fn open_hub(workers: u64, seats: u64) -> Hub {
+    let bells = Vec.new_linear<std.sync.Channel<()>>()
+    let stops: Vec<std.sync.Atomic<bool>> = []
+    let lost: Vec<std.sync.Atomic<bool>> = []
+    let brought = Vec.new_linear<std.sync.Channel<str>>()
+    for _ in 0u64..workers {
+        bells.push(std.sync.Channel.new<()>(1))
+        stops.push(std.sync.Atomic.new(false))
+        lost.push(std.sync.Atomic.new(false))
+        brought.push(std.sync.Channel.new<str>(4))
+    }
+    Hub {
+        board: std.sync.Mutex.new(open_board(workers)), bells: move bells, stops: move stops, lost: move lost, brought: move brought
+        names: net.r#loop.Resolver.new(), lines: net.h2.Lines.new(seats), scripts: std.sync.Mutex.new<Vec<KnownScript>>([]), taken: std.sync.Atomic.new(0u64)
+    }
+}
+
+/// Cancels every send and lets the workers and name lookups return. Sends started later end at once.
+pub fn Hub.stop(hub: Hub) {
+    let busy = hub.board.with { mut b =>
+        let desks = shut(mut b)
+        for desk in desks { hub.stops[desk].store(true, .Release) }
+        desks
+    }
+    for desk in busy { rouse(hub, desk) }
+    hub.bells.for_each { bell => bell.close() }
+    hub.names.stop()
+    hub.lines.stop()
+}
+
+/// Frees the hub after every worker has returned.
+pub fn Hub.release(move hub: Hub) {
+    let Hub { board, bells, brought, names, scripts, lines, .. } = move hub
+    let _ = std.sync.Mutex.into_inner(move scripts)
+    scrap(std.sync.Mutex.into_inner(move board))
+    bells.drain_with { move bell => bell.release() }
+    brought.drain_with { move c => c.release() }
+    names.release()
+    lines.release()
+}
+
+priv fn begin_on(hub: Hub, move place: str, move work: Work) -> model.contract.SendId {
+    let cleared = cleared_by(work)
+    let (id, desk) = hub.board.with { mut b => enter(mut b, move place, move work) }
+    if cleared is .Some(key) { clear_on(hub, key, id) }
+    if desk is .Some(i) { let _ = hub.bells[i].try_send(()) }
+    model.contract.SendId.from_number(id)
+}
+
+priv fn next_on(hub: Hub, id: model.contract.SendId) -> Option<model.contract.SendEvent> {
+    loop {
+        let taken = hub.board.with { mut b => take(mut b, id.number()) }
+        match move taken {
+            .Event(event) => return .Some(move event)
+            .Gone => return .None
+            .Wait(bell) => {
+                bell.recv() ?? ()
+                bell.release()
+            }
+        }
+    }
+}
+
+priv fn ready_on(hub: Hub, id: model.contract.SendId, ns: u64) -> bool {
+    let bell = hub.board.with { b => quiet(b, id.number()) }
+    let .Some(ear) = move bell else { return true }
+    let _ = ear.recv_timeout(ns)
+    ear.release()
+    let .Some(again) = hub.board.with({ b => quiet(b, id.number()) }) else { return true }
+    again.release()
+    false
+}
+
+priv fn cancel_on(hub: Hub, id: model.contract.SendId) {
+    let busy = hub.board.with { mut b =>
+        let desk = withdraw(mut b, id.number())
+        if desk is .Some(i) { hub.stops[i].store(true, .Release) }
+        desk
+    }
+    if busy is .Some(desk) { rouse(hub, desk) }
+}
+
+/// Hands an address from the browser to the desk that waits for one.
+priv fn answer_on(hub: Hub, id: model.contract.SendId, address: str) {
+    let desk = hub.board.with { b => b.desks.find_index({ d => d.running == id.number() }) }
+    let .Some(i) = desk else { return }
+    let _ = hub.brought[i].try_send(address.clone())
+    rouse(hub, i)
+}
+
+/// Makes a desk look at its stop flag now. Not under the lock, where the runtime allows no wake.
+priv fn rouse(hub: Hub, desk: u64) {
+    let wakers = hub.board.with { b => alarms_of(b, desk) }
+    wakers.drain_with { move w =>
+        w.wake()
+        w.release()
+    }
+}
+
+/// How `rouse` reaches a desk while its connections are open.
+priv fn arm(hub: Hub, desk: u64, move waker: std.sys.Waker) {
+    hub.board.with { mut b => b.alarms.push(Alarm { desk, waker }) }
+}
+
+priv fn disarm(hub: Hub, desk: u64) {
+    if hub.board.with({ mut b => unhook(mut b, desk) }) is .Some(alarm) { silence(move alarm) }
+}
+
+priv fn timeline_on(hub: Hub, id: model.contract.SendId) -> model.contract.Timeline {
+    hub.board.with { mut b => fetch_timeline(mut b, id.number()) }
+}
+
+priv fn report(hub: Hub, id: u64, move event: model.contract.SendEvent) {
+    hub.board.with { mut b => forward(mut b, id, move event) }
+}
+
+/// The end of a whole send. Its timeline is there before anyone can see the last event.
+priv fn finish(hub: Hub, id: u64, move timeline: model.contract.Timeline, move event: model.contract.SendEvent) {
+    hub.board.with { mut b =>
+        if inbox_of(b, id) is .Some(i) && !b.inboxes[i].ended { store(mut b, id, move timeline) }
+        deliver(mut b, id, move event)
+    }
+}
+
+/// Around everything that may take long and cannot be stopped.
+priv fn leave(hub: Hub, desk: u64) { hub.board.with { mut b => go_away(mut b, desk) } }
+
+priv fn return_to(hub: Hub, desk: u64) { hub.board.with { mut b => come_back(mut b, desk) } }
+
+/// Keeps an exchange of a whole send, so that its timeline is there whoever ends it.
+priv fn add_exchange(hub: Hub, desk: u64, move done: model.contract.Exchange) {
+    hub.board.with { mut b => b.desks[desk].exchanges.push(move done) }
+}
+
+priv fn timeline_so_far(hub: Hub, desk: u64) -> model.contract.Timeline {
+    hub.board.with { mut b => model.contract.Timeline { exchanges: std.mem.take(mut b.desks[desk].exchanges) } }
+}
+
+/// One look for work. After `Wait` the worker sleeps on its bell.
+priv fn look(hub: Hub, desk: u64) -> Claim {
+    hub.board.with { mut b =>
+        let next = pick(mut b, desk)
+        if next is .Run(_) {
+            hub.stops[desk].store(false, .Release)
+            hub.lost[desk].store(false, .Release)
+        }
+        move next
+    }
+}
+
+/// The next send for a worker. Waits until there is one, `None` when the hub has stopped.
+priv fn claim(hub: Hub, desk: u64) -> Option<Order> needs { model.contract.Secrets } {
+    loop {
+        match look(hub, desk) {
+            .Run(order) => return .Some(move order)
+            .Leave => return .None
+            .Wait => {
+                let query = hub.board.with { mut b =>
+                    let next = b.lookups.try_remove(0)
+                    if next.is_some() { b.desks[desk].away = true }
+                    move next
+                }
+                if move query is .Some(q) { answer_lookup(hub, move q) }
+                else { let _ = hub.bells[desk].recv() ?? () }
+            }
+        }
+    }
+}
+
+priv fn free(hub: Hub, desk: u64) { hub.board.with { mut b => vacate(mut b, desk) } }

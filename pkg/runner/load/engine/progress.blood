@@ -1,0 +1,105 @@
+namespace runner.load.engine
+
+priv const SECOND: u64 = 1_000_000_000
+
+priv struct Point {
+    tally: runner.load.stats.Tally
+    second: u64
+    missing: u64
+}
+
+priv struct Board {
+    run: runner.load.stats.Run
+    active: u64
+    closed: u64 = 0
+    pending: Vec<Point> = []
+    allocs: u64 = 0
+    measured: u64 = 0
+    dials: u64 = 0
+    cancelled: u64 = 0
+    waits: Vec<u64> = []
+    /// When the last worker had its last answer.
+    ended: u64 = 0
+}
+
+priv struct Local {
+    tally: runner.load.stats.Tally
+    second: u64 = 0
+}
+
+priv fn submit(mut board: Board, local: Local, progress: Progress) {
+    if board.active == 1 && board.pending.is_empty() {
+        board.run.interval(local.tally)
+        if progress.last { board.active = 0 }
+        publish(mut board, progress)
+        return
+    }
+    let index = board.pending.find_index({ p => p.second == local.second }) ?? board.pending.len()
+    if index == board.pending.len() {
+        board.pending.push(.{ tally: runner.load.stats.Tally.new(), second: local.second, missing: board.active })
+    }
+    board.pending[index].tally.add(local.tally)
+    board.pending[index].missing -= 1
+    if progress.last {
+        board.active -= 1
+        for point in mut board.pending {
+            if point.second > local.second { point.missing -= 1 }
+        }
+    }
+    while board.pending.find_index({ p => p.second == board.closed && p.missing == 0 }) is .Some(i) {
+        let point = board.pending.swap_remove(i) ?? break
+        board.run.collect(mut point.tally)
+        board.run.close_second()
+        publish(mut board, progress)
+    }
+}
+
+priv fn publish(mut board: Board, progress: Progress) {
+    board.closed += 1
+    if board.active > 0 && progress.live is .Some(ch) {
+        let result = board.run.result(board.closed * SECOND, progress.connections, false)
+        result.lines = progress.lines
+        let _ = ch.try_send(move result)
+    }
+}
+
+@derive(Copy)
+priv struct Progress {
+    live: view Option<std.sync.Sink<model.contract.LoadResult>>
+    connections: u32
+    lines: u32 = 0
+    last: bool = false
+}
+
+priv fn progress_of(worker: Team, last: bool) -> Progress {
+    Progress { live: worker.live, connections: worker.options.connections, lines: worker.lines.load(.Relaxed).to_u32(), last }
+}
+
+priv fn count(mut local: Local, batch: [net.pool.Sample]) {
+    for s in batch {
+        if s.failure is .Some(kind) { local.tally.failed(kind, s.sent, s.received) }
+        else { local.tally.answered(.{ status: s.status, elapsed: s.elapsed, sent: s.sent, received: s.received }) }
+    }
+}
+
+priv fn tick(mut local: Local, worker: Team, elapsed: u64) {
+    while (local.second + 1) * SECOND < elapsed {
+        let progress = progress_of(worker, false)
+        worker.board.with { mut board => submit(mut board, local, progress) }
+        local.tally.clear()
+        local.second += 1
+    }
+}
+
+priv fn finish(local: Local, worker: Team, report: net.pool.Report) {
+    let progress = progress_of(worker, true)
+    worker.board.with { mut board =>
+        board.dials += report.dials
+        board.cancelled += report.cancelled
+        board.waits.append_copy(report.waits)
+        board.measured += report.measured
+        board.allocs += report.allocs
+        board.ended = std.num.max(board.ended, report.ended)
+        submit(mut board, local, progress)
+    }
+}

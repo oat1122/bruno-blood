@@ -1,0 +1,137 @@
+namespace desktop.shell
+
+/// The host listens to one worker pipe without polling.
+@derive(Copy)
+pub struct Host { fd: i32 }
+
+priv fn declare(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>, host: Host) {
+    sh.window_with(ui.app.MAIN, "bruno-blood", ui.app.WindowSpec {
+        kind: .Standard { initial_size: s.opening, min: .Some(ui.Size.new(700.0 * zoom(s), 400.0 * zoom(s))), toolbar: .Unified {}, tabbed: true, close: .Ask }
+        theme: if is_light(s) { .Light } else { .Dark }, motion: s.motion, capacity: 512
+    })
+    sh.on_close(.Close)
+    sh.on_quit(.Close)
+    sh.on_change { info => .Resize(ui.Size.new(info.w, info.h)) }
+    if host.fd >= 0 { sh.fd(host.fd, .Ready) }
+    if s.launch && s.now > 0 { sh.at("launch", s.started+480000000, .Tick) }
+    if s.load.wakeup() is .Some(due) { sh.at("load", due, .Tick) }
+    // Nothing moves behind a run that needs the processor.
+    if !s.load.is_running() && !s.runner.is_running() && s.tabs.find(s.tabs.active) is .Some(i) {
+        match s.tabs.opened[i].pulse.wakeup(s.motion) {
+            .Idle => {}
+            .Now => sh.at("path", s.now+16000000, .Tick)
+            .At(due) => sh.at("path", due, .Tick)
+        }
+    }
+    if s.save_at is .Some(due) && may_save(s) { sh.at("save", due, .AutoSave(due)) }
+    if s.card.due is .Some(due) { sh.at("card", due, .Tick) }
+    if s.variables.due is .Some(due) { sh.at("variables", due, .Tick) }
+    if desktop.mock.wakeup(s.mocks, s.now) is .Some(due) { sh.at("mock", due, .Tick) }
+    if desktop.openapi.spec.wakeup(s.spec) is .Some(due) { sh.at("spec", due, .Tick) }
+    if desktop.terminal.wakeup(s.terminal) is .Some(due) { sh.at("terminal", due, .Tick) }
+    if s.git.travels() { sh.at("git", s.now + HEARTBEAT, .Tick) }
+    if rest_due(s) is .Some(due) { sh.at("rest", due, .Tick) }
+    if desktop.response.wakeup(s.replies, s.tabs.active) is .Some(due) { sh.at("reply", due, .Tick) }
+}
+
+priv fn paint(_id: ui.app.Main, s: State, mut v: ui.View<Msg>) { draw(s, mut v) }
+
+priv fn sample_scene(mut s: State, mut scene: ui.Scene<Msg>) {
+    s.focus = scene.focused()
+    s.reading = desktop.response.is_inside(s.replies, s.tabs.active, scene, reply_scope())
+    s.coding = document(s, s.tabs.active) is .Some(at) && desktop.request.http.is_inside(s.documents[at].editor, scene, scope_for(s))
+    s.now = scene.now_ns
+    if s.started == 0 { s.started = s.now }
+    if s.launch && (!(s.motion is .Full) || s.now >= s.started+480000000) {
+        s.launch = false
+        scene.invalidate()
+    }
+    if s.load.is_running() || s.runner.is_running() { return }
+    let .Some(i) = s.tabs.find(s.tabs.active) else { return }
+    let id = ui.key("root").child("body").child("main").child("panels").child("right").child("work").child("pulse")
+    s.tabs.opened[i].pulse.tick(mut scene, id)
+    if s.tabs.opened[i].run != 0 || !(s.tabs.opened[i].pulse.phase is .Travelling | .Waiting) { return }
+    if !(s.tabs.opened[i].pulse.wakeup(s.motion) is .Now) {
+        s.tabs.opened[i].pulse.on(.Arrived, s.now)
+        scene.invalidate()
+    }
+}
+
+/// Advance one turn, then synchronize focus and the pulse before the next presentation.
+pub fn turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State, host: Host) -> bool needs { ui.WindowHost, widget.editor.core.rows.Shape } {
+    if !r.next(mut s, |state, mut sh| { declare(state, mut sh, host) }, paint, on) { return false }
+    let .Some(slot) = r.take_slot(0) else { return false }
+    slot.session.sync_clock(r.now_ns())
+    sample_scene(mut s, mut slot.session.scene)
+    let scale = s.settings.values.zoom.to_u64() * 10
+    if s.scale != scale && slot.sh.set_ui_scale(scale) { s.scale = scale; r.invalidate_all() }
+    note_frames(mut s, slot.session.scene.frames)
+    if follow_editors(mut s, mut slot.sh, mut slot.session.scene) { r.wake_now() }
+    if desktop.terminal.settle(mut s.terminal, mut slot.sh, mut slot.session.scene) { r.wake_now() }
+    if desktop.devtools.settle(mut s.devtools, mut slot.sh, mut slot.session.scene) { r.wake_now() }
+    if settle_ai(mut s, mut slot.sh, mut slot.session.scene) { r.wake_now() }
+    follow_variables(mut s)
+    if follow_card(mut s, mut slot.sh, mut slot.session.scene) { r.wake_now() }
+    let _ = slot.sh.set_cursor(pointer(s, slot.session.scene) ?? .Default)
+    // What came after the paste in this turn is meant for the pasted request.
+    if std.mem.take(mut s.pasting) is .Some(id) {
+        let later = std.mem.take(mut s.held)
+        s.held.push(.Curl { id, text: pasted_text(std.mem.take(mut s.pasting_line), slot.session.scene.clipboard, later) })
+        s.held.append_move(move later)
+    }
+    r.restore_slot(0, move slot)
+    release(mut r, mut s)
+    true
+}
+
+/// The shape of the pointer over text that can be selected.
+priv fn pointer(s: State, scene: ui.Scene<Msg>) -> Option<ui.PointerCursor> {
+    if s.code.open { return desktop.code.cursor(s.code, scene) }
+    if s.mocks.open { return desktop.mock.cursor(s.mocks, scene) }
+    if s.spec.open { return desktop.openapi.spec.cursor(s.spec, scene) }
+    if !is_clear(s) { return .None }
+    if desktop.devtools.cursor(s.devtools, scene) is .Some(shape) { return .Some(shape) }
+    let id = s.tabs.active
+    let i = document(s, id)?
+    let reply = desktop.response.cursor(s.replies, id, scene, reply_scope())
+    if reply.is_some() { return reply }
+    desktop.request.http.cursor(s.documents[i].editor, scene, scope_for(s))
+}
+
+/// Lets the editors of the tab on screen catch up with the window. True asks for another turn.
+priv fn follow_editors(mut s: State, mut sh: ui.Window, mut scene: ui.Scene<Msg>) -> bool needs { ui.WindowHost, widget.editor.core.rows.Shape } {
+    s.typing = false
+    let id = s.tabs.active
+    desktop.settings.settle(mut s.settings, mut scene)
+    desktop.load.settle(mut s.load, mut scene)
+    desktop.openapi.sync.settle(mut s.sync, mut scene)
+    desktop.git.scroll_words(mut s.git, mut scene)
+    let run = desktop.runner.settle(mut s.runner, mut sh, mut scene)
+    desktop.notice.settle(mut s.notices, mut scene)
+    if std.mem.take(mut s.asking) is .Some(asking) {
+        desktop.variables.ask.settle(mut asking.page, mut scene)
+        s.asking = .Some(move asking)
+    }
+    if s.rpc_copy.take() is .Some(text) { let _ = sh.clipboard_write(text) }
+    if desktop.code.settle(mut s.code, mut sh, mut scene) || run { return true }
+    if desktop.mock.settle(mut s.mocks, mut sh, mut scene) { return true }
+    if desktop.openapi.spec.settle(mut s.spec, mut sh, mut scene) { return true }
+    desktop.scripts.settle(mut s.scripts, mut sh, mut scene)
+    desktop.cookie.settle(mut s.cookies, mut scene)
+    desktop.variables.panel.settle(mut s.variables, mut sh)
+    let page = desktop.environment.settle(mut s.environments, mut sh, mut scene)
+    let again = desktop.response.settle(mut s.replies, id, mut sh, mut scene, theme(s), reply_scope())
+    let .Some(i) = document(s, id) else { return follow_assist(mut s, mut scene) || again || page }
+    let done = desktop.request.http.settle(mut s.documents[i].editor, mut sh, mut scene, scope_for(s))
+    if done.changed { edited(mut s, id) }
+    if !s.documents[i].editor.rpc.is_empty() {
+        sync_rpc(mut s, i)
+        let t = theme(s)
+        if s.documents[i].editor.rpc[0].answer.stream.shows_body() {
+            let scope = desktop.response.stream.body_scope(reply_scope().child("stream"))
+            if desktop.response.body.settle(mut s.documents[i].editor.rpc[0].answer.stream.body, mut sh, mut scene, t, scope) { return true }
+        }
+    }
+    follow_schema(mut s, mut scene)
+    follow_assist(mut s, mut scene) || again || page || done.again
+}

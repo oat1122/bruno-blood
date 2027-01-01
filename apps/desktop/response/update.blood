@@ -1,0 +1,196 @@
+namespace desktop.response
+
+/// From this size on a body gets room for all of `LARGE` at once.
+priv const BIG: u64 = 1048576
+priv const LARGE: u64 = 67108864
+
+/// A request was sent from `tab`: drops the old answer and starts the clock at `now`. `url` is shown while it waits,
+/// with its secrets masked.
+pub fn begin(mut s: State, tab: model.Id, method: model.Method, url: str, now: u64) {
+    let shown = if s.find(tab) is .Some(i) { s.replies[i].shown } else { Tab.Response }
+    drop_reply(mut s, tab)
+    s.turns += 1
+    s.now = now
+    let sent = model.contract.SentRequest { method: method.clone(), url: desktop.response.pane.safe_url(url) }
+    s.replies.push(Reply { tab, started: now, turn: s.turns, shown, last: model.contract.Exchange { sent } })
+}
+
+/// Like `begin`, for a job that ends without sending the request.
+pub fn begin_token(mut s: State, tab: model.Id, aim: request.send.Aim, url: str, now: u64) {
+    begin(mut s, tab, .Get, url, now)
+    if s.find(tab) is .Some(i) {
+        s.replies[i].aim = aim
+        s.replies[i].shown = .Response
+    }
+}
+
+/// The tab is closed, or its request is another one now.
+pub fn forget(mut s: State, tab: model.Id) {
+    s.choices.retain { p => p.tab != tab }
+    drop_reply(mut s, tab)
+    let .Some(i) = s.find_live(tab) else { return }
+    s.old.append_move(s.streams[i].stream.body.take_pictures())
+    s.streams.retain { x => x.tab != tab }
+}
+
+priv fn drop_reply(mut s: State, tab: model.Id) {
+    let .Some(i) = s.find(tab) else { return }
+    if s.replies[i].reading.away { s.interrupt = true }
+    s.old.append_move(s.replies[i].body.take_pictures())
+    s.old.append_move(s.replies[i].flow.list.body.take_pictures())
+    s.replies.retain { r => r.tab != tab }
+}
+
+/// Takes the next event of the exchange that `begin` announced. `now` is the clock given to `begin`.
+pub fn feed(mut s: State, tab: model.Id, move event: model.contract.SendEvent, now: u64) {
+    let .Some(i) = s.find(tab) else { return }
+    if !s.replies[i].is_busy() { return }
+    let at = now.saturating_sub(s.replies[i].started)
+    s.replies[i].signin = .None
+    match move event {
+        .Started { .. } => {}
+        .SignIn { address, callback, listens } => {
+            s.replies[i].shown = .Response
+            s.replies[i].signin = .Some(desktop.response.signin.initial(move address, move callback, listens))
+        }
+        .Token { lasts } => {
+            s.replies[i].got = true
+            s.replies[i].lasts = lasts
+        }
+        .Connected { remote, reused } => s.replies[i].log(at, .Connect, if reused { "ใช้การเชื่อมต่อเดิมกับ $remote" } else { "ต่อกับ $remote แล้ว" })
+        .TlsDone { version, protocol } => s.replies[i].log(at, .Tls, "$version $protocol")
+        .RequestSent { bytes } => s.replies[i].log(at, .Info, "ส่งแล้ว ${desktop.response.pane.size(bytes)}")
+        .Headers(head) => {
+            s.replies[i].stage = .Receiving
+            // The length is a claim of the server, so it only helps up to a limit.
+            let hint = std.text.parse_u64(head.header("content-length") ?? "") ?? 0
+            s.replies[i].arrived = std.bytes.Bytes.with_capacity(std.num.min(hint, LARGE))
+            let listed = is_event_stream(head)
+            s.replies[i].last.head = .Some(move head)
+            if listed { begin_flow(mut s.replies[i], now) }
+        }
+        .Body(bytes) => {
+            // Growing by doubling leaves freed blocks as large as the body behind. Pages nobody writes to cost nothing.
+            if s.replies[i].arrived.len() < BIG && s.replies[i].arrived.len() + bytes.len() >= BIG { s.replies[i].arrived.reserve(LARGE) }
+            s.replies[i].arrived.push_bytes(bytes)
+            s.replies[i].last.body_size += bytes.len()
+            hear_events(mut s.replies[i], bytes, s.wall)
+        }
+        .Finished { timing, wire_size, .. } => {
+            s.replies[i].last.timing = timing
+            s.replies[i].wire = wire_size
+            end_flow(mut s.replies[i], s.wall, .None)
+            finish_body(mut s, i)
+        }
+        .Failed { failure, timing } => {
+            s.replies[i].last.timing = timing
+            if s.replies[i].flow.on {
+                // What came before is worth reading.
+                end_flow(mut s.replies[i], s.wall, .Some(failure.clone()))
+                s.replies[i].last.failure = .Some(move failure)
+                return finish_body(mut s, i)
+            }
+            s.replies[i].last.failure = .Some(move failure)
+            s.replies[i].stage = if s.replies[i].got { .Done } else { .Failed }
+            s.replies[i].arrived = std.bytes.Bytes.new()
+        }
+        .Cancelled { timing } => {
+            s.replies[i].last.timing = timing
+            if s.replies[i].flow.on {
+                // To stop is how events end that never end by themselves. The scripts look at what came.
+                end_flow(mut s.replies[i], s.wall, .Some(model.contract.Failure { kind: .Cancelled }))
+                return finish_body(mut s, i)
+            }
+            s.replies[i].checking = false
+            s.replies[i].stage = .Cancelled
+            s.replies[i].arrived = std.bytes.Bytes.new()
+        }
+    }
+}
+
+priv fn Reply.log(mut r: Reply, at: u64, kind: model.contract.LogKind, move text: str) {
+    r.last.log.push(model.contract.LogLine { at, kind, text })
+}
+
+/// Everything that went over the network for the send, redirects and sign-ins included.
+pub fn record(mut s: State, tab: model.Id, move timeline: model.contract.Timeline) {
+    if s.find(tab) is .Some(i) { s.replies[i].timeline = move timeline }
+}
+
+/// Lists a send that ended. `latest` says that it is the one on screen in its tab.
+pub fn keep(mut s: State, move entry: store.history.Entry, latest: bool) {
+    let owner = entry.owner
+    let number = s.earlier.add(move entry)
+    if latest && s.find(owner) is .Some(i) && !s.replies[i].is_earlier() { s.replies[i].number = number }
+}
+
+/// Puts the answer of the earlier send that is folded out where the latest one was. That one stays in the list.
+priv fn bring(mut s: State, tab: model.Id) {
+    if s.reply(tab) is .Some(r) && r.is_busy() { return }
+    let .Some((past, when)) = s.earlier.open() else { return }
+    let .Some(main) = past.timeline.answered() else { return }
+    let number = s.earlier.number()
+    drop_reply(mut s, tab)
+    s.turns += 1
+    let cut = past.cut
+    let last = past.timeline.exchanges[main].clone()
+    last.body_size = past.size
+    last.timing.total = past.took
+    let arrived = std.bytes.Bytes.with_capacity(past.body.len())
+    arrived.push_bytes(past.body)
+    s.earlier.turn_to(tab, 0)
+    // One that broke off is shown the way it was: what came of its answer is in the list.
+    let broken: Option<Stage> = if last.failure is .Some(f) && !came_as_events(last) { .Some(if f.kind is .Cancelled { .Cancelled } else { .Failed }) } else { .None }
+    s.replies.push(Reply { tab, turn: s.turns, stage: broken ?? .Receiving, last, timeline: move past.timeline, arrived, number, when, partial: cut })
+    let at = s.replies.len() - 1
+    if broken.is_some() { s.replies[at].arrived = std.bytes.Bytes.new() }
+    else {
+        list_again(mut s.replies[at], cut)
+        finish_body(mut s, at)
+    }
+}
+
+/// Whether a send still waits for the browser at this address. A tab that is closed and a send that ended do not.
+pub fn awaits(s: State, address: str) -> bool {
+    !address.is_empty() && s.replies.any({ r => r.is_busy() && r.signin is .Some(waiting) && waiting.address == address })
+}
+
+/// Whether a send got a new token that the Keychain did not take.
+pub fn lost_token(timeline: model.contract.Timeline) -> bool {
+    timeline.exchanges.any({ x => x.log.any({ line => line.text == request.send.UNSAVED }) })
+}
+
+/// Announces that `checks` will come for the send of `tab`.
+pub fn expect_checks(mut s: State, tab: model.Id) { if s.find(tab) is .Some(i) { s.replies[i].checking = true } }
+
+/// What the scripts and assertions of the last send said.
+pub fn checks(mut s: State, tab: model.Id, move found: desktop.response.pane.Findings) {
+    let .Some(i) = s.find(tab) else { return }
+    if s.replies[i].is_earlier() { return }
+    s.replies[i].checking = false
+    s.replies[i].results = desktop.response.pane.results(found)
+    s.replies[i].found = move found
+}
+
+/// The scripts of the request did not let it go.
+pub fn hold(mut s: State, tab: model.Id, move why: Held) {
+    let .Some(i) = s.find(tab) else { return }
+    if !s.replies[i].is_busy() { return }
+    s.replies[i].stage = .Held
+    s.replies[i].held = .Some(move why)
+}
+
+/// A script put another body in the place of the one that came last.
+pub fn replace_body(mut s: State, tab: model.Id, move bytes: Vec<u8>) {
+    let .Some(i) = s.find(tab) else { return }
+    if s.replies[i].is_earlier() || s.replies[i].is_busy() && !(s.replies[i].stage is .Preparing) { return }
+    s.turns += 1
+    s.replies[i].turn = s.turns
+    if s.replies[i].reading.away { s.interrupt = true }
+    s.old.append_move(s.replies[i].body.take_pictures())
+    s.replies[i].flow.on = false
+    s.replies[i].last.body_size = bytes.len()
+    s.replies[i].arrived = std.bytes.Bytes.with_capacity(bytes.len())
+    s.replies[i].arrived.push_bytes(bytes)
+    finish_body(mut s, i)
+}

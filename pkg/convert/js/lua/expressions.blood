@@ -1,0 +1,162 @@
+namespace convert.js.lua
+
+priv fn expr(p: script.js.Program, mut w: Writer, id: script.js.ExprId) -> Code from {} {
+    if w.depth > 78 { return code(unsupported(mut w, "expression nesting exceeds Lua limit", "depth")) }
+    w.depth += 1
+    let v = render(p, mut w, id)
+    w.depth -= 1
+    v
+}
+
+priv fn conditional_expr(p: script.js.Program, mut w: Writer, id: script.js.ExprId) -> Code from {} {
+    w.scopes.push(new_scope())
+    let v = expr(p, mut w, id)
+    w.scopes.truncate(w.scopes.len()-1)
+    v
+}
+
+priv fn render(p: script.js.Program, mut w: Writer, id: script.js.ExprId) -> Code from {} {
+    match p.expr(id).kind {
+        .Name { name } => { let key = name.clone(); name_code(p, mut w, id, key) }
+        .This => { w.reads_this = true; code("__this", .Object) }
+        .Super => { w.reads_this = true; code(w.base, .Object) }
+        .Null => code("null", .Null)
+        .Bool { value } => code("$value", .Bool)
+        .Number { value } => {
+            if is_long(value) { w.like_js = true }
+            code(number(value), .Number)
+        }
+        .BigInt { digits } => code("js.big(${quote(digits)})", .BigInt)
+        .Text { value } => string_literal(p, mut w, p.expr(id).place, value)
+        .Regex { regex } => code("js.RegExp(${quote(regex.view().pattern)}, ${quote(regex.view().flags)})", .Object)
+        .Template { pieces } => template_text(p, mut w, pieces)
+        .Tagged { tag, pieces } => tagged(p, mut w, tag, pieces)
+        .Array { items } => array_code(p, mut w, items)
+        .Object { members } => object_code(p, mut w, members)
+        .Function { function } => function_code(p, mut w, function.view(), "")
+        .Class { class } => class_code(p, mut w, class.view())
+        .Unary { op, value } => {
+            if op == .Delete && p.expr(value).kind is .Chain { value: v } {
+                return code("js.chain(${thunk(unary(op, expr(p, mut w, v)).lua)}, true)", .Bool)
+            }
+            unary(op, expr(p, mut w, value))
+        }
+        .Binary { op, left, right } => {
+            let a = expr(p, mut w, left)
+            binary(op, a, expr(p, mut w, right))
+        }
+        .Logical { op, left, right } => {
+            let a = expr(p, mut w, left)
+            logical(op, a, conditional_expr(p, mut w, right))
+        }
+        .Conditional { when, then, otherwise } => {
+            let seen = expr(p, mut w, when)
+            let a = conditional_expr(p, mut w, then)
+            if seen.kind is .Optional | .Maybe && a.lua == seen.lua && p.expr(when).kind is .Name { .. } {
+                return logical(.Or, seen, conditional_expr(p, mut w, otherwise))
+            }
+            let cond = truth(seen)
+            let b = conditional_expr(p, mut w, otherwise)
+            if a.kind == b.kind { return code("js.choose($cond, ${thunk(a.lua)}, ${thunk(b.lua)})", a.kind) }
+            code("js.choose($cond, ${thunk(or_null(a))}, ${thunk(or_null(b))})")
+        }
+        .Sequence { items } => {
+            let args = [or_null(expr(p, mut w, v)) for v in items]
+            code(invoke("js.last", args))
+        }
+        .Assign { target, value } => assignment(p, mut w, target, value)
+        .Change { op, target, value } => {
+            if p.expr(target).kind is .Name { name } && is_dead(w, name) { return expr(p, mut w, target) }
+            let a = expr(p, mut w, target)
+            let b = expr(p, mut w, value)
+            if p.expr(target).kind is .Name { name } && !mutable_name(w, name) {
+                if op is .Logical { op: sign } { return logical(sign, a, code("js.constant(${b.lua})")) }
+                return code("js.constant(${combine(op, a, b).lua})")
+            }
+            touch(p, mut w, target)
+            change(a, op, b)
+        }
+        .Update { by, first, target } => {
+            if p.expr(target).kind is .Name { name } && is_dead(w, name) { return expr(p, mut w, target) }
+            if p.expr(target).kind is .Name { name } && !mutable_name(w, name) { return code("js.constant()") }
+            touch(p, mut w, target)
+            update(expr(p, mut w, target), by, first)
+        }
+        .Member { object, name, optional } => {
+            let v = expr(p, mut w, object)
+            member(p, mut w, id, optional_base(v, optional), name.text)
+        }
+        .Index { object, key, optional } => {
+            let v = optional_base(expr(p, mut w, object), optional)
+            if p.expr(key).kind is .Text { value } && plain_key(value) { let field_name = value.clone(); return member(p, mut w, id, v, field_name) }
+            let k = expr(p, mut w, key)
+            if !v.path.is_empty() {
+                let x = under_key(v, key, k)
+                let decision = apply_rule(p, w, x, .Some(id), .Index)
+                if !(decision is .Pass) { return mapped(mut w, move x, decision) }
+            }
+            let listed = v.kind == .Json && p.expr(key).kind is .Number { .. } && goes_on(w.source, p.expr(id).place.end)
+            if listed && v.lua.len() <= 512 { w.lists.insert(v.lua.clone(), true) }
+            harden(p, mut w, id)
+            let x = index_code(mut w, v, k, listed)
+            if !x.lua.starts_with("js.") { soften(mut w, id, v) }
+            x
+        }
+        .Call { target, args, optional } => {
+            if p.expr(target).kind is .Function { .. } { w.hint = .Some(Hint { unused: false, at_once: true }) }
+            let v = expr(p, mut w, target)
+            if optional && !v.receiver.is_empty() {
+                let bound = code("js.optionalMethod(${v.receiver}, ${v.key})", .Function)
+                return call_code(p, mut w, id, bound, args, .Call)
+            }
+            call_code(p, mut w, id, optional_base(v, optional), args, .Call)
+        }
+        .New { target, args } => {
+            let v = expr(p, mut w, target)
+            call_code(p, mut w, id, v, args, .New)
+        }
+        .Chain { value } => code("js.chain(${thunk(conditional_expr(p, mut w, value).lua)})")
+        .Await { value } => await_code(p, mut w, value)
+        .HasPrivate { name, object } => code("js.has(${quote(name.text)}, ${expr(p, mut w, object).lua})", .Bool)
+        .Yield { .. } | .YieldAll { .. } => code(unsupported(mut w, "Lua has no generators", "generator"))
+        .Import { .. } | .ImportMeta => code(unsupported(mut w, "ES modules need a loader", "module"))
+        .NewTarget => code(unsupported(mut w, "new.target needs constructor reflection"))
+    }
+}
+
+priv fn optional_base(x: Code, optional: bool) -> Code from {} {
+    if !optional { return x.clone() }
+    Code { lua: around("js.optional(", x.lua, ")"), receiver: "", priority: 10, ..x.clone() }
+}
+
+priv fn template_text(p: script.js.Program, mut w: Writer, pieces: [script.js.Piece]) -> Code from {} {
+    let parts: Vec<str> = []
+    for part in pieces {
+        match part {
+            .Text { value, place } => {
+                if !value.is_empty() { parts.push(string_literal(p, mut w, place, value).lua.clone()) }
+            }
+            .Value { value } => parts.push(string_of(expr(p, mut w, value)))
+            .Broken { .. } => return code(unsupported(mut w, "invalid template escape"))
+        }
+    }
+    if parts.is_empty() { return code("\"\"", .Text) }
+    code(std.text.join(parts, " .. "), .Text, 4)
+}
+
+priv fn tagged(p: script.js.Program, mut w: Writer, tag: script.js.ExprId, pieces: [script.js.Piece]) -> Code from {} {
+    let target = prefix(expr(p, mut w, tag))
+    let cooked: Vec<str> = []
+    let raw: Vec<str> = []
+    let args: Vec<str> = []
+    for part in pieces {
+        match part {
+            .Text { value, place } => { cooked.push(string_literal(p, mut w, place, value).lua.clone()); raw.push(quote(slice(w.source, place))) }
+            .Value { value } => args.push(expr(p, mut w, value).lua.clone())
+            .Broken { place } => { cooked.push("js.undef"); raw.push(quote(slice(w.source, place))) }
+        }
+    }
+    let values: Vec<str> = ["js.template(${invoke("js.array", cooked)}, ${invoke("js.array", raw)})"]
+    values.append_move(move args)
+    code(invoke(target, values))
+}

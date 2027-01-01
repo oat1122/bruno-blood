@@ -1,0 +1,160 @@
+namespace runner.plan
+
+/// Script reads and writes, or opaque when the script controls execution.
+pub struct Access {
+    reads: Vec<str> = []
+    writes: Vec<str> = []
+    opaque: bool = false
+    checks_only: bool = false
+    /// A script looks at how long the answer took.
+    timed: bool = false
+}
+
+/// The effective inputs, captures and constraints of one send.
+pub struct Needs {
+    access: Access
+    captures: Vec<model.Variable> = []
+    together: bool = false
+    unknown: bool = false
+    timed: bool = false
+    prompt: str = ""
+    lacking: Vec<model.contract.SecretKey> = []
+    /// Secrets that a script names and the request itself does not. It can be sent without them.
+    optional: Vec<model.contract.SecretKey> = []
+    host: str = ""
+    /// Why it goes alone by what it is, apart from `timed` and what its scripts touch.
+    own: Why = .Nothing
+    /// It takes a value along and sets the next one, as with a token that rotates. What a server took is not sent again.
+    turns: bool = false
+}
+
+priv fn merge(mut rows: Vec<model.Variable>, more: Vec<model.Variable>) {
+    for v in more {
+        if !v.enabled || v.name.trim().is_empty() { continue }
+        if rows.find_index({ row => row.name == v.name }) is .Some(i) { rows[i] = v.clone() }
+        else { rows.push(v.clone()) }
+    }
+}
+
+priv fn reference(mut n: Needs, name: str) {
+    if name.is_empty() { return }
+    if name.starts_with("process.env.") && !n.access.reads.contains(name[12..]) {
+        n.access.reads.push(name[12..].clone())
+    }
+    if name.contains("{{") { n.unknown = true }
+    if !n.access.reads.contains(name) { n.access.reads.push(name.clone()) }
+    let end = std.bytes.find_byte2(name, 0, name.len(), 46, 91)
+    if end < name.len() && !n.access.reads.contains(name[..end]) { n.access.reads.push(name[..end].clone()) }
+}
+
+priv fn literal_name(tail: str) -> bool {
+    let call = tail.trim()
+    if !call.starts_with("(") { return false }
+    let arg = call[1..].trim()
+    if !arg.starts_with("'") && !arg.starts_with("\"") { return false }
+    let close = std.bytes.find_byte(arg, 1, arg.len(), arg.byte(0))
+    close < arg.len() && arg[close + 1..].trim().starts_with(")")
+}
+
+priv fn expression(mut n: Needs, text: str) {
+    if text.contains("responseTime") || text.contains("getResponseTime") { n.timed = true }
+    let at = 0u64
+    while at < text.len() {
+        let b = text.byte(at)
+        if b == '"' || b == '\'' {
+            let end = std.bytes.find_byte(text, at + 1, text.len(), b)
+            if end == text.len() || text[at..end].contains("\\") { n.unknown = true; return }
+            reference(mut n, text[at + 1..end].clone())
+            at = end + 1
+        } else if std.text.is_ascii_alpha(b) || b == '_' || b == '$' || b >= 128 {
+            let start = at
+            while at < text.len() {
+                let c = text.byte(at)
+                if c < 128 && !std.text.is_ascii_alnum(c) && c != '_' && c != '$' { break }
+                at += 1
+            }
+            let word: view str = text[start..at]
+            if word.starts_with("get") && (word.ends_with("Var") || word == "getProcessEnv") {
+                if !literal_name(text[at..]) { n.unknown = true }
+            }
+            if word != "res" && word != "bru" && (start == 0 || text.byte(start - 1) != '.') { reference(mut n, word.to_owned()) }
+        } else { at += 1 }
+    }
+}
+
+priv fn use_name(mut n: Needs, used: request.vars.Use) {
+    let name = used.name
+    reference(mut n, name)
+    if !used.resolved && name.len() > 1 && name.starts_with("?") && name[1..].trim() == name[1..] { n.prompt = name.clone() }
+}
+
+priv fn wire(mut n: Needs, job: request.send.Job) {
+    let inputs = job.inputs()
+    n.host = move inputs.host
+    n.lacking = move inputs.lacking
+    // With a host only the account of an NTLM sign-in is missing, and `auth_fields` knows what is in that.
+    if inputs.invalid && n.lacking.is_empty() && n.host.is_empty() { n.unknown = true }
+    for used in inputs.uses { use_name(mut n, used) }
+}
+
+/// The variables that a request takes from its answer, those of its collection and folders included.
+pub fn captures(job: request.send.Job) -> Vec<model.Variable> {
+    let rows: Vec<model.Variable> = []
+    merge(mut rows, job.context.collection.defaults.post_vars)
+    for f in job.context.folders { merge(mut rows, f.defaults.post_vars) }
+    merge(mut rows, job.request.post_vars)
+    rows
+}
+
+/// Discover reads with the same interpolation rules as the sender.
+pub fn inspect(job: request.send.Job, move access: Access) -> Needs {
+    let r = job.request
+    let label = model.Parallel.Auto
+    let n = Needs { timed: access.timed, captures: captures(job), access: move access }
+    let named = n.access.reads.len()
+    n.unknown = n.access.reads.any({ name => name.is_empty() || name.contains("{{") })
+    for f in job.context.folders { label = f.parallel.within(label) }
+    label = r.parallel.within(label)
+    n.together = label.allows(r.method)
+    for v in n.captures {
+        if !v.local { n.access.writes.push(v.name.clone()) }
+    }
+    for name in n.access.writes { if name.contains("{{") || name.is_empty() { n.access.opaque = true } }
+    wire(mut n, job)
+    let scope = request.vars.Scope {}
+    let auth = request.prepare.effective(r, job.context)
+    if auth.mode is .Oauth2 { n.unknown = true; n.together = false }
+    n.own = by_itself(label, r.method, auth.mode is .Oauth2, !n.access.checks_only && pauses(job))
+    let certs = job.context.collection.config.certificates
+    let scan_auth = !covered(auth) || n.unknown || !n.lacking.is_empty()
+    if !r.assertions.is_empty() || !certs.is_empty() || scan_auth {
+        scope.secrets = job.secrets.clone()
+        scope.folder = job.context.root.clone()
+        scope.layers = request.prepare.visible(r, job.context, job.layers)
+        if scan_auth { auth_fields(mut scope, auth) }
+        certificates(mut scope, certs)
+    }
+    for used in std.mem.take(mut scope.uses) { use_name(mut n, used) }
+    let (sent, vague) = (n.access.reads.len(), n.unknown)
+    for row in r.assertions {
+        if !row.enabled || row.expression.trim().is_empty() { continue }
+        expression(mut n, row.expression)
+        let value = scope.render(row.value.clone(), .Text)
+        expression(mut n, value)
+    }
+    for used in scope.uses { use_name(mut n, used) }
+    let checked = n.access.reads.len()
+    // A script gets its variables filled in, and no field of the request has shown yet what is inside them.
+    if named > 0 || hidden(job) { nested(mut n, job, named) }
+    n.turns = if vague { !n.access.writes.is_empty() } else { takes_turns(n.access, sent, checked) }
+    for i in 0..n.captures.len() {
+        let text = n.captures[i].value.clone()
+        expression(mut n, text)
+    }
+    n
+}
+
+/// Whether an earlier send could change this request.
+pub fn Needs.waits_for(n: Needs, earlier: Access) -> bool {
+    n.unknown || earlier.opaque || earlier.writes.any({ name => n.access.reads.contains(name) })
+}

@@ -1,0 +1,167 @@
+// Whole runs with scripts, beside each other, one at a time and each request sent alone.
+namespace runner.pipeline
+
+priv struct Line { result: model.contract.SendResult, reason: str, printed: Vec<str> }
+
+priv struct Tale { summary: runner.batch.Summary, lines: Vec<Line> }
+
+priv layer Told(log: std.sync.Mutex<Vec<Line>>): runner.batch.Reports {
+    fn emit(move event: runner.batch.Event) {
+        log.with { mut lines =>
+            if move event is .Result { result, reason, printed } { lines.push(Line { result: move result, reason: move reason, printed: move printed }) }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct Way { options: view runner.batch.Options, stop: view runner.batch.Stop, trusted: bool = false }
+
+priv fn walk_with(t: Town, suite: runner.plan.Suite, way: Way) -> Tale needs { Outside, request.cookie.Cookies, std.tasks.Tasks, std.sys.Clock } {
+    let log = std.sync.Mutex.new(Vec.new<Line>())
+    let summary = recorded(t, suite, way, log)
+    Tale { summary: move summary, lines: std.sync.Mutex.into_inner(move log) }
+}
+
+priv fn recorded(t: Town, suite: runner.plan.Suite, way: Way, log: std.sync.Mutex<Vec<Line>>) -> runner.batch.Summary
+    needs { Outside, request.cookie.Cookies, std.tasks.Tasks, std.sys.Clock } {
+    provide { request.send.Sends.Live(t.hub), runner.batch.Steps.Scripts(t.kit, .{ time: now(), trusted: way.trusted }), Told(log) } {
+        runner.batch.run(suite, way.options, way.stop)
+    }
+}
+
+priv fn walk(t: Town, suite: runner.plan.Suite, options: runner.batch.Options) -> Tale needs { Outside, request.cookie.Cookies, std.tasks.Tasks, std.sys.Clock } {
+    let stop = runner.batch.Stop.new()
+    defer stop.release()
+    walk_with(t, suite, .{ options, stop })
+}
+
+/// `GET` requests for these paths, named like them, with a script each.
+priv fn suite_of(t: Town, rows: Vec<(str, str)>) -> runner.plan.Suite {
+    let ids = model.Ids.new()
+    let out = runner.plan.Suite {}
+    out.context.root = "/made/up"
+    out.context.collection.name = "Shop"
+    out.context.environment = .{ id: ids.next(), name: "local", variables: [.{ name: "place", value: "here" }] }
+    for (path, lua) in rows {
+        let name = path[1..].clone()
+        out.entries.push(.{
+            request: .{ id: ids.next(), name: name.clone(), url: "http://127.0.0.1:${t.port}$path", script: .{ lua: lua.clone() } }, path: "$name.api"
+        })
+    }
+    out
+}
+
+/// What a person sees of a request: what went out and came back, its tests and what was printed.
+priv fn told_of(result: model.contract.SendResult, printed: Vec<str>) -> str {
+    let out = ""
+    for e in result.timeline.exchanges { out.push("${e.sent.method.text()} ${e.sent.url} ") }
+    match result.outcome {
+        .Answered(a) => out.push("${a.head.status} ${std.text.from_utf8_lossy(a.body)}")
+        .Failed(f) => out.push("${std.text.show(f.kind)} ${f.detail}")
+        .Skipped => out.push("skipped")
+    }
+    for row in result.tests { out.push("\n  ${std.text.show(row.phase)} ${std.text.show(row.status)} ${row.name} ${row.message}") }
+    for row in result.assertions { out.push("\n  ${std.text.show(row.status)} ${row.expression}") }
+    for line in printed { out.push("\n  > $line") }
+    out
+}
+
+/// The variables that a run or a send left behind.
+priv fn left_of(layers: Vec<model.contract.VarLayer>) -> str {
+    let rows: Vec<str> = []
+    for layer in layers {
+        for row in layer.variables {
+            if row.enabled { rows.push("${std.text.show(layer.level)} ${row.name}=${row.value}${if row.secret.is_some() { "(secret)" } else { "" }}") }
+        }
+    }
+    rows.sort()
+    std.text.join(rows, "\n")
+}
+
+/// The next login gives the first token again.
+priv fn log_out(street: Street) { street.logins.store(0, .Release) }
+
+priv fn shop(t: Town) -> runner.plan.Suite {
+    let rows: Vec<(str, str)> = [("/login", "function post_response() bru.setVar('token', res.body.token) end")]
+    for i in 0u64..50 { rows.push(("/item/$i", "function tests() test('item $i', function() expect(res.status).to.equal(200) expect(res.body.path).to.equal('/item/$i') end) end")) }
+    let suite = suite_of(t, rows)
+    suite.context.collection.defaults.script.lua = "function pre_request() if bru.hasVar('token') then req.setHeader('X-Token', '{{token}}') end end"
+    suite
+}
+
+@timeout(ms: 30000)
+test "a token of the first request reaches fifty others in a run, in a run one at a time and in single sends" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, Outside.Nothing } {
+        town(16) { t =>
+            let suite = shop(t)
+            let seen: Vec<Vec<str>> = []
+            for serial in [false, true] {
+                log_out(t.street)
+                let tale = walk(t, suite, .{ serial })
+                let all = heard(t)
+                assert tale.summary.passed == 51 && tale.summary.tests_passed == 50 && tale.summary.problems.is_empty() && all.len() == 51
+                assert all[0].contains("GET /login") && all[1..].all({ x => x.contains("X-Token: made-up-1\r\n") })
+                assert serial || tale.summary.overlapped > 40
+                std.test.assert_eq_str("left", left_of(tale.summary.layers), "VarLevel.Runtime token=made-up-1")
+                seen.push([told_of(line.result, line.printed) for line in tale.lines])
+            }
+            log_out(t.street)
+            let alone: Vec<str> = []
+            let layers: Vec<model.contract.VarLayer> = []
+            let stop = std.sync.Atomic.new(false)
+            for i in 0..suite.entries.len() {
+                let s = send_with(t, suite.job(i, layers), .{ path: suite.entries[i].path, stop, time: now() })
+                runner.batch.set(mut layers, s.review.outcome.changes)
+                s.result.tests = s.review.outcome.tests.clone()
+                alone.push(told_of(s.result, s.review.outcome.printed))
+            }
+            for i in 0..51 {
+                std.test.assert_eq_str("one at a time $i", seen[1][i], seen[0][i])
+                std.test.assert_eq_str("alone $i", alone[i], seen[0][i])
+            }
+        }?
+    }
+}
+
+priv fn cancel_after(stop: runner.batch.Stop, at: std.sync.Atomic<u64>, ms: i64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(ms))
+    at.store(std.perf.now_ns(), .Release)
+    stop.cancel()
+}
+
+/// Runs a suite, stops it after `ms`, and gives the milliseconds from the stop to the end.
+priv fn halted_run(t: Town, suite: runner.plan.Suite, ms: i64) -> (Tale, u64) needs { Outside, request.cookie.Cookies, std.tasks.Tasks, std.sys.Clock } {
+    let stop = runner.batch.Stop.new()
+    defer stop.release()
+    let at = std.sync.Atomic.new(0u64)
+    let options = runner.batch.Options {}
+    scope {
+        let hand = fork { cancel_after(stop, at, ms) }
+        let tale = walk_with(t, suite, .{ options, stop })
+        let ended = std.perf.now_ns()
+        hand.join_ok()
+        (move tale, ended.saturating_sub(at.load(.Acquire)) / 1_000_000)
+    }
+}
+
+@timeout(ms: 60000)
+test "a stop ends a run whose scripts would never end within 50 ms, and none of them has passed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, Outside.Nothing } {
+        town(16) { t =>
+            for (what, code) in ENDLESS {
+                // A search ends by itself, and may do so before the stop.
+                if what == "a search" { continue }
+                for phase in 0u64..3 {
+                    let lua = "function ${PHASES[phase].function()}() bru.setVar('go', 1) $code end"
+                    let (tale, late) = halted_run(t, suite_of(t, [("/r$i", lua.clone()) for i in 0u64..40]), 60)
+                    if late >= 50 { std.test.assert_eq_str("$what, phase $phase", "$late ms", "less than 50 ms") }
+                    assert tale.lines.len() == 40 && tale.summary.passed + tale.summary.failed + tale.summary.errors == 0
+                    assert tale.summary.cancelled >= 1 && tale.summary.stopped == "cancelled" && tale.summary.layers.is_empty()
+                    assert heard(t).len() <= (if phase == 0 { 0u64 } else { 40 })
+                }
+            }
+            // The next run is whole.
+            assert walk(t, shop(t), .{}).summary.passed == 51
+        }?
+    }
+}

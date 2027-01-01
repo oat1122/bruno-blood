@@ -1,0 +1,95 @@
+namespace script.engine
+
+priv struct Tally {
+    ended: u64 = 0
+    kinds: [u64; 5] = [0; 5]
+    slowest: u64 = 0
+    /// Programs that ended in a way they never should, with their seed.
+    bad: Vec<str> = []
+}
+
+/// Lets the script stop itself.
+priv layer Brake(stop: view std.sync.Atomic<bool>): Host needs { Host } {
+    fn call(c: Call, args: [lua.Value]) -> Vec<lua.Value> fails { Failure } {
+        if c.function == "stop" { raise(stop) }
+        Host.call(c, args)?
+    }
+    ..
+}
+
+priv fn limits_for(seed: u64) -> Limits {
+    let r = std.rand.seeded(seed ^ 0x5bd1_e995)
+    Limits {
+        steps: [1_000u64, 10_000, 100_000][r.below(3)],
+        memory: [100_000u64, 1_000_000, 4_000_000][r.below(3)],
+        calls: [10u64, 200, 10_000][r.below(3)],
+        printed: [100u64, 100_000][r.below(2)],
+    }
+}
+
+/// Run the program of `seed`, with itself as `run.lua` and another one as `lib.lua`.
+priv fn try_one(template: Template, memory: Memory, seed: u64) -> Result<(), Failure> needs { std.tasks.Tasks } {
+    let scripts: Vec<Script> = [compile("run.lua", program(seed)) catch { f => return .Err(move f) }]
+    if try { compile("lib.lua", program(seed + 1))? } is .Ok(lib) { scripts.push(lib.clone()) }
+    let stop = std.sync.Atomic.new(false)
+    let shelf = std.sync.Mutex.new(Shelf {})
+    let world = World { template, scripts, shelf }
+    let how = Run.new(stop, memory, limits_for(seed))
+    let end = try { provide { Host.Nothing, Shelves(shelf), Answer, Slow(world), Brake(stop) } { run(template, scripts[0], how)? } }
+    let _ = std.sync.Mutex.into_inner(move shelf)
+    end
+}
+
+priv fn try_many(template: Template, memory: Memory, from: u64, count: u64) -> Tally needs { std.tasks.Tasks } {
+    let out = Tally {}
+    for seed in from..from + count {
+        let began = std.perf.now_ns()
+        let end = try_one(template, memory, seed)
+        let took = std.perf.now_ns() - began
+        if took > out.slowest { out.slowest = took }
+        match end {
+            .Ok(_) => { out.ended += 1 },
+            .Err(f) => {
+                out.kinds[match f.kind { .Syntax => 0u64, .Runtime => 1, .Host => 2, .Limit => 3, .Cancelled => 4 }] += 1
+                // The smallest limits are reached before the first line.
+                let line = f.at.line > 0 || f.kind is .Limit
+                if !line || f.at.script != "run.lua" && f.at.script != "lib.lua" { out.bad.push("seed $seed: ${told(f)}") }
+            },
+        }
+        if took > 2_000_000_000 { out.bad.push("seed $seed: took ${took / 1_000_000} ms") }
+    }
+    out
+}
+
+@tag("slow")
+@timeout(ms: 300_000)
+test "20,000 random programs never trap, hang or leave memory behind" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let template = with_shared()?
+        let memory = Memory.new()
+        let all = Tally {}
+        let sizes: Vec<u64> = []
+        for round in 0u64..10 {
+            let parts = std.tasks.run_workers(8) { i => try_many(template, memory, (round * 8 + i) * 250, 250) }
+            for t in parts {
+                all.ended += t.ended
+                for k in 0u64..5 { all.kinds[k] += t.kinds[k] }
+                all.slowest = std.num.max(all.slowest, t.slowest)
+                for b in t.bad { all.bad.push(b.clone()) }
+            }
+            assert memory.used() == 0
+            sizes.push((std.perf.rss_bytes() ?? 0) / 1024)
+        }
+        std.sys.Stdio.write_out("ended ${all.ended}, syntax ${all.kinds[0]}, runtime ${all.kinds[1]}, host ${all.kinds[2]}, limit ${all.kinds[3]}, cancelled ${all.kinds[4]}\n")?
+        std.sys.Stdio.write_out("slowest ${all.slowest / 1000} us, size after each 2,000 in KB: ${sizes}\n")?
+        assert std.text.join(all.bad, "\n") == ""
+        // One VM left behind by each program would be 230 MB.
+        assert sizes[9] < sizes[4] + 65_536
+        // Pieces that fit badly would test nothing.
+        assert all.ended > 4000
+        for k in all.kinds { assert k > 100 }
+        let scripts: Vec<Script> = [compile("vandal.lua", VANDAL)?, compile("run.lua", PROBE)?, compile("lib.lua", "return { count = 1 }")?]
+        let stop = std.sync.Atomic.new(false)
+        assert clean_after(template, scripts, Run.new(stop, memory), 1) == "clean"
+    }
+}

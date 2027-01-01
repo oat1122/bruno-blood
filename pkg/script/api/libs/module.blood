@@ -1,0 +1,98 @@
+namespace script.api.libs
+
+/// The collection reader sees only normalized relative Lua paths.
+pub service Source {
+    fn read(path: str) -> Option<str> from {} fails { script.engine.Failure }
+    fn platform(op: model.contract.Primitive) -> Option<Vec<u8>> from {}
+}
+
+/// Compiled chunks shared between runs.
+pub struct Library { priv parts: Vec<script.engine.Script> }
+
+priv const NAMES: [str; 12] = ["hash","aes","base64","hex","random","uuid","jwt","xml","date","path","query","lodash"]
+
+/// Install just before script.ported.module(), only on templates that can require a library.
+pub fn module() -> script.engine.Module {
+    .{ name: "__libs", functions: ["call"], lua: r#"
+local host,load,raise=(...).call,require,error
+function require(name)
+  return load(host("module",name))
+end
+return function(op,...)
+  if op=="raise" then raise((...),0) end
+  return host(op,...)
+end
+"# }
+}
+
+/// Compile each library once without running it.
+pub fn library() -> Library fails { script.engine.Failure } {
+    let parts: Vec<script.engine.Script> = []
+    for code in [HASH,AES,BASE64,HEX,RANDOM,UUID,JWT,XML,DATE,PATH,QUERY,LODASH] {
+        let name = NAMES[parts.len()]
+        let body = if name == "jwt" || name == "xml" { "$CALLBACK$code" } else { code.clone() }
+        let chunk = script.engine.compile("", "local host=__libs\n$body") catch { e => fail script.engine.refusal("$name: ${e.message}") }
+        parts.push(move chunk)
+    }
+    Library { parts }
+}
+
+/// Load builtins and collection files in the calling VM with one allowance per run.
+pub layer Runtime(lib: view Library, move file: str, how: script.engine.Run): script.engine.Host needs { script.engine.Host, Source } {
+    let work: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let reads: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    fn module(name: str, at: script.engine.Place) -> Option<script.engine.Script> fails { script.engine.Failure } {
+        for i in 0..NAMES.len() {
+            if name == NAMES[i] { return .Some(lib.parts[i].clone()) }
+        }
+        if !name.starts_with("@/") { return script.engine.Host.module(name, at)? }
+        if reads.fetch_add(1, .Relaxed) >= 100 { fail limited("more than 100 Lua file reads") }
+        let path = name[2..].clone()
+        if normalized(path, "")? != path { fail script.engine.refusal("invalid Lua path") }
+        let .Some(text) = Source.read(path)? else { fail absent(path) }
+        charge(work, text.len() * 16, how)?
+        .Some(script.engine.compile(path, text, .Some(how.stop), .Some(how.memory))?)
+    }
+    fn call(c: script.engine.Call, args: [lua.Value]) -> Vec<lua.Value> fails { script.engine.Failure } {
+        if c.module != "__libs" { return script.engine.Host.call(c, args)? }
+        let op = word(args, 0)?
+        if op == "module" {
+            let asked = word(args, 1)?
+            charge(work, asked.len(), c.run)?
+            if asked.len() > 1024 { fail script.engine.refusal("module name exceeds 1024 bytes") }
+            if builtin(asked) { return [lua.Value.from_str(asked)] }
+            let from = if c.at.script == "script.lua" { file.clone() } else { c.at.script.clone() }
+            return [lua.Value.from_str("@/${normalized(asked, from)?}")]
+        }
+        let amount = 0u64
+        for v in args { if v is .Str(raw) { amount += raw.len() } }
+        if op == "random" || op == "nanoid" { amount += count(args)? }
+        charge(work, amount, c.run)?
+        [operation(op, args, c.run)?]
+    }
+    ..
+}
+
+priv fn limited(reason: str) -> script.engine.Failure {
+    let e = script.engine.refusal(reason)
+    e.kind = .Limit
+    e
+}
+
+priv fn charge(work: std.sync.Atomic<u64>, n: u64, how: script.engine.Run) fails { script.engine.Failure } {
+    let cost = n + 128
+    if work.fetch_add(cost, .Relaxed) + cost > std.num.min(67_108_864, how.limits.steps) {
+        fail limited("script library work limit exceeded")
+    }
+    if n > 16_777_216 || n > how.limits.memory / 4 { fail limited("script library input exceeds size limit") }
+}
+
+priv fn word(args: [lua.Value], at: u64) -> str fails { script.engine.Failure } {
+    if at >= args.len { fail script.engine.refusal("missing text argument") }
+    args[at].to_str() ?? fail script.engine.refusal("expected text")
+}
+
+priv fn bytes(args: [lua.Value], at: u64) -> [u8] fails { script.engine.Failure } {
+    if at >= args.len { fail script.engine.refusal("missing bytes argument") }
+    args[at].as_bytes_view() ?? fail script.engine.refusal("expected a string of bytes")
+}

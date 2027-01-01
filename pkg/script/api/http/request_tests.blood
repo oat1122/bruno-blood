@@ -1,0 +1,148 @@
+namespace script.api.http
+
+priv fn sample() -> State {
+    let r = Request {
+        url: "http://localhost:5000/path/:id/:empty/:off?q=1#section",
+        headers: [.{ name: "Content-Type", value: "Application/JSON; charset=utf-8" }],
+        path_params: [
+            .{ name: "id", value: "10" }, .{ name: "empty", value: " " }, .{ name: "off", value: "11", enabled: false },
+        ],
+        body: std.bytes.of_str("{ \"name\": \"bruno\" }"),
+    }
+    State.new(.{ phase: .PreRequest, mode: .Runner, request_name: "lookup", tags: ["one","two"] }, move r)
+}
+
+priv fn exercise(mut s: State, source: str, limits: script.engine.Limits = script.engine.Limits {})
+    -> str fails { script.engine.Failure } {
+    let lib = Libraries.new()?
+    let json = script.value.library()?
+    let mods = modules()
+    let template = script.engine.Template.new([script.value.module(), mods[0].clone(), mods[1].clone()], 101)?
+    let stop = std.sync.Atomic.new(false)
+    let memory = script.engine.Memory.new()
+    let how = script.engine.Run.new(stop, memory, limits)
+    let program = compile("run.lua", source, how)?
+    let state = std.sync.Mutex.new(std.mem.replace(mut s, State {}))
+    let error = provide { script.engine.Host.Nothing, script.value.Json(json), Http(state, lib) } {
+        try { run(template, program, .{ how, state })?; "" } catch { f => f.text() }
+    }
+    s = std.sync.Mutex.into_inner(move state)
+    error
+}
+
+test "URL templates, path parameters and metadata are live" {
+    let s = sample()
+    assert exercise(mut s, r#"
+assert(req.url==req.getUrl() and req.getHost()=='localhost:5000')
+assert(req.getPath()=='/path/10/:empty/:off' and req.getQueryString()=='q=1')
+assert(req.pathParams[1].name=='id' and req.getPathParams()[1].type=='path')
+assert(req.name=='lookup' and req.getName()==req.name and req.getExecutionMode()=='runner')
+assert(req.tags[1]=='one' and req.getTags()[2]=='two')
+req.url='{{PROTO}}://{{BASEURL}}:{{PORT}}/:id/{{path}}?q={{a}}'
+assert(req.getHost()=='{{BASEURL}}:{{PORT}}' and req.getPath()=='/10/{{path}}' and req.getQueryString()=='q={{a}}')
+req.setUrl('http://mock@user@localhost:5000/a#x')
+assert(req.getHost()=='localhost:5000' and req.getPath()=='/a' and req.getQueryString()=='')
+assert(req.getMethod()=='GET' and req.timeout==nil)
+req.method='PUT' req.setMethod('POST') req.setTimeout(1000)
+assert(req.method=='POST' and req.timeout==1000)
+req.timeout=400 assert(req.getTimeout()==400)
+req.setMaxRedirects(0) req.disableParsingResponseJson()
+assert(not pcall(req.setTimeout,-1) and not pcall(req.setMaxRedirects,1.5))
+"#)? == ""
+    assert s.request.method == "POST" && s.request.url == "http://mock@user@localhost:5000/a#x"
+    assert s.request.settings.timeout == .Millis(400) && s.request.settings.max_redirects == 0 && s.request.disable_json
+}
+
+test "request body in-place writes, shared table identity, exact raw bytes and partial failure" {
+    let s = sample()
+    assert exercise(mut s, r#"assert(req.getBody().name=='bruno' and req.body==req.getBody())
+assert(req.getBody({raw=true})=='{ "name": "bruno" }')
+req.body.a=1
+assert(req.getBody({raw=true})=='{"name":"bruno","a":1}')
+local t={a=1,b=json.array(),c=null}
+req.setBody(t)
+t.a=2
+assert(req.body.a==2)
+req.setBody(req.getBody())
+assert(req.getBody({raw=true})=='{"a":2,"b":[],"c":null}')
+req.setBody('{"nested":{"x":false}}',{raw=true})
+req.body.nested.x=1
+error('later')
+"#)? == "run.lua:13: later"
+    assert std.bytes.eq(s.request.body, r#"{"nested":{"x":1}}"#)
+    assert exercise(mut s, r#"
+assert(req.body.nested.x==1)
+req.body={a=2} req.body.a=1
+"#)? == ""
+    assert std.bytes.eq(s.request.body, r#"{"a":1}"#)
+}
+
+test "content type ignores multipart boundary and binary data stays in a string" {
+    let s = sample()
+    assert exercise(mut s, r#"
+req.setHeader('Content-Type','multipart/form-data; boundary=json-boundary')
+assert(req.body=='{ "name": "bruno" }')
+req.setBody(string.char(255,0,10),{raw=true})
+assert(req.body:byte(1)==255 and #req.getBody()==3)
+req.headers['Content-Type']='application/problem+json'
+req.setBody('{"a":1}')
+assert(req.body.a==1)
+req.setBody('invalid',{raw=true})
+assert(req.body=='invalid')
+"#)? == ""
+    assert std.bytes.eq(s.request.body, "invalid")
+}
+
+test "auth markers and API key header deletion" {
+    let s = sample()
+    for (mode, word) in [(model.AuthMode.None,"none"),(.Basic,"basic"),(.Bearer,"bearer"),(.Wsse,"wsse"),
+        (.Oauth2,"oauth2"),(.Oauth1,"oauth1"),(.ApiKey,"apikey"),(.AwsV4,"awsv4"),(.Digest,"digest")] {
+        s.request.auth = mode
+        assert exercise(mut s, "assert(req.getAuthMode()=='$word')")? == ""
+    }
+    s.request.auth = .ApiKey
+    s.request.api_key_header = "Api-Key"
+    assert exercise(mut s, r#"
+req.setHeader('Api-Key','made-up') assert(req.getAuthMode()=='apikey')
+req.deleteHeader('Api-Key') assert(req.getAuthMode()=='none')
+req.setHeader('Authorization','Bearer example') assert(req.getAuthMode()=='bearer')
+"#)? == ""
+}
+
+test "header reads do not lose metadata and unrelated edits do not detach the body" {
+    let s = sample()
+    s.request.headers[0].description = "keep"
+    assert exercise(mut s, r#"
+local t=req.body
+local headers=req.headers
+req.setHeader("A","a")
+t.changed=true
+assert(req.getBody()==t and req.body.changed and headers.A=="a")
+headers.A=nil
+assert(req.getHeader("A")==nil)
+"#)? == ""
+    assert s.request.headers[0].description == "keep"
+    assert s.request.settings.omit_headers.contains("A")
+}
+
+test "touching the parsed body preserves its original UTF-8 signature" {
+    let s = sample()
+    let raw = "\u{feff}{ \"a\" : 1 }"
+    s.request.body = std.bytes.of_str(raw)
+    assert exercise(mut s, "assert(req.body.a==1)")? == ""
+    assert std.bytes.eq(s.request.body, raw)
+}
+
+test "oversize raw body and headers are refused without changing previous state" {
+    let s = sample()
+    assert exercise(mut s, r#"
+local rows={}
+for i=1,513 do rows["x"..i]="v" end
+assert(not pcall(req.setHeaders,rows))
+assert(not pcall(req.setHeader,"big",string.rep("x",65537)))
+assert(not pcall(req.setBody,string.rep("x",16777217),{raw=true}))
+assert(req.body.name=="bruno" and req.headerList.count()==1)
+req.headers["invalid\rname"]="x"
+"#)?.contains("invalid HTTP header")
+    assert s.request.headers.len() == 1 && std.bytes.eq(s.request.body, "{ \"name\": \"bruno\" }")
+}

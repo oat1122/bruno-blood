@@ -1,0 +1,96 @@
+/// What a run costs with the devtools closed and open. Meant for `--release` and a machine that does nothing else.
+namespace desktop.shell
+
+priv const FLEET: u64 = 1000
+
+priv fn answer_all(listener: std.os.Fd) needs { std.sys.Net } {
+    let .Ok(fd) = try std.sys.Net.accept(listener) else { return }
+    defer std.sys.Net.close_quiet(move fd)
+    let rx = std.bytes.Bytes.new()
+    loop {
+        rx.clear()
+        while !std.text.from_utf8_lossy(rx.view_of()).contains("\r\n\r\n") {
+            let .Ok(n) = try std.sys.Net.recv_upto(fd, mut rx, 8192) else { return }
+            if n == 0 { return }
+        }
+        let head = "Content-Type: application/json\r\nCache-Control: no-store\r\nServer: made-up\r\nETag: \"0123456789abcdef\"\r\nSet-Cookie: sid=made-up; Path=/\r\nX-Request-Id: 0123456789abcdef\r\n"
+        if (try std.sys.Net.send(fd, "HTTP/1.1 200 OK\r\n${head}Content-Length: 11\r\n\r\n{\"ok\":true}")) is .Err(_) { return }
+    }
+}
+
+priv fn serve_all(listener: std.os.Fd, over: std.sync.Atomic<bool>) needs { std.sys.Net } {
+    while !over.load(.Acquire) { answer_all(listener) }
+}
+
+/// Nanoseconds of one run, of all turns of the window during it, and of the longest one.
+priv fn fleet(mut t: Trial, work: std.sync.Channel<desktop.runner.Job>, done: std.sync.Channel<desktop.runner.Done>) -> (u64, u64, u64)
+    needs { ui.WindowHost, widget.editor.core.rows.Shape, std.r#test.Asserts, std.sys.Clock } {
+    if t.state.runner.open { timed_turn(mut t, .Runner(.Close)) }
+    timed_turn(mut t, .RunAll(model.Id.none()))
+    for i in 0u64..2 {
+        assert work.send(only_job(mut t)) is .Ok(_)
+        let .Ok(one) = done.recv_timeout(10_000_000_000) else { assert false; return (0, 0, 0) }
+        timed_turn(mut t, .Complete(Box.new(.Ran(move one))))
+        if i == 0 { timed_turn(mut t, .Runner(.Start)) }
+    }
+    t.turns = []
+    let start = std.perf.now_ns()
+    assert work.send(only_job(mut t)) is .Ok(_)
+    while t.state.runner.is_running() {
+        let .Ok(one) = done.recv_timeout(10_000_000_000) else { assert false; return (0, 0, 0) }
+        timed_turn(mut t, .Complete(Box.new(.Ran(move one))))
+    }
+    let all = std.perf.now_ns() - start
+    assert t.state.runner.tally().passed == FLEET
+    let (sum, longest) = (0u64, 0u64)
+    for ns in t.turns { sum += ns; longest = std.num.max(longest, ns) }
+    (all, sum, longest)
+}
+
+@tag("slow")
+@timeout(ms: 120000)
+test "a run of a thousand requests with the devtools closed and open" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Files.Fake, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, std.os.Libc,
+        ui.WindowHost, widget.editor.core.rows.Shape.Host, desktop.response.measure.Kernel } {
+        provide { std.Unsafe } { provide { mac.tls.System } {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move listener)
+            let t = Trial { window: ui.app.Runner.open_headless<ui.app.Main, Msg>(.Scale1x), state: large_shop(std.sys.Net.local_port(listener)?, FLEET) }
+            defer t.window.close()
+            t.window.wake_now()
+            assert turn(mut t.window, mut t.state, Host { fd: -1 })
+            let halts = std.sync.Channel.new<u64>(0)
+            defer halts.release()
+            let done = std.sync.Channel.new<desktop.runner.Done>(0)
+            defer done.release()
+            let work = std.sync.Channel.new<desktop.runner.Job>(0)
+            defer work.release()
+            let kit = runner.pipeline.Kit.new()?
+            defer kit.release()
+            let over = std.sync.Atomic.new(false)
+            scope {
+                let hands = [fork { serve_all(listener, over) } for _ in 0u64..40]
+                let worker = fork {
+                    while (try work.recv()) is .Ok(job) {
+                        desktop.runner.work(move job, .{ kit: .Some(kit), halts, home: "" }) { move one => let _ = done.send(move one) }
+                    }
+                }
+                // The first run of each kind warms the caches and is not counted.
+                for round in 0u64..8 {
+                    for open in [false, true] {
+                        if open { desktop.devtools.show(mut t.state.devtools, .Network) } else { desktop.devtools.hide(mut t.state.devtools) }
+                        t.window.wake_now()
+                        assert turn(mut t.window, mut t.state, Host { fd: -1 })
+                        let (all, sum, longest) = fleet(mut t, work, done)
+                        let (bytes, _) = desktop.response.measure.footprint()
+                        if round > 0 { let _ = try std.sys.Stdio.write_out("open=$open run_ns=$all window_ns=$sum longest_turn_ns=$longest footprint_bytes=$bytes\n") }
+                    }
+                }
+                work.close()
+                worker.join_ok()
+                over.store(true, .Release)
+                for h in move hands { h.cancel() }
+            }
+        } }
+    }
+}

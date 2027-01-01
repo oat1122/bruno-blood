@@ -1,0 +1,94 @@
+namespace mac.keychain
+
+/// Matches every item of a service.
+priv fn items(service_name: str) -> Obj needs { Security } fails { model.contract.SecretError } {
+    let query = Security.dict_new(Security.dict_class())
+    Security.dict_set(query, constant(Security.generic_password()), constant(Security.class_key()))
+    Security.dict_set(query, string(service_name)?, constant(Security.service_key()))
+    query
+}
+
+/// Matches one item.
+priv fn item(service_name: str, account: str) -> Obj needs { Security } fails { model.contract.SecretError } {
+    let query = items(service_name)?
+    Security.dict_set(query, string(account)?, constant(Security.account_key()))
+    query
+}
+
+priv fn read(service_name: str, key: model.contract.SecretKey) -> Option<model.Secret>
+    needs { Security } fails { model.contract.SecretError } {
+    let pool = Security.pool()
+    defer Security.drain(pool)
+    let query = item(service_name, account_of(key)?)?
+    Security.dict_set(query, constant(Security.yes()), constant(Security.return_data_key()))
+    let raw: u64 = 0
+    let status = Security.copy(query, mut raw)
+    if status == NOT_FOUND { return .None }
+    check("SecItemCopyMatching", status)?
+    if raw == 0 { return .Some(model.Secret.new("")) }
+    let found = Obj { raw }
+    defer Security.release(found)
+    .Some(secret_in(found)?)
+}
+
+priv fn secret_in(data: Obj) -> model.Secret needs { Security } fails { model.contract.SecretError } {
+    let bytes: Vec<u8> = Vec.filled(Security.length(data), 0u8)
+    defer bytes.zeroize()
+    Security.read(data, mut bytes)
+    let text = try { std.text.from_utf8_slice(bytes)? } catch { std.Malformed { .. } => fail other("the stored value is not text") }
+    model.Secret.new(move text)
+}
+
+priv fn write(service_name: str, key: model.contract.SecretKey, secret: model.Secret)
+    needs { Security } fails { model.contract.SecretError } {
+    let pool = Security.pool()
+    defer Security.drain(pool)
+    let account = account_of(key)?
+    let value = Security.data_from(.None, secret.open())
+    defer Security.release(value)
+    let status: i32 = 0
+    // Another program may store the same item between two calls.
+    for _ in 0..8 {
+        let new_item = item(service_name, account)?
+        Security.dict_set(new_item, value, constant(Security.value_key()))
+        status = Security.add(new_item, .None)
+        if status != DUPLICATE { break }
+        // SecItemUpdate would keep the old owner: a new build of the app could not read back what it stored. It also
+        // answers 0 for an empty value and changes nothing.
+        delete(service_name, key)?
+    }
+    check("SecItemAdd", status)?
+}
+
+priv fn delete(service_name: str, key: model.contract.SecretKey) needs { Security } fails { model.contract.SecretError } {
+    let pool = Security.pool()
+    defer Security.drain(pool)
+    let status = Security.delete(item(service_name, account_of(key)?)?)
+    if status != NOT_FOUND { check("SecItemDelete", status)? }
+}
+
+priv fn list(service_name: str, folder: str) -> Vec<model.contract.SecretKey>
+    needs { Security } fails { model.contract.SecretError } {
+    refuse_nul(folder)?
+    let pool = Security.pool()
+    defer Security.drain(pool)
+    let query = items(service_name)?
+    Security.dict_set(query, constant(Security.yes()), constant(Security.return_attributes_key()))
+    Security.dict_set(query, constant(Security.no_limit()), constant(Security.limit_key()))
+    let raw: u64 = 0
+    let status = Security.copy(query, mut raw)
+    if status == NOT_FOUND { return [] }
+    check("SecItemCopyMatching", status)?
+    if raw == 0 { return [] }
+    let found = Obj { raw }
+    defer Security.release(found)
+    let account_key = constant(Security.account_key())
+    let keys: Vec<model.contract.SecretKey> = []
+    for i in 0..Security.count(found) {
+        let .Some(account) = Security.dict_get(Security.at(found, i), account_key) else { continue }
+        // Another program may have stored an account that is not text; macOS then answers with an NSNull.
+        if !Security.is_kind(account, Security.string_class()) { continue }
+        if key_of(Security.text(account) ?? "") is .Some(key) && key.folder == folder { keys.push(key.clone()) }
+    }
+    keys
+}

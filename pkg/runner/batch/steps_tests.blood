@@ -1,0 +1,107 @@
+namespace runner.batch
+
+priv layer Hooks: Steps needs { request.cookie.Cookies, request.send.Sends } {
+    fn access(job: request.send.Job) -> runner.plan.Access {
+        .{ opaque: job.request.name != "plain" }
+    }
+    fn before(mut job: request.send.Job, step: Step) -> model.contract.ScriptOutcome {
+        let out = model.contract.ScriptOutcome {}
+        match job.request.name {
+            "skip" => { out.skip = true }
+            "jump" => { out.next = .Named("side") }
+            "stop" => { out.stop = true }
+            "broken" => { out.error = .Some(.{ message: "before" }) }
+            "environment" => out.changes.push(.{ level: .Environment, name: "place", value: .Some(.Plain("new")) })
+            "side" => {
+                request.cookie.Cookies.keep("http://127.0.0.1/", ["made=before; Path=/"])
+                let id = request.send.Sends.send(request.send.Job { request: .{ url: "http://127.0.0.1/extra" } })
+                let response = request.send.collect(step.at.request, id)
+                assert response.passed()
+                out.changes = [.{ level: .Runtime, name: "x", value: .Some(.Plain("made")) }]
+                job.request.url = "http://127.0.0.1/{{x}}"
+            }
+            _ => {}
+        }
+        out
+    }
+    fn after(job: request.send.Job, reply: Reply, _step: Step) -> Review {
+        let answer = reply.answer
+        let out = model.contract.ScriptOutcome {}
+        match job.request.name {
+            "side" => {
+                assert answer.url.ends_with("/made") && request.cookie.Cookies.header(answer.url) == "made=before"
+                request.cookie.Cookies.keep(answer.url, ["made=after; Path=/"])
+                out.changes = [.{ level: .Runtime, name: "x", value: .Some(.Plain("after")) }]
+                out.tests.push(.{ name: "check", status: .Passed })
+            }
+            "bad" => out.error = .Some(.{ message: "post" })
+            "end" => out.next = .Stop
+            "unknown" => out.next = .Named("missing")
+            _ => {}
+        }
+        Review { outcome: move out }
+    }
+}
+
+test "opaque steps take over in order, skip, jump by name, send, change cookies and variables and end the run" {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks, request.cookie.Cookies.Memory, Stub, Hooks } {
+        let suite = list(["plain", "plain", "skip", "jump", "bypass", "side", "{{x}}", "end", "tail"])
+        let out = example(suite, Options {})
+        assert out.summary.serial is .Some(.OpaqueStep) && out.summary.overlapped == 2
+        assert out.summary.tests == 1 && out.summary.passed == 6 && out.summary.skipped == 3
+        assert out.log.rows.len() == 9 && out.log.running.len() == 6
+        assert out.log.reasons[2] == "skipRequest" && out.log.reasons[4] == "setNextRequest" && out.log.reasons[8] == "stopExecution"
+        assert out.log.rows[6].outcome is .Answered(a) && a.url.ends_with("/after")
+        assert request.cookie.Cookies.header("http://127.0.0.1/") == "made=after"
+    }
+}
+
+test "a missing target continues, script errors retain phase and stop prevents dispatch" {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks, request.cookie.Cookies.Memory, Stub, Hooks } {
+        let out = example(list(["unknown", "broken", "bad", "stop", "after"]), Options {})
+        assert out.log.running.len() == 2 && out.summary.problems.len() == 1
+        assert out.log.rows[1].tests[0].phase is .PreRequest && out.log.rows[1].tests[0].script_error
+        assert out.log.rows[2].tests[0].phase is .PostResponse && out.log.rows[2].tests[0].script_error
+        assert out.summary.passed == 1 && out.summary.failed == 1 && out.summary.errors == 1 && out.summary.skipped == 2
+    }
+}
+
+test "a shorter second row cannot see the previous row's variables" {
+    provide { Trial } {
+        let suite = list(["{{a}}"])
+        let out = example(suite, Options { rows: [[.{ name: "a", value: "one" }], []] })
+        assert out.log.rows[0].outcome is .Answered(a) && a.url.ends_with("/one")
+        assert out.log.rows[1].outcome is .Answered(b) && b.url.ends_with("/{{a}}")
+    }
+}
+
+test "an environment assignment overrides the active environment for this and subsequent sends" {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks, request.cookie.Cookies.Memory, Stub, Hooks } {
+        let suite = list(["environment", "{{place}}"])
+        suite.context.environment.variables = [.{ name: "place", value: "old" }]
+        suite.entries[0].request.url = "http://localhost/{{place}}"
+        let out = example(suite, Options {})
+        for row in out.log.rows { assert row.outcome is .Answered(a) && a.url.ends_with("/new") }
+        assert suite.context.environment.variables[0].value == "old"
+    }
+}
+
+test "the jump after ten thousand identifies the loop separately from bail and cancellation" {
+    let stop = Stop.new()
+    defer stop.release()
+    let suite = list(["again"])
+    let options = Options {}
+    let run = Run { suite, options, stop, rounds: 1 }
+    let s = State { summary: Summary {}, jumps: 10000, book: ledger(1) }
+    assert advance_run(mut s.book, .Begin)
+    let log = std.sync.Mutex.new(Log {})
+    last_jump(run, mut s, log)
+    let events = log.into_inner()
+    assert s.summary.loop_limit && events.states == [Phase.Stopping]
+}
+
+priv fn last_jump(run: Run, mut s: State, log: std.sync.Mutex<Log>) {
+    provide { Recorder(log) } {
+        follow(run, mut s, .{ at: place(run, 0, 0), next: .Named("again") })
+    }
+}

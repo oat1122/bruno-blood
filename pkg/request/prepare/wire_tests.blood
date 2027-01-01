@@ -1,0 +1,145 @@
+namespace request.prepare
+
+test "layer merge, duplicate header casing, inherited auth, path and query" {
+    let ctx = Context {
+        collection: .{ defaults: .{
+            auth: .{ mode: .Bearer, bearer: .Plain("{{token}}") }
+            pre_vars: [.{ name: "host", value: "localhost:8081" }]
+            headers: [.{ name: "X-Mixed", value: "first" }]
+        } }
+        folders: [.{ defaults: .{ auth: .{ mode: .None }, headers: [.{ name: "X-Blank" }] } }, .{}]
+        environment: .{ variables: [.{ name: "n", value: "3" }] }
+    }
+    let r = model.Request {
+        url: "{{host}}/a%20b/:id/Users(':id')?q=a b&q=%2F&empty=&emoji=🐾&flag&v=#"
+        path_params: [.{ name: "id", value: "{{n}}" }]
+        headers: [.{ name: "x-mixed", value: "last" }, .{ name: "X-Blank", value: "disabled", enabled: false }]
+    }
+    let s = request.vars.Scope {}
+    let w = prepared(r, ctx, mut s)?
+    assert w.url == "http://localhost:8081/a%20b/3/Users('3')?q=a%20b&q=%252F&empty=&emoji=%F0%9F%90%BE&flag&v=%23"
+    assert w.headers[2] == model.contract.Header { name: "X-Mixed", value: "last" }
+    assert w.headers[3] == model.contract.Header { name: "X-Blank", value: "" }
+    assert w.headers[4] == model.contract.Header { name: "Accept-Encoding", value: "gzip, compress, deflate, br" }
+    assert w.headers.len() == 6
+    assert effective(r, ctx).mode == .None
+    assert s.layers.is_empty()
+}
+
+test "disabled and blank path parameters, encoding off, omit and explicit wins" {
+    let r = model.Request {
+        url: "http://localhost/:off/:blank?q=%2F"
+        path_params: [.{ name: "off", value: "1", enabled: false }, .{ name: "blank", value: " " }]
+        settings: .{ encode_url: false, omit_headers: ["User-Agent", "accept-encoding"] }
+        headers: [.{ name: "User-Agent", value: "G0" }]
+    }
+    let s = request.vars.Scope {}
+    let w = prepared(r, .{}, mut s)?
+    assert w.url == r.url
+    assert w.headers.len() == 3
+    assert w.headers[1].value == "G0"
+    assert w.body == .Empty
+}
+
+priv fn sent(body: model.Body) -> str fails { Error } {
+    let r = model.Request { url: "localhost", method: .Post, body: body.clone() }
+    let s = request.vars.Scope { layers: [.{ level: .Runtime, variables: [.{ name: "n", value: "3" }] }] }
+    let w = prepared(r, .{}, mut s)?
+    let .Whole(.Bytes(data)) = w.body else { fail .File }
+    std.text.from_utf8(data) ?? { fail .File }
+}
+
+test "form and GraphQL wire fixtures and text modes" {
+    assert sent(.{ mode: .Form, form: [
+        .{ name: "a", value: "a + b" }, .{ name: "a", value: "π" }, .{ name: "empty" }, .{ enabled: false }
+    ] })? == "a=a+%2B+b&a=%CF%80&empty="
+    assert sent(.{ mode: .Graphql, graphql: .{ query: "query Q($$n:Int){n}", variables: r#"{"n":{{n}}}"# } })?
+        == r#"{"query":"query Q($n:Int){n}","variables":{"n":3}}"#
+    assert sent(.{ mode: .Json, json: r#"{/*remove*/"x":"http://localhost","n":{{n}}}"# })?
+        == r#"{"x":"http://localhost","n":3}"#
+    assert sent(.{ mode: .Text, text: "{{n}}" })? == "3"
+    assert sent(.{ mode: .Xml, xml: "<n>{{n}}</n>" })? == "<n>3</n>"
+    assert sent(.{ mode: .Sparql, sparql: "LIMIT {{n}}" })? == "LIMIT 3"
+}
+
+test "custom boundary, filenames, streamed files and injection refusal" {
+    let r = model.Request {
+        url: "localhost"
+        headers: [.{ name: "Content-Type", value: "multipart/mixed; boundary=\"demo\"" }]
+        body: .{ mode: .Multipart, parts: [
+            .{ name: "a", value: .Text("b") },
+            .{ name: "file", value: .Files(["sample.bin", "/absolute.txt"]) }
+        ] }
+    }
+    let s = request.vars.Scope {}
+    let w = prepared(r, .{ root: "/demo" }, mut s)?
+    let .Multipart { boundary, parts } = w.body else { fail Error.Multipart }
+    assert boundary == "demo"
+    assert parts.len() == 3
+    assert parts[1].content == .File("/demo/sample.bin")
+    assert parts[2].content == .File("/absolute.txt")
+    assert parts[1].headers[0].value == "form-data; name=\"file\"; filename=\"sample.bin\""
+    r.body = .{ mode: .File, files: [.{ path: "{{n}}", selected: true, content_type: "image/png" }] }
+    let single = prepared(r, .{ root: "/demo" }, mut s)?
+    assert single.body == .Whole(.File("/demo/{{n}}"))
+    assert single.headers[1].value == "image/png"
+    r.headers[0].value = "foo\r\nInjected: 1"
+    assert (try prepared(r, .{}, mut s)) is .Err(.Header)
+}
+
+priv fn prepared(r: model.Request, ctx: Context, mut s: request.vars.Scope) -> model.contract.WireRequest fails { Error } {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed } { wire(r, ctx, mut s)? }
+}
+
+test "inherited basic interpolates at the wire boundary" {
+    let ctx = Context {
+        collection: .{ defaults: .{ auth: .{ mode: .Basic, basic: .{ username: "{{user}}", password: .Plain("{{pass}}") } } } }
+        environment: .{ variables: [.{ name: "user", value: "fixture" }, .{ name: "pass", value: "fake" }] }
+    }
+    let s = request.vars.Scope {}
+    let w = prepared(.{ url: "localhost" }, ctx, mut s)?
+    assert w.headers[2].value == "Basic Zml4dHVyZTpmYWtl"
+}
+
+test "scheme detection ignores embedded URLs and uses the edited query table" {
+    let s = request.vars.Scope {}
+    let r = model.Request { url: "localhost/wire?url=http://localhost/path" }
+    assert prepared(r, .{}, mut s)?.url == "http://localhost/wire?url=http%3A%2F%2Flocalhost%2Fpath"
+    r.query_params = [.{ name: "a", value: "a + b" }, .{ name: "a", value: "%2F" }, .{ name: "off", enabled: false }]
+    assert prepared(r, .{}, mut s)?.url == "http://localhost/wire?a=a%20%2B%20b&a=%252F"
+}
+
+test "HTTP/2 does not emit connection and ignores json in a multipart boundary" {
+    let r = model.Request {
+        url: "http://localhost"
+        body: .{ mode: .Text, text: "\"{{message}}\"" }
+        pre_vars: [.{ name: "message", value: "one\ntwo" }]
+        headers: [.{ name: "Content-Type", value: "multipart/mixed; boundary=json" }]
+    }
+    let s = request.vars.Scope {}
+    let w = prepared(r, .{ options: .{ version: .Http2 } }, mut s)?
+    assert w.body == .Whole(.Bytes(std.bytes.of_str("\"one\ntwo\"")))
+    for h in w.headers { assert h.name != "Connection" }
+}
+
+priv fn send_secret(v: model.Sensitive) -> Option<str> {
+    if v is .Unsaved(secret) && secret == model.Secret.new("fake") { return .Some("fake") }
+    .None
+}
+
+test "stored credentials and inherited Digest on the original exchange" {
+    let r = model.Request { url: "http://localhost/wire", pre_vars: [.{ name: "u", value: "fixture" }] }
+    let ctx = Context { folders: [.{ defaults: .{ auth: .{
+        mode: .Digest, digest: .{ username: "{{u}}", password: .Stored("name") }
+    } } }] }
+    let s = request.vars.Scope { unlock: send_secret, secrets: [(.{ folder: "", name: "name" }, model.Secret.new("fake"))] }
+    let w = prepared(r, ctx, mut s)?
+    let config = challenge(r, ctx, move s)?
+    let head = model.contract.ResponseHead { status: 401, headers: [
+        .{ name: "WWW-Authenticate", value: "Digest realm=\"demo\", nonce=\"abc\"" }
+    ] }
+    provide { std.sys.Random.Fixed } {
+        assert request.auth.basic.digest(mut w, head, mut config)?
+    }
+    assert w.headers[w.headers.len() - 1].value.contains("username=\"fixture\"")
+}

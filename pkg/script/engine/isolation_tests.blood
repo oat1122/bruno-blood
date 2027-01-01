@@ -1,0 +1,147 @@
+namespace script.engine
+
+priv const VANDAL: str = r#"
+string.format, string.upper = nil, function() return "HACKED" end
+getmetatable("").__index = { len = function() return -1 end }
+getmetatable("").__add = function() return "text and text" end
+setmetatable(_G, { __index = function() return "from _G" end })
+bru.getVar = function() return "stolen" end
+bru.evil = "yes"
+getmetatable(res).__index = function() return { name = "changed" } end
+res.status = nil
+test("hidden", function() error("x") end)
+test = function() end
+pcall, pairs, type, tostring = nil, nil, nil, nil
+table.insert(shared.list, "left behind")
+shared.none = nil
+math.pi, math.random = 3, function() return 4 end
+leaked = "a global"
+require("lib").count = 100
+"#
+
+priv const PROBE: str = r#"
+print(("%d"):format(5), ("x"):upper(), ("abc"):len(), pcall(function() return "1" + "x" end))
+print(leaked, bru.evil, bru.getVar("none"), res.status(), res.body.name)
+print(type(pcall), type(pairs), type(tostring), #shared.list, shared.none, math.pi > 3.1)
+print(getmetatable(_G), require("lib").count, math.random() < 1)
+test("still there", function() end)
+"#
+
+priv const CLEAN: str = "run.lua:2 5\tX\t3\tfalse\tattempt to perform arithmetic on a string value
+run.lua:3 nil\tnil\tnil\t200\tSomchai
+run.lua:4 function\tfunction\tfunction\t0\tfalse\ttrue
+run.lua:5 nil\t1\ttrue
+pass still there"
+
+/// `VANDAL` and then `PROBE`, `times` times, and whether every probe saw a clean VM.
+priv fn clean_after(template: Template, scripts: Vec<Script>, how: Run, times: u64) -> str needs { std.tasks.Tasks } {
+    for _ in 0..times {
+        for name in ["vandal.lua", "run.lua"] {
+            let shelf = std.sync.Mutex.new(Shelf {})
+            let ran = try { play(World { template, scripts, shelf }, name, how)? }
+            let lines = std.sync.Mutex.into_inner(move shelf).lines
+            if ran is .Err(f) { return told(f) }
+            let seen = std.text.join(lines, "\n")
+            if name == "run.lua" && seen != CLEAN { return seen }
+            if name == "vandal.lua" && seen != "FAIL hidden vandal.lua:10 x" { return seen }
+        }
+    }
+    "clean"
+}
+
+priv fn with_shared() -> Template fails { Failure } {
+    let modules: Vec<Module> = []
+    for m in doubles() { modules.push(m.clone()) }
+    modules.push(Module { name: "shared", functions: [], lua: "return { list = {}, none = false }" })
+    Template.new(modules, 7)?
+}
+
+test "a script notices nothing of the one before it" {
+    provide { std.tasks.PoolTasks } {
+        let template = with_shared()?
+        let scripts: Vec<Script> = [compile("vandal.lua", VANDAL)?, compile("run.lua", PROBE)?, compile("lib.lua", "return { count = 1 }")?]
+        let stop = std.sync.Atomic.new(false)
+        let memory = Memory.new()
+        let how = Run.new(stop, memory)
+        assert clean_after(template, scripts, how, 20) == "clean"
+        let seen = std.tasks.run_workers(8) { _i => clean_after(template, scripts, how, 50) }
+        for s in seen { assert s == "clean" }
+        assert memory.used() == 0
+    }
+}
+
+@derive(Copy)
+priv enum Turn { Clean, InCall, Before, Refused, InChild }
+
+@derive(Copy)
+priv struct Batch {
+    template: view Template
+    sample: view Script
+    child: view Script
+    pool: view Memory
+}
+
+priv layer Switch(turn: Turn, stop: view std.sync.Atomic<bool>, batch: Batch): Host needs { Host } {
+    fn call(c: Call, args: [lua.Value]) -> Vec<lua.Value> fails { Failure } {
+        if c.module != "mirror" || args.len() != 1 || args[0] != .Num(123.0) { return Host.call(c, args)? }
+        match turn {
+            .InCall => raise(stop),
+            .Refused => fail refusal("declined"),
+            .InChild => {
+                let asked = std.sync.Atomic.new(false)
+                provide { Host.Nothing, Stopper(stop, asked) } {
+                    run(batch.template, batch.child, c.run.inside())?
+                }
+            },
+            _ => (),
+        }
+        [.Num(123.0)]
+    }
+    ..
+}
+
+priv fn take_turn(batch: Batch, turn: Turn) -> str {
+    let stop = std.sync.Atomic.new(turn is .Before)
+    let how = Run.new(stop, batch.pool)
+    let result = provide { Host.Nothing, Mirror, Switch(turn, stop, batch) } {
+        try { eval(batch.template, batch.sample, how)? }
+    }
+    match result {
+        .Ok(v) if turn is .Clean && v == .Num(123.0) => "ok",
+        .Err(f) if turn is .Refused && f.kind is .Host && f.message == "declined" => "ok",
+        .Err(f) if turn is .Before | .InCall | .InChild && f.kind is .Cancelled => "ok",
+        .Err(f) => told(f),
+        _ => "unexpected success",
+    }
+}
+
+test "eight workers share a template and chunk across failures and cancellations" {
+    let template = Template.new([mirror(), Module { name: "child", functions: ["stop"] }], 31)?
+    let sample = compile("worker.lua", r#"
+        assert(mirror.kind({}) == 'table' and ('abc'):upper() == 'ABC')
+        assert(leak == nil and not getmetatable(_G) and not mirror.changed and not child.changed)
+        local copy = mirror.copy
+        mirror.changed, child.changed, leak = true, true, 1
+        string.upper, getmetatable('').__index = nil, {}
+        pcall, type, mirror.copy, child.stop = nil, nil, nil, nil
+        setmetatable(_G, {__index=function() return 9 end})
+        return copy(123)
+    "#)?
+    let child = compile("child.lua", "assert(not leak) pcall(pcall,child.stop) error('continued')")?
+    let pool = Memory.new(2_000_000)
+    let batch = Batch { template, sample, child, pool }
+    provide { std.tasks.PoolTasks } {
+        for round in 0u64..10 {
+            let results = std.tasks.run_workers(8) { i =>
+                let turn: Turn = match (round + i) % 5 {
+                    0 => .Clean, 1 => .InCall, 2 => .Before, 3 => .Refused, _ => .InChild,
+                }
+                take_turn(batch, turn)
+            }
+            for result in results { assert result == "ok" }
+            assert pool.used() == 0
+        }
+    }
+    assert take_turn(batch, .Clean) == "ok"
+    assert pool.used() == 0
+}
