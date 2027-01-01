@@ -1,0 +1,158 @@
+namespace ai.copilot
+
+@derive(Copy, Eq)
+priv enum MidPutAction { SignOut, Cancel }
+
+priv fn arm_once(flag: std.sync.Atomic<bool>) -> bool {
+    if flag.load(.Acquire) { return false }
+    flag.store(true, .Release)
+    true
+}
+
+/// Wrapping `Secrets` layer that triggers `sign_out` or `cancel` right in the middle of `put`,
+/// after the pre-check passed and before `put` finishes writing into Keychain.
+priv layer RacingSecrets(
+    s: Session, watch: model.contract.SecretKey, action: MidPutAction, fired: std.sync.Atomic<bool>
+): model.contract.Secrets needs { model.contract.Secrets, model.contract.Transport } {
+    fn get(key: model.contract.SecretKey) -> Option<model.Secret> fails { model.contract.SecretError } {
+        model.contract.Secrets.get(key)?
+    }
+    fn put(key: model.contract.SecretKey, move secret: model.Secret) fails { model.contract.SecretError } {
+        if key == watch && arm_once(fired) {
+            match action {
+                .SignOut => { let _ = try sign_out(s) }
+                .Cancel => cancel(s)
+            }
+        }
+        model.contract.Secrets.put(key, move secret)?
+    }
+    fn remove(key: model.contract.SecretKey) fails { model.contract.SecretError } {
+        model.contract.Secrets.remove(key)?
+    }
+    fn keys(folder: str) -> Vec<model.contract.SecretKey> fails { model.contract.SecretError } {
+        model.contract.Secrets.keys(folder)?
+    }
+}
+
+priv fn renew_racing(r: Rig, s: Session, fired: std.sync.Atomic<bool>) -> Result<ShortToken, Error>
+    needs { model.contract.Secrets, std.sys.Clock } {
+    provide { request.send.Exchanges(r.hub), ShiftClock(r.offset_s) } {
+        provide { RacingSecrets(s, session_slot(s.endpoints), .SignOut, fired) } {
+            try ensure_short_token(s, .{}, false)
+        }
+    }
+}
+
+priv fn poll_racing(r: Rig, s: Session, action: MidPutAction, fired: std.sync.Atomic<bool>) -> Result<(), Error>
+    needs { model.contract.Secrets, std.sys.Clock } {
+    provide { request.send.Exchanges(r.hub), ShiftClock(r.offset_s) } {
+        let p = match try begin(s) {
+            .Ok(prompt) => move prompt
+            .Err(err) => return .Err(err)
+        }
+        provide { RacingSecrets(s, github_slot(s.endpoints), action, fired) } {
+            try poll(s, p)
+        }
+    }
+}
+
+test "sign_out in the middle of Secrets.put during short-token renewal leaves no token behind" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let exp = std.sys.Clock.wall().ns / 1_000_000_000 + 1800
+        let fired = std.sync.Atomic.new(false)
+        let outcome: Result<ShortToken, Error> = .Err(.{ kind: .Broken })
+        let gh_left = true
+        let short_left = true
+        let status_after = Status { state: .SignedOut }
+        let signed = true
+        let _ = stage([], [token_reply(SHORT_TOKEN, exp, 1500, "http://127.0.0.1:19999")], []) { r =>
+            let .Ok(ep) = (try rig_endpoints(r)) else { return }
+            let s = Session.new(ep.clone())
+            defer s.release()
+            if (try seed_github(s)).is_err() { return }
+            outcome = renew_racing(r, s, fired)
+            gh_left = (try model.contract.Secrets.get(github_slot(ep))) is .Ok(.Some(_))
+            short_left = (try model.contract.Secrets.get(session_slot(ep))) is .Ok(.Some(_))
+            status_after = s.status()
+            signed = (try is_signed_in(s)) == .Ok(true)
+        }?
+        assert fired.load(.Acquire)
+        assert outcome is .Err(Error { kind: .SignedOut, .. })
+        assert !gh_left && !short_left && !signed
+        assert status_after == .{ state: .SignedOut }
+    }
+}
+
+test "sign_out and cancel in the middle of Secrets.put during poll_loop leave no token and stay signed out" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let device_ok = http_json("200 OK", "{\"device_code\":\"$DEV_CODE\",\"user_code\":\"RACE-1234\",\"verification_uri\":\"https://github.com/login/device\",\"expires_in\":60,\"interval\":1}")
+        let token_ok = http_json("200 OK", "{\"access_token\":\"$GH_TOKEN\",\"token_type\":\"bearer\"}")
+
+        for action in [MidPutAction.SignOut, .Cancel] {
+            let fired = std.sync.Atomic.new(false)
+            let outcome: Result<(), Error> = .Ok(())
+            let gh_left = true
+            let short_left = true
+            let status_after = Status { state: .SignedOut }
+            let _ = stage([device_ok.clone(), token_ok.clone()], [], []) { r =>
+                let .Ok(ep) = (try rig_endpoints(r)) else { return }
+                let s = Session.new(ep.clone())
+                defer s.release()
+                outcome = poll_racing(r, s, action, fired)
+                gh_left = (try model.contract.Secrets.get(github_slot(ep))) is .Ok(.Some(_))
+                short_left = (try model.contract.Secrets.get(session_slot(ep))) is .Ok(.Some(_))
+                status_after = s.status()
+            }?
+            assert fired.load(.Acquire)
+            if action is .SignOut { assert outcome is .Err(Error { kind: .SignedOut, .. }) }
+            else { assert outcome is .Err(Error { kind: .Cancelled, .. }) }
+            assert !gh_left && !short_left
+            assert status_after == .{ state: .SignedOut }
+        }
+    }
+}
+
+priv fn cli_racing(s: Session, script: str, fired: std.sync.Atomic<bool>) -> Result<(), Error>
+    needs { std.sys.Process, std.sys.Fs, model.contract.Secrets, model.contract.Transport } {
+    provide { RacingSecrets(s, github_slot(s.endpoints), .SignOut, fired) } {
+        try from_github_cli(s, CliProgram.at(script))
+    }
+}
+
+priv fn cli_while_sign_out(s: Session, script: str) -> Result<(), Error>
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, model.contract.Secrets, model.contract.Transport } {
+    scope {
+        let task = fork { try from_github_cli(s, CliProgram.at(script)) }
+        nap(40)
+        let _ = try sign_out(s)
+        task.join_ok()
+    }
+}
+
+test "sign_out in the middle of Secrets.put or while gh runs during from_github_cli leaves no token behind" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, model.contract.Transport.Fake } {
+        let tmp = std.r#test.TempDir.with_prefix("copilot-cli-race-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let fast = write_script(tmp.path(), "gh-fast", "printf '%s\\n' '$GH_TOKEN'")?
+        let slow = write_script(tmp.path(), "gh-slow", "sleep 0.15\nprintf '%s\\n' '$GH_TOKEN'")?
+        let ep = Endpoints.local("http://127.0.0.1:1001", "http://127.0.0.1:1002", "http://127.0.0.1:1003")?
+        let s = Session.new(ep.clone())
+        defer s.release()
+
+        // 1. sign_out fires inside Secrets.put
+        let fired = std.sync.Atomic.new(false)
+        let res1 = cli_racing(s, fast, fired)
+        assert fired.load(.Acquire)
+        assert res1 is .Err(Error { kind: .SignedOut, .. })
+        assert model.contract.Secrets.get(github_slot(ep))?.is_none()
+        assert model.contract.Secrets.get(session_slot(ep))?.is_none()
+        assert s.status() == .{ state: .SignedOut } && !is_signed_in(s)?
+
+        // 2. sign_out fires while the gh process itself is running
+        let res2 = cli_while_sign_out(s, slow)
+        assert res2 is .Err(Error { kind: .SignedOut, .. })
+        assert model.contract.Secrets.get(github_slot(ep))?.is_none()
+        assert model.contract.Secrets.get(session_slot(ep))?.is_none()
+        assert s.status() == .{ state: .SignedOut } && !is_signed_in(s)?
+    }
+}

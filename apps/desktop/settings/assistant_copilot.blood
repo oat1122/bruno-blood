@@ -1,0 +1,202 @@
+namespace desktop.settings
+
+priv enum CopilotStage {
+    SignedOut
+    Busy(str)
+    Waiting { user_code: str, verification_uri: str }
+    SignedIn { source: ai.copilot.AuthSource, login: str }
+}
+
+priv struct CopilotPanel {
+    stage: CopilotStage = .SignedOut
+    error: Option<ai.copilot.Error> = .None
+    note: str = ""
+    copied: bool = false
+    was_signed_in: bool = false
+    last_source: ai.copilot.AuthSource = .GitHubCli
+    turn: u64 = 0
+    jobs: Vec<CopilotJob> = []
+    copy: Option<str> = .None
+    visit: Option<str> = .None
+}
+
+priv fn queue_copilot(mut s: State, action: CopilotAction) {
+    s.assistant.copilot.turn += 1
+    s.assistant.copilot.jobs.push(.{ turn: s.assistant.copilot.turn, action })
+}
+
+priv fn copilot_check(mut s: State) {
+    if s.assistant.copilot.stage is .Waiting { .. } | .Busy(_) { return }
+    s.assistant.copilot.note = "กำลังตรวจสถานะใน Keychain…"
+    queue_copilot(mut s, .Check)
+}
+
+priv fn copilot_cancel_if_waiting(mut s: State) {
+    if !(s.assistant.copilot.stage is .Waiting { .. }) { return }
+    s.assistant.copilot.stage = .SignedOut
+    s.assistant.copilot.copied = false
+    s.assistant.copilot.note = ""
+    queue_copilot(mut s, .Cancel)
+}
+
+priv fn copilot_sign_out_on_remove(mut s: State) {
+    s.assistant.copilot.stage = .SignedOut
+    s.assistant.copilot.error = .None
+    s.assistant.copilot.note = ""
+    s.assistant.copilot.copied = false
+    s.assistant.copilot.was_signed_in = false
+    s.assistant.copilot.copy = .None
+    s.assistant.copilot.visit = .None
+    queue_copilot(mut s, .SignOut)
+}
+
+/// Applies the result of a Copilot Keychain/CLI/network job, ignoring stale turns.
+pub fn copilot_result(mut s: State, turn: u64, outcome: CopilotOutcome) {
+    if turn != s.assistant.copilot.turn { return }
+    match outcome {
+        .Checked { signed_in, source, login } => {
+            s.assistant.copilot.note = ""
+            if signed_in {
+                let name = if !login.is_empty() { login.clone() } else { copilot_saved_login(s) }
+                s.assistant.copilot.stage = .SignedIn { source, login: name.clone() }
+                s.assistant.copilot.was_signed_in = true
+                s.assistant.copilot.last_source = source
+                if !login.is_empty() { apply_copilot_catalog(mut s, login, []) }
+            } else {
+                s.assistant.copilot.stage = .SignedOut
+                s.assistant.copilot.was_signed_in = false
+                clear_copilot_account(mut s)
+            }
+        }
+        .Waiting(prompt) => {
+            s.assistant.copilot.stage = .Waiting {
+                user_code: prompt.user_code.clone(), verification_uri: prompt.verification_uri.clone()
+            }
+            s.assistant.copilot.error = .None
+            s.assistant.copilot.note = ""
+            s.assistant.copilot.copied = false
+        }
+        .SignedIn { source, login, models, error } => {
+            let name = if !login.is_empty() { login.clone() } else { copilot_saved_login(s) }
+            s.assistant.copilot.stage = .SignedIn { source, login: name.clone() }
+            s.assistant.copilot.was_signed_in = true
+            s.assistant.copilot.last_source = source
+            s.assistant.copilot.copied = false
+            s.assistant.copilot.error = error.clone()
+            let count = models.len()
+            apply_copilot_catalog(mut s, name, models)
+            s.assistant.copilot.note = if error.is_some() { "" }
+                else if count > 0 { "ลงชื่อเข้าใช้สำเร็จ — พบ $count โมเดล" }
+                else { "ลงชื่อเข้าใช้สำเร็จ" }
+        }
+        .Catalog { login, models, error } => {
+            let name = if !login.is_empty() { login.clone() } else { copilot_saved_login(s) }
+            s.assistant.copilot.stage = .SignedIn { source: s.assistant.copilot.last_source, login: name.clone() }
+            s.assistant.copilot.was_signed_in = true
+            s.assistant.copilot.error = error.clone()
+            let count = models.len()
+            apply_copilot_catalog(mut s, name, models)
+            s.assistant.copilot.note = if error.is_some() { "" }
+                else if count > 0 { "อัปเดตรายชื่อโมเดลแล้ว — พบ $count โมเดล" }
+                else { "ไม่พบโมเดลที่ใช้ได้ในบัญชีนี้" }
+        }
+        .SignedOut => {
+            s.assistant.copilot.stage = .SignedOut
+            s.assistant.copilot.was_signed_in = false
+            s.assistant.copilot.error = .None
+            s.assistant.copilot.note = "ออกจากระบบ GitHub Copilot และลบโทเค็นออกจาก Keychain แล้ว"
+            s.assistant.copilot.copied = false
+            clear_copilot_account(mut s)
+        }
+        .Failed(err) => {
+            s.assistant.copilot.copied = false
+            if err.kind is .Cancelled {
+                s.assistant.copilot.stage = .SignedOut
+                s.assistant.copilot.error = .None
+                s.assistant.copilot.note = "ยกเลิกการลงชื่อเข้าใช้แล้ว"
+            } else if err.kind is .SignedOut | .NotSignedIn {
+                s.assistant.copilot.stage = .SignedOut
+                s.assistant.copilot.was_signed_in = false
+                s.assistant.copilot.error = .Some(err.clone())
+                s.assistant.copilot.note = ""
+                clear_copilot_account(mut s)
+            } else {
+                if s.assistant.copilot.was_signed_in {
+                    s.assistant.copilot.stage = .SignedIn { source: s.assistant.copilot.last_source, login: copilot_saved_login(s) }
+                } else {
+                    s.assistant.copilot.stage = .SignedOut
+                }
+                s.assistant.copilot.error = .Some(err.clone())
+                s.assistant.copilot.note = ""
+            }
+        }
+    }
+}
+
+priv fn copilot_adjust(mut s: State, m: Choice) {
+    match m {
+        .AddCopilot => {
+            s.assistant.confirm_remove = .None
+            ensure_profiles(mut s.values.assistant)
+            if has_copilot(s.values.assistant.providers) { return }
+            s.values.assistant.providers.push(Profile {
+                id: COPILOT_PROFILE_ID.clone(), name: ai.copilot.PROVIDER_NAME.clone()
+                source: .Copilot, base: "", keyed: false, responses: false, enabled: true
+            })
+            s.assistant.selected = COPILOT_PROFILE_ID.clone()
+            sync_profile_fields(mut s)
+        }
+        .CopilotBegin => {
+            if ai.copilot.OAUTH_CLIENT_ID.is_empty() { return }
+            s.assistant.copilot.error = .None
+            s.assistant.copilot.note = ""
+            s.assistant.copilot.copied = false
+            s.assistant.copilot.stage = .Busy("กำลังขอรหัสลงชื่อเข้าใช้จาก GitHub…")
+            queue_copilot(mut s, .Begin)
+        }
+        .CopilotCancel => {
+            s.assistant.copilot.stage = .SignedOut
+            s.assistant.copilot.error = .None
+            s.assistant.copilot.copied = false
+            s.assistant.copilot.note = "ยกเลิกการลงชื่อเข้าใช้แล้ว"
+            queue_copilot(mut s, .Cancel)
+        }
+        .CopilotCopyCode => {
+            if s.assistant.copilot.stage is .Waiting { user_code, .. } {
+                s.assistant.copilot.copy = .Some(user_code.clone())
+                s.assistant.copilot.copied = true
+                s.assistant.copilot.note = "คัดลอกรหัสแล้ว"
+            }
+        }
+        .CopilotOpenBrowser => {
+            if s.assistant.copilot.stage is .Waiting { verification_uri, .. } {
+                if verification_uri.starts_with("https://") || verification_uri.starts_with("http://127.0.0.1") {
+                    s.assistant.copilot.visit = .Some(verification_uri.clone())
+                }
+            }
+        }
+        .CopilotFromCli => {
+            s.assistant.copilot.error = .None
+            s.assistant.copilot.note = ""
+            s.assistant.copilot.copied = false
+            s.assistant.copilot.stage = .Busy("กำลังอ่านโทเค็นจาก GitHub CLI (gh)…")
+            queue_copilot(mut s, .FromCli)
+        }
+        .CopilotSignOut => {
+            s.assistant.copilot.error = .None
+            s.assistant.copilot.note = ""
+            s.assistant.copilot.copied = false
+            s.assistant.copilot.was_signed_in = false
+            s.assistant.copilot.stage = .Busy("กำลังออกจากระบบ GitHub Copilot…")
+            clear_copilot_account(mut s)
+            queue_copilot(mut s, .SignOut)
+        }
+        .CopilotModels => {
+            s.assistant.copilot.error = .None
+            s.assistant.copilot.note = ""
+            s.assistant.copilot.stage = .Busy("กำลังดึงรายชื่อโมเดลจาก GitHub Copilot…")
+            queue_copilot(mut s, .LoadModels)
+        }
+        _ => {}
+    }
+}

@@ -1,0 +1,124 @@
+namespace desktop.ai
+
+/// Pending GitHub device-flow poll handed to `copilot_poller` so the main AI worker never blocks.
+pub struct PollRequest {
+    turn: u64
+    prompt: ai.copilot.DevicePrompt
+    route: model.contract.WireOptions
+}
+
+/// Worker-side bridge to `ai.copilot`. Never invoked on the UI thread.
+pub shareable service CopilotHub {
+    fn run(job: desktop.settings.CopilotJob, route: model.contract.WireOptions) -> desktop.settings.CopilotOutcome
+    fn provider(model: ai.copilot.CatalogModel, route: model.contract.WireOptions) -> ai.provider.Provider fails { ai.copilot.Error }
+    fn secrets() -> Vec<model.Secret>
+}
+
+/// Disabled layer used by tests that do not exercise GitHub Copilot.
+pub layer CopilotHub.Off: CopilotHub {
+    fn run(job: desktop.settings.CopilotJob, _route: model.contract.WireOptions) -> desktop.settings.CopilotOutcome {
+        match job.action {
+            .Check => .Checked { signed_in: false, source: .DeviceFlow, login: "" }
+            .SignOut => .SignedOut
+            .Cancel => .Failed(.{ kind: .Cancelled })
+            _ => .Failed(.{ kind: .NotSignedIn })
+        }
+    }
+    fn provider(_model: ai.copilot.CatalogModel, _route: model.contract.WireOptions) -> ai.provider.Provider fails { ai.copilot.Error } {
+        fail ai.copilot.Error { kind: .NotSignedIn }
+    }
+    fn secrets() -> Vec<model.Secret> { [] }
+}
+
+priv fn load_account_and_models(
+    session: ai.copilot.Session, route: model.contract.WireOptions
+) -> (str, Vec<ai.copilot.CatalogModel>, Option<ai.copilot.Error>)
+    needs { model.contract.Transport, model.contract.Secrets, std.sys.Clock } {
+    let login = ""
+    let err: Option<ai.copilot.Error> = .None
+    match try ai.copilot.account(session, route) {
+        .Ok(acc) => login = acc.login.clone()
+        .Err(e) => {
+            if e.kind is .SignedOut | .NotSignedIn { return ("", [], .Some(e)) }
+            err = .Some(e)
+        }
+    }
+    match try ai.copilot.models(session, true, route) {
+        .Ok(models) => (move login, move models, move err)
+        .Err(e) => (move login, [], .Some(e))
+    }
+}
+
+/// Live Copilot worker bridge backed by an `ai.copilot.Session`, a `CliProgram`, and a poll channel.
+pub layer CopilotHub.Live(
+    session: ai.copilot.Session, cli: ai.copilot.CliProgram, polls: std.sync.Channel<PollRequest>
+): CopilotHub needs { model.contract.Transport, model.contract.Secrets, std.sys.Clock, std.sys.Process, std.sys.Fs } {
+    fn run(job: desktop.settings.CopilotJob, route: model.contract.WireOptions) -> desktop.settings.CopilotOutcome {
+        match job.action {
+            .Check => match try ai.copilot.is_signed_in(session) {
+                .Ok(false) => .Checked { signed_in: false, source: .DeviceFlow, login: "" }
+                .Ok(true) => {
+                    let st = session.status()
+                    let (src, login) = match st.state {
+                        .SignedIn { source, account } => (source, if account is .Some(a) { a.login.clone() } else { "" })
+                        _ => (ai.copilot.AuthSource.GitHubCli, "")
+                    }
+                    .Checked { signed_in: true, source: src, login }
+                }
+                .Err(e) => .Failed(e.clone())
+            }
+            .Begin => match try ai.copilot.begin(session, route) {
+                .Ok(prompt) => {
+                    let _ = polls.send(PollRequest { turn: job.turn, prompt: prompt.clone(), route: route.clone() })
+                    .Waiting(prompt.clone())
+                }
+                .Err(e) => .Failed(e.clone())
+            }
+            .Cancel => {
+                ai.copilot.cancel(session)
+                .Failed(.{ kind: .Cancelled })
+            }
+            .FromCli => {
+                if (try ai.copilot.from_github_cli(session, cli)) is .Err(e) { return .Failed(e.clone()) }
+                let (login, models, error) = load_account_and_models(session, route)
+                if error is .Some(e) && (e.kind is .SignedOut | .NotSignedIn) { return .Failed(e.clone()) }
+                .SignedIn { source: .GitHubCli, login, models, error }
+            }
+            .SignOut => match try ai.copilot.sign_out(session) {
+                .Ok(_) => .SignedOut
+                .Err(e) => .Failed(e.clone())
+            }
+            .LoadModels => {
+                let (login, models, error) = load_account_and_models(session, route)
+                if error is .Some(e) && (e.kind is .SignedOut | .NotSignedIn) { return .Failed(e.clone()) }
+                .Catalog { login, models, error }
+            }
+        }
+    }
+
+    fn provider(model: ai.copilot.CatalogModel, route: model.contract.WireOptions) -> ai.provider.Provider fails { ai.copilot.Error } {
+        ai.copilot.provider(session, model, route)?
+    }
+
+    fn secrets() -> Vec<model.Secret> { ai.copilot.secrets(session) }
+}
+
+/// Dedicated background poller for GitHub device flow so polling never blocks chat or Keychain work.
+pub fn copilot_poller(
+    session: ai.copilot.Session, queue: std.sync.Channel<PollRequest>, post: |move News| -> ()
+) needs { model.contract.Transport, model.contract.Secrets, std.sys.Clock } {
+    while (try queue.recv()) is .Ok(req) {
+        let outcome = match try ai.copilot.poll(session, req.prompt, req.route) {
+            .Ok(_) => {
+                let (login, models, error) = load_account_and_models(session, req.route)
+                if error is .Some(e) && (e.kind is .SignedOut | .NotSignedIn) {
+                    desktop.settings.CopilotOutcome.Failed(e.clone())
+                } else {
+                    desktop.settings.CopilotOutcome.SignedIn { source: .DeviceFlow, login, models, error }
+                }
+            }
+            .Err(err) => desktop.settings.CopilotOutcome.Failed(err.clone())
+        }
+        post(.Copilot { turn: req.turn, outcome: move outcome })
+    }
+}

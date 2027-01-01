@@ -1,0 +1,179 @@
+namespace desktop.ai
+
+priv const COP_GH_TOKEN: str = "gho_desktop_test_github_987654321"
+priv const COP_SHORT_1: str = "tid_desktop_short_one_111222333"
+priv const COP_SHORT_2: str = "tid_desktop_short_two_444555666"
+
+priv enum CopAct { Say(str), Pause(i64) }
+
+@derive(Copy)
+priv struct CopDoor {
+    listener: view std.os.Fd
+    log: view std.sync.Channel<Vec<u8>>
+    turn: view std.sync.Atomic<u64>
+    over: view std.sync.Atomic<bool>
+}
+
+@derive(Copy)
+priv struct CopRig {
+    hub: view request.send.Hub
+    desk: view ai.provider.Desk
+    api_port: u16
+    copilot_port: u16
+    offset_s: view std.sync.Atomic<i64>
+}
+
+priv struct CopHeard { api: Vec<str>, copilot: Vec<str> }
+
+priv fn cop_read_offset(o: std.sync.Atomic<i64>) -> i64 { o.load(.Acquire) }
+priv fn cop_shift(o: std.sync.Atomic<i64>, s: i64) { o.store(s, .Release) }
+priv fn cop_over(f: std.sync.Atomic<bool>) -> bool { f.load(.Acquire) }
+priv fn cop_turn(n: std.sync.Atomic<u64>) -> u64 { n.load(.Acquire) }
+priv fn cop_bump(n: std.sync.Atomic<u64>) { let _ = n.fetch_add(1, .AcqRel) }
+
+priv layer CopClock(offset_s: std.sync.Atomic<i64>): std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 { std.sys.Clock.now() }
+    fn wall() -> std.time.Timestamp {
+        let base = std.sys.Clock.wall()
+        std.time.Timestamp { ns: base.ns + cop_read_offset(offset_s) * 1_000_000_000 }
+    }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { std.sys.Clock.zone_offset(t)? }
+    fn sleep(d: std.time.Duration) { std.sys.Clock.sleep(d) }
+}
+
+priv fn cop_nap(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.Duration { ns: ms * 1_000_000 }) }
+
+priv fn cop_content_len(head: str) -> u64 {
+    for line in head.lines() {
+        let low = std.text.lower(line)
+        if low.starts_with("content-length:") { return std.num.parse_u64(line[15..].trim()) ?? 0 }
+    }
+    0
+}
+
+priv fn cop_hear(fd: std.os.Fd) -> Option<Vec<u8>> needs { std.sys.Net } {
+    let rx = std.bytes.Bytes.new()
+    loop {
+        let data = rx.view_of()
+        let head = std.bytes.find(data, 0, data.len, "\r\n\r\n") + 4
+        if head <= data.len && data.len - head >= cop_content_len(std.text.from_utf8_lossy(data[..head])) {
+            return .Some(data.to_vec())
+        }
+        match try std.sys.Net.recv_upto(fd, mut rx, 65536) {
+            .Ok(n) if n > 0 => {}
+            _ => return .None
+        }
+    }
+}
+
+priv fn cop_serve(door: CopDoor, index: u64, acts: Vec<CopAct>) needs { std.sys.Net, std.sys.Clock } {
+    while !cop_over(door.over) {
+        if cop_turn(door.turn) == index && (try std.sys.Net.accept_nonblocking(door.listener)) is .Ok(fd) {
+            cop_bump(door.turn)
+            defer std.sys.Net.close_quiet(move fd)
+            let _ = try std.sys.Net.set_nonblocking(fd, false)
+            let .Some(req) = cop_hear(fd) else { return }
+            let _ = door.log.send(move req)
+            for act in acts {
+                match act {
+                    .Say(text) => { let _ = try std.sys.Net.send(fd, text) }
+                    .Pause(ms) => cop_nap(ms)
+                }
+            }
+            return
+        }
+        cop_nap(1)
+    }
+}
+
+priv fn cop_listen() -> (std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    let port = try { std.sys.Net.set_nonblocking(fd, true)?; std.sys.Net.local_port(fd)? }
+    match move port { .Ok(p) => (move fd, p), .Err(e) => { std.sys.Net.close_quiet(move fd); fail e } }
+}
+
+priv fn cop_work_hub(hub: request.send.Hub) needs {
+    std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, model.contract.Secrets, request.cookie.Cookies
+} {
+    let link = request.send.Link.new()
+    defer link.release()
+    provide { net.r#loop.Tcp, model.contract.Keys.None } { let _ = try request.send.work(hub, link) }
+}
+
+priv fn cop_watch(hub: request.send.Hub, desk: ai.provider.Desk) { provide { request.send.Exchanges(hub) } { ai.provider.watch(desk) } }
+priv fn cop_stop(hub: request.send.Hub, desk: ai.provider.Desk) { provide { request.send.Exchanges(hub) } { desk.stop() } }
+
+priv fn cop_drain(ch: std.sync.Channel<Vec<u8>>) -> Vec<str> {
+    let out: Vec<str> = []
+    while ch.try_recv() is .Ok(raw) { out.push(std.text.from_utf8_lossy(raw)) }
+    out
+}
+
+@inline
+priv fn cop_stage(api_plan: Vec<Vec<CopAct>>, cop_plan: Vec<Vec<CopAct>>, act: |CopRig| -> ()) -> CopHeard
+    needs {
+        std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.tasks.Tasks
+        model.contract.Secrets, request.cookie.Cookies
+    } fails { std.sys.IoError } {
+    let (api_fd, api_port) = cop_listen()?
+    defer std.sys.Net.close_quiet(move api_fd)
+    let (cop_fd, copilot_port) = cop_listen()?
+    defer std.sys.Net.close_quiet(move cop_fd)
+    let api_log = std.sync.Channel.new<Vec<u8>>(64)
+    defer api_log.release()
+    let cop_log = std.sync.Channel.new<Vec<u8>>(64)
+    defer cop_log.release()
+    let over = std.sync.Atomic.new(false)
+    let api_turn = std.sync.Atomic.new(0u64)
+    let cop_turn = std.sync.Atomic.new(0u64)
+    let offset_s = std.sync.Atomic.new(0i64)
+    let api_door = CopDoor { listener: api_fd, log: api_log, turn: api_turn, over }
+    let cop_door = CopDoor { listener: cop_fd, log: cop_log, turn: cop_turn, over }
+    let hub = request.send.Hub.new(4)
+    defer hub.release()
+    let desk = ai.provider.Desk.new()
+    defer desk.release()
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        tasks.push(fork { request.send.resolve(hub) })
+        for i in 0u64..api_plan.len() { tasks.push(fork { cop_serve(api_door, i, api_plan[i]) }) }
+        for i in 0u64..cop_plan.len() { tasks.push(fork { cop_serve(cop_door, i, cop_plan[i]) }) }
+        for _ in 0u64..3 { tasks.push(fork { cop_work_hub(hub) }) }
+        tasks.push(fork { cop_watch(hub, desk) })
+        act(CopRig { hub, desk, api_port, copilot_port, offset_s })
+        over.store(true, .Release)
+        cop_stop(hub, desk)
+        hub.stop()
+        tasks.drain_with { move t => t.join_ok() }
+    }
+    CopHeard { api: cop_drain(api_log), copilot: cop_drain(cop_log) }
+}
+
+priv fn cop_json(status: str, body: str) -> Vec<CopAct> {
+    [.Say("HTTP/1.1 $status\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body")]
+}
+
+priv fn cop_sse(body: str) -> Vec<CopAct> {
+    [.Say("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n$body")]
+}
+
+priv fn cop_token_reply(tok: str, exp: i64, refresh: i64) -> Vec<CopAct> {
+    cop_json("200 OK", "{\"token\":\"$tok\",\"expires_at\":$exp,\"refresh_in\":$refresh}")
+}
+
+priv fn cop_gql_null() -> Vec<CopAct> {
+    cop_json("200 OK", r#"{"data":{"viewer":{"copilotEndpoints":{"api":null}}}}"#)
+}
+
+priv fn cop_write_gh(dir: str, body: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(dir, "fake-gh")
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 0o755)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, "#!/bin/sh\n$body\n")?
+    path
+}
+
+priv fn cop_no_secrets(text: str) needs { std.r#test.Asserts } {
+    covered(text)
+    for tok in [COP_GH_TOKEN, COP_SHORT_1, COP_SHORT_2] { assert !text.contains(tok) }
+}

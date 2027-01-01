@@ -1,0 +1,174 @@
+namespace desktop.settings
+
+priv fn sample_catalog() -> Vec<ai.copilot.CatalogModel> {
+    [
+        ai.copilot.CatalogModel {
+            id: "copilot-tools-pro", name: "Copilot Tools Pro", format: .Responses
+            supports_chat: true, supports_responses: true, supports_tools: true
+            max_input: 128000, max_output: 16384, is_default: true
+        }
+        ai.copilot.CatalogModel {
+            id: "copilot-plain-lite", name: "Copilot Plain Lite", format: .ChatCompletions
+            supports_chat: true, supports_responses: false, supports_tools: false
+            max_input: 32000, max_output: 4096, is_default: false
+        }
+    ]
+}
+
+test "Copilot profile allows at most one, has no base or key, and older settings JSON still loads" {
+    let legacy = decode(r#"{"assistant":{"on":true,"source":"OpenAI","model":"gpt-6.3-astra"}}"#)
+    assert legacy.assistant.on && legacy.assistant.profiles().len() == 2
+    let old_multi = decode(r#"{"assistant":{"on":true,"providers":[{"id":"openai","name":"OpenAI","source":"OpenAI","enabled":true}]}}"#)
+    assert old_multi.assistant.profiles().len() == 1 && old_multi.assistant.profiles()[0].catalog.is_empty()
+    let dup_json = decode(r#"{"assistant":{"on":true,"providers":[{"id":"github-copilot","name":"GitHub Copilot","source":"Copilot","enabled":true},{"id":"cop-2","name":"Extra","source":"Copilot","enabled":true}]}}"#)
+    assert dup_json.assistant.profiles().len() == 1
+
+    let s = initial(Values {})
+    begin(mut s)
+    let _ = on(mut s, .Section(.Assistant))
+    assert copilot_jobs(mut s).is_empty()
+    let _ = on(mut s, .Assistant(.Enable))
+    let _ = on(mut s, .Assistant(.AddCopilot))
+    assert s.values.assistant.profiles().len() == 3 && has_copilot(s.values.assistant.profiles())
+    let cp = s.values.assistant.profile(COPILOT_PROFILE_ID).get()?
+    assert cp.source is .Copilot && cp.base.is_empty() && !cp.keyed
+    // Adding a second Copilot profile is ignored.
+    let _ = on(mut s, .Assistant(.AddCopilot))
+    assert s.values.assistant.profiles().len() == 3
+    // Only Check was queued when selecting Copilot while AI is on (never Begin, FromCli, or LoadModels).
+    let jobs = copilot_jobs(mut s)
+    assert jobs.len() == 1 && jobs[0].action is .Check
+    // While OAUTH_CLIENT_ID is empty, CopilotBegin queues nothing.
+    assert ai.copilot.OAUTH_CLIENT_ID.is_empty()
+    let _ = on(mut s, .Assistant(.CopilotBegin))
+    assert copilot_jobs(mut s).is_empty()
+    // Explicit CLI click queues FromCli.
+    let _ = on(mut s, .Assistant(.CopilotFromCli))
+    let cli_jobs = copilot_jobs(mut s)
+    assert cli_jobs.len() == 1 && cli_jobs[0].action is .FromCli
+    assert decode(std.json.encode(s.values)) == s.values
+}
+
+test "Copilot card handles waiting, copy, browser open, cancel, signed-in catalog, tool filter, and remove" {
+    let s = initial(Values {})
+    begin(mut s)
+    let _ = on(mut s, .Section(.Assistant))
+    let _ = on(mut s, .Assistant(.Enable))
+    let _ = on(mut s, .Assistant(.AddCopilot))
+    let first_jobs = copilot_jobs(mut s)
+    let turn = first_jobs[0].turn
+
+    // Waiting state: code copy, browser open hook, and cancel.
+    copilot_result(mut s, turn, .Waiting(.{
+        attempt: 1, user_code: "ABCD-9876", verification_uri: "https://github.com/login/device"
+        expires_in: 900, interval: 5
+    }))
+    let _ = on(mut s, .Assistant(.CopilotCopyCode))
+    assert take_copilot_copy(mut s) == .Some("ABCD-9876")
+    let _ = on(mut s, .Assistant(.CopilotOpenBrowser))
+    assert take_copilot_visit(mut s) == .Some("https://github.com/login/device")
+
+    // Disabling Copilot while waiting cancels the pending sign-in.
+    let _ = on(mut s, .Assistant(.ToggleProfile))
+    let cancel_jobs = copilot_jobs(mut s)
+    assert cancel_jobs.len() == 1 && cancel_jobs[0].action is .Cancel
+    let _ = on(mut s, .Assistant(.ToggleProfile))
+    let _ = copilot_jobs(mut s)
+
+    // Signed-in state with Thai account login + tool and non-tool models.
+    let _ = on(mut s, .Assistant(.CopilotFromCli))
+    let cli_turn = copilot_jobs(mut s)[0].turn
+    copilot_result(mut s, cli_turn, .SignedIn {
+        source: .GitHubCli, login: "สมชาย-dev", models: sample_catalog(), error: .None
+    })
+    let prof = s.values.assistant.profile(COPILOT_PROFILE_ID).get()?
+    assert prof.account == "สมชาย-dev" && prof.catalog.len() == 2
+    assert prof.model_supports_tools("copilot-tools-pro") && !prof.model_supports_tools("copilot-plain-lite")
+
+    // Non-tool model is rejected for Chat, accepted for Completion.
+    let _ = on(mut s, .Assistant(.UseChat { provider: COPILOT_PROFILE_ID.clone(), model: "copilot-plain-lite" }))
+    assert s.values.assistant.chat_model != "copilot-plain-lite"
+    let _ = on(mut s, .Assistant(.UseChat { provider: COPILOT_PROFILE_ID.clone(), model: "copilot-tools-pro" }))
+    assert s.values.assistant.chat_provider == COPILOT_PROFILE_ID && s.values.assistant.chat_model == "copilot-tools-pro"
+    let _ = on(mut s, .Assistant(.UseComplete { provider: COPILOT_PROFILE_ID.clone(), model: "copilot-plain-lite" }))
+    assert s.values.assistant.complete_provider == COPILOT_PROFILE_ID && s.values.assistant.complete_model == "copilot-plain-lite"
+
+    // Remove asks confirmation first, Escape cancels, confirming removes and queues SignOut.
+    let _ = on(mut s, .Assistant(.RemoveProfile(COPILOT_PROFILE_ID.clone())))
+    assert s.assistant.confirm_remove == .Some(COPILOT_PROFILE_ID.clone())
+    assert s.values.assistant.profile(COPILOT_PROFILE_ID).is_some() && copilot_jobs(mut s).is_empty()
+    let _ = on(mut s, .Assistant(.CancelRemoveProfile))
+    assert s.assistant.confirm_remove.is_none() && s.values.assistant.profile(COPILOT_PROFILE_ID).is_some()
+    let _ = on(mut s, .Assistant(.RemoveProfile(COPILOT_PROFILE_ID.clone())))
+    let _ = on(mut s, .Assistant(.ConfirmRemoveProfile(COPILOT_PROFILE_ID.clone())))
+    assert s.values.assistant.profile(COPILOT_PROFILE_ID).is_none()
+    assert s.values.assistant.chat_provider.is_empty() && s.values.assistant.complete_provider.is_empty()
+    let rm_jobs = copilot_jobs(mut s)
+    assert rm_jobs.len() == 1 && rm_jobs[0].action is .SignOut
+}
+
+priv fn step_settings_text(s: State, t: widget.theme.Theme) -> str needs { std.r#test.Asserts } {
+    let sh = ui.FakeShell {}
+    let scene = ui.Scene.open<Msg>(1024, 1000.0, 720.0)
+    defer scene.close()
+    scene.prefer(.Instant)
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}) { state, mut v => draw(state, mut v, t) }
+    let .Some(rect) = scene.rect_of(widget.overlay.panel_id(ui.key("page"))) else { assert false; return "" }
+    assert rect.w > 400.0 && rect.h > 300.0
+    std.text.from_utf8_lossy(scene.slab.v.decl.bytes)
+}
+
+test "Copilot card renders signed-out, waiting, signed-in, and every ErrorKind in both dark and light themes" {
+    let s = initial(Values {})
+    begin(mut s)
+    let _ = on(mut s, .Section(.Assistant))
+    let _ = on(mut s, .Assistant(.Enable))
+    let _ = on(mut s, .Assistant(.AddCopilot))
+    let turn = copilot_jobs(mut s)[0].turn
+    copilot_result(mut s, turn, .Checked { signed_in: false, source: .DeviceFlow, login: "" })
+
+    for t in [widget.theme.blood(), widget.theme.blood_light()] {
+        // 1. Signed out: disabled GitHub button with note, pre-click gh explanation, no base or key field.
+        let out_txt = step_settings_text(s, t)
+        assert out_txt.contains("เข้าสู่ระบบด้วย GitHub") && out_txt.contains("ยังไม่ได้ลงทะเบียน OAuth app")
+        assert out_txt.contains("ใช้บัญชีจาก GitHub CLI (gh)") && out_txt.contains("Keychain ของแอปนี้")
+        assert !out_txt.contains("คีย์ API") && !out_txt.contains("ที่อยู่ API")
+    }
+
+    // 2. Waiting state: large mono code, copy, open browser, cancel.
+    copilot_result(mut s, turn, .Waiting(.{
+        attempt: 1, user_code: "K9Q2-7M4P", verification_uri: "https://github.com/login/device"
+        expires_in: 900, interval: 5
+    }))
+    for t in [widget.theme.blood(), widget.theme.blood_light()] {
+        let wait_txt = step_settings_text(s, t)
+        assert wait_txt.contains("K9Q2-7M4P") && wait_txt.contains("https://github.com/login/device")
+        assert wait_txt.contains("คัดลอกรหัส") && wait_txt.contains("เปิดหน้า GitHub ในเบราว์เซอร์") && wait_txt.contains("ยกเลิก")
+    }
+
+    // 3. Signed-in state: login, sign out, models with max_output and tool badges.
+    copilot_result(mut s, turn, .SignedIn {
+        source: .GitHubCli, login: "octo-thai", models: sample_catalog(), error: .None
+    })
+    for t in [widget.theme.blood(), widget.theme.blood_light()] {
+        let in_txt = step_settings_text(s, t)
+        assert in_txt.contains("ลงชื่อเข้าใช้เป็น octo-thai") && in_txt.contains("ออกจากระบบ")
+        assert in_txt.contains("copilot-tools-pro") && in_txt.contains("16384") && in_txt.contains("ใช้เครื่องมือได้")
+        assert in_txt.contains("copilot-plain-lite") && in_txt.contains("4096") && in_txt.contains("ไม่รองรับเครื่องมือ")
+    }
+
+    // 4. Every ErrorKind explains itself in Thai via explain_thai.
+    let kinds: Vec<ai.copilot.ErrorKind> = [
+        .NotConfigured, .NotSignedIn, .SignedOut, .NoSubscription, .OrgForbids, .Quota
+        .RateLimited { wait_ms: .Some(5000) }, .ModelUnavailable, .Expired, .Denied
+        .CliMissing, .CliSignedOut, .CliFailed, .Keychain, .UntrustedHost, .Network(.Refused), .Server, .Broken, .Rejected
+    ]
+    for kind in kinds {
+        let err = ai.copilot.Error { kind }
+        copilot_result(mut s, turn, .Failed(err.clone()))
+        let err_txt = step_settings_text(s, widget.theme.blood())
+        assert err_txt.contains(err.explain_thai())
+    }
+    let light_err = step_settings_text(s, widget.theme.blood_light())
+    assert light_err.contains("⚠")
+}
