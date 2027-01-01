@@ -1,43 +1,125 @@
+// Drag-and-drop zone detection, same-collection single/multi reorder and cross-collection move planning.
 namespace desktop.sidebar
 
-priv fn subtree_end(s: State, start: u64) -> u64 {
-    let depth = s.depths.get(s.items[start].id) ?? 0
+/// Resolved drop plan returned to the shell when one or more items are dragged.
+pub struct MovePlan {
+    ids: Vec<model.Id>
+    source_root: model.Id
+    source_folder: str
+    dest_root: model.Id
+    dest_folder: str
+    dest_parent: model.Id
+    dest_parent_path: str
+    cross: bool
+}
+
+/// Matches Bruno `determineCollectionItemDrop`: folders use 30% / 40% / 30%, items use 50% / 50%, roots accept inside.
+priv fn placement_for(s: State, target: model.Id, dy: f32) -> Placement {
+    if s.is_root(target) { return .Center }
+    if s.item(target) is .Some(item) && item.kind is .Folder {
+        if dy < PITCH * 0.3 { .Before } else if dy > PITCH * 0.7 { .After } else { .Center }
+    } else {
+        if dy < PITCH * 0.5 { .Before } else { .After }
+    }
+}
+
+priv fn subtree_end_in(items: Vec<model.Item>, depths: Map<model.Id, u64>, start: u64) -> u64 {
+    let depth = depths.get(items[start].id) ?? 0
     let i = start + 1
-    while i < s.items.len() && (s.depths.get(s.items[i].id) ?? 0) > depth { i += 1 }
+    while i < items.len() && (depths.get(items[i].id) ?? 0) > depth { i += 1 }
     i
 }
 
-priv fn relocate(mut s: State, drag: Drag, target: model.Id, placement: Placement) -> bool {
-    if drag.id == target || !s.search.value.is_empty() { return false }
-    let .Some(src) = s.positions.lookup(drag.id) else { return false }
-    let .Some(dest) = s.positions.lookup(target) else { return false }
-    let end = subtree_end(s, src)
-    if dest >= src && dest < end { return false }
-    let folder = s.items[dest].kind is .Folder && placement is .Center
-    let parent = if folder { target } else { s.items[dest].parent }
-    let at = if folder || placement is .After { subtree_end(s, dest) }
-        else if placement is .Center && dest > src { dest + 1 } else { dest }
-    s.items[src].parent = parent
-    let next = Vec.with_capacity<model.Item>(s.items.len())
-    let items = move s.items
-    s.items = []
-    let block = Vec.with_capacity<model.Item>(end - src)
-    let rest = Vec.with_capacity<model.Item>(items.len())
-    let i = 0u64
-    for item in move items {
-        if i >= src && i < end { block.push(move item) } else { rest.push(move item) }
-        i += 1
+priv fn is_descendant(s: State, candidate: model.Id, ancestor: model.Id) -> bool {
+    let cur = candidate
+    while cur.exists() {
+        if cur == ancestor { return true }
+        cur = if s.item(cur) is .Some(item) { item.parent } else { model.Id.none() }
     }
-    let place = if at >= end { at - (end - src) } else { at }
-    for item in move rest {
-        if next.len() == place { next.append_move(move block); block = [] }
-        next.push(move item)
+    false
+}
+
+priv fn plan_drop(mut s: State, drag: Drag, raw_target: model.Id, placement: Placement) -> Option<MovePlan> {
+    if !s.search.value.is_empty() || !raw_target.exists() { return .None }
+    let target = if s.example_ref(raw_target) is .Some(ex) { ex.request } else { raw_target }
+    let moving: Vec<model.Id> = if drag.ids.is_empty() { [drag.id] } else { drag.ids.clone() }
+    for id in moving {
+        if id == target || s.is_root(id) || s.example_ref(id).is_some() || s.item(id).is_none() { return .None }
+        if is_descendant(s, target, id) { return .None }
     }
-    next.append_move(move block)
-    s.items = move next
-    if folder { let _ = s.folded.remove(target) }
+    let .Some(dest_item) = s.item(target) else { return .None }
+    let dest_is_folder = dest_item.kind is .Folder
+    let dest_root = s.root_of(target)
+    let dest_folder = s.folder_of(target)
+    if s.missing_member(dest_root).is_some() { return .None }
+    let into_folder = dest_is_folder && (placement is .Center || s.is_root(target))
+    let dest_parent = if into_folder { target } else { dest_item.parent }
+    let dest_parent_path = if s.item(dest_parent) is .Some(p) { p.path.clone() } else { "" }
+    let first_root = s.root_of(moving[0])
+    let source_folder = s.folder_of(moving[0])
+    let cross = first_root != dest_root || moving.any({ id => s.root_of(id) != dest_root })
+    if cross {
+        return .Some(MovePlan {
+            ids: moving, source_root: first_root, source_folder, dest_root, dest_folder
+            dest_parent, dest_parent_path, cross: true
+        })
+    }
+    let ok = if s.positions.lookup(target).is_some() {
+        let items = std.mem.take(mut s.items)
+        let moved = relocate_in_list(mut items, s.depths, moving, target, placement, into_folder, dest_parent)
+        s.items = move items
+        moved
+    } else if s.member_pos.lookup(target) is .Some(at) && at[0] < s.members.len() {
+        let items = std.mem.take(mut s.members[at[0]].items)
+        let moved = relocate_in_list(mut items, s.depths, moving, target, placement, into_folder, dest_parent)
+        s.members[at[0]].items = move items
+        moved
+    } else { false }
+    if !ok { return .None }
+    if into_folder { let _ = s.folded.remove(target) }
     s.current = drag.id
     s.reflow = true
     refresh(mut s)
+    .Some(MovePlan {
+        ids: moving, source_root: first_root, source_folder, dest_root, dest_folder
+        dest_parent, dest_parent_path, cross: false
+    })
+}
+
+priv fn relocate_in_list(mut items: Vec<model.Item>, depths: Map<model.Id, u64>, moving: Vec<model.Id>, target: model.Id, placement: Placement, into_folder: bool, dest_parent: model.Id) -> bool {
+    let .Some(dest) = items.find_index({ item => item.id == target }) else { return false }
+    let first_src = items.find_index({ item => item.id == moving[0] }) ?? items.len()
+    let at = if into_folder || placement is .After { subtree_end_in(items, depths, dest) }
+        else if placement is .Center && dest > first_src { dest + 1 } else { dest }
+    // Collect all indices belonging to the moved subtrees in document order.
+    let taken = Set.new<u64>()
+    let blocks: Vec<model.Item> = []
+    for id in moving {
+        let .Some(src) = items.find_index({ item => item.id == id }) else { return false }
+        let end = subtree_end_in(items, depths, src)
+        if dest >= src && dest < end { return false }
+        for k in src..end {
+            if taken.contains(k) { continue }
+            let _ = taken.insert(k)
+            let copy = items[k].clone()
+            if k == src { copy.parent = dest_parent }
+            blocks.push(move copy)
+        }
+    }
+    if blocks.is_empty() { return false }
+    let removed_before = 0u64
+    for idx in taken.items_view() { if idx < at { removed_before += 1 } }
+    let place = at - removed_before
+    let rest = Vec.with_capacity<model.Item>(items.len())
+    for i in 0..items.len() {
+        if !taken.contains(i) { rest.push(items[i].clone()) }
+    }
+    let next = Vec.with_capacity<model.Item>(items.len())
+    for item in move rest {
+        if next.len() == place { next.append_move(move blocks); blocks = [] }
+        next.push(move item)
+    }
+    next.append_move(move blocks)
+    items = move next
     true
 }

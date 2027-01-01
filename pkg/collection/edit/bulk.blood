@@ -1,0 +1,212 @@
+// Bulk moves (including across collections), bulk deletion, ignoring folders, renaming a collection and item stats.
+namespace collection.edit
+
+/// Statistics about a collection, folder or item on disk.
+@derive(Eq, Show)
+pub struct ItemStats {
+    path: str
+    file_name: str
+    is_folder: bool = false
+    size: u64 = 0
+    modified: i64 = 0
+    requests: u64 = 0
+    folders: u64 = 0
+}
+
+/// Moves one or more files or folders into `dest_folder` in a single atomic journaled plan.
+/// When `cross_collection` is true, secrets referenced by moved `.api` files are stripped in the same plan
+/// so they never collide with Keychain entries in the destination collection.
+/// Returns the new paths in order and whether any secret references were stripped.
+pub fn move_many(paths: Vec<str>, dest_folder: str, cross_collection: bool) -> (Vec<str>, bool)
+    needs { model.contract.Files } fails { Error } {
+    if paths.is_empty() { return ([], false) }
+    if !is_folder(dest_folder)? { fail Error.Refused("destination is not a folder") }
+    let there = try { model.contract.Files.list(dest_folder)? } catch { e => fail Error.Disk(e) }
+    let claimed = composed([info.name.clone() for info in there])
+    let steps: Vec<Step> = []
+    let targets: Vec<str> = []
+    let stripped = false
+    for path in paths {
+        if above(path) == dest_folder {
+            targets.push(path.clone())
+            continue
+        }
+        if dest_folder == path || dest_folder.starts_with("$path/") {
+            fail Error.Refused("a folder cannot go into itself")
+        }
+        let folder = is_folder(path)?
+        if cross_collection {
+            if strip_for_move(mut steps, path, folder)? { stripped = true }
+        }
+        let endings = endings_of(path, folder)
+        let stem = free_stem_in(dest_folder, stem_of(path, endings), endings, claimed)?
+        for ending in endings { claimed.push(composed(["$stem$ending"])[0].clone()) }
+        let target = add_moves(mut steps, path, "$dest_folder/$stem", folder)?
+        targets.push(target)
+    }
+    if !steps.is_empty() { carry_out(steps)? }
+    (targets, stripped)
+}
+
+/// Moves all items at `paths` to the Trash (with their `.lua` scripts) in a single plan.
+/// Files go first with rollback data so a failing path leaves nothing deleted.
+pub fn delete_many(paths: Vec<str>) needs { model.contract.Files } fails { Error } {
+    if paths.is_empty() { return }
+    let files: Vec<Step> = []
+    let dirs: Vec<Step> = []
+    for path in paths {
+        if is_folder(path)? {
+            dirs.push(.Trash { path: path.clone(), was: .None })
+            continue
+        }
+        if has_script(path)? {
+            let pair: [str; 2] = [path.clone(), collection.open.script_path(path)]
+            for i in 0..2 {
+                let file = pair[i].clone()
+                let bytes = try { model.contract.Files.read(file)? } catch { e => fail Error.Disk(e) }
+                files.push(.Trash { path: file, was: .Some(bytes) })
+            }
+        } else {
+            let bytes = try { model.contract.Files.read(path)? } catch { e => fail Error.Disk(e) }
+            files.push(.Trash { path: path.clone(), was: .Some(bytes) })
+        }
+    }
+    files.append_move(move dirs)
+    carry_out(files)?
+}
+
+/// Adds `relative_folder` to `ignore` in `collection.api`, preserving all other settings and comments.
+pub fn ignore_folder(collection_root: str, relative_folder: str) needs { model.contract.Files } fails { Error } {
+    let entry = trim_slashes(relative_folder)
+    if entry.is_empty() { fail Error.Refused("cannot ignore the collection root") }
+    let path = "$collection_root/collection.api"
+    let reading = try { collection.open.load(path, mut model.Ids.new())? } catch { p => fail Error.Broken(p) }
+    if !reading.can_save() { fail Error.Broken(reading.problems[0].clone()) }
+    let doc = reading.document
+    let .Collection(c) = move doc else { fail Error.Refused("collection.api is not a collection") }
+    if !c.config.ignore.any({ old => trim_slashes(old) == entry }) {
+        c.config.ignore.push(entry)
+    }
+    let updated: collection.format.Document = .Collection(move c)
+    save(path, mut updated)?
+}
+
+/// Updates the display name of a collection in `collection.api` without renaming its directory.
+pub fn rename_collection(collection_root: str, new_name: str) needs { model.contract.Files } fails { Error } {
+    let name = new_name.trim().clone()
+    if name.is_empty() { fail Error.Refused("collection name is empty") }
+    let path = "$collection_root/collection.api"
+    let reading = try { collection.open.load(path, mut model.Ids.new())? } catch { p => fail Error.Broken(p) }
+    if !reading.can_save() { fail Error.Broken(reading.problems[0].clone()) }
+    let doc = reading.document
+    let .Collection(c) = move doc else { fail Error.Refused("collection.api is not a collection") }
+    c.name = name
+    let updated: collection.format.Document = .Collection(move c)
+    save(path, mut updated)?
+}
+
+/// Inspects a collection root, folder or item on disk for path, size, last modification time and request count.
+pub fn item_stats(collection_root: str, relative_path: str) -> ItemStats needs { model.contract.Files } fails { Error } {
+    let full = if relative_path.is_empty() { collection_root.clone() } else { "$collection_root/$relative_path" }
+    let .Some(info) = look(full)? else {
+        fail Error.Disk(model.contract.FileError { kind: .NotFound, path: full })
+    }
+    let stats = ItemStats {
+        path: full.clone(), file_name: info.name.clone(), is_folder: info.kind is .Folder
+        modified: time_of(info)
+    }
+    if !(info.kind is .Folder) {
+        stats.size = info.size
+        if full.ends_with(".api") {
+            let lua = collection.open.script_path(full)
+            if look(lua)? is .Some(s) && s.kind is .File {
+                stats.size += s.size
+                stats.modified = std.num.max(stats.modified, time_of(s))
+            }
+            if is_request_api(full) { stats.requests = 1 }
+        }
+        return stats
+    }
+    walk_stats(full, relative_path.is_empty(), mut stats)?
+    stats
+}
+
+priv fn walk_stats(dir: str, is_root: bool, mut stats: ItemStats) needs { model.contract.Files } fails { Error } {
+    let there = try { model.contract.Files.list(dir)? } catch { e => fail Error.Disk(e) }
+    for info in there {
+        if info.name.starts_with(".") || info.name == "node_modules" { continue }
+        let child = "$dir/${info.name}"
+        if info.kind is .Folder {
+            if is_root && info.name == "environments" { continue }
+            stats.folders += 1
+            stats.modified = std.num.max(stats.modified, time_of(info))
+            walk_stats(child, false, mut stats)?
+        } else if info.kind is .File {
+            stats.size += info.size
+            stats.modified = std.num.max(stats.modified, time_of(info))
+            if info.name.ends_with(".api") && info.name != "collection.api" && info.name != "folder.api" && is_request_api(child) {
+                stats.requests += 1
+            }
+        }
+    }
+}
+
+priv fn is_request_api(path: str) -> bool needs { model.contract.Files } {
+    let .Ok(bytes) = try model.contract.Files.read(path) else { return false }
+    let text = std.text.from_utf8_lossy(bytes)
+    let trimmed = text.trim_start()
+    trimmed.starts_with("http ") || trimmed.starts_with("graphql ") || trimmed.starts_with("grpc ") || trimmed.starts_with("websocket ")
+}
+
+priv fn time_of(info: model.contract.FileInfo) -> i64 {
+    if info.written != 0 { info.written } else { info.modified }
+}
+
+priv fn trim_slashes(path: str) -> str {
+    let start = 0u64
+    let end = path.len()
+    while start < end && path.byte(start) == '/' { start += 1 }
+    while end > start && path.byte(end - 1) == '/' { end -= 1 }
+    path[start..end].clone()
+}
+
+priv fn free_stem_in(folder: str, stem: str, endings: [str], others: Vec<str>) -> str
+    needs { model.contract.Files } fails { Error } {
+    let start = composed([stem.clone()])[0].clone()
+    let candidate = start.clone()
+    let number: u64 = 1
+    while model.is_reserved(candidate) || is_taken(folder, others, candidate, endings, false)? {
+        number += 1
+        candidate = "$start-$number"
+    }
+    candidate
+}
+
+priv fn strip_for_move(mut steps: Vec<Step>, path: str, folder: bool) -> bool
+    needs { model.contract.Files } fails { Error } {
+    if !folder {
+        if !path.ends_with(".api") { return false }
+        return strip_api_file(mut steps, path)?
+    }
+    let stripped = false
+    let there = try { model.contract.Files.list(path)? } catch { e => fail Error.Disk(e) }
+    for info in there {
+        if info.name.starts_with(".") || info.name == "node_modules" { continue }
+        let child = "$path/${info.name}"
+        if info.kind is .Folder {
+            if strip_for_move(mut steps, child, true)? { stripped = true }
+        } else if info.kind is .File && info.name.ends_with(".api") {
+            if strip_api_file(mut steps, child)? { stripped = true }
+        }
+    }
+    stripped
+}
+
+priv fn strip_api_file(mut steps: Vec<Step>, path: str) -> bool needs { model.contract.Files } fails { Error } {
+    let reading = try { collection.open.load(path, mut model.Ids.new())? } catch { p => fail Error.Broken(p) }
+    let doc = reading.document
+    let dropped = collection.format.drop_secrets(mut doc)
+    if dropped.is_empty() { return false }
+    let _ = add_save(mut steps, path, doc)?
+    true
+}
