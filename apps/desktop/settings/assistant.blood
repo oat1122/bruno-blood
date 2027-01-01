@@ -1,6 +1,38 @@
 namespace desktop.settings
 
-/// Provider and privacy choices. Keys are never serialized.
+/// The two built-in services and a user-specified server.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Source { OpenAI, Anthropic, Custom }
+
+/// One configured AI provider and its own model list. Keys live only in Keychain.
+@derive(Eq, Show, std.Json)
+pub struct Profile {
+    id: str = ""
+    name: str = ""
+    source: Source = .Custom
+    base: str = ""
+    keyed: bool = true
+    responses: bool = false
+    enabled: bool = true
+    models: Vec<str> = []
+}
+
+/// Resolve one profile into an `ai.provider.Provider` before allowing keys or requests.
+pub fn Profile.provider(p: Profile) -> ai.provider.Provider fails { ai.provider.Failure } {
+    match p.source {
+        .OpenAI => ai.provider.openai()
+        .Anthropic => ai.provider.anthropic()
+        .Custom => ai.provider.compatible(.{
+            id: if p.id.is_empty() { "personal" } else { p.id.clone() }
+            name: if p.name.trim().is_empty() { "Custom" } else { p.name.trim().clone() }
+            base: p.base.clone()
+            keyed: p.keyed
+            format: if p.responses { .Responses } else { .ChatCompletions }
+        })?
+    }
+}
+
+/// Provider, model, completion, privacy and history choices. Keys are never serialized.
 @derive(Eq, Show, std.Json)
 pub struct Assistant {
     on: bool = false
@@ -10,119 +42,153 @@ pub struct Assistant {
     responses: bool = false
     model: str = ""
     hidden: str = ""
+    providers: Vec<Profile> = []
+    chat_provider: str = ""
+    chat_model: str = ""
+    complete_provider: str = ""
+    complete_model: str = ""
     completion: bool = false
+    auto_complete: bool = false
+    save_history: bool = false
+    scope: ai.redact.Scope = ai.redact.Scope {}
+    hidden_headers: str = ""
+    hidden_variables: str = ""
+    panel_width: u32 = 396
 }
 
-/// The two built-in services and a user-specified server.
-@derive(Copy, Eq, Show, std.Json)
-pub enum Source { OpenAI, Anthropic, Custom }
+/// Built-in profiles plus any saved custom endpoints (also upgrades single-provider JSON).
+pub fn Assistant.profiles(a: Assistant) -> Vec<Profile> {
+    if !a.providers.is_empty() { return a.providers.clone() }
+    let list: Vec<Profile> = [
+        Profile { id: "openai", name: "OpenAI", source: .OpenAI, enabled: a.source is .OpenAI }
+        Profile { id: "anthropic", name: "Anthropic", source: .Anthropic, enabled: a.source is .Anthropic }
+    ]
+    if a.source is .Custom {
+        let models: Vec<str> = if a.model.trim().is_empty() { [] } else { [a.model.trim().clone()] }
+        list.push(Profile {
+            id: "personal", name: "Custom", source: .Custom, base: a.base.clone()
+            keyed: a.keyed, responses: a.responses, enabled: true, models
+        })
+    }
+    list
+}
 
-/// Resolve the recipient before allowing a key or a message.
+/// Find one profile by id.
+pub fn Assistant.profile(a: Assistant, id: str) -> Option<Profile> {
+    for p in a.profiles() { if p.id == id { return .Some(p.clone()) } }
+    .None
+}
+
+/// Active profile for chat and section generation.
+pub fn Assistant.chat_profile(a: Assistant) -> Option<Profile> {
+    let all = a.profiles()
+    if !a.chat_provider.is_empty() {
+        for p in all { if p.id == a.chat_provider && p.enabled { return .Some(p.clone()) } }
+    }
+    if a.providers.is_empty() {
+        let want = match a.source { .OpenAI => "openai", .Anthropic => "anthropic", .Custom => "personal" }
+        for p in all { if p.id == want { return .Some(p.clone()) } }
+    }
+    for p in all { if p.enabled { return .Some(p.clone()) } }
+    if !all.is_empty() { .Some(all[0].clone()) } else { .None }
+}
+
+/// Independent profile for Lua completion, falling back to the chat profile.
+pub fn Assistant.complete_profile(a: Assistant) -> Option<Profile> {
+    if !a.complete_provider.is_empty() {
+        for p in a.profiles() { if p.id == a.complete_provider && p.enabled { return .Some(p.clone()) } }
+    }
+    a.chat_profile()
+}
+
+/// Resolve the active chat provider before allowing a message.
 pub fn Assistant.provider(a: Assistant) -> ai.provider.Provider fails { ai.provider.Failure } {
-    match a.source {
-        .OpenAI => ai.provider.openai()
-        .Anthropic => ai.provider.anthropic()
-        .Custom => ai.provider.compatible(.{ id: "personal", name: "Custom", base: a.base.clone(), keyed: a.keyed,
-            format: if a.responses { .Responses } else { .ChatCompletions } })?
+    let .Some(profile) = a.chat_profile() else { fail ai.provider.Failure { kind: .Address } }
+    profile.provider()?
+}
+
+/// Resolve the active completion provider (may differ from chat).
+pub fn Assistant.completion_provider(a: Assistant) -> ai.provider.Provider fails { ai.provider.Failure } {
+    let .Some(profile) = a.complete_profile() else { fail ai.provider.Failure { kind: .Address } }
+    profile.provider()?
+}
+
+/// Selected model id for chat and generation.
+pub fn Assistant.chat_model_id(a: Assistant) -> str {
+    if !a.chat_model.trim().is_empty() { return a.chat_model.trim().clone() }
+    if a.providers.is_empty() && !a.model.trim().is_empty() { return a.model.trim().clone() }
+    if a.chat_profile() is .Some(p) {
+        if !p.models.is_empty() { return p.models[0].clone() }
+        if (try p.provider()) is .Ok(prov) { return prov.default_model() }
+    }
+    ""
+}
+
+/// Selected model id for Lua completion (independent of chat when set).
+pub fn Assistant.completion_model_id(a: Assistant) -> str {
+    if !a.complete_model.trim().is_empty() { return a.complete_model.trim().clone() }
+    let chat_id = if a.chat_profile() is .Some(c) { c.id } else { "" }
+    if a.complete_profile() is .Some(p) {
+        if p.id != chat_id {
+            if !p.models.is_empty() { return p.models[0].clone() }
+            if (try p.provider()) is .Ok(prov) { return prov.default_model() }
+        }
+    }
+    a.chat_model_id()
+}
+
+priv fn split_names(primary: str, legacy: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in [primary.clone(), legacy.clone()] {
+        for part in raw.split(",") {
+            let trimmed = part.trim().clone()
+            if !trimmed.is_empty() && !out.contains(trimmed) { out.push(move trimmed) }
+        }
+    }
+    out
+}
+
+/// Custom sensitive header names combined with any legacy single-field list.
+pub fn Assistant.custom_headers(a: Assistant) -> Vec<str> { split_names(a.hidden_headers, a.hidden) }
+
+/// Custom sensitive variable names combined with any legacy single-field list.
+pub fn Assistant.custom_variables(a: Assistant) -> Vec<str> { split_names(a.hidden_variables, a.hidden) }
+
+/// True when two configs match on everything that affects live AI sessions (ignores panel width).
+pub fn Assistant.same_runtime(a: Assistant, b: Assistant) -> bool {
+    let x = a.clone()
+    let y = b.clone()
+    x.panel_width = 0
+    y.panel_width = 0
+    x == y
+}
+
+priv fn ensure_profiles(mut a: Assistant) {
+    if !a.providers.is_empty() { return }
+    a.providers = a.profiles()
+    if a.chat_provider.is_empty() {
+        if a.chat_profile() is .Some(p) { a.chat_provider = p.id }
+    }
+    if a.chat_model.is_empty() && !a.model.trim().is_empty() { a.chat_model = a.model.trim().clone() }
+    if a.hidden_headers.is_empty() && !a.hidden.trim().is_empty() {
+        a.hidden_headers = a.hidden.clone()
+        a.hidden_variables = a.hidden.clone()
+        a.hidden = ""
     }
 }
 
-priv struct Panel {
-    base: ui.TextField = ui.TextField {}
-    model: ui.TextField = ui.TextField {}
-    hidden: ui.TextField = ui.TextField {}
-    key: ui.TextField = ui.TextField {}
-    kept: bool = false
-    locked: bool = false
-    note: str = ""
-    pending: Vec<KeyJob> = []
-    turn: u64 = 0
+priv fn next_endpoint_id(list: Vec<Profile>) -> (str, u64) {
+    let n = 1u64
+    while list.any({ p => p.id == "endpoint-$n" }) { n += 1 }
+    ("endpoint-$n", n)
 }
 
-/// AI preference controls.
-pub enum Choice { Enable, Source(Source), Base(ui.FieldChange), Model(ui.FieldChange), Hide(ui.FieldChange), Key(ui.FieldChange), Keep, Forget, Keyed, Responses, Complete }
-
-/// One Keychain operation, bound to the selected origin.
-pub struct KeyJob { turn: u64, provider: ai.provider.Provider, action: KeyAction }
-
-/// Typed credentials travel only to the worker.
-pub enum KeyAction { Check, Keep(model.Secret), Forget }
-
-/// Take pending Keychain work in input order.
-pub fn key_jobs(mut s: State) -> Vec<KeyJob> { std.mem.take(mut s.assistant.pending) }
-
-/// Show only key presence and ignore stale responses. `refused` says why a typed key was not taken.
-pub fn key_result(mut s: State, turn: u64, result: Option<bool>, refused: str) {
-    if turn != s.assistant.turn { return }
-    s.assistant.kept = result ?? s.assistant.kept
-    s.assistant.locked = result ?? true
-    s.assistant.note = if !refused.is_empty() { "⚠ $refused" } else { match result {
-        .Some(true) => "เก็บใน Keychain แล้ว"
-        .Some(false) => "ยังไม่มีคีย์"
-        .None => "⚠ ตรวจคีย์และสิทธิ์ Keychain แล้วลองอีกครั้ง"
-    } }
-}
-
-priv fn queue_key(mut s: State, move action: KeyAction) {
-    let .Ok(p) = move try s.values.assistant.provider() else { return }
-    if !p.needs_key() { return }
-    if action is .Keep(_) { s.assistant.locked = true }
-    s.assistant.turn += 1
-    s.assistant.pending.push(.{ turn: s.assistant.turn, provider: move p, action })
-    s.assistant.note = "กำลังตรวจ Keychain…"
-}
-
-priv fn refresh(mut s: State) {
-    let a = s.values.assistant
-    s.assistant.locked = a.source is .Custom && a.keyed && !a.base.is_empty()
-    s.assistant.base.set(s.values.assistant.base)
-    s.assistant.model.set(s.values.assistant.model)
-    s.assistant.hidden.set(s.values.assistant.hidden)
-    reset_key(mut s)
-}
-
-priv fn reset_key(mut s: State) {
-    s.assistant.turn += 1
-    s.assistant.kept = false
-    s.assistant.key = ui.TextField {}
-    s.assistant.note = ""
-    if s.section is .Assistant && s.values.assistant.on { queue_key(mut s, .Check) }
-}
-
-priv fn adjust(mut s: State, move m: Choice) {
-    match move m {
-        .Enable => { s.values.assistant.on = !s.values.assistant.on; reset_key(mut s) }
-        .Complete => s.values.assistant.completion = !s.values.assistant.completion
-        .Source(source) => {
-            if source == s.values.assistant.source { return }
-            s.values.assistant.source = source
-            s.values.assistant.model = ""
-            refresh(mut s)
+priv fn shares_key(list: Vec<Profile>, skip: u64, target: ai.provider.Provider) -> bool {
+    for j in 0..list.len() {
+        if j == skip { continue }
+        if (try list[j].provider()) is .Ok(other) {
+            if ai.provider.same_key(other, target) { return true }
         }
-        .Base(change) => {
-            if s.assistant.locked { return }
-            let _ = s.assistant.base.apply_change(change)
-            let a = s.values.assistant.clone()
-            a.base = s.assistant.base.value.trim().clone()
-            s.values.assistant.base = if (try a.provider()).is_ok() { a.base.clone() } else { "" }
-            reset_key(mut s)
-        }
-        .Model(change) => {
-            let _ = s.assistant.model.apply_change(change)
-            s.values.assistant.model = s.assistant.model.value.trim().clone()
-        }
-        .Hide(change) => {
-            let _ = s.assistant.hidden.apply_change(change)
-            s.values.assistant.hidden = s.assistant.hidden.value.clone()
-        }
-        .Responses => s.values.assistant.responses = !s.values.assistant.responses
-        .Keyed if s.assistant.locked => {}
-        .Keyed => { s.values.assistant.keyed = !s.values.assistant.keyed; reset_key(mut s) }
-        .Key(change) => { let _ = s.assistant.key.apply_change(change) }
-        .Keep => {
-            let field = std.mem.replace(mut s.assistant.key, ui.TextField {})
-            if !field.value.is_empty() { queue_key(mut s, .Keep(model.Secret.new(move field.value))) }
-        }
-        .Forget => { s.assistant.key = ui.TextField {}; queue_key(mut s, .Forget) }
     }
+    false
 }
