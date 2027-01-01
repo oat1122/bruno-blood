@@ -20,8 +20,16 @@ pub fn work(queue: std.sync.Channel<Work>, post: |move News| -> ())
     needs { ai.provider.Assistant, model.contract.Secrets, desktop.catalog.Catalog, ChatStore, std.sys.Clock, std.sys.Random } {
     let cache = ai.tools.Cache.new()
     let ids = std.uuid.Sequence {}
-    while (try queue.recv()) is .Ok(job) {
-        handle(move job, queue, mut cache, mut ids, post)
+    let pending: Option<Work> = .None
+    loop {
+        let job = match move pending.take() {
+            .Some(next) => move next
+            .None => {
+                let .Ok(next) = try queue.recv() else { break }
+                move next
+            }
+        }
+        pending = handle(move job, queue, mut cache, mut ids, post)
     }
 }
 
@@ -32,8 +40,8 @@ priv fn stamp(mut ids: std.uuid.Sequence) -> (u64, str) needs { std.sys.Clock, s
     (wall_ms, move talk_id)
 }
 
-priv fn handle(move job: Work, queue: std.sync.Channel<Work>, mut cache: ai.tools.Cache, mut ids: std.uuid.Sequence, post: |move News| -> ())
-    needs { ai.provider.Assistant, model.contract.Secrets, desktop.catalog.Catalog, ChatStore, std.sys.Clock, std.sys.Random } {
+priv fn side(move job: Work, post: |move News| -> ()) -> Option<Work>
+    needs { ai.provider.Assistant, model.contract.Secrets, ChatStore } {
     match move job {
         .Key(k) => {
             post(match try key(k) {
@@ -42,128 +50,154 @@ priv fn handle(move job: Work, queue: std.sync.Channel<Work>, mut cache: ai.tool
                 .Err(f) if f.kind is .KeyRefused => News.Key { turn: k.turn, kept: (try ai.provider.has_key(k.provider)).ok(), refused: f.detail.clone() }
                 .Err(_) => News.Key { turn: k.turn, kept: .None, refused: "" }
             })
+            .None
         }
-        .Probe(job) => {
-            let turn = job.turn
-            let profile_id = job.profile_id.clone()
-            let outcome = run_probe(job)
-            post(.Probe { turn, profile_id, outcome })
-        }
-        .LoadTalks { folder, path } => {
-            let list = ChatStore.list(folder.clone(), path.clone())
-            post(.Talks { folder, path, list })
-        }
+        .Probe(job) => { post(.Probe { turn: job.turn, profile_id: job.profile_id.clone(), outcome: run_probe(job) }); .None }
+        .LoadTalks { folder, path } => { let list = ChatStore.list(folder.clone(), path.clone()); post(.Talks { folder, path, list }); .None }
         .SaveTalk(talk) => {
-            if (try ChatStore.save(talk)) is .Err(_) {
-                post(.TalkError("บันทึกประวัติบทสนทนาในโฟลเดอร์ของแอปไม่ได้"))
-            }
+            if (try ChatStore.save(talk)) is .Err(_) { post(.TalkError("บันทึกประวัติบทสนทนาในโฟลเดอร์ของแอปไม่ได้")) }
+            .None
         }
         .RemoveTalk { id, folder, path } => {
-            if (try ChatStore.remove(id)) is .Err(_) {
-                post(.TalkError("ลบบทสนทนาที่บันทึกไว้ไม่ได้"))
-            }
+            if (try ChatStore.remove(id)) is .Err(_) { post(.TalkError("ลบบทสนทนาที่บันทึกไว้ไม่ได้")) }
             let list = ChatStore.list(folder.clone(), path.clone())
             post(.Talks { folder, path, list })
+            .None
         }
+        other => .Some(move other)
+    }
+}
+
+priv enum Wait { Approved(ai.provider.AskId), Ended, Deferred(Work) }
+
+priv fn wait_read(queue: std.sync.Channel<Work>, post: |move News| -> ()) -> Wait
+    needs { ai.provider.Assistant, model.contract.Secrets, ChatStore } {
+    while (try queue.recv()) is .Ok(job) {
+        let .Some(other) = move side(move job, post) else { continue }
+        return match move other { .Read(id) => .Approved(id), .Stop => .Ended, next => .Deferred(move next) }
+    }
+    .Ended
+}
+
+priv fn handle(move job: Work, queue: std.sync.Channel<Work>, mut cache: ai.tools.Cache, mut ids: std.uuid.Sequence, post: |move News| -> ()) -> Option<Work>
+    needs { ai.provider.Assistant, model.contract.Secrets, desktop.catalog.Catalog, ChatStore, std.sys.Clock, std.sys.Random } {
+    let .Some(job) = move side(move job, post) else { return .None }
+    match move job {
         .Begin { serial, plan } => {
             let input = plan.take()
             let source = std.mem.replace(mut input.context.input, .{ request: .{}, learned: [], heard: .None })
             input.context.input.request = source.request.clone()
             let .Ok(folders) = move desktop.catalog.Catalog.above(input.page.folder, input.page.path, model.Ids.new()) else {
                 post(.Answer { serial, event: .Problem("อ่านตัวแปรโฟลเดอร์ไม่ได้ ตรวจไฟล์แล้วลองใหม่") })
-                return
+                return .None
             }
             for folder in move folders {
                 source.layers.push(.{ level: .Folder, variables: move folder.defaults.pre_vars })
             }
             let s = ai.redact.Snapshot.new(input.page.folder, move source) catch { model.contract.SecretError { .. } => {
                 post(.Answer { serial, event: .Problem("เปิด Keychain ไม่ได้ ตรวจสิทธิ์แล้วลองใหม่") })
-                return
+                return .None
             } }
-            converse(.{ source: s, plan: input, queue }, mut cache, mut ids) { move event =>
-                post(.Answer { serial, event })
-            }
+            converse(.{ serial, source: s, plan: input, queue }, mut cache, mut ids, post)
         }
-        .Reset => cache = ai.tools.Cache.new()
-        .Read(id) => { ai.provider.Assistant.cancel(id); while ai.provider.Assistant.next(id).is_some() {} }
-        .Stop => {}
+        .Reset => { cache = ai.tools.Cache.new(); .None }
+        .Read(id) => { ai.provider.Assistant.cancel(id); while ai.provider.Assistant.next(id).is_some() {}; .None }
+        _ => .None
     }
 }
 
 @derive(Copy)
-priv struct Session { source: view ai.redact.Snapshot, plan: view Plan, queue: view std.sync.Channel<Work> }
+priv struct Session { serial: u64, source: view ai.redact.Snapshot, plan: view Plan, queue: view std.sync.Channel<Work> }
 
-priv fn converse(session: Session, mut cache: ai.tools.Cache, mut ids: std.uuid.Sequence, post: |move Event| -> ())
-    needs { ai.provider.Assistant, std.sys.Clock, std.sys.Random } {
+priv fn converse(session: Session, mut cache: ai.tools.Cache, mut ids: std.uuid.Sequence, post: |move News| -> ()) -> Option<Work>
+    needs { ai.provider.Assistant, model.contract.Secrets, ChatStore, std.sys.Clock, std.sys.Random } {
+    let serial = session.serial
     let plan = session.plan
     let s = session.source
-    if !plan.options.on { return }
-    let .Some(q) = move question(plan, s) else { post(.Problem("ตรวจที่อยู่ ชื่อโมเดล และข้อมูลที่ต้องซ่อน")); return }
+    if !plan.options.on { return .None }
+    let .Some(q) = move question(plan, s) else { post(.Answer { serial, event: .Problem("ตรวจที่อยู่ ชื่อโมเดล และข้อมูลที่ต้องซ่อน") }); return .None }
     if plan.mode is .Complete { return complete(session, mut cache, move q, post) }
     let v = ai.tools.View.new(s)
     let person = s.chat(plan.words).text().to_owned()
     loop {
-        post(.Preview { text: preview(q), question: q.clone(), person: move person })
+        post(.Answer { serial, event: .Preview { text: preview(q), question: q.clone(), person: move person } })
         person = ""
-        let .Ok(.Read(id)) = try session.queue.recv() else { return }
-        let .Some(reply) = move stream(.{ id, source: s }, { => std.perf.now_ns() }, post) else { return }
+        let id = match move wait_read(session.queue, post) {
+            .Approved(id) => id
+            .Ended => return .None
+            .Deferred(next) => return .Some(move next)
+        }
+        let .Some(reply) = move stream(.{ id, source: s }, { => std.perf.now_ns() }, { move event => post(.Answer { serial, event }) }) else { return .None }
         let text = s.chat(reply.text()).text().to_owned()
-        if !(plan.mode is .Chat) { return generate(session, text, post) }
+        if !(plan.mode is .Chat) { generate(session, text, post); return .None }
         if reply.calls().is_empty() {
             let (wall_ms, talk_id) = stamp(mut ids)
-            post(.Finished { text, edit: .None, wall_ms, talk_id })
-            return
+            post(.Answer { serial, event: .Finished { text, edit: .None, wall_ms, talk_id } })
+            return .None
         }
         if !text.is_empty() { q.turns.push(.Assistant(ai.provider.earlier(s.chat(text)))) }
         for call in reply.calls() {
             if v.remaining() == 0 { break }
             let result = ai.tools.run(.{ name: call.name.clone(), arguments: if call.damaged { "" } else { call.arguments.clone() } }, mut v)
             if result.proposal is .Some(p) {
-                if !p.was_read { post(.Problem("ขอให้ผู้ช่วยอ่านส่วนนี้ก่อนเสนอการแก้ไข")); return }
+                if !p.was_read { post(.Answer { serial, event: .Problem("ขอให้ผู้ช่วยอ่านส่วนนี้ก่อนเสนอการแก้ไข") }); return .None }
                 let edit = changed(session, tab(p.section), p.after)
-                if edit.is_none() { post(.Problem("ไม่มีข้อความใหม่ที่แสดงได้อย่างปลอดภัย")); return }
+                if edit.is_none() { post(.Answer { serial, event: .Problem("ไม่มีข้อความใหม่ที่แสดงได้อย่างปลอดภัย") }); return .None }
                 let (wall_ms, talk_id) = stamp(mut ids)
-                post(.Finished { text, edit, wall_ms, talk_id })
-                return
+                post(.Answer { serial, event: .Finished { text, edit, wall_ms, talk_id } })
+                return .None
             }
-            if result.text.text().is_empty() { post(.Problem("ปิดบังค่าลับไม่ได้ จึงไม่ส่งต่อ")); return }
+            if result.text.text().is_empty() { post(.Answer { serial, event: .Problem("ปิดบังค่าลับไม่ได้ จึงไม่ส่งต่อ") }); return .None }
             // A provider reply may contain raw arguments. Only cleared results go back as data.
             q.turns.push(.Person(move result.text))
         }
-        if v.remaining() == 0 { post(.Problem("ครบ 8 เครื่องมือแล้ว ลองถามให้เจาะจงขึ้น")); return }
+        if v.remaining() == 0 { post(.Answer { serial, event: .Problem("ครบ 8 เครื่องมือแล้ว ลองถามให้เจาะจงขึ้น") }); return .None }
     }
 }
 
-priv fn generate(session: Session, text: str, post: |move Event| -> ()) {
+priv fn generate(session: Session, text: str, post: |move News| -> ()) {
+    let serial = session.serial
     let mode = session.plan.mode
     let target = if mode is .Body { desktop.request.http.Tab.Body } else { tab(section(mode)) }
     match move ai.tools.generated(text) {
-        .Declined(reason) => post(.Finished { text: reason, edit: .None })
+        .Declined(reason) => post(.Answer { serial, event: .Finished { text: reason, edit: .None } })
         .File(file) => {
             let edit = changed(session, target, file)
-            if edit.is_none() { post(.Problem("ตรวจส่วนที่เลือก ต้องมีข้อความใหม่ที่แสดงได้อย่างปลอดภัย")); return }
-            post(.Finished { text: "", edit })
+            if edit.is_none() { post(.Answer { serial, event: .Problem("ตรวจส่วนที่เลือก ต้องมีข้อความใหม่ที่แสดงได้อย่างปลอดภัย") }); return }
+            post(.Answer { serial, event: .Finished { text: "", edit } })
         }
     }
 }
 
-priv fn complete(session: Session, mut cache: ai.tools.Cache, move q: ai.provider.Question, post: |move Event| -> ()) needs { ai.provider.Assistant } {
+priv fn complete(session: Session, mut cache: ai.tools.Cache, move q: ai.provider.Question, post: |move News| -> ()) -> Option<Work>
+    needs { ai.provider.Assistant, model.contract.Secrets, ChatStore } {
+    let serial = session.serial
     let plan = session.plan
-    let .Some(cursor) = plan.context.cursor else { return }
+    let .Some(cursor) = plan.context.cursor else { return .None }
     let s = session.source
     let typing = ai.tools.Typing { model: q.model.clone(), section: plan.context.section, cursor: cursor.clone(), now: std.perf.now_ns() / 1000000 }
     match move cache.begin(s, typing) {
-        .Hit(text) => post(.Ghost(s.chat(text).text().to_owned()))
+        .Hit(text) => { post(.Answer { serial, event: .Ghost(s.chat(text).text().to_owned()) }); .None }
         .Send { id, prompt } => {
             q.turns.push(.Person(move prompt))
-            post(.Preview { text: preview(q), question: move q, person: "" })
+            post(.Answer { serial, event: .Preview { text: preview(q), question: move q, person: "" } })
             let result: Option<str> = .None
-            if (try session.queue.recv()) is .Ok(.Read(ask)) {
-                if stream(.{ id: ask, source: s }, { => std.perf.now_ns() }, post) is .Some(reply) { result = .Some(s.chat(reply.text()).text().to_owned()) }
+            let deferred: Option<Work> = .None
+            let approved = false
+            match move wait_read(session.queue, post) {
+                .Approved(ask) => {
+                    approved = true
+                    if stream(.{ id: ask, source: s }, { => std.perf.now_ns() }, { move event => post(.Answer { serial, event }) }) is .Some(reply) {
+                        result = .Some(s.chat(reply.text()).text().to_owned())
+                    }
+                }
+                .Ended => {}
+                .Deferred(next) => deferred = .Some(move next)
             }
             let text = cache.finish(.{ id, text: move result, now: std.perf.now_ns() / 1000000 })
-            post(.Ghost(s.chat(text).text().to_owned()))
+            if approved { post(.Answer { serial, event: .Ghost(s.chat(text).text().to_owned()) }) }
+            move deferred
         }
-        _ => post(.Problem("วางเคอร์เซอร์หลังโค้ดอย่างน้อย 3 ตัวอักษร"))
+        _ => { post(.Answer { serial, event: .Problem("วางเคอร์เซอร์หลังโค้ดอย่างน้อย 3 ตัวอักษร") }); .None }
     }
 }
