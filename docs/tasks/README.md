@@ -43,6 +43,11 @@
 | [smallr](review/smallr.md) | การแก้เล็ก ๆ 3 จุด | ยังไม่ตรวจ |
 | ไม่มีใบ: [after](notes/after.md), [viewer](notes/viewer.md), [netgaps](notes/netgaps.md) | รันพร้อมกันแบบรู้ว่าใครรอใคร, หน้าผลลัพธ์, ช่องว่างของเครือข่าย | ยังไม่ตรวจ |
 
+## branch อื่นที่เก็บไว้อ่าน
+
+- `feat/s1-a` ถึง `feat/s8`: โค้ดทดลองที่ใบงานอ้างถึง
+- `archive/leftovers`: เทสต์ที่ผู้ตรวจเขียนค้างไว้และยังไม่ได้ commit · `archive/reference-generators`: สคริปต์ที่เก็บคำตอบอ้างอิงจาก Bruno
+
 ## ก่อนส่งมอบ
 
 1. วัดความเร็วของ D20 ก่อนและหลัง (คำสั่งท้าย [after](notes/after.md)) · แผน 30,000 request ครั้งแรกใช้ 22.6 ms เกินเป้า 20 ms

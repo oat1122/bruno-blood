@@ -19,11 +19,11 @@ if [ ! -d /content/bruno/packages ]; then
     git -C /content/bruno checkout -q FETCH_HEAD
 fi
 [ -d /content/blood-src/pkg ] || git clone -q --depth 1 --branch v$version https://github.com/anomalyco/blood.git /content/blood-src
-cat >/content/job.sh <<'JOB'
+cat >/content/job.new <<'JOB'
 #!/bin/bash
 # job.sh <ชื่อ worktree> <เลขงาน> <คำสั่งของ blood …>
 name=$1 id=$2; shift 2
-export PATH=$HOME/.blood/bin:$PATH BLOOD_JOBS=3 BLOOD_CACHE_DIR=/content/cache
+export PATH=$HOME/.blood/bin:$PATH BLOOD_JOBS=2 BLOOD_CACHE_DIR=/content/cache
 log=/content/log/$id.txt
 exec 8>/content/in/$name.lock; flock 8
 mkdir -p /content/stage/$name /content/w/$name
@@ -32,7 +32,7 @@ tar xzf /content/in/$name.tgz -C $new && rsync -rlpc --delete --exclude=/build -
 cd /content/w/$name || exit 1
 mkdir -p build; ln -sfn /content/bruno build/original; ln -sfn /content/blood-src build/blood
 while :; do
-    for slot in 1 2 3; do
+    for slot in 1 2 3 4 5; do
         flock -n -E 99 /content/slot$slot blood "$@" >$log 2>&1; code=$?
         [ $code -ne 99 ] && break 2
     done
@@ -40,5 +40,5 @@ while :; do
 done
 echo $code >/content/log/$id.rc.new; mv /content/log/$id.rc.new /content/log/$id.rc
 JOB
-chmod +x /content/job.sh
+chmod +x /content/job.new; mv /content/job.new /content/job.sh
 "$HOME/.blood/bin/blood" --version
