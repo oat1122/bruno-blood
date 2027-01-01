@@ -9,12 +9,12 @@
 
 | ลำดับ | ใบงาน | เรื่อง | สถานะ |
 |---|---|---|---|
-| 1 | [scratch](scratch.md) · [บันทึกการออกแบบ](notes/scratch.md) | request ที่ยังไม่มีที่เก็บ และตัวอย่างในหน้าเริ่มต้น | ยังไม่เริ่ม |
-| 2 | [tables](tables.md) | ตาราง ช่องกรอก และไฟล์ของ request | ยังไม่เริ่ม |
-| 3 | [tree](tree.md) | คัดลอก เลือกหลายแถว และลากข้าม collection | ยังไม่เริ่ม |
-| 4 | [envs](envs.md) | หน้า environment และไฟล์ `.env` | ยังไม่เริ่ม |
-| 5 | [signin](signin.md) | token, auth ที่รับมาจากโฟลเดอร์ และ certificate | ยังไม่เริ่ม |
-| 6 | [closing](closing.md) | ปิดแท็บ บันทึกอัตโนมัติ และเส้นแบ่งหน้าจอ | ยังไม่เริ่ม |
+| 1 | [scratch](scratch.md) · [บันทึกการออกแบบ](notes/scratch.md) | request ที่ยังไม่มีที่เก็บ และตัวอย่างในหน้าเริ่มต้น | เขียนแล้ว รอตรวจ |
+| 2 | [tables](tables.md) | ตาราง ช่องกรอก และไฟล์ของ request | กำลังเขียน |
+| 3 | [tree](tree.md) | คัดลอก เลือกหลายแถว และลากข้าม collection | กำลังเขียน |
+| 4 | [envs](envs.md) | หน้า environment และไฟล์ `.env` | กำลังเขียน |
+| 5 | [signin](signin.md) | token, auth ที่รับมาจากโฟลเดอร์ และ certificate | กำลังเขียน |
+| 6 | [closing](closing.md) | ปิดแท็บ บันทึกอัตโนมัติ และเส้นแบ่งหน้าจอ | กำลังเขียน |
 | 7 | [spaces](spaces.md) | workspace หลายอัน และค้นหาข้าม collection | ยังไม่เริ่ม |
 | 8 | [writing](writing.md) | ช่องแก้โค้ด | ยังไม่เริ่ม |
 | 9 | [runs](runs.md) | หน้ารันทั้งชุดและ tag · แสดงเหตุที่ request ต้องรอด้วย (`runner.batch.outlook`, `Event.Waiting`) | ยังไม่เริ่ม |
