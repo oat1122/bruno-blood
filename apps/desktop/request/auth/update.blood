@@ -78,7 +78,27 @@ priv fn write_oauth(mut a: model.Auth, key: Field, value: Value) {
 }
 
 /// Remask on leaving a form, keeping typed drafts separate by mode.
-pub fn hide(mut s: State) { s.shown = .None }
+pub fn hide(mut s: State) {
+    s.shown = .None
+    s.moving = .None
+    s.var_error = ""
+}
+
+/// Replaces the moved sensitive field with `{{name}}` and drops old secret undo history.
+pub fn applied_move(mut s: State, mut a: model.Auth, name: str) -> bool {
+    let .Some(key) = std.mem.take(mut s.moving) else { return false }
+    s.var_error = ""
+    s.shown = .None
+    s.naming = .None
+    if key.mode != a.mode { return false }
+    let ref_text = "{{$name}}"
+    let end = ref_text.len()
+    let f = ui.TextField { value: ref_text.clone(), selection: .{ anchor: end, caret: end } }
+    let _ = s.originals.remove(key)
+    s.fields.insert(key, move f)
+    write(mut a, key.field, Value { text: ref_text })
+    true
+}
 
 /// The typed secrets of `a` are in the Keychain now. Where one took the place of the old one, undo must not say that the
 /// old one is back. That goes for every way to sign in, also those not in use.
@@ -106,48 +126,102 @@ pub fn replaced(mut s: State, old: Vec<collection.format.NewSecret>) {
 
 /// Update the model in place and return whether it changed.
 pub fn on(mut s: State, mut a: model.Auth, move msg: Msg) -> bool {
-    let key = match msg { .Edit { key, .. } | .Reveal(key) | .Clear(key) | .Cycle(key) => key }
-    if key.mode != a.mode { return false }
+    on_action(mut s, mut a, move msg) is .Changed
+}
+
+/// Update the model and return any shell-level action (moving a secret or permanent dismissal).
+pub fn on_action(mut s: State, mut a: model.Auth, move msg: Msg) -> Action {
     match move msg {
-        .Reveal(_) => {
-            s.shown = if s.shown == .Some(key) { .None } else { .Some(key) }
-            false
+        .DismissWarning => {
+            s.moving = .None
+            s.var_error = ""
+            return .DismissWarning
         }
-        .Clear(_) => {
-            let _ = s.fields.remove(key)
-            let _ = s.originals.remove(key)
-            write(mut a, key.field, Value { text: "" })
-            hide(mut s)
-            true
+        .CancelMove => {
+            s.moving = .None
+            s.var_error = ""
+            return .None
         }
-        .Cycle(_) => {
-            hide(mut s)
-            if key.field is .KeyFile {
-                let _ = s.originals.remove(Key { mode: a.mode, field: .PrivateKey })
-                let _ = s.fields.remove(Key { mode: a.mode, field: .PrivateKey })
-                let next = std.mem.take(mut s.previous) ?? (if a.oauth1.private_key is .File(_) { model.PrivateKey.Text(.Plain("")) } else { model.PrivateKey.File("") })
-                s.previous = .Some(move a.oauth1.private_key)
-                a.oauth1.private_key = move next
-            } else { cycle(mut a, key.field) }
-            true
+        .MoveName(change) => {
+            let _ = s.var_name.apply_change(change)
+            s.var_error = ""
+            return .None
         }
-        .Edit { change, .. } => {
-            let .Some(item) = entries(a).find({ item => item.field == key.field }) else { return false }
-            if !s.fields.contains(key) && item.original is .Some(original) {
-                s.originals.insert(key, original.clone())
+        .StartMove { key, suggested } => {
+            if key.mode != a.mode { return .None }
+            let end = suggested.len()
+            s.moving = .Some(key)
+            s.var_name = ui.TextField { value: suggested, selection: .{ anchor: 0, caret: end } }
+            s.var_error = ""
+            return .None
+        }
+        .ConfirmMove(key) => {
+            if key.mode != a.mode { return .None }
+            let name = s.var_name.value.trim().clone()
+            if !valid_var_name(name) {
+                s.var_error = "ชื่อตัวแปรใช้ได้เฉพาะ A–Z, a–z, 0–9, _, -, ."
+                return .None
             }
-            let f = s.fields.remove(key) ?? ui.TextField { value: item.text.clone() }
-            let before = f.value.clone()
-            let changed = f.apply_change(change) is .Changed
-            if changed {
-                s.naming = if widget.input.is_naming(s.naming == .Some(key), before, change, f.value) { .Some(key) } else { .None }
-                let first = change.operation is .Undo && f.undo_stack.entries.is_empty() && f.value.is_empty()
-                let original: Option<model.Sensitive> = if first { s.originals.get_cloned(key) } else { .None }
-                if !first && f.value.is_empty() { let _ = s.originals.remove(key) }
-                write(mut a, key.field, Value { text: f.value.clone(), original })
+            let .Some(item) = entries(a).find({ item => item.field == key.field }) else { return .None }
+            let text = current_text(s, key, item)
+            let trimmed = text.trim()
+            if trimmed.is_empty() { return .None }
+            s.moving = .Some(key)
+            s.var_error = ""
+            if widget.editor.core.tint.name_end(trimmed, 0) == .Some(trimmed.len()) {
+                let old_var = std.text.trim_view(trimmed[2..trimmed.len() - 2]).to_owned()
+                return .MoveSecret { name, value: model.Secret.new(""), existing: .Some(old_var) }
             }
-            s.fields.insert(key, move f)
-            changed
+            return .MoveSecret { name, value: model.Secret.new(text), existing: .None }
+        }
+        other => {
+            let key = match other { .Edit { key, .. } | .Reveal(key) | .Clear(key) | .Cycle(key) => key, _ => return .None }
+            if key.mode != a.mode { return .None }
+            match move other {
+                .Reveal(_) => {
+                    s.shown = if s.shown == .Some(key) { .None } else { .Some(key) }
+                    .None
+                }
+                .Clear(_) => {
+                    let _ = s.fields.remove(key)
+                    let _ = s.originals.remove(key)
+                    if s.moving == .Some(key) { s.moving = .None; s.var_error = "" }
+                    write(mut a, key.field, Value { text: "" })
+                    hide(mut s)
+                    .Changed
+                }
+                .Cycle(_) => {
+                    hide(mut s)
+                    if key.field is .KeyFile {
+                        let _ = s.originals.remove(Key { mode: a.mode, field: .PrivateKey })
+                        let _ = s.fields.remove(Key { mode: a.mode, field: .PrivateKey })
+                        let next = std.mem.take(mut s.previous) ?? (if a.oauth1.private_key is .File(_) { model.PrivateKey.Text(.Plain("")) } else { model.PrivateKey.File("") })
+                        s.previous = .Some(move a.oauth1.private_key)
+                        a.oauth1.private_key = move next
+                    } else { cycle(mut a, key.field) }
+                    .Changed
+                }
+                .Edit { change, .. } => {
+                    let .Some(item) = entries(a).find({ item => item.field == key.field }) else { return .None }
+                    if !s.fields.contains(key) && item.original is .Some(original) {
+                        s.originals.insert(key, original.clone())
+                    }
+                    let f = s.fields.remove(key) ?? ui.TextField { value: item.text.clone() }
+                    let before = f.value.clone()
+                    let changed = f.apply_change(change) is .Changed
+                    if changed {
+                        s.naming = if widget.input.is_naming(s.naming == .Some(key), before, change, f.value) { .Some(key) } else { .None }
+                        let first = change.operation is .Undo && f.undo_stack.entries.is_empty() && f.value.is_empty()
+                        let original: Option<model.Sensitive> = if first { s.originals.get_cloned(key) } else { .None }
+                        if !first && f.value.is_empty() { let _ = s.originals.remove(key) }
+                        if f.value.trim().is_empty() && s.moving == .Some(key) { s.moving = .None; s.var_error = "" }
+                        write(mut a, key.field, Value { text: f.value.clone(), original })
+                    }
+                    s.fields.insert(key, move f)
+                    if changed { .Changed } else { .None }
+                }
+                _ => .None
+            }
         }
     }
 }

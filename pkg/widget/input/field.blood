@@ -9,8 +9,17 @@ pub struct Field {
     secret: bool = false
     /// See `is_naming`.
     naming: bool = false
+    /// Shows the secret text unmasked when the caller toggled reveal.
+    revealed: bool = false
+    /// Draws an inline eye button beside the input when `secret` is true.
+    reveal_eye: bool = false
+    /// Keeps line breaks on paste and `⌥Return`, rendered with `NEWLINE` markers.
+    allow_newlines: bool = false
     position: Position = Position {}
 }
+
+/// Events emitted by `line`: text edits, `⌥Return`, and secret reveal toggle.
+pub enum Msg { Change(ui.FieldChange), AltEnter, Reveal }
 
 /// The active field's native horizontal scroll and marked-text status.
 @derive(Copy, Eq)
@@ -56,23 +65,6 @@ pub fn ink(t: widget.theme.Theme, text: str, names: [str]) -> ui.Color {
     t.sand
 }
 
-priv fn runs<M>(mut v: ui.View<M>, t: widget.theme.Theme, text: str, names: [str], spec: Field, dx: f32) {
-    let spans: Vec<widget.editor.core.tint.Span> = []
-    widget.editor.core.tint.with_names(text, 0, text.len(), .Plain, mut spans)
-    let x = t.sm+dx
-    for span in spans {
-        if dx == 0.0 && x >= spec.width { break }
-        let piece = text[span.start..span.end]
-        let width = v.measure_text(piece, t.mono())
-        if x+width < 0.0 { x += width; continue }
-        let color = if span.tone is .Variable { ink(t, piece, names) } else { t.bone }
-        let _ = v.paint_text(piece, ui.PaintText {
-            at: ui.Rect.new(x, (t.row-28.0)*0.5, width+3.0, 28.0), color, font: t.mono()
-        })
-        x += width
-    }
-}
-
 /// Whether to hide the text of a secret. Only `{{name}}` alone says where a secret is and is none itself. `naming` when
 /// the text is the beginning of one, from `is_naming`.
 pub fn masks(secret: bool, text: str, naming: bool) -> bool {
@@ -95,19 +87,78 @@ priv fn begins_name(text: str) -> bool {
     at == text.len() || text[at..] == "}" || text[at..] == "}}"
 }
 
-/// Single line with resolved and unresolved variables, or a grapheme-masked secret.
-pub fn field<M>(mut v: ui.View<M>, t: widget.theme.Theme, spec: Field, f: ui.TextField, names: [str], send: |move ui.FieldChange| -> M) {
-    v.stack(spec.key, ui.Box { h: .Fixed(t.row), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
-        let item = widget.control.Field { key: "text", label: spec.label.clone(), placeholder: spec.hint.clone(), secret: masks(spec.secret, f.value, spec.naming) }
+/// Applies `msg` to `f` and returns whether the value changed.
+pub fn apply_msg(mut f: ui.TextField, move msg: Msg, allow_newlines: bool) -> bool {
+    match move msg {
+        .Change(change) => apply_change(mut f, change, allow_newlines) is .Changed
+        .AltEnter if allow_newlines => insert_newline(mut f)
+        _ => false
+    }
+}
+
+priv fn stack_input<M>(mut v: ui.View<M>, t: widget.theme.Theme, key: str, spec: Field, f: ui.TextField, names: [str], move alt: Option<M>, send: |move ui.FieldChange| -> M) {
+    v.stack(key, ui.Box { h: .Fixed(t.row), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        let hidden = masks(spec.secret && !spec.revealed, f.value, spec.naming)
         let active = spec.position.id == v.scope_id().child("text")
-        if item.secret || !f.value.contains("{{") || (active && spec.position.composing) {
-            widget.control.field(mut v, t, item, f) { move edit => send(move edit) }
+        let has_nl = (spec.allow_newlines || f.value.len() < 4096) && f.value.contains("\n")
+        let needs_ink = !hidden && (f.value.contains("{{") || has_nl) && !(active && spec.position.composing)
+        let ink_color = if f.value.is_empty() { t.ash } else if needs_ink { ui.Color.clear() } else { t.bone }
+        let style = v.style(ui.Style {
+            bg: .Some(t.panel), border_w: 1.0, border: .Some(t.line), hover_border: .Some(t.dim)
+            pressed_border: .Some(t.flare), focus_for: v.scope_id().child("text")
+            color: .Some(ink_color), caret_ink: .Some(t.flare)
+            pad: ui.Insets.xy(t.sm, 0.0), font: t.mono(), corners: .Sharp
+        })
+        let fspec = ui.FieldSpec { style, h: .Fixed(t.row) }
+        if hidden {
+            let display = mask_field(f)
+            v.text_field("text", spec.hint.clone(), display, fspec) { move edit =>
+                let mapped = move edit
+                mapped.selection.anchor = mask_offset(f.value, mapped.selection.anchor)
+                mapped.selection.caret = mask_offset(f.value, mapped.selection.caret)
+                send(move mapped)
+            }
+            v.on_input_masked(ui.InputMask.of(.Composing)) { move _ev => .Take }
+        } else if has_nl {
+            let display = marked(f)
+            v.text_field("text", spec.hint.clone(), display, fspec) { move edit =>
+                let mapped = move edit
+                mapped.selection.anchor = real_offset(f.value, mapped.selection.anchor)
+                mapped.selection.caret = real_offset(f.value, mapped.selection.caret)
+                send(move mapped)
+            }
         } else {
-            let clear = widget.theme.Theme { bone: ui.Color.clear(), ..t.clone() }
-            widget.control.field(mut v, clear, item, f) { move edit => send(move edit) }
+            v.text_field("text", spec.hint.clone(), f, fspec) { move edit => send(move edit) }
+        }
+        v.describe_label(spec.label)
+        match move alt {
+            .Some(on_alt) => v.on_key(.Enter, ui.Mods { opt: true }, move on_alt)
+            .None => {}
+        }
+        if needs_ink {
             let dx = if active { spec.position.dx } else { 0.0f32 }
-            v.row("ink", ui.Box.fill()) { mut v => runs(mut v, t, f.value, names, spec, dx) }
+            let room = if spec.reveal_eye && spec.secret { std.num.max(0.0, spec.width - 30.0) } else { spec.width }
+            v.row("ink", ui.Box.fill()) { mut v => paint_runs(mut v, t, f.value, names, room, dx) }
             v.decorative()
         }
+    }
+}
+
+/// Single line with resolved and unresolved variables, newline markers, or a grapheme-masked secret.
+pub fn field<M>(mut v: ui.View<M>, t: widget.theme.Theme, spec: Field, f: ui.TextField, names: [str], send: |move ui.FieldChange| -> M) {
+    let none: Option<M> = .None
+    stack_input(mut v, t, spec.key.clone(), spec, f, names, move none) { move edit => send(move edit) }
+}
+
+/// General single-line input with `⌥Return`, newline markers, variable ink and optional per-secret eye.
+pub fn line<M>(mut v: ui.View<M>, t: widget.theme.Theme, spec: Field, f: ui.TextField, names: [str], send: |move Msg| -> M) {
+    let alt: Option<M> = .Some(send(.AltEnter))
+    if !spec.reveal_eye {
+        stack_input(mut v, t, spec.key.clone(), spec, f, names, move alt) { move edit => send(.Change(move edit)) }
+        return
+    }
+    v.row(spec.key.clone(), ui.Box { h: .Fixed(t.row), gap: t.xs, align: .Center }) { mut v =>
+        stack_input(mut v, t, "box", spec, f, names, move alt) { move edit => send(.Change(move edit)) }
+        if spec.secret { eye_button(mut v, t, "eye", spec.revealed, send(.Reveal)) }
     }
 }

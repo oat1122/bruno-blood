@@ -7,20 +7,53 @@ pub struct Row {
     name: str = ""
     value: str = ""
     kind: str = ""
+    /// Optional third text value (e.g. Content-Type of a multipart part).
+    extra: str = ""
+    description: str = ""
+    /// Inline error or missing-file warning shown beside the row.
+    error: str = ""
+    /// File paths shown as removable chips (Multipart files or File body).
+    files: Vec<str> = []
+    /// Subset of `files` known to be missing on disk.
+    missing: Vec<str> = []
+    /// Show a file-picker button on this row.
+    browse: bool = false
     secret: bool = false
+    /// Secret lives only in the Keychain and cannot be revealed on screen.
+    locked: bool = false
     /// The value before the row became secret, for when it stops being one.
     readable: str = ""
     /// Stands in the value cell while that is empty.
     hint: str = ""
 }
 
-/// The keyboard navigates between these two cells.
-@derive(Copy, Eq)
-pub enum Column { Name, Value }
+/// Editable cells in one row.
+@derive(Copy, Eq, Show)
+pub enum Column { Name, Value, Description, Extra }
 
 /// What can be changed: only values, whole rows, or the rows as text too.
 @derive(Copy, Eq)
 pub enum Edits { Values, Rows, Text }
+
+/// Visual sort order; never reorders `State.rows` (file order).
+@derive(Copy, Eq, Show)
+pub enum SortDir { None, Asc, Desc }
+
+@derive(Copy, Eq)
+pub struct Sort { col: Column = .Name, dir: SortDir = .None }
+
+/// Proportional column splits kept while the app is open; 0 uses defaults.
+@derive(Copy, Eq)
+pub struct Widths { name: f32 = 0.0, value: f32 = 0.0 }
+
+@derive(Copy, Eq)
+priv struct Expanded { id: u64, col: Column }
+
+@derive(Copy, Eq)
+priv struct Drag { id: u64, start_y: f32, over: u64, active: bool = false }
+
+@derive(Copy, Eq)
+priv struct Resize { edge: u8, start_x: f32, start: Widths, span: f32 }
 
 /// Events identify rows independently of scroll position and order.
 pub enum Msg {
@@ -32,6 +65,24 @@ pub enum Msg {
     Edit { id: u64, col: Column, change: ui.FieldChange }
     Navigate { id: u64, col: Column, key: ui.KeyIn, root: ui.Id, height: f32, reverse: bool }
     Scroll { dy: f32, height: f32 }
+    Sort(Column)
+    ClearSort
+    ToggleDescription
+    DragStart { id: u64, y: f32 }
+    DragMove { y: f32, height: f32 }
+    DragEnd { y: f32, height: f32 }
+    DragCancel
+    ResizeStart { edge: u8, x: f32, span: f32 }
+    ResizeMove(f32)
+    ResizeEnd
+    ResizeCancel
+    ResizeNudge { edge: u8, delta: f32, span: f32 }
+    ResizeReset
+    Expand { id: u64, col: Column }
+    Collapse
+    Reveal(u64)
+    Browse(u64)
+    RemoveFile { id: u64, path: str }
     Bulk
     Apply
     Cancel
@@ -44,6 +95,11 @@ pub struct State {
     offset: f32 = 0.0
     bulk: bool = false
     edits: Edits = .Rows
+    sort: Sort = Sort {}
+    widths: Widths = Widths {}
+    describe: bool = false
+    /// Known variable names for highlighting in the expanded cell editor.
+    known: Vec<str> = []
     priv scope: ui.Id = ui.Id.none()
     priv text: widget.editor.core.State = widget.editor.core.State.new("")
     /// The rows when the text was opened.
@@ -60,6 +116,15 @@ pub struct State {
     priv field: ui.TextField = ui.TextField {}
     /// The secret in the field is the beginning of a name so far.
     priv naming: bool = false
+    priv drag: Option<Drag> = .None
+    priv resize: Option<Resize> = .None
+    priv expanded: Option<Expanded> = .None
+    /// Last undo/redo key sent into the expanded editor (`false` = undo, `true` = redo).
+    priv expand_undo: Option<bool> = .None
+    priv revealed: Option<u64> = .None
+    /// File-chip row whose raw path field currently owns focus for direct keyboard editing.
+    priv focused_cell: Option<Expanded> = .None
+    priv warn_color: ui.Color = ui.Color.from_rgb(0xD1BC8C, 1.0)
 }
 
 /// Visible data and action bar share the supplied height.
@@ -69,16 +134,26 @@ pub struct Layout {
     names: [str] = []
     name: str = "Name"
     value: str = "Value"
+    /// Optional column label for `Row.extra` (e.g. "Content-Type").
+    extra: str = ""
+    /// Whether this table supports the editable description column.
+    can_describe: bool = true
+    /// Place file chips in the Name column (File body) instead of Value (Multipart).
+    file_in_name: bool = false
+    /// Optional toolbar button label for browsing files (sends `Msg.Browse(0)`).
+    browse_label: str = ""
 }
 
 priv const PITCH: f32 = 36.0
-priv const BAR: f32 = 40.0
+priv const BAR: f32 = 36.0
+priv const HEAD: f32 = 26.0
+priv const TOP: f32 = BAR + HEAD
 
 priv fn offset(s: State, height: f32) -> f32 {
     std.num.clamp(s.offset, 0.0, std.num.max(0.0, s.rows.len().to_f32()*PITCH-height))
 }
 
-/// Range of rows intersecting the grid area, excluding the action bar.
+/// Range of rows intersecting the grid area, excluding toolbar and column headers.
 pub fn visible(s: State, height: f32) -> ui.ListAt {
     let y = offset(s, height)
     let first = (y/PITCH).to_u64()
@@ -87,10 +162,21 @@ pub fn visible(s: State, height: f32) -> ui.ListAt {
     ui.ListAt { first, end, anchor: first, top, sticky: .None, count: s.rows.len() }
 }
 
-priv fn key(col: Column) -> str { if col is .Name { "name" } else { "value" } }
+priv fn key(col: Column) -> str {
+    match col { .Name => "name", .Value => "value", .Description => "description", .Extra => "extra" }
+}
 
 priv fn cell(row: Row, col: Column) -> view str from { row } {
-    if col is .Name { row.name } else { row.value }
+    match col { .Name => row.name, .Value => row.value, .Description => row.description, .Extra => row.extra }
+}
+
+priv fn set_cell(mut row: Row, col: Column, move value: str) {
+    match col {
+        .Name => row.name = move value
+        .Value => row.value = move value
+        .Description => row.description = move value
+        .Extra => row.extra = move value
+    }
 }
 
 priv fn initial_field(row: Row, col: Column) -> ui.TextField {
@@ -102,10 +188,17 @@ priv fn initial_field(row: Row, col: Column) -> ui.TextField {
 /// Start a grid with no selected cell or scroll offset.
 pub fn State.new() -> State { State {} }
 
+/// Whether a single-cell expanded multiline editor is open.
+pub fn State.is_expanded(s: State) -> bool { s.expanded.is_some() }
+
+/// Whether the display is currently sorted differently from file order.
+pub fn State.is_sorted(s: State) -> bool { !(s.sort.dir is .None) }
+
 /// Drop the text history when a type change crosses a masking boundary.
 pub fn State.end_edit(mut s: State) {
     s.editing = 0
     s.naming = false
+    s.revealed = .None
     s.field = ui.TextField {}
 }
 
@@ -114,3 +207,23 @@ pub fn State.forget(mut s: State, id: u64) { if s.editing == id && s.col is .Val
 
 /// Stable focus target for a row's type picker in the last settled scope.
 pub fn State.kind_id(s: State, id: u64) -> ui.Id { s.scope.child("rows").child("$id").child("kind") }
+
+/// Focus target of the expanded cell editor when open, for `widget.assist`.
+pub fn State.expanded_focus_id(s: State, scope: ui.Id) -> Option<ui.Id> {
+    if s.expanded.is_some() { .Some(widget.editor.core.focus_id(expand_scope(scope))) } else { .None }
+}
+
+/// Read-only view of the expanded cell editor when open, for `widget.assist`.
+pub fn State.expanded_editor(s: State) -> Option<view widget.editor.core.State> from { s } {
+    if s.expanded.is_some() { .Some(s.text) } else { .None }
+}
+
+/// Replaces bytes `from..to` in the open expanded cell editor as one undo step.
+pub fn State.complete_expanded(mut s: State, from: u64, to: u64, with: str) -> bool {
+    let .Some(exp) = s.expanded else { return false }
+    let before = s.text.text()
+    let next = "${before[..from]}$with${before[to..]}"
+    s.text.set_text(next.clone())
+    s.text.select(from + with.len(), from + with.len())
+    sync_expanded_value(mut s, exp, move next)
+}
