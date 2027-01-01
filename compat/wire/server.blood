@@ -1,0 +1,136 @@
+namespace wire
+
+/// Shared capture buffer and shutdown flag for the dual-port raw TCP servers.
+priv struct Capture {
+    hops: std.sync.Mutex<Vec<Vec<u8>>>
+    primary_port: u16
+    other_port: u16
+    over: std.sync.Atomic<bool>
+}
+
+priv fn nap(ms: i64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.Duration { ns: ms * 1_000_000 })
+}
+
+priv fn find_chunked_end(data: [u8], body_start: u64) -> Option<u64> {
+    let pos = body_start
+    while pos < data.len {
+        let line_end = std.bytes.find(data, pos, data.len, "\r\n")
+        if line_end == data.len { return .None }
+        let semi = std.bytes.find_byte(data, pos, line_end, 59)
+        let size_slice = std.bytes.trim_ascii(data[pos..semi])
+        let cur: u64 = 0
+        let size = std.bytes.parse_u64(size_slice, 16, mut cur) ?? return .None
+        if cur != size_slice.len { return .None }
+        pos = line_end + 2
+        if size == 0 {
+            if data.len < pos + 2 { return .None }
+            if data[pos] == 13 && data[pos + 1] == 10 { return .Some(pos + 2) }
+            let trailer_end = std.bytes.find(data, pos, data.len, "\r\n\r\n")
+            if trailer_end == data.len { return .None }
+            return .Some(trailer_end + 4)
+        }
+        if data.len < pos + size + 2 { return .None }
+        pos += size + 2
+    }
+    .None
+}
+
+priv fn complete_length(data: [u8]) -> Option<u64> {
+    let head_end = std.bytes.find(data, 0, data.len, "\r\n\r\n")
+    if head_end == data.len { return .None }
+    let chunked = false
+    let content_length: u64 = 0
+    let at = std.bytes.find(data, 0, head_end, "\r\n")
+    if at < head_end { at += 2 }
+    while at < head_end {
+        let end = std.bytes.find(data, at, head_end, "\r\n")
+        let line = data[at..end]
+        at = if end < head_end { end + 2 } else { head_end }
+        let colon = std.bytes.find_byte(line, 0, line.len, 58)
+        if colon == line.len { continue }
+        let name = std.bytes.trim_ascii(line[..colon])
+        let val = std.bytes.trim_ascii(line[colon + 1..])
+        if std.bytes.eq_ignore_ascii_case(name, 0, name.len, "transfer-encoding") {
+            let lower = std.text.ascii_lower_str(std.text.from_utf8_lossy(val))
+            if lower.contains("chunked") { chunked = true }
+        } else if std.bytes.eq_ignore_ascii_case(name, 0, name.len, "content-length") {
+            let pos: u64 = 0
+            let parsed: Option<u64> = try std.bytes.parse_u64(val, 10, mut pos)
+            if parsed is .Some(n) && pos == val.len {
+                content_length = n
+            }
+        }
+    }
+    let body_start = head_end + 4
+    if chunked { return find_chunked_end(data, body_start) }
+    let total = body_start + content_length
+    if data.len >= total { .Some(total) } else { .None }
+}
+
+priv fn hear(fd: std.os.Fd) -> Option<Vec<u8>> needs { std.sys.Net } {
+    let rx = std.bytes.Bytes.new()
+    loop {
+        let data = rx.view_of()
+        if complete_length(data) is .Some(total) { return .Some(data[..total].to_vec()) }
+        match try std.sys.Net.recv_upto(fd, mut rx, 65536) {
+            .Ok(n) if n > 0 => {}
+            _ => return if rx.is_empty() { .None } else { .Some(rx.view_of().to_vec()) }
+        }
+    }
+}
+
+priv fn reply_bytes(raw: [u8], other_port: u16) -> Vec<u8> {
+    let line_end = std.bytes.find(raw, 0, raw.len, "\r\n")
+    let sp1 = std.bytes.find_byte(raw, 0, line_end, 32)
+    let is_head = std.bytes.eq_ignore_ascii_case(raw, 0, sp1, "HEAD")
+    let target_start = if sp1 < line_end { sp1 + 1 } else { line_end }
+    let sp2 = std.bytes.find_byte(raw, target_start, line_end, 32)
+    let q = std.bytes.find_byte(raw, target_start, sp2, 63)
+    let path = std.text.from_utf8_lossy(raw[target_start..q])
+
+    let (status, location, body) = match path {
+        "/wire/redir/301" => ("301 Moved Permanently", "/wire/redir/landed", "moved")
+        "/wire/redir/302" => ("302 Found", "/wire/redir/landed", "found")
+        "/wire/redir/303" => ("303 See Other", "/wire/redir/landed", "other")
+        "/wire/redir/307" => ("307 Temporary Redirect", "/wire/redir/landed", "temp")
+        "/wire/redir/308" => ("308 Permanent Redirect", "/wire/redir/landed", "perm")
+        "/wire/redir/cross-301" => ("301 Moved Permanently", "http://localhost:$other_port/wire/landed", "moved")
+        "/wire/redir/cross-302" => ("302 Found", "http://localhost:$other_port/wire/landed", "found")
+        "/wire/redir/cross-307" => ("307 Temporary Redirect", "http://localhost:$other_port/wire/landed", "temp")
+        "/wire/redir/cross-308" => ("308 Permanent Redirect", "http://localhost:$other_port/wire/landed", "perm")
+        _ => ("200 OK", "", "ok")
+    }
+
+    let out = std.bytes.Bytes.with_capacity(160)
+    out.push_str("HTTP/1.1 $status\r\n")
+    if !location.is_empty() { out.push_str("Location: $location\r\n") }
+    out.push_str("Content-Type: text/plain\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n")
+    if !is_head { out.push_str(body) }
+    out.into_vec()
+}
+
+priv fn attend(listener: std.os.Fd, capture: Capture) needs { std.sys.Net, std.sys.Clock } {
+    while !capture.over.load(.Acquire) {
+        if (try std.sys.Net.accept_nonblocking(listener)) is .Ok(fd) {
+            defer std.sys.Net.close_quiet(move fd)
+            let _ = try std.sys.Net.set_nonblocking(fd, false)
+            if hear(fd) is .Some(raw) {
+                let ans = reply_bytes(raw, capture.other_port)
+                capture.hops.with { mut list => list.push(move raw) }
+                let _ = try std.sys.Net.send(fd, ans)
+            }
+            continue
+        }
+        nap(1)
+    }
+}
+
+priv fn courier(hub: request.send.Hub) -> bool needs {
+    std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks
+    model.contract.Secrets, request.cookie.Cookies
+} {
+    let link = request.send.Link.new()
+    defer link.release()
+    provide { net.r#loop.Tcp, model.contract.Keys.None } { (try request.send.work(hub, link)) is .Ok(_) }
+}

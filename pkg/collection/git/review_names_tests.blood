@@ -1,0 +1,206 @@
+// Fourth review: edge-case filenames, `=` in branch/remote names, unborn refused discard, and duplicate GIT_SSH_COMMAND.
+namespace collection.git
+
+priv fn r4_eq_bytes(a: Vec<u8>, b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..b.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+/// Portable Files layer backed by `std.sys.Fs` so discard/resolve tests run on both Linux and macOS without touching the real Trash.
+priv layer R4Files(bin: str): model.contract.Files needs { model.contract.Files, std.sys.Fs } {
+    fn trash(path: str) fails { model.contract.FileError } {
+        try {
+            std.sys.Fs.make_dir_all(bin)?
+            let dest = "$bin/${std.perf.now_ns()}"
+            while std.sys.Fs.exists(dest)? { dest = "$dest+" }
+            std.sys.Fs.rename(path, dest)?
+        } catch { e => fail model.contract.FileError { kind: if e.kind is .NotFound { .NotFound } else { .Other }, path: path.clone(), detail: "$e" } }
+    }
+    fn create(path: str, content: [u8]) fails { model.contract.FileError } {
+        try {
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 0o644)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, content)?
+        } catch { e => fail model.contract.FileError { kind: if e.kind is .Exists { .Exists } else { .Other }, path: path.clone(), detail: "$e" } }
+    }
+    fn replace(path: str, was: [u8], content: [u8]) fails { model.contract.FileError } {
+        try {
+            let now = std.sys.Fs.read(path)?
+            if !r4_eq_bytes(now, was) { fail model.contract.FileError { kind: .Changed, path: path.clone() } }
+            let out: Vec<u8> = [b for b in content]
+            std.sys.Fs.write(path, out)?
+        } catch {
+            model.contract.FileError { kind, path: p, detail } => fail model.contract.FileError { kind, path: p, detail }
+            e => fail model.contract.FileError { kind: if e.kind is .NotFound { .NotFound } else { .Other }, path: path.clone(), detail: "$e" }
+        }
+    }
+    fn remove(path: str, was: [u8]) fails { model.contract.FileError } {
+        try {
+            let now = std.sys.Fs.read(path)?
+            if !r4_eq_bytes(now, was) { fail model.contract.FileError { kind: .Changed, path: path.clone() } }
+            std.sys.Fs.remove(path)?
+        } catch {
+            model.contract.FileError { kind, path: p, detail } => fail model.contract.FileError { kind, path: p, detail }
+            e => fail model.contract.FileError { kind: if e.kind is .NotFound { .NotFound } else { .Other }, path: path.clone(), detail: "$e" }
+        }
+    }
+    ..
+}
+
+// Defect: diff(repo, "-", .Working) runs `git diff --no-index -- /dev/null -`, where `-` means closed stdin instead of the untracked file `-`, returning empty hunks.
+test "diff of an untracked file literally named '-' reads the file instead of empty stdin" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("r4-dash")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let git = r4_git(dir)?
+        provide { Mac(git) } {
+            let repo = started(dir, "shop")?
+            std.sys.write_text("${repo.root}/-", "first line\nsecond line\n")?
+            let d = diff(repo, "-", .Working)?
+            assert d.added && d.hunks.len() == 1 && d.hunks[0].lines.len() == 2
+            assert d.hunks[0].lines[0].text == "first line" && d.hunks[0].lines[1].text == "second line"
+        }
+    }
+}
+
+// Defect: push passes `-c remote.<name>.mirror=false`, which splits at the first `=` when the remote name contains `=`, leaving `remote.<name>.mirror=true` active so push fails.
+test "push disarms remote mirror even when the remote name contains '='" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("r4-eq-push")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let git = r4_git(dir)?
+        provide { Mac(git) } {
+            let bare = "$dir/srv.git"
+            change(dir, ["init", "--bare", "--initial-branch=main", "--", bare.clone()])?
+            let b = started(dir, "b")?
+            let _ = add_remote(b, "r=1", "file://$bare")?
+            change(b.root, ["config", "remote.r=1.mirror", "true"])?
+            push(b, Transfer {})?
+            assert status(b)?.upstream == "r=1/main"
+        }
+    }
+}
+
+// Defect: pull passes `-c branch.<name>.mergeOptions=`, which splits at the first `=` when the branch name contains `=`, leaving `branch.<name>.mergeOptions` active (e.g. `--squash`) and leaking a bogus config entry to hooks.
+test "pull clears branch mergeOptions even when the branch name contains '='" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("r4-eq-pull")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let git = r4_git(dir)?
+        provide { Mac(git) } {
+            let (a, b) = pair(dir)?
+            create_branch(a, "feat=1")?
+            switch_branch(a, "feat=1")?
+            std.sys.write_text("${a.root}/a1", "a1")?
+            let _ = commit(a, "a1", ["a1"])?
+            push(a, Transfer {})?
+
+            fetch(b, "origin", Transfer {})?
+            switch_branch(b, "feat=1")?
+            std.sys.write_text("${a.root}/a2", "a2")?
+            let _ = commit(a, "a2", ["a2"])?
+            push(a, Transfer {})?
+            std.sys.write_text("${b.root}/b2", "b2")?
+            let _ = commit(b, "b2", ["b2"])?
+            change(b.root, ["config", "branch.feat=1.mergeOptions", "--squash"])?
+            assert pull(b, .Merge, Transfer {})? is .Updated
+            // A real merge commit has 2 parents and a clean tree; `--squash` leaves staged changes and 1 parent.
+            assert status(b)?.files.is_empty()
+            assert read(b, ["rev-list", "--parents", "-n", "1", "HEAD"])?.trim().split(" ").len() == 3
+        }
+    }
+}
+
+// Defect: discard calls publish(held) unconditionally even when take_back fails with Changed before touching any file, creating `.git/index` on an unborn repo.
+test "a refused discard on an unborn repo leaves .git/index absent" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("r4-unborn")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let git = r4_git(dir)?
+        provide { Mac(git), model.contract.Files.Fake, R4Files("$dir/trash") } {
+            std.sys.Fs.create_dir("$dir/shop")?
+            let repo = init("$dir/shop")?
+            std.sys.write_text("${repo.root}/doc", "one")?
+            let index = git_path(repo.root, "index")?
+            assert !std.sys.Fs.exists(index)?
+            let was = reviewed(repo)?
+            std.sys.write_text("${repo.root}/doc", "changed")?
+            assert (try discard(repo, was)) is .Err(e) && e.reason is .Changed
+            assert !std.sys.Fs.exists(index)?
+        }
+    }
+}
+
+// Guard: write hooks see normal glob pathspecs and none of the read-only Git overrides (`GIT_LITERAL_PATHSPECS`, `GIT_OPTIONAL_LOCKS`, `GIT_NO_LAZY_FETCH`, `GIT_ALLOW_PROTOCOL`, `LC_ALL`).
+test "write hooks see normal glob pathspecs and no read-only Git overrides" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("r4-env")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let git = r4_git(dir)?
+        provide { Mac(git) } {
+            let repo = started(dir, "shop")?
+            std.sys.write_text("${repo.root}/one.api", "1")?
+            let _ = commit(repo, "api", ["one.api"])?
+            script("${repo.root}/.git/hooks/pre-commit", "{ env; echo \"MATCH=$$(git ls-files -- '*.api')\"; } > '$dir/hook.out'")?
+            std.sys.write_text("${repo.root}/one.api", "2")?
+            let _ = commit(repo, "check", ["one.api"])?
+            let seen = std.sys.Fs.read_text("$dir/hook.out")?
+            for bad in ["GIT_LITERAL_PATHSPECS=", "GIT_OPTIONAL_LOCKS=", "GIT_NO_LAZY_FETCH=", "GIT_ALLOW_PROTOCOL=", "LC_ALL="] {
+                assert !seen.contains(bad)
+            }
+            assert seen.contains("MATCH=one.api")
+        }
+    }
+}
+
+// Guard: files with leading `-` and embedded newlines are handled literally through stage, unstage, commit, discard, conflict, resolve and finish_merge without touching neighbours.
+test "files with leading dash and newline stay isolated across stage, commit, discard and conflict resolution" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("r4-guard")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let git = r4_git(dir)?
+        provide { Mac(git), model.contract.Files.Fake, R4Files("$dir/trash") } {
+            let repo = started(dir, "shop")?
+            let at = repo.root
+            std.sys.write_text("$at/other.api", "keep")?
+            let _ = commit(repo, "keep", ["other.api"])?
+            std.sys.write_text("$at/other.api", "dirty")?
+            let names: Vec<str> = ["-dash.api", "a\nb.api"]
+            for name in names {
+                std.sys.write_text("$at/$name", "v1")?
+                stage(repo, [name.clone()])?
+                assert read(repo, ["diff", "--cached", "--name-only", "-z"])? == "$name\0"
+                unstage(repo, [name.clone()])?
+                assert read(repo, ["diff", "--cached", "--name-only", "-z"])?.is_empty()
+                let _ = commit(repo, "add", [name.clone()])?
+                assert last_names(repo)? == "$name\0"
+                std.sys.write_text("$at/$name", "v2")?
+                discard(repo, [f.clone() for f in reviewed(repo)? if f.path == name])?
+                assert std.sys.Fs.read_text("$at/$name")? == "v1"
+            }
+            assert std.sys.Fs.read_text("$at/other.api")? == "dirty"
+            discard(repo, [f.clone() for f in reviewed(repo)? if f.path == "other.api"])?
+            // Conflict + resolve + finish_merge on `-dash.api` and `a\nb.api`.
+            create_branch(repo, "theirs")?
+            for name in names { std.sys.write_text("$at/$name", "ours")? }
+            let _ = commit(repo, "ours", names)?
+            switch_branch(repo, "theirs")?
+            for name in names { std.sys.write_text("$at/$name", "theirs")? }
+            let _ = commit(repo, "theirs", names)?
+            switch_branch(repo, "main")?
+            assert (try change(at, ["merge", "theirs"])).is_err()
+            for name in names {
+                resolve(repo, conflict(repo, name)?, "merged-$name")?
+            }
+            let _ = finish_merge(repo, "done", ready(whole(repo)?))?
+            for name in names { assert read(repo, ["show", "HEAD:$name"])? == "merged-$name" }
+        }
+    }
+}

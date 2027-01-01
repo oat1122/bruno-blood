@@ -1,0 +1,86 @@
+namespace ai.copilot
+
+test "README coordinator flow: begin, poll, account, models, ask, expired-token guard, and sign_out" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, ai.provider.Assistant.Fake } {
+        let base_s = std.sys.Clock.wall().ns / 1_000_000_000
+        let exp = base_s + 1800
+        let code_json = "{\"device_code\":\"$DEV_CODE\",\"user_code\":\"DEMO-9999\",\"verification_uri\":\"https://github.com/login/device\",\"expires_in\":60,\"interval\":1}"
+        let catalog_json = r#"{"data":[{"id":"demo-chat","name":"Demo Chat","is_chat_default":true,"model_picker_enabled":true,"supported_endpoints":["/chat/completions"],"capabilities":{"type":"chat","supports":{"streaming":true,"tool_calls":true},"limits":{"max_output_tokens":2048}}}]}"#
+        let answer_sse = sse_lines([
+            r#"{"choices":[{"index":0,"delta":{"content":"พร้อมช่วยครับ"},"finish_reason":"stop"}]}"#
+            "[DONE]"
+        ])
+        let saw_code = ""
+        let saw_login = ""
+        let saw_text = ""
+        let expired_blocked = false
+        let signed_out_clean = false
+        let heard = stage([
+            http_json("200 OK", code_json)
+            http_json("200 OK", "{\"access_token\":\"$GH_TOKEN\"}")
+        ], [
+            http_json("200 OK", r#"{"login":"dev-thai","name":"นักพัฒนา","avatar_url":""}"#)
+            token_reply(SHORT_TOKEN, exp, 1500)
+            http_json("500 Server Error", "{}")
+        ], [
+            http_json("200 OK", catalog_json)
+            [.Say("$SSE_HEAD$answer_sse")]
+        ]) { r =>
+            let .Ok(ep) = (try rig_endpoints(r, TEST_CLIENT_ID, 5)) else { return }
+            let s = Session.new(ep.clone())
+            defer s.release()
+            let .Ok(prompt) = run_begin(r, s) else { return }
+            saw_code = prompt.user_code.clone()
+            if run_poll(r, s, prompt).is_err() { return }
+            if run_account(r, s) is .Ok(acc) { saw_login = acc.login.clone() }
+            let .Ok(list) = run_models(r, s, true) else { return }
+            if list.is_empty() { return }
+            let chosen = list[0].clone()
+            if ask_and_collect(r, s, chosen.clone(), [.Person(ai.redact.own("สวัสดี"))]) is .Ok(evs) {
+                saw_text = joined_text(evs)
+            }
+            // Directly using an already-expired Copilot Provider fails before sending anything over the wire.
+            let .Ok(p) = run_provider(r, s, chosen.clone()) else { return }
+            shift_wall(r.offset_s, 2000)
+            let late_ev = collect_with_provider(r, p, chosen.id, "Too late")
+            expired_blocked = late_ev.len() == 1 && late_ev[0] is .Failed(ai.provider.Failure { kind: .KeyRefused, .. })
+            let _ = run_sign_out(r, s)
+            let g = (try model.contract.Secrets.get(github_slot(ep))) == .Ok(.None)
+            let c = (try model.contract.Secrets.get(session_slot(ep))) == .Ok(.None)
+            signed_out_clean = g && c && s.known_models().is_none() && s.known_account().is_none()
+        }?
+        assert saw_code == "DEMO-9999" && saw_login == "dev-thai" && saw_text == "พร้อมช่วยครับ"
+        assert expired_blocked && signed_out_clean
+        // Expired call never reached the Copilot server (only /models and the 1 valid chat call).
+        assert heard.copilot.len() == 2
+        for req in heard.web { assert !req.contains(GH_TOKEN) && !req.contains(SHORT_TOKEN) && !req.contains(SHORT_TOKEN_2) }
+        for req in heard.api { assert !req.contains(DEV_CODE) && !req.contains(SHORT_TOKEN) && !req.contains(SHORT_TOKEN_2) }
+        for req in heard.copilot { assert !req.contains(DEV_CODE) && !req.contains(GH_TOKEN) }
+        assert_no_tokens("readme outputs", "$saw_code $saw_login $saw_text")
+    }
+}
+
+test "ai.provider.copilot rejects Messages, remote HTTP, manual keep_key, and endpoint mismatch" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, ai.provider.Assistant.Fake } {
+        let ep = Endpoints.production()
+        let gs = github_slot(ep)
+        let ss = session_slot(ep)
+        assert (try ai.provider.copilot(DEFAULT_COPILOT_API, .Messages, ss.clone(), gs.clone(), inference_headers())) is .Err(ai.provider.Failure { kind: .Address, .. })
+        assert (try ai.provider.copilot("http://api.githubcopilot.com", .ChatCompletions, ss.clone(), gs.clone(), inference_headers())) is .Err(ai.provider.Failure { kind: .Insecure, .. })
+        let prod_p = ai.provider.copilot(DEFAULT_COPILOT_API, .ChatCompletions, ss.clone(), gs.clone(), inference_headers())?
+        assert (try ai.provider.keep_key(prod_p, GH_TOKEN.clone())) is .Err(ai.provider.Failure { kind: .Rejected, .. })
+
+        // Short token bound to another endpoint is refused by ai.provider before anything leaves.
+        let mismatch_ev: Vec<ai.provider.Event> = []
+        let heard = stage([], [], []) { r =>
+            let .Ok(loc) = (try rig_endpoints(r)) else { return }
+            let exp = std.sys.Clock.wall().ns / 1_000_000_000 + 1800
+            let wrong = ShortToken { token: model.Secret.new(SHORT_TOKEN.clone()), expires_at: exp, refresh_at: exp - 60, endpoint: "http://127.0.0.1:19999" }
+            if (try model.contract.Secrets.put(session_slot(loc), pack_short_token(wrong))).is_err() { return }
+            let .Ok(p) = (try ai.provider.copilot("http://127.0.0.1:${r.copilot_port}", .ChatCompletions, session_slot(loc), github_slot(loc), inference_headers())) else { return }
+            mismatch_ev = collect_with_provider(r, p, "demo-chat", "Hi")
+        }?
+        assert heard.copilot.is_empty()
+        assert mismatch_ev.len() == 1 && mismatch_ev[0] is .Failed(ai.provider.Failure { kind: .NoKey, .. })
+    }
+}

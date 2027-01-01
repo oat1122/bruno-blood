@@ -1,0 +1,188 @@
+namespace ai.copilot
+
+/// Why a GitHub Copilot sign-in, token renewal, catalog fetch, or call failed, in a form the window can explain.
+@derive(Copy, Eq, Show)
+pub enum ErrorKind {
+    NotConfigured, NotSignedIn, SignedOut, NoSubscription, OrgForbids, Quota
+    RateLimited { wait_ms: Option<u64> }, ModelUnavailable
+    Expired, Denied, Cancelled
+    CliMissing, CliSignedOut, CliFailed
+    Keychain, UntrustedHost, Network(model.contract.FailureKind), Server, Broken, Rejected
+}
+
+/// A Copilot failure. `detail` is always masked against every known token.
+@derive(Eq, Show)
+pub struct Error {
+    kind: ErrorKind
+    detail: str = ""
+    status: u16 = 0
+}
+
+/// Plain Thai explanation for the window, keeping "request" and "collection" as they are.
+pub fn Error.explain_thai(e: Error) -> str {
+    match e.kind {
+        .NotConfigured => "ยังไม่ได้ตั้งค่า OAuth client ของ GitHub Copilot สำหรับ bruno-blood"
+        .NotSignedIn => "ยังไม่ได้ลงชื่อเข้าใช้ GitHub Copilot"
+        .SignedOut => "เซสชัน GitHub Copilot หมดอายุหรือถูกออกจากระบบจากที่อื่น กรุณาลงชื่อเข้าใช้ใหม่"
+        .NoSubscription => "บัญชี GitHub นี้ไม่มีสิทธิ์ใช้งาน GitHub Copilot กรุณาตรวจสอบสิทธิ์หรือแพ็กเกจ"
+        .OrgForbids => "นโยบายขององค์กรไม่อนุญาตให้ใช้งาน GitHub Copilot หรือแอปนี้"
+        .Quota => "ใช้โควตาหรือวงเงินของ GitHub Copilot ครบแล้ว"
+        .RateLimited { .. } => "ส่ง request มากเกินไป กรุณารอสักครู่แล้วลองใหม่"
+        .ModelUnavailable => "บัญชีนี้ไม่สามารถใช้งานโมเดลที่เลือกได้ กรุณาเลือกโมเดลอื่น"
+        .Expired => "รหัสลงชื่อเข้าใช้หมดอายุแล้ว กรุณาเริ่มลงชื่อเข้าใช้ใหม่"
+        .Denied => "ยกเลิกการลงชื่อเข้าใช้บน GitHub แล้ว"
+        .Cancelled => "ยกเลิกแล้ว"
+        .CliMissing => "ไม่พบ GitHub CLI (gh) ในเครื่องนี้ กรุณาติดตั้งแล้วลองใหม่"
+        .CliSignedOut => "GitHub CLI (gh) ยังไม่ได้ลงชื่อเข้าใช้ รัน gh auth login ในเทอร์มินัลแล้วลองใหม่"
+        .CliFailed => "ไม่สามารถอ่านโทเค็นจาก GitHub CLI (gh) ได้"
+        .Keychain => "ไม่สามารถเข้าถึง Keychain ได้ กรุณาตรวจสิทธิ์ Keychain แล้วลองใหม่"
+        .UntrustedHost => "ปลายทางไม่ปลอดภัยหรือไม่ใช่โฮสต์ของ GitHub Copilot จึงไม่ส่งโทเค็นออกไป"
+        .Network(_) => "เชื่อมต่อ GitHub Copilot ไม่สำเร็จ กรุณาตรวจการเชื่อมต่อเครือข่าย"
+        .Server => "เซิร์ฟเวอร์ของ GitHub Copilot ขัดข้องชั่วคราว กรุณาลองใหม่"
+        .Broken => "คำตอบจาก GitHub Copilot ไม่สมบูรณ์หรืออ่านไม่ได้"
+        .Rejected => if e.detail.is_empty() { "GitHub Copilot ปฏิเสธ request นี้" } else { "GitHub Copilot ปฏิเสธ request: ${e.detail}" }
+    }
+}
+
+/// Translates an `ai.provider.Failure` from a Copilot call through `ai.provider.Assistant` into a Copilot `Error`.
+pub fn classify_provider_failure(f: ai.provider.Failure) -> Error {
+    let kind: ErrorKind = match f.kind {
+        .NoKey => .NotSignedIn
+        .Keychain => .Keychain
+        .KeyRefused => .SignedOut
+        .Quota => .Quota
+        .UnknownModel => .ModelUnavailable
+        .NotAllowed => classify_403_fields("", "", "", f.detail)
+        .RateLimited { wait_ms } => .RateLimited { wait_ms }
+        .Address | .Insecure | .Redirected => .UntrustedHost
+        .Network(k) => .Network(k)
+        .Server | .Overloaded => .Server
+        .Broken | .Silent => .Broken
+        .Cancelled => .Cancelled
+        .Off | .TooLong | .Rejected | .Declined => .Rejected
+    }
+    Error { kind, detail: f.detail.clone(), status: f.status }
+}
+
+/// Classifies a non-2xx HTTP response from GitHub or Copilot, masking every secret in `veil`.
+priv fn classify_http(status: u16, head: model.contract.ResponseHead, body: [u8], veil: Option<request.send.Veil>) -> Error {
+    let parsed = extract_error_fields(body)
+    let detail = mask_text(veil, parsed.message)
+    let kind: ErrorKind = match status {
+        401 => .SignedOut
+        402 => .Quota
+        403 => classify_403_fields(parsed.code, parsed.notification, parsed.reason, parsed.message)
+        429 => if is_quota_code(parsed.code) || is_quota_code(parsed.notification) || mentions_quota(parsed.message) {
+            .Quota
+        } else {
+            .RateLimited { wait_ms: retry_wait_ms(head) }
+        }
+        400 => if is_model_refused(parsed.code) { .ModelUnavailable } else { .Rejected }
+        _ => if status >= 300 && status < 400 {
+            .UntrustedHost
+        } else if status >= 500 || status == 408 {
+            .Server
+        } else {
+            .Rejected
+        }
+    }
+    Error { kind, detail, status }
+}
+
+priv struct ErrorFields {
+    code: str = ""
+    notification: str = ""
+    reason: str = ""
+    message: str = ""
+}
+
+priv fn extract_error_fields(body: [u8]) -> ErrorFields {
+    let out = ErrorFields {}
+    let c = std.json.Cursor.new(body)
+    let is_obj = try { c.kind()? is .Object } catch { std.json.Bad { .. } => false }
+    if !is_obj { return out }
+    if json_object(c, "error") is .Some(e) {
+        out.code = json_str(e, "code")
+        if out.code.is_empty() { out.code = json_str(e, "type") }
+        if json_object(e, "details") is .Some(more) {
+            let finer = json_str(more, "error_code")
+            if !finer.is_empty() { out.code = move finer }
+        }
+        out.message = json_str(e, "message")
+    }
+    if json_object(c, "error_details") is .Some(ed) {
+        out.notification = json_str(ed, "notification_id")
+        out.reason = json_str(ed, "reason")
+        if out.message.is_empty() { out.message = json_str(ed, "message") }
+    }
+    if out.code.is_empty() { out.code = json_str(c, "error") }
+    if out.message.is_empty() { out.message = json_str(c, "message") }
+    if out.message.is_empty() { out.message = json_str(c, "error_description") }
+    out
+}
+
+priv fn classify_403_fields(code: str, notification: str, reason: str, message: str) -> ErrorKind {
+    if is_quota_code(code) || is_quota_code(notification) || is_quota_code(reason) || mentions_quota(message) {
+        return .Quota
+    }
+    if is_org_code(code) || is_org_code(notification) || is_org_code(reason) || mentions_org_forbids(message) {
+        return .OrgForbids
+    }
+    .NoSubscription
+}
+
+priv fn is_quota_code(code: str) -> bool {
+    match ascii_lower(code) {
+        "quota_exceeded" | "free_quota_exceeded" | "usage_limit_exceeded" | "insufficient_quota" => true
+        "billing_error" | "credit_balance_exhausted" | "enforced_spend_limit_reached" | "organization_usage_limit_exceeded" => true
+        _ => false
+    }
+}
+
+priv fn is_org_code(code: str) -> bool {
+    match ascii_lower(code) {
+        "org_policy" | "org_policy_blocked" | "policy_blocked" | "organization_policy" | "blocked_by_organization" => true
+        "enterprise_policy" | "copilot_disabled_by_org" | "copilot_not_allowed_for_org" | "access_blocked_by_policy" => true
+        "integration_blocked" | "third_party_blocked" | "disabled_by_organization" | "disabled_by_enterprise" => true
+        _ => false
+    }
+}
+
+priv fn is_model_refused(code: str) -> bool {
+    code == "model_not_supported" || code == "model_not_available_for_integrator"
+}
+
+priv fn mentions_quota(text: str) -> bool {
+    let low = ascii_lower(text)
+    low.contains("quota") || low.contains("spending limit") || low.contains("usage limit") || low.contains("allowance")
+}
+
+priv fn mentions_org_forbids(text: str) -> bool {
+    let low = ascii_lower(text)
+    let has_org = low.contains("organization") || low.contains("organisation") || low.contains("enterprise") || low.contains("policy")
+    let has_block = low.contains("disabled") || low.contains("forbid") || low.contains("blocked") || low.contains("not allowed") || low.contains("prohibit") || low.contains("policy")
+    has_org && has_block
+}
+
+/// Lowercases ASCII letters while leaving multi-byte UTF-8 bytes untouched (safe on Thai and emoji).
+priv fn ascii_lower(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for b in std.bytes.of_str(text) {
+        out.push_byte(if b >= 65 && b <= 90 { b + 32 } else { b })
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn retry_wait_ms(head: model.contract.ResponseHead) -> Option<u64> {
+    if head.header("retry-after-ms") is .Some(text) && (try std.num.parse_f64(text.trim())) is .Ok(ms) && ms >= 0.0 {
+        return .Some(ms.to_u64())
+    }
+    if head.header("retry-after") is .Some(text) && (try std.num.parse_f64(text.trim())) is .Ok(s) && s >= 0.0 {
+        return .Some((s * 1000.0).to_u64())
+    }
+    .None
+}
+
+priv fn mask_text(veil: Option<request.send.Veil>, text: str) -> str {
+    if veil is .Some(v) { v.text(text) } else { text.clone() }
+}
