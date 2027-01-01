@@ -1,0 +1,170 @@
+namespace script.api.grpc
+
+priv layer FakeMask: Mask {
+    fn screen(json: str) -> (str, bool) {
+        if json.contains("top-secret") { (json.replace("top-secret", "<hidden>"), true) } else { (json.clone(), false) }
+    }
+}
+
+test "bru.grpc.response exposes completed call, mid-call partial response, read-only metadata and trailers" {
+    provide { std.tasks.PoolTasks, Mask.Open } {
+        // Complete response in after_call_end.
+        let g = State.new(make_request())
+        g.phase = .AfterCallEnd
+        g.response = make_response()
+        let h = script.api.http.State.new(.{ phase: .AfterCallEnd })
+        let err = run_script(mut g, mut h, r#"
+assert(bru.grpc.response.statusCode == 0)
+assert(bru.grpc.response.statusText == "OK")
+assert(bru.grpc.response.duration == 12)
+assert(bru.grpc.response.metadata.get("Content-Type") == "application/grpc")
+assert(bru.grpc.response.trailers.get("grpc-status") == "0")
+assert(bru.grpc.response.messages.get(1).data.reply == "hello")
+assert(bru.grpc.response.message == nil and bru.grpc.request.message == nil)
+-- Returned metadata/trailer entries are copies.
+bru.grpc.response.metadata.one("content-type").value = "edited"
+bru.grpc.response.trailers.all()[1].value = "edited"
+assert(bru.grpc.response.metadata.get("content-type") == "application/grpc")
+assert(bru.grpc.response.trailers.get("grpc-status") == "0")
+-- Response metadata and trailers refuse writes.
+local ok1, e1 = pcall(bru.grpc.response.metadata.upsert, "content-type", "text/plain")
+local ok2, e2 = pcall(bru.grpc.response.trailers.remove, "grpc-status")
+assert(not ok1 and string.find(e1, "before_call_start", 1, true))
+assert(not ok2 and string.find(e2, "before_call_start", 1, true))
+"#)?
+        std.test.assert_eq_str("end", err, "")
+
+        // Partial response in after_message_receive: no statusCode/statusText/duration/trailers, has message.
+        let g2 = State.new(make_request())
+        g2.phase = .AfterMessageReceive
+        g2.response = Response { metadata: [.{ name: "content-type", value: "application/grpc" }] }
+        g2.push_received(.{ data: r#"{"reply":"first"}"#, timestamp: 100 })
+        g2.push_received(.{ data: r#"{"reply":"second"}"#, timestamp: 200 })
+        g2.response.current = .Some(.{ data: r#"{"reply":"second"}"#, timestamp: 200 })
+        let h2 = script.api.http.State.new(.{ phase: .AfterMessageReceive })
+        let err2 = run_script(mut g2, mut h2, r#"
+assert(bru.grpc.response.statusCode == nil)
+assert(bru.grpc.response.statusText == nil)
+assert(bru.grpc.response.duration == nil)
+assert(bru.grpc.response.trailers.count() == 0)
+assert(bru.grpc.response.metadata.get("content-type") == "application/grpc")
+assert(bru.grpc.response.message.data.reply == "second")
+assert(bru.grpc.response.message.timestamp == 200)
+local n = bru.grpc.response.messages.count()
+assert(n == 2 and bru.grpc.response.messages.idx(n).data.reply == "second")
+assert(bru.grpc.request.message == nil)
+"#)?
+        std.test.assert_eq_str("receive", err2, "")
+    }
+}
+
+test "bru.runRequest always refuses in gRPC scripts, trusted or untrusted" {
+    provide { std.tasks.PoolTasks, Mask.Open } {
+        for trusted in [false, true] {
+            let g = State.new(make_request())
+            let h = script.api.http.State.new(.{ phase: .BeforeCallStart, trusted })
+            let err = run_script(mut g, mut h, r#"
+local ok, msg = pcall(bru.runRequest, "some/request")
+assert(not ok and msg == "bru.runRequest is not supported in gRPC scripts")
+"#)?
+            std.test.assert_eq_str("trusted=$trusted", err, "")
+        }
+    }
+}
+
+test "Mask screens messages lazily and flags saw_hidden only when a script reads masked content" {
+    provide { std.tasks.PoolTasks, FakeMask } {
+        let g = State.new(make_request())
+        g.phase = .AfterMessageReceive
+        g.push_received(.{ data: r#"{"token":"top-secret"}"#, timestamp: 1 })
+        g.response.current = .Some(.{ data: r#"{"token":"top-secret"}"#, timestamp: 1 })
+        let h = script.api.http.State.new(.{ phase: .AfterMessageReceive })
+        // Script that ignores message does not trigger masking.
+        std.test.assert_eq_str("unused", run_script(mut g, mut h, "local x = 1")?, "")
+        assert !g.saw_hidden
+        // Script that reads message gets hidden text and sets saw_hidden.
+        std.test.assert_eq_str("used", run_script(mut g, mut h, r#"
+assert(bru.grpc.response.message.data.token == "<hidden>")
+assert(bru.grpc.response.messages.idx(1).data.token == "<hidden>")
+"#)?, "")
+        assert g.saw_hidden
+    }
+}
+
+test "one Session VM transitions cleanly across all four phases with live writability and response visibility" {
+    provide { std.tasks.PoolTasks, Mask.Open } {
+        let tmpl = script.engine.Template.new([
+            script.value.module(), script.api.bru.module(), script.api.net.module(), module()
+        ], 23)?
+        let json = script.value.library()?
+        let lib = library()?
+        let net_lib = script.api.net.library()?
+        let mem = script.engine.Memory.new()
+        let stop = std.sync.Atomic.new(false)
+        let how = script.engine.Run.new(stop, mem)
+        let prog = script.engine.compile("hooks.lua", r#"
+local seen = 0
+local saved_meta
+function before_call_start()
+  saved_meta = bru.grpc.request.metadata
+  saved_meta.upsert("x-added", "yes")
+  assert(bru.grpc.response == nil)
+end
+function before_message_send()
+  assert(not pcall(saved_meta.upsert, "x-late", "no"))
+  assert(bru.grpc.request.message.data.n == 1)
+  assert(bru.grpc.response == nil)
+end
+function after_message_receive()
+  seen = seen + 1
+  assert(bru.grpc.response.message.data.reply == "ok")
+  assert(bru.grpc.response.statusCode == nil)
+end
+function after_call_end()
+  assert(seen == 1 and bru.grpc.response.statusCode == 0 and bru.grpc.response.message == nil)
+end
+"#)?
+        let t1 = script.engine.compile("", "before_call_start()")?
+        let t2 = script.engine.compile("", "before_message_send()")?
+        let t3 = script.engine.compile("", "after_message_receive()")?
+        let t4 = script.engine.compile("", "after_call_end()")?
+        let g_state = std.sync.Mutex.new(State.new(make_request()))
+        let h_state = std.sync.Mutex.new(script.api.http.State.new(.{ phase: .BeforeCallStart }))
+        let renderer = script.api.bru.Interpolation { fill: no_fill }
+        let ran: Result<(), script.engine.Failure> = provide {
+            script.engine.Host.Nothing, script.value.Json(json), script.api.bru.Bru(h_state, renderer)
+            script.api.net.Errands.Nothing, script.api.net.Net(h_state, net_lib), Grpc(g_state, lib)
+        } {
+            try {
+                let s = script.engine.Session.open(tmpl, prog, how)?
+                defer s.close(mem)
+                s.step(t1, how)?
+                g_state.with { mut g =>
+                    g.phase = .BeforeMessageSend
+                    g.request.pending = .Some(.{ data: r#"{"n":1}"#, timestamp: 10 })
+                }
+                s.step(t2, how)?
+                g_state.with { mut g =>
+                    g.phase = .AfterMessageReceive
+                    g.request.pending = .None
+                    g.push_sent(.{ data: r#"{"n":1}"#, timestamp: 10 })
+                    g.push_received(.{ data: r#"{"reply":"ok"}"#, timestamp: 20 })
+                    g.response.current = .Some(.{ data: r#"{"reply":"ok"}"#, timestamp: 20 })
+                }
+                s.step(t3, how)?
+                g_state.with { mut g =>
+                    g.phase = .AfterCallEnd
+                    g.response.current = .None
+                    g.response.status_code = .Some(0)
+                    g.response.status_text = .Some("OK")
+                }
+                s.step(t4, how)?
+            }
+        }
+        let g_after = std.sync.Mutex.into_inner(move g_state)
+        let _ = std.sync.Mutex.into_inner(move h_state)
+        ran?
+        assert g_after.request.metadata.any({ p => p.name == "x-added" && p.value == "yes" })
+        assert mem.used() == 0
+    }
+}

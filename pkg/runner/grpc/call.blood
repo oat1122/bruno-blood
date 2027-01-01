@@ -1,0 +1,282 @@
+/// Full lifecycle orchestration of a gRPC call with Lua scripts, trust enforcement, and bounded memory.
+namespace runner.grpc
+
+/// Run one gRPC call (zero script overhead when no scripts exist), streaming events and final `Review` to `post`.
+pub fn run(
+    kit: runner.pipeline.Kit, move job: request.send.Job, move schema: Shared<net.grpc.schema.Book>,
+    visit: runner.pipeline.Visit, move port: Port, post: |move News| -> ()
+) needs { request.grpc.Calls, runner.pipeline.Outside, std.sys.Clock, std.tasks.Tasks } {
+    if runner.pipeline.grpc_silent(job) {
+        let Port { call_stop, end_stop, gate, inbox, done } = move port
+        Shared.release_atomic(move call_stop)
+        Shared.release_atomic(move end_stop)
+        pass_through(move job, move schema, PortParts { gate: move gate, inbox: move inbox, done: move done }, visit.stop, [], post)
+        return
+    }
+    let path = visit.path.to_owned()
+    let levels = runner.pipeline.grpc_levels(kit, job, path, .Some(visit.stop))
+    if levels.all.is_empty() {
+        let Port { call_stop, end_stop, gate, inbox, done } = move port
+        Shared.release_atomic(move call_stop)
+        Shared.release_atomic(move end_stop)
+        pass_through(move job, move schema, PortParts { gate: move gate, inbox: move inbox, done: move done }, visit.stop, levels.problems, post)
+        return
+    }
+    let Port { call_stop, end_stop, gate, inbox, done } = move port
+    defer Shared.release_atomic(move call_stop)
+    defer Shared.release_atomic(move end_stop)
+    let job_box = Option.Some(move job)
+    let schema_box = Option.Some(move schema)
+    let levels_box = Option.Some(move levels)
+    let parts_box = Option.Some(PortParts { gate: move gate, inbox: move inbox, done: move done })
+    call_stop.with { cs =>
+        end_stop.with { es =>
+            let .Some(j) = job_box.take() else { return }
+            let .Some(lv) = levels_box.take() else { return }
+            let .Some(sc) = schema_box.take() else { return }
+            let .Some(pt) = parts_box.take() else { sc.release(); return }
+            run_scripted(kit, move j, move sc, move lv, visit, cs, es, move pt, post)
+        }
+    }
+    if move schema_box is .Some(sc) { sc.release() }
+    if move parts_box is .Some(pt) { close_parts(move pt) }
+}
+
+priv struct MethodInfo { client: bool = false, server: bool = false, kind: model.GrpcKind = .Unary }
+
+priv fn inspect_method(schema: Shared<net.grpc.schema.Book>, path: str) -> MethodInfo {
+    schema.with { book =>
+        let .Some(m) = book.method(path) else { return MethodInfo {} }
+        let kind: model.GrpcKind = if m.client_streaming { if m.server_streaming { .BidiStream } else { .ClientStream } }
+            else if m.server_streaming { .ServerStream } else { .Unary }
+        MethodInfo { client: m.client_streaming, server: m.server_streaming, kind }
+    }
+}
+
+priv struct CallEnd {
+    review: runner.batch.Review
+    hid_any: bool = false
+    lost: Vec<str> = []
+    synthetic: Option<request.grpc.Event> = .None
+}
+
+priv fn raise_flag(flag: std.sync.Atomic<bool>) { flag.store(true, .Release) }
+
+priv fn run_scripted(
+    kit: runner.pipeline.Kit, move job: request.send.Job, move schema: Shared<net.grpc.schema.Book>,
+    move levels: runner.pipeline.GrpcLevels, visit: runner.pipeline.Visit,
+    call_stop: view std.sync.Atomic<bool>, end_stop: view std.sync.Atomic<bool>,
+    move parts: PortParts, post: |move News| -> ()
+) needs { request.grpc.Calls, runner.pipeline.Outside, std.sys.Clock, std.tasks.Tasks } {
+    defer close_parts(move parts)
+    if is_raised(visit.stop) || is_raised(call_stop) || is_cancelled(parts, visit.stop) {
+        schema.release()
+        post(.Event(.Cancelled))
+        return
+    }
+    job.trusted = visit.trusted
+    if visit.trusted { runner.pipeline.Outside.unseal(mut job, runner.pipeline.wanted(kit, job, visit), visit.stop) }
+    let setup = runner.pipeline.grpc_setup(kit, mut job, visit, levels)
+    let info = inspect_method(schema, job.request.grpc.method)
+    let shade = runner.pipeline.GrpcShade.new(move setup.cover)
+    let raw_meta = effective_metadata(job)
+    let veil = if visit.trusted { Option<request.send.Veil>.None } else { shade.blindfold() }
+    let (shown_meta, hid_meta) = if visit.trusted { (raw_meta.clone(), false) } else { screen_pairs(raw_meta, veil, call_stop) }
+    let (shown_url, hid_url) = if visit.trusted { (job.request.url.clone(), false) } else { screen_text(job.request.url, veil, call_stop) }
+    let req = script.api.grpc.Request.new()
+    req.url = shown_url
+    req.method = job.request.grpc.method.clone()
+    req.method_type = script.api.grpc.method_type(info.kind)
+    req.auth_mode = script.api.grpc.auth_mode(request.prepare.effective(job.request, job.context).mode)
+    req.proto_path = job.request.grpc.proto_path.clone()
+    req.name = job.request.name.clone()
+    req.metadata = shown_meta.clone()
+    let http_mutex = std.sync.Mutex.new(move setup.state)
+    let grpc_mutex = std.sync.Mutex.new(script.api.grpc.State.new(move req))
+    let rows_mutex = std.sync.Mutex.new(Vec.new<model.contract.TestResult>())
+    let base_jobs: Vec<request.send.Job> = [job.clone()]
+    let base_mutex = std.sync.Mutex.new(move base_jobs)
+    let tally = runner.pipeline.grpc_tally(visit.path.to_owned())
+
+    let done_flag = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move done_flag)
+    let watch_gate = parts.gate.share()
+    defer Shared.release_mutex(move watch_gate)
+    let watch_tx = parts.inbox.sink()
+    defer watch_tx.release()
+    let done = scope {
+        let watcher = fork {
+            let g = watch_gate.share()
+            let tx = watch_tx.share()
+            defer Shared.release_mutex(move g)
+            defer tx.release()
+            while !done_flag.wait_timeout(10_000_000) {
+                if is_raised(visit.stop) {
+                    raise_flag(call_stop)
+                    raise_flag(end_stop)
+                    let wire = Shared.with_mutex(g) { mut st => st.cancelled = true; st.aborted = true; st.wire }
+                    if wire is .Some(id) { request.grpc.Calls.cancel(id) }
+                    let _ = tx.try_send(.Cancel)
+                    break
+                }
+            }
+        }
+        let res = drive_call(
+            kit, move job, move schema, move levels, info, setup.clock, setup.private, raw_meta, shown_meta,
+            veil, hid_meta || hid_url, visit, call_stop, end_stop, parts,
+            http_mutex, grpc_mutex, rows_mutex, base_mutex, shade, tally, post
+        )
+        done_flag.notify_all()
+        watcher.join_ok()
+        move res
+    }
+
+    let CallEnd { review, hid_any, lost, synthetic } = move done
+    let saw_hidden = grpc_mutex.with { g => g.saw_hidden }
+    if blind_excuse(hid_any || saw_hidden, lost, review.outcome.tests) is .Some(why) { review.problems.push(move why) }
+    runner.pipeline.grpc_conceal(mut review.outcome, mut review.problems, shade, visit.stop)
+    let _ = std.sync.Mutex.into_inner(move http_mutex)
+    let _ = std.sync.Mutex.into_inner(move grpc_mutex)
+    let _ = std.sync.Mutex.into_inner(move rows_mutex)
+    let _ = std.sync.Mutex.into_inner(move base_mutex)
+    let _ = shade.into_veil()
+    let timeline = model.contract.Timeline { exchanges: runner.pipeline.grpc_exchanges(move tally) }
+    if move synthetic is .Some(ev) { post(.Event(move ev)) }
+    post(.Reviewed { review: move review, timeline: move timeline })
+}
+
+priv fn drive_call(
+    kit: runner.pipeline.Kit, move job: request.send.Job, move schema: Shared<net.grpc.schema.Book>,
+    move levels: runner.pipeline.GrpcLevels, info: MethodInfo, clock: runner.pipeline.Clock, private: bool,
+    raw_meta: Vec<model.Pair>, shown_meta: Vec<model.Pair>, veil: Option<request.send.Veil>, init_hid: bool,
+    visit: runner.pipeline.Visit, call_stop: view std.sync.Atomic<bool>, end_stop: view std.sync.Atomic<bool>, parts: PortParts,
+    http_mutex: std.sync.Mutex<script.api.http.State>, grpc_mutex: std.sync.Mutex<script.api.grpc.State>,
+    rows_mutex: std.sync.Mutex<Vec<model.contract.TestResult>>, base_mutex: std.sync.Mutex<Vec<request.send.Job>>,
+    shade: runner.pipeline.GrpcShade, tally: runner.pipeline.GrpcTally, post: |move News| -> ()
+) -> CallEnd from {} needs { request.grpc.Calls, runner.pipeline.Outside, std.sys.Clock, std.tasks.Tasks } {
+    let root = job.context.root.clone()
+    let flow = job.context.collection.config.flow
+    let reaches = visit.trusted && levels.all.any({ l => l.opaque })
+    let mid_visit = runner.pipeline.Visit { stop: call_stop, ..visit }
+    let env = runner.pipeline.GrpcEnv {
+        kit, state: http_mutex, grpc: grpc_mutex, rows: rows_mutex, shade
+        base: base_mutex, tally: if reaches { .Some(tally) } else { .None }, visit: mid_visit, clock
+    }
+    let how = runner.pipeline.grpc_run(kit, call_stop, reaches)
+    let end_how = runner.pipeline.grpc_run(kit, end_stop, reaches)
+    let slots = new_slots(levels.all.len())
+    let review = runner.batch.Review { problems: levels.problems.clone() }
+    let lost: Vec<str> = []
+    let hid_any = init_hid
+    let sent_count = 0u64
+    let recv_count = 0u64
+
+    // Phase 0: before_call_start
+    let guarded = !visit.trusted && (runner.pipeline.grpc_signs_in(job) || http_mutex.with({ s => runner.pipeline.grpc_has_secret(s.context.layers) }))
+    let was_reach: Option<runner.pipeline.GrpcReach> = if guarded { .Some(runner.pipeline.grpc_reach(job)) } else { .None }
+    let start_res = run_phase(env, levels.all, flow, 0, 0, root, veil, how, false, mut slots, mut lost)
+    let meta_changed = grpc_mutex.with { g => g.metadata_changed }
+    let start_failed = start_res.cancelled || start_res.error_text.is_some()
+    let fail_detail = start_res.error_text.clone() ?? ""
+    if !start_failed {
+        if meta_changed {
+            let cur_meta = grpc_mutex.with { g => g.request.metadata.clone() }
+            write_back_metadata(mut job, raw_meta, shown_meta, cur_meta, visit.trusted)
+        }
+        apply_changes(mut job, base_mutex, start_res.outcome.changes, start_res.secrets, start_res.resets)
+        if was_reach is .Some(was) {
+            if runner.pipeline.grpc_misuse(was, runner.pipeline.grpc_reach(job)) is .Some(why) {
+                let detail = runner.pipeline.grpc_shade(shade, visit.stop, why.detail)
+                start_res.outcome.changes = []
+                let _ = record_error(mut start_res.outcome, 0, 0, .{ message: detail.clone() })
+                start_failed = true
+                fail_detail = move detail
+            }
+        }
+    }
+    merge_outcome(mut review.outcome, move start_res.outcome, 0)
+    if start_failed || is_raised(call_stop) || is_raised(visit.stop) {
+        schema.release()
+        close_slots(kit, move slots)
+        let ev: Option<request.grpc.Event> = if start_res.cancelled || is_raised(call_stop) || is_raised(visit.stop) { .Some(.Cancelled) } else { .Some(.Failed(.{ kind: .InvalidRequest, detail: fail_detail })) }
+        return CallEnd { review: move review, hid_any, lost: move lost, synthetic: move ev }
+    }
+    if private { runner.pipeline.grpc_trim(mut job) }
+    let veil_now = if visit.trusted { Option<request.send.Veil>.None } else { shade.blindfold() }
+    let (r_meta, h1) = rendered_metadata(job, visit.trusted, veil_now, call_stop)
+    let (r_url, h2) = rendered_url(job, visit.trusted, veil_now, call_stop)
+    hid_any = hid_any || h1 || h2
+    grpc_mutex.with { mut g => g.request.metadata = move r_meta; g.request.url = move r_url }
+
+    // For unary and server-streaming calls, run before_message_send on the single authored message before opening.
+    if !info.client {
+        let all = job.request.messages
+        let idx = all.find_index({ m => m.selected }) ?? 0
+        let first_json = "{}"
+        let missing: Vec<str> = []
+        if !all.is_empty() {
+            let (expanded, miss) = request.grpc.worded(job, all[idx])
+            if !expanded.trim().is_empty() { first_json = move expanded }
+            missing = move miss
+        }
+        if levels.all.any({ l => l.has[1] }) {
+            if !missing.is_empty() {
+                schema.release()
+                close_slots(kit, move slots)
+                return CallEnd { review: move review, hid_any, lost: move lost, synthetic: .Some(.Failed(.{ kind: .MissingSecret, detail: "A secret of the message has no value on this Mac." })) }
+            }
+            sent_count += 1
+            let was_msg: Option<runner.pipeline.GrpcReach> = if !visit.trusted { .Some(runner.pipeline.grpc_reach(job)) } else { .None }
+            grpc_mutex.with { mut g => g.request.pending = .Some(script.api.grpc.Message.new(first_json.clone(), now_epoch_ms())) }
+            let msg_res = run_phase(env, levels.all, flow, 1, sent_count, root, veil_now, how, false, mut slots, mut lost)
+            grpc_mutex.with { mut g => g.request.pending = .None }
+            let msg_failed = msg_res.cancelled || msg_res.error_text.is_some()
+            let msg_detail = msg_res.error_text.clone() ?? ""
+            if !msg_failed {
+                apply_changes(mut job, base_mutex, msg_res.outcome.changes, msg_res.secrets, msg_res.resets)
+                if was_msg is .Some(was) {
+                    if runner.pipeline.grpc_misuse(was, runner.pipeline.grpc_reach(job)) is .Some(why) {
+                        let detail = runner.pipeline.grpc_shade(shade, visit.stop, why.detail)
+                        msg_res.outcome.changes = []
+                        let _ = record_error(mut msg_res.outcome, 1, sent_count, .{ message: detail.clone() })
+                        msg_failed = true
+                        msg_detail = "Message $sent_count: $detail"
+                    }
+                }
+            }
+            merge_outcome(mut review.outcome, move msg_res.outcome, 1)
+            if msg_failed || is_raised(call_stop) || is_raised(visit.stop) {
+                schema.release()
+                close_slots(kit, move slots)
+                let ev: Option<request.grpc.Event> = if msg_res.cancelled || is_raised(call_stop) || is_raised(visit.stop) { .Some(.Cancelled) } else { .Some(.Failed(.{ kind: .InvalidRequest, detail: msg_detail })) }
+                return CallEnd { review: move review, hid_any, lost: move lost, synthetic: move ev }
+            }
+        }
+        grpc_mutex.with { mut g => g.push_sent(script.api.grpc.Message.new(move first_json, now_epoch_ms())) }
+    }
+
+    // Open the real gRPC call and drive messages + hooks in order.
+    let wire_id = request.grpc.Calls.open(job.clone(), move schema)
+    let started_ns = std.perf.now_ns()
+    let cancel_now = Shared.with_mutex(parts.gate) { mut g => g.wire = .Some(wire_id); g.cancelled }
+    if cancel_now || is_raised(call_stop) || is_raised(visit.stop) { request.grpc.Calls.cancel(wire_id) }
+    let stream_hid = drive_scripted(
+        wire_id, parts, visit.stop, env, levels.all, flow, root, how,
+        mut job, base_mutex, grpc_mutex, shade, mut slots, mut review, mut lost,
+        mut sent_count, mut recv_count, started_ns, post
+    )
+    hid_any = hid_any || stream_hid
+
+    // Phase 3: after_call_end runs ONCE for every opened call (including user cancel), unless hard-aborted.
+    let aborted = is_raised(visit.stop) || is_raised(end_stop) || Shared.with_mutex(parts.gate) { g => g.aborted }
+    if !aborted && levels.all.any({ l => l.has[3] }) {
+        let end_visit = runner.pipeline.Visit { stop: end_stop, ..visit }
+        let end_env = runner.pipeline.GrpcEnv { visit: end_visit, ..env }
+        let end_veil = if visit.trusted { Option<request.send.Veil>.None } else { shade.blindfold() }
+        let end_res = run_phase(end_env, levels.all, flow, 3, 0, root, end_veil, end_how, false, mut slots, mut lost)
+        apply_changes(mut job, base_mutex, end_res.outcome.changes, end_res.secrets, end_res.resets)
+        merge_outcome(mut review.outcome, move end_res.outcome, 3)
+    }
+    close_slots(kit, move slots)
+    CallEnd { review: move review, hid_any, lost: move lost, synthetic: .None }
+}

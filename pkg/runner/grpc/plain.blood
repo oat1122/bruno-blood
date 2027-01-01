@@ -1,0 +1,118 @@
+/// Zero-cost pass-through path and wire event pump for gRPC calls without active hooks.
+namespace runner.grpc
+
+priv linear struct PortParts {
+    gate: Shared<std.sync.Mutex<Gate>>
+    inbox: std.sync.Channel<Command>
+    done: std.sync.Channel<()>
+}
+
+priv fn close_parts(move p: PortParts) {
+    let PortParts { gate, inbox, done } = move p
+    Shared.with_mutex(gate) { mut g => g.closed = true }
+    let _ = done.try_send(())
+    done.close()
+    inbox.close()
+    inbox.release()
+    done.release()
+    Shared.release_mutex(move gate)
+}
+
+priv fn close_waiters(parts: PortParts) {
+    Shared.with_mutex(parts.gate) { mut g => g.closed = true }
+    let _ = parts.done.try_send(())
+}
+
+priv fn is_cancelled(parts: PortParts, stop: std.sync.Atomic<bool>) -> bool {
+    stop.load(.Acquire) || Shared.with_mutex(parts.gate) { g => g.cancelled }
+}
+
+priv fn pass_through(
+    move job: request.send.Job, move schema: Shared<net.grpc.schema.Book>, move parts: PortParts,
+    stop: view std.sync.Atomic<bool>, problems: Vec<str>, post: |move News| -> ()
+) needs { request.grpc.Calls, std.tasks.Tasks } {
+    let wire_id = request.grpc.Calls.open(move job, move schema)
+    let cancel_now = Shared.with_mutex(parts.gate) { mut g => g.wire = .Some(wire_id); g.cancelled }
+    if cancel_now || is_raised(stop) { request.grpc.Calls.cancel(wire_id) }
+    drive_plain(wire_id, parts, stop, post)
+    close_parts(move parts)
+    if !problems.is_empty() {
+        post(.Reviewed { review: .{ problems: problems.clone() }, timeline: .{} })
+    }
+}
+
+priv fn drive_plain(wire_id: model.contract.SendId, parts: PortParts, stop: view std.sync.Atomic<bool>, post: |move News| -> ())
+    needs { request.grpc.Calls, std.tasks.Tasks } {
+    let pump_tx = parts.inbox.sink()
+    defer pump_tx.release()
+    scope {
+        let pump = fork { pump_wire(wire_id, pump_tx.share()) }
+        let ended = false
+        while (try parts.inbox.recv()) is .Ok(cmd) {
+            if is_cancelled(parts, stop) {
+                request.grpc.Calls.cancel(wire_id)
+                if !ended { post(.Event(.Cancelled)); ended = true }
+                break
+            }
+            match move cmd {
+                .Say { id, job, json } => {
+                    let res = say_plain(wire_id, move job, move json)
+                    reply_say(parts, id, move res)
+                }
+                .Finish { id } => reply_finish(parts, id, request.grpc.Calls.finish(wire_id))
+                .Wire(ev) => {
+                    let last = ev.is_last()
+                    post(.Event(move ev))
+                    if last { ended = true; break }
+                }
+                .WireDone => break
+                .Cancel => {
+                    request.grpc.Calls.cancel(wire_id)
+                    if !ended { post(.Event(.Cancelled)); ended = true }
+                    break
+                }
+            }
+        }
+        if !ended { request.grpc.Calls.cancel(wire_id) }
+        parts.inbox.close()
+        close_waiters(parts)
+        pump.join_ok()
+    }
+}
+
+priv fn say_plain(wire_id: model.contract.SendId, move job: Option<request.send.Job>, move json: str) -> Result<(), SayError>
+    needs { request.grpc.Calls } {
+    let text = move json
+    if move job is .Some(j) {
+        let .Some(m) = j.request.messages.get_view(0) else { return .Err(.Wire(.Invalid("missing message"))) }
+        let (expanded, missing) = request.grpc.worded(j, m)
+        if !missing.is_empty() { return .Err(.MissingSecret(missing)) }
+        text = move expanded
+    }
+    match request.grpc.Calls.say(wire_id, move text) {
+        .Ok(_) => .Ok(())
+        .Err(r) => .Err(.Wire(r))
+    }
+}
+
+priv fn pump_wire(wire_id: model.contract.SendId, move tx: std.sync.Sink<Command>) needs { request.grpc.Calls } {
+    defer tx.release()
+    while request.grpc.Calls.next(wire_id) is .Some(ev) {
+        let last = ev.is_last()
+        if tx.send(.Wire(move ev)) is .Err(_) { return }
+        if last { return }
+    }
+    let _ = tx.try_send(.WireDone)
+}
+
+priv fn reply_say(parts: PortParts, id: u64, move res: Result<(), SayError>) {
+    Shared.with_mutex(parts.gate) { mut g => g.say_done.push((id, move res)) }
+    let _ = parts.done.try_send(())
+}
+
+priv fn reply_finish(parts: PortParts, id: u64, ok: bool) {
+    Shared.with_mutex(parts.gate) { mut g => g.finish_done.push((id, ok)) }
+    let _ = parts.done.try_send(())
+}
+
+priv fn is_raised(flag: std.sync.Atomic<bool>) -> bool { flag.load(.Acquire) }

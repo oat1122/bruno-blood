@@ -78,6 +78,14 @@ priv fn rpc_event(mut s: State, id: model.Id, move msg: desktop.request.grpc.Msg
         }
         .Example(text) => { desktop.request.http.example_message(mut s.documents[i].editor, .Some(move text)); edited(mut s, id) }
         .Changed => { desktop.request.http.example_message(mut s.documents[i].editor, .None); edited(mut s, id) }
+        .Trust => {
+            trust(mut s, true)
+            c.send(.Notice(.Show(.Success("เชื่อถือ collection นี้แล้ว กดส่งอีกครั้ง"))))
+        }
+        .Script { phase, line } => {
+            if desktop.request.http.jump(mut s.documents[i].editor, phase, line) { c.focus(code_id(s)) }
+            else { c.send(.Notice(.Show(.Error("ไม่พบบรรทัดนี้ในสคริปต์ของ request")))) }
+        }
     }
 }
 
@@ -86,16 +94,18 @@ priv fn choose_proto(mut s: State) needs { Folders } {
     let .Some(i) = rpc_at(s, id) else { return }
     let .Some(path) = Folders.file("เลือกไฟล์ .proto") else { return }
     let relative = desktop.collection.relative_path(s.workspace.folder, path)
+    let note: Option<str> = .None
     if !s.workspace.folder.is_empty() && !relative.is_empty() && !s.workspace.collection.config.proto_files.contains(relative) {
         let protos = s.workspace.collection.config.proto_files.clone()
         protos.push(relative.clone())
-        let _ = persist_protobuf(mut s, protos, s.workspace.collection.config.import_paths.clone())
+        note = persist_protobuf(mut s, protos, s.workspace.collection.config.import_paths.clone())
     }
     if relative != s.documents[i].editor.document.grpc.proto_path {
         s.documents[i].editor.document.grpc.proto_path = move relative
         edited(mut s, id)
     }
     load_rpc(mut s, id, i)
+    if move note is .Some(why) { desktop.request.grpc.note_trouble(mut s.documents[i].editor.rpc[0], move why) }
 }
 
 priv fn choose_proto_import(mut s: State) needs { Folders } {
@@ -104,12 +114,14 @@ priv fn choose_proto_import(mut s: State) needs { Folders } {
     let .Some(path) = Folders.into("เลือกโฟลเดอร์สำหรับ import .proto") else { return }
     let relative = desktop.collection.relative_path(s.workspace.folder, path)
     if relative.is_empty() { return }
+    let note: Option<str> = .None
     let imports = s.workspace.collection.config.import_paths.clone()
     if !imports.any({ p => p.path == relative }) {
         imports.push(model.ImportPath { path: relative, enabled: true })
-        let _ = persist_protobuf(mut s, s.workspace.collection.config.proto_files.clone(), imports)
+        note = persist_protobuf(mut s, s.workspace.collection.config.proto_files.clone(), imports)
     }
     if !s.documents[i].editor.document.grpc.proto_path.is_empty() { load_rpc(mut s, id, i) }
+    if move note is .Some(why) { desktop.request.grpc.note_trouble(mut s.documents[i].editor.rpc[0], move why) }
 }
 
 priv fn load_rpc(mut s: State, id: model.Id, i: u64) {
@@ -119,7 +131,7 @@ priv fn load_rpc(mut s: State, id: model.Id, i: u64) {
     let from = new_run(mut s, id)
     s.tabs.opened[at].run = from.run
     s.documents[i].editor.rpc[0].learning = true
-    s.documents[i].editor.rpc[0].trouble = ""
+    desktop.request.grpc.clear_trouble(mut s.documents[i].editor.rpc[0])
     let key = rpc_source(s, i)
     s.documents[i].editor.rpc[0].loading = key.clone()
     let job = outgoing(s, i)
@@ -165,7 +177,22 @@ priv fn finish_rpc(mut s: State, tab: model.Id, i: u64) {
     let .Some(at) = s.tabs.find(tab) else { return }
     let page = s.documents[i].editor.rpc[0]
     if page.finishing && !page.sending && page.call is .Some(id) {
-        s.rpc_writes.push((Run { tab, run: s.tabs.opened[at].run }, .Finish(id)))
+        let work: desktop.request.grpc.Write = if page.scripted { .FinishScript(id.number()) } else { .Finish(id) }
+        s.rpc_writes.push((Run { tab, run: s.tabs.opened[at].run }, move work))
+    }
+}
+
+priv fn cancel_rpc_call(mut s: State, doc: u64, abort: bool) {
+    let scripted = s.documents[doc].editor.rpc[0].scripted
+    if s.documents[doc].editor.rpc[0].call.take() is .Some(call) {
+        if scripted { s.rpc_script_cancel.push((call.number(), abort)) } else { s.rpc_cancel.push(call) }
+    }
+}
+
+/// Drain and cancel scripted gRPC calls stopped from the window.
+pub fn cancel_rpc_scripts(mut s: State, board: runner.grpc.Board) needs { request.grpc.Calls } {
+    for (id, abort) in std.mem.take(mut s.rpc_script_cancel) {
+        if abort { board.abort(id) } else { board.cancel(id) }
     }
 }
 
@@ -177,53 +204,108 @@ pub fn rpc_calls(mut s: State) -> Vec<(Run, desktop.request.grpc.Read)> needs { 
         let from = next.from
         if running(s, from).is_none() { continue }
         let .Some(i) = rpc_at(s, from.tab) else { continue }
-        let page = s.documents[i].editor.rpc[0]
-        if page.call is .Some(id) {
+        let active_call = s.documents[i].editor.rpc[0].call
+        let was_scripted = s.documents[i].editor.rpc[0].scripted
+        if active_call is .Some(id) {
             desktop.request.grpc.protect(mut s.documents[i].editor.rpc[0].answer, next.job)
-            s.rpc_writes.push((from, .Say(id, move next.job)))
+            let work: desktop.request.grpc.Write = if was_scripted { .SayScript(id.number(), move next.job) } else { .Say(id, move next.job) }
+            s.rpc_writes.push((from, move work))
             continue
         }
+        let learning = s.documents[i].editor.rpc[0].learning
         let book: Option<net.grpc.schema.Book> = .None
-        if !page.learning {
-            let .Some(schema) = page.schema() else { stop(mut s, from.tab); continue }
-            let .Some(m) = schema.book.method(next.job.request.grpc.method) else { stop(mut s, from.tab); continue }
-            book = .Some(schema.book.clone())
-            s.documents[i].editor.rpc[0].client = m.client_streaming
+        if !learning {
+            let found: Option<(net.grpc.schema.Book, bool)> = match s.documents[i].editor.rpc[0].schema() {
+                .Some(schema) => match schema.book.method(next.job.request.grpc.method) {
+                    .Some(m) => .Some((schema.book.clone(), m.client_streaming))
+                    .None => .None
+                }
+                .None => .None
+            }
+            let .Some((b, client_streaming)) = move found else { stop(mut s, from.tab); continue }
+            book = .Some(move b)
+            s.documents[i].editor.rpc[0].client = client_streaming
+            desktop.request.grpc.set_findings(mut s.documents[i].editor.rpc[0].answer, desktop.response.pane.Findings {})
+        }
+        if !learning && runner.grpc.has_scripts(next.job) && book.is_some() {
+            let .Some(b) = book.take() else { continue }
+            let path = if s.tabs.find(from.tab) is .Some(at) { s.tabs.opened[at].path.clone() } else { "" }
+            let environment = next.job.context.environment.id
+            let line = desktop.request.grpc.open_scripted(.{
+                run_id: from.run, job: move next.job, book: move b, path
+                folder: s.workspace.folder.clone(), environment, trusted: is_trusted(s)
+            })
+            s.documents[i].editor.rpc[0].scripted = true
+            s.documents[i].editor.rpc[0].call = .Some(line.id)
+            out.push((from, move line))
+            continue
         }
         let key = s.documents[i].editor.rpc[0].loading.clone()
         let line = desktop.request.grpc.open(move next.job, move book, move key)
+        s.documents[i].editor.rpc[0].scripted = false
         s.documents[i].editor.rpc[0].call = .Some(line.id)
         out.push((from, move line))
     }
     out
 }
 
+priv fn rpc_reviewed(mut s: State, from: Run, folder: str, environment: model.Id, move review: runner.batch.Review, move timeline: model.contract.Timeline, mut c: ui.Cmds<Msg>) {
+    let (.Some(i), .Some(at)) = (rpc_at(s, from.tab), s.tabs.find(from.tab)) else { return }
+    if folder != s.workspace.folder { return }
+    let runner.batch.Review { outcome, assertions, problems, .. } = move review
+    let model.contract.ScriptOutcome { changes, tests, printed, speakers, .. } = move outcome
+    if take_changes(mut s, environment, from.shared, std.num.max(from.run, from.since), changes) { problems.push(desktop.response.pane.UNSAVED.clone()) }
+    if s.tabs.opened[at].latest != from.run {
+        if problems.contains(desktop.response.pane.UNSAVED) { c.send(.Notice(.Show(.Error(desktop.response.pane.UNSAVED.clone())))) }
+        return
+    }
+    let source = source_of(s, from.tab)
+    if !timeline.exchanges.is_empty() { desktop.devtools.held_back(mut s.devtools, from.run, source, timeline) }
+    let findings = desktop.response.pane.Findings { tests: tests.clone(), assertions: assertions.clone(), printed: printed.clone(), speakers, problems: problems.clone() }
+    desktop.devtools.found(mut s.devtools, source, s.replies.wall, findings.clone())
+    if !problems.is_empty() { c.send(.Notice(.Show(.Error(std.text.join(problems, " · "))))) }
+    desktop.request.http.mark_errors(mut s.documents[i].editor, tests, assertions)
+    let show_findings = findings.wants_trust() || (s.documents[i].editor.rpc[0].answer.ending.is_none() && !findings.is_empty())
+    desktop.request.grpc.set_findings(mut s.documents[i].editor.rpc[0].answer, move findings)
+    if show_findings { s.documents[i].editor.rpc[0].answer.tab = 4 }
+    s.documents[i].editor.rpc[0].scripted = false
+}
+
 priv fn rpc_heard(mut s: State, from: Run, move news: desktop.request.grpc.News, mut c: ui.Cmds<Msg>) {
-    let (.Some(i), .Some(at)) = (rpc_at(s, from.tab), running(s, from)) else { return }
     match move news {
-        .Asked(_) => return
-        .Schema(result) => {
-            desktop.request.grpc.learned(mut s.documents[i].editor.rpc[0], move result)
-            desktop.request.http.example_message(mut s.documents[i].editor, .None)
-        }
-        .Event(e, ahead) => {
-            let ended = e.is_last()
-            if e is .Connected { .. } || ended { s.tabs.opened[at].pulse.on(if e is .Failed(_) { .Failed } else { .Arrived }, s.now) }
-            desktop.request.grpc.hear(mut s.documents[i].editor.rpc[0].answer, move e, ahead)
-            if !ended { return }
-        }
-        .Wrote(problem) => {
-            let pending = s.documents[i].editor.rpc[0].sending
-            s.documents[i].editor.rpc[0].sending = false
-            if !problem.is_empty() { c.send(.Notice(.Show(.Error(move problem)))) }
-            if pending { finish_rpc(mut s, from.tab, i) }
+        .Reviewed { folder, environment, review, timeline } => {
+            rpc_reviewed(mut s, from, folder, environment, move review, move timeline, mut c)
             return
         }
+        .Asked(_) => return
+        other => {
+            let (.Some(i), .Some(at)) = (rpc_at(s, from.tab), running(s, from)) else { return }
+            match move other {
+                .Asked(_) | .Reviewed { .. } => return
+                .Schema(result) => {
+                    desktop.request.grpc.learned(mut s.documents[i].editor.rpc[0], move result)
+                    desktop.request.http.example_message(mut s.documents[i].editor, .None)
+                }
+                .Event(e, ahead) => {
+                    let ended = e.is_last()
+                    if e is .Connected { .. } || ended { s.tabs.opened[at].pulse.on(if e is .Failed(_) { .Failed } else { .Arrived }, s.now) }
+                    desktop.request.grpc.hear(mut s.documents[i].editor.rpc[0].answer, move e, ahead)
+                    if !ended { return }
+                }
+                .Wrote(problem) => {
+                    let pending = s.documents[i].editor.rpc[0].sending
+                    s.documents[i].editor.rpc[0].sending = false
+                    if !problem.is_empty() { c.send(.Notice(.Show(.Error(move problem)))) }
+                    if pending { finish_rpc(mut s, from.tab, i) }
+                    return
+                }
+            }
+            stop_asking(mut s, from.tab)
+            s.tabs.opened[at].run = 0
+            s.documents[i].editor.rpc[0].sending = false
+            s.documents[i].editor.rpc[0].call = .None
+        }
     }
-    stop_asking(mut s, from.tab)
-    s.tabs.opened[at].run = 0
-    s.documents[i].editor.rpc[0].sending = false
-    s.documents[i].editor.rpc[0].call = .None
 }
 
 priv fn rpc_stream(mut s: State, id: model.Id, move msg: desktop.response.stream.Msg, mut c: ui.Cmds<Msg>) {

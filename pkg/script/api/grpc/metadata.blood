@@ -1,0 +1,109 @@
+/// Host operations for `bru.grpc.request.metadata`, `bru.grpc.response.metadata`, and `bru.grpc.response.trailers`.
+namespace script.api.grpc
+
+priv fn read_only_err(method: str) -> script.engine.Failure {
+    script.engine.refusal("metadata.$method() is not available once the call has been sent — change metadata in the before_call_start hook")
+}
+
+priv fn line_break(s: str) -> bool { s.contains("\r") || s.contains("\n") || s.contains("\u{0}") }
+
+priv fn value_text(v: lua.Value) -> str fails { script.engine.Failure } {
+    if v is .Nil { return "" }
+    if v is .Num(_) | .Bool(_) { return script.value.encode(v)? }
+    v.to_str() ?? fail script.engine.refusal("expected metadata value")
+}
+
+priv fn check_pair(key: str, value: str) fails { script.engine.Failure } {
+    if key.len() > MAX_KEY_BYTES || line_break(key) { fail script.engine.refusal("invalid metadata key") }
+    if value.len() > MAX_VALUE_BYTES || line_break(value) { fail script.engine.refusal("invalid metadata value") }
+}
+
+priv fn check_total(rows: Vec<model.Pair>) fails { script.engine.Failure } {
+    if rows.len() > MAX_METADATA_ROWS { fail script.engine.refusal("too many metadata entries") }
+    let bytes = 0u64
+    for row in rows { bytes += row.name.len() + row.value.len() }
+    if bytes > MAX_METADATA_BYTES { fail script.engine.refusal("metadata exceeds $MAX_METADATA_BYTES bytes") }
+}
+
+priv fn metadata_entries(s: State, which: str) -> lua.Value {
+    let out: Vec<lua.Entry> = []
+    match which {
+        "req" => for row in s.request.metadata {
+            if !row.enabled { continue }
+            out.push(item(out.len(), entry(row.name, row.value)))
+        }
+        "res" => for h in s.response.metadata {
+            out.push(item(out.len(), entry(h.name, h.value)))
+        }
+        "trailers" => for h in s.response.trailers {
+            out.push(item(out.len(), entry(h.name, h.value)))
+        }
+        _ => {}
+    }
+    script.value.list(move out)
+}
+
+priv fn metadata_count(s: State, which: str) -> u64 {
+    match which {
+        "req" => s.request.metadata.count({ row => row.enabled })
+        "res" => s.response.metadata.len()
+        "trailers" => s.response.trailers.len()
+        _ => 0
+    }
+}
+
+priv fn entry(key: str, value: str) -> lua.Value {
+    .Table([field("key", lua.Value.from_str(key)), field("value", lua.Value.from_str(value))])
+}
+
+/// Apply Bruno's `GrpcMetadataList` write rules on `bru.grpc.request.metadata` during `before_call_start`.
+priv fn metadata_write(mut s: State, op: str, args: [lua.Value]) fails { script.engine.Failure } {
+    if !(s.phase is .BeforeCallStart) { fail read_only_err(op) }
+    match op {
+        "clear" => {
+            s.request.metadata.clear()
+            s.metadata_changed = true
+        }
+        "remove" => {
+            if args.is_empty() || !(args[0] is .Str(_)) { return }
+            let key = args[0].to_str() ?? return
+            if key.is_empty() { return }
+            let .Some(i) = s.request.metadata.find_index({ row => row.enabled && std.text.eq_fold(row.name, key) }) else { return }
+            let _ = s.request.metadata.try_remove(i)
+            s.metadata_changed = true
+        }
+        "upsert" => {
+            if args.is_empty() || !(args[0] is .Str(_)) { return }
+            let key = args[0].to_str() ?? return
+            if key.is_empty() { return }
+            let val = if args.len > 1 { value_text(args[1])? } else { "" }
+            check_pair(key, val)?
+            let next = s.request.metadata.clone()
+            // Match Bruno's exact casing rule: drop the first case-insensitive match when its casing differs.
+            if next.find_index({ row => row.enabled && std.text.eq_fold(row.name, key) }) is .Some(first) && next[first].name != key {
+                let _ = next.try_remove(first)
+            }
+            if next.find_index({ row => row.enabled && row.name == key }) is .Some(exact) {
+                next[exact].value = move val
+            } else {
+                next.push(model.Pair { name: key.clone(), value: move val })
+            }
+            check_total(next)?
+            s.request.metadata = move next
+            s.metadata_changed = true
+        }
+        "add" => {
+            if args.is_empty() { return }
+            if args[0] is .Table(_) {
+                let .Some(k) = args[0].get_view("key") else { return }
+                let v = if args[0].get_view("value") is .Some(val) { val.to_owned() } else { lua.Value.Nil }
+                metadata_write(mut s, "upsert", [k.to_owned(), move v])?
+                return
+            }
+            if args.len >= 2 && args[0] is .Str(_) && !args[1].is_nil() {
+                metadata_write(mut s, "upsert", args)?
+            }
+        }
+        _ => {}
+    }
+}
