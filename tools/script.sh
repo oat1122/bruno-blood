@@ -31,4 +31,4 @@ run_blood() {
 }
 run_blood check --all-errors checks
 run_blood lint checks
-run_blood test checks/compare_tests.blood --engine native --show-output
+run_blood test checks/crypto.blood checks/compare_tests.blood --engine native --show-output
