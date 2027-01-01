@@ -1,22 +1,50 @@
-# แก้ conflict ของ git merge ระดับคำ: python3 tools/words.py · จุดที่สองฝั่งใส่ตรงที่เดียวกันจะพิมพ์ออกมาและเก็บไว้ทั้งคู่ ให้อ่านก่อน commit
-import subprocess,re,tempfile,os,sys
-def sh(*a): return subprocess.run(a,capture_output=True,text=True)
-T=re.compile(r"[ \t]*\n[ \t]*|\.?\w+(?:\([^()\n]*\))?(?: \{ \.\. \})?|\s+|[^\w\s]")
-H=re.compile(r"<<<<<<< [^\n]*\n(.*?)\|\|\|\|\|\|\| [^\n]*\n(.*?)=======\n(.*?)>>>>>>> [^\n]*\n",re.S)
-files=sh("git","diff","--name-only","--diff-filter=U").stdout.split()
-for f in files:
-    sh("git","checkout","--conflict=diff3","--",f); s=open(f).read()
-    if "<<<<<<<" not in s: continue
-    def solve(m):
-        d=tempfile.mkdtemp(); ps=[]
-        for name,t in zip("obt",(m.group(1),m.group(2),m.group(3))):
-            toks=T.findall(t); assert "".join(toks)==t
-            p=f"{d}/{name}"; open(p,"w").write("".join(k.replace("\n","\x01")+"\n" for k in toks)); ps.append(p)
-        plain=sh("git","merge-file","-p","-q",*ps)
-        if plain.returncode!=0: print(f"-- {f}: both at the same place ({plain.returncode}):", m.group(0)[:0])
-        u=sh("git","merge-file","-p","-q","--union",*ps).stdout
-        r="".join(l for l in u.split("\n")).replace("\x01","\n")
-        if plain.returncode!=0:
-            for c in re.findall(r"<<<<<<<.*?>>>>>>> [^\n]*",plain.stdout,re.S): print("   "+c.replace("\n","").replace("\x01","\\n")[:700])
-        return r
-    n=H.sub(solve,s); open(f,"w").write(n); print("solved",f, "LEFT" if re.search(r"^(<{7}|>{7}) ",n,re.M) else "")
+# แก้ conflict ของ git merge ระดับคำ: python3 tools/words.py
+# สองฝั่งเพิ่มในรายการที่คั่นด้วย | หรือ || หรือ , ตรงที่เดียวกัน = เก็บทั้งคู่ · กรณีอื่นเก็บบรรทัดของทั้งสองฝั่งต่อกันและพิมพ์ให้อ่านก่อน commit
+import re
+import subprocess
+import tempfile
+
+TOKEN = re.compile(r"[ \t]*\n[ \t]*|\.?\w+(?:\([^()\n]*\))?(?: \{ \.\. \})?|\s+|[^\w\s]")
+HUNK = re.compile(r"<<<<<<< [^\n]*\n(.*?)\|\|\|\|\|\|\| [^\n]*\n(.*?)=======\n(.*?)>>>>>>> [^\n]*\n", re.S)
+BOTH = re.compile(r"<<<<<<< [^\n]*\n(.*?)=======\n(.*?)>>>>>>> [^\n]*\n", re.S)
+
+
+def run(*args):
+    return subprocess.run(args, capture_output=True, text=True).stdout
+
+
+def words(text):
+    path = tempfile.mktemp()
+    with open(path, "w") as out:
+        out.writelines(t.replace("\n", "\x01") + "\n" for t in TOKEN.findall(text))
+    return path
+
+
+def solve(name, hunk):
+    ours, base, theirs = hunk.groups()
+    merged = run("git", "merge-file", "-p", "-q", words(ours), words(base), words(theirs))
+    done, at, clear = "", 0, True
+    for both in BOTH.finditer(merged):
+        done += merged[at:both.start()].replace("\n", "")
+        a, b = (side.replace("\n", "") for side in both.groups())
+        mark = re.search(r"(\|\||\||,)\s*$", done)
+        if mark and a and b and "\x01" not in a + b:
+            done += f"{a}{', ' if mark[1] == ',' else ' ' + mark[1] + ' '}{b}"
+        else:
+            clear = False
+        at = both.end()
+    if clear:
+        return (done + merged[at:].replace("\n", "")).replace("\x01", "\n")
+    known = set(base.split("\n"))
+    kept = ours + "".join(l + "\n" for l in theirs.split("\n")[:-1] if l not in known and l not in ours.split("\n"))
+    print(f"-- {name}: อ่านตรงนี้\n{kept}")
+    return kept
+
+
+for name in run("git", "diff", "--name-only", "--diff-filter=U").split():
+    run("git", "checkout", "--conflict=diff3", "--", name)
+    with open(name) as file:
+        text = HUNK.sub(lambda hunk: solve(name, hunk), file.read())
+    with open(name, "w") as file:
+        file.write(text)
+    print("แก้แล้ว", name)

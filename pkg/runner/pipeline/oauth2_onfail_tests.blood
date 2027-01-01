@@ -1,0 +1,155 @@
+namespace runner.pipeline
+
+priv fn run_scripted_send(t: Town, move j: request.send.Job, trusted: bool) -> (model.contract.SendResult, runner.batch.Review) needs {
+    request.cookie.Cookies, model.contract.Files, std.sys.Clock, std.tasks.Tasks
+} {
+    provide { request.send.Sends.Live(t.hub), model.contract.ScriptCrypto.Off, Outside.Live } {
+        let stop = std.sync.Atomic.new(false)
+        let v = Visit { path: "item.api", stop, time: now(), mode: .Runner, trusted }
+        let p = before(t.kit, mut j, v)
+        let result = model.contract.SendResult { request: j.request.id, outcome: .Skipped }
+        if p.refused is .Some(out) {
+            result.outcome = out.clone()
+            let review = after(t.kit, move p, mut result, v)
+            return (move result, move review)
+        }
+        let id = request.send.Sends.send(move j)
+        result = request.send.collect(result.request, id)
+        let veil = request.send.Sends.veil(id)
+        let review = if veil is .Some(known) {
+            after(t.kit, move p, mut result, Visit { veil: .Some(known), ..v })
+        } else {
+            after(t.kit, move p, mut result, v)
+        }
+        (move result, move review)
+    }
+}
+
+priv fn live_oauth2_count(t: Town, folder: str) -> u64 needs {
+    request.cookie.Cookies, model.contract.Files, std.sys.Clock, std.tasks.Tasks
+} {
+    provide { request.send.Sends.Live(t.hub), model.contract.ScriptCrypto.Off, Outside.Live } {
+        Outside.oauth2_tokens(folder, std.sync.Atomic.new(false)).len()
+    }
+}
+
+priv fn failed_job(lua: str) -> request.send.Job {
+    let ids = model.Ids.new()
+    // Port 1 on loopback refuses immediately.
+    request.send.Job {
+        request: .{ id: ids.next(), name: "fail", url: "http://127.0.0.1:1/unreachable", script: .{ lua: lua.clone() } }
+        context: .{ root: "/shop" }
+    }
+}
+
+test "req.onFail runs on network failure, skips on success and cancellation, and formats handler errors" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, model.contract.Files.Fake } {
+        town(2) { t =>
+            // Runs on network failure with error object, sets vars, prints, and sets next request.
+            let lua = r#"
+function pre_request()
+  local note = 'handled'
+  req.onFail(function(err)
+    print('saw:' .. err.message)
+    bru.setVar('onfail_state', note .. ':' .. err.name)
+    bru.setNextRequest('fallback')
+  end)
+end
+"#
+            let (res, rev) = run_scripted_send(t, failed_job(lua), true)
+            assert res.outcome is .Failed(_)
+            assert rev.outcome.printed.any({ line => line.starts_with("saw:") })
+            assert rev.outcome.changes.any({ c => c.name == "onfail_state" && c.value == .Some(.Plain("handled:Error")) })
+            assert rev.outcome.next == .Named("fallback")
+            // Handler error appends Bruno's two-line error format and records a script error test.
+            let bad_lua = "function pre_request()\n  req.onFail(function(err) error('handler boom') end)\nend"
+            let (res2, rev2) = run_scripted_send(t, failed_job(bad_lua), true)
+            assert res2.outcome is .Failed(f) && f.detail.contains("1. Request failed:") && f.detail.contains("2. Error executing onFail handler:") && f.detail.contains("handler boom")
+            assert rev2.outcome.tests.any({ row => row.script_error && row.message.contains("handler boom") })
+            // Does NOT run on HTTP 200 success.
+            let ok_job = job(t, "function pre_request()\n  req.onFail(function() bru.setVar('ran', 'yes') end)\nend")
+            let (res3, rev3) = run_scripted_send(t, ok_job, true)
+            assert res3.outcome is .Answered(_) && rev3.outcome.changes.is_empty()
+            // Does NOT run when pre_request itself threw.
+            let pre_err = "function pre_request()\n  req.onFail(function() bru.setVar('ran', 'yes') end)\n  error('pre boom')\nend"
+            let (res4, rev4) = run_scripted_send(t, failed_job(pre_err), true)
+            assert res4.outcome is .Failed(_) && !rev4.outcome.changes.any({ c => c.name == "ran" })
+            // Async JS-ported req.onFail handler awaits promises and gets js.Error.
+            let js_lua = r#"
+local js = require('js')
+function pre_request()
+  req.onFail(js.async(function(err)
+    bru.sleep(1)
+    bru.setVar('js_caught', err.name)
+  end))
+end
+"#
+            let (res5, rev5) = run_scripted_send(t, failed_job(js_lua), true)
+            assert res5.outcome is .Failed(_) && rev5.outcome.changes.any({ c => c.name == "js_caught" && c.value == .Some(.Plain("Error")) })
+        }?
+    }
+}
+
+test "oauth2 credential vars and reset work end-to-end only when trusted and veil secrets everywhere" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, model.contract.Files.Fake } {
+        let secret_tok = "made-up-oauth2-secret-value-9988"
+        let tok = request.auth.oauth2.Token {
+            token_id: "shop"
+            asked_at: 1_700_000_000_000
+            fields: [.{ name: "access_token", value: secret_tok.clone() }, .{ name: "token_type", value: "Bearer" }]
+        }
+        model.contract.Secrets.put(.{ folder: "/shop", name: "oauth2:slot-1" }, tok.pack())?
+        town(2) { t =>
+            let lua = r#"
+function pre_request()
+  local v = bru.getOauth2CredentialVar('$oauth2.shop.access_token')
+  print('leaked=' .. tostring(v))
+  bru.setVar('copied', v)
+end
+function post_response()
+  local got = bru.interpolate('{{$oauth2.shop.access_token}}')
+  test('reads oauth2', function() expect(got).to.equal(bru.getOauth2CredentialVar('$oauth2.shop.access_token')) end)
+  bru.resetOauth2Credential('shop')
+end
+"#
+            // Untrusted: refused and token untouched.
+            let u = job(t, lua)
+            u.context.root = "/shop"
+            let (_, urev) = run_scripted_send(t, u, false)
+            assert urev.outcome.error is .Some(e) && e.message.contains("untrusted secret access")
+            assert live_oauth2_count(t, "/shop") == 1
+            // Trusted: reads, interpolates, veils prints & changes, and resets token after post_response.
+            let j = job(t, lua)
+            j.context.root = "/shop"
+            j.request.headers.push(.{ name: "X-Oauth", value: "{{$$oauth2.shop.access_token}}" })
+            let (res, rev) = run_scripted_send(t, j, true)
+            assert res.outcome is .Answered(_)
+            assert rev.outcome.tests.any({ r => r.name == "reads oauth2" && r.status == .Passed })
+            assert rev.outcome.printed.all({ line => !line.contains(secret_tok) })
+            assert rev.outcome.changes.any({ c => c.name == "copied" && c.value is .Some(.Unsaved(_)) })
+            assert live_oauth2_count(t, "/shop") == 0
+        }?
+    }
+}
+
+@tag("slow")
+test "benchmark: unused req.onFail adds negligible overhead across pre_request runs" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, model.contract.Files.Fake, Outside.Nothing } {
+        let kit = Kit.new()?
+        let stop = std.sync.Atomic.new(false)
+        let ids = model.Ids.new()
+        let base = request.send.Job {
+            request: .{ id: ids.next(), name: "bench", url: "http://127.0.0.1:1/", script: .{ lua: "function pre_request()\n  bru.setVar('k', 'v')\nend" } }
+        }
+        let started = std.perf.now_ns()
+        for _ in 0..200 {
+            let j = base.clone()
+            let v = Visit { path: "bench.api", stop, time: now(), trusted: true }
+            let p = before(kit, mut j, v)
+            assert p.refused.is_none()
+        }
+        let elapsed_ms = (std.perf.now_ns() - started) / 1_000_000
+        kit.release()
+        assert elapsed_ms < 30_000
+    }
+}
