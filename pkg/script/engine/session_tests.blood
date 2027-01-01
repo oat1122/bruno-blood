@@ -1,0 +1,80 @@
+namespace script.engine
+
+priv layer Capture(lines: std.sync.Mutex<Vec<str>>): Host {
+    fn call(c: Call, _args: [lua.Value]) -> Vec<lua.Value> fails { Failure } {
+        fail refusal("${c.module}.${c.function} is not available")
+    }
+    fn print(line: str, _at: Place) { lines.with { mut out => out.push(line.clone()) } }
+    fn module(_name: str, _at: Place) -> Option<Script> fails { Failure } { .None }
+}
+
+priv fn run_session_cases(lines: std.sync.Mutex<Vec<str>>, tmpl: Template, mem: Memory, stop: std.sync.Atomic<bool>) fails { Failure } {
+    let how = Run.new(stop, mem, Limits { steps: 100_000 })
+    let init = compile("call.lua", r#"
+local n = 0
+function bump()
+  n = n + 1
+  if n == 2 then error("boom", 0) end
+  print("n=" .. tostring(n))
+end
+function finish()
+  print("final=" .. tostring(n))
+end
+"#)?
+    let bump = compile("", "bump()")?
+    let finish = compile("", "finish()")?
+    let end_stop = std.sync.Atomic.new(false)
+    let end_how = Run.new(end_stop, mem, Limits { steps: 100_000 })
+    provide { Capture(lines) } {
+        let s = Session.open(tmpl, init, how)?
+        defer s.close(mem)
+        assert mem.used() > 0
+        s.step(bump, how)?
+        // An error in one step leaves the VM clean for later steps.
+        let failed = try s.step(bump, how)
+        assert failed is .Err(f) && f.kind is .Runtime && f.message == "boom" && f.at.script == "call.lua"
+        s.step(bump, how)?
+        // Stopping mid-call cancels step(), while finish() runs cleanly under end_how.
+        stop.store(true, .Release)
+        let halted = try s.step(bump, how)
+        assert halted is .Err(f) && f.kind is .Cancelled
+        assert mem.used() > 0
+        s.step(finish, end_how)?
+    }
+    assert mem.used() == 0
+}
+
+test "Session preserves state across steps, counts memory, recovers from errors, and runs finish after cancel" {
+    let tmpl = Template.new([], 99)?
+    let mem = Memory.new(64 * 1_048_576)
+    let stop = std.sync.Atomic.new(false)
+    let lines = std.sync.Mutex.new(Vec.new<str>())
+    let res = try run_session_cases(lines, tmpl, mem, stop)
+    let out = lines.into_inner()
+    res?
+    assert out == ["n=1", "n=3", "final=3"] && mem.used() == 0
+}
+
+test "Session bounds memory over thousands of allocating steps" {
+    let tmpl = Template.new([], 7)?
+    let mem = Memory.new(32 * 1_048_576)
+    let stop = std.sync.Atomic.new(false)
+    let how = Run.new(stop, mem, Limits { steps: 100_000, memory: 4 * 1_048_576 })
+    let init = compile("stream.lua", r#"
+local count = 0
+function on_msg()
+  local tmp = { a = "payload-" .. tostring(count), b = { count, count + 1 } }
+  count = count + 1
+end
+"#)?
+    let trigger = compile("", "on_msg()")?
+    provide { Host.Nothing } {
+        let s = Session.open(tmpl, init, how)?
+        defer s.close(mem)
+        let initial = s.size()
+        for _ in 0u64..2000 { s.step(trigger, how)? }
+        let after = s.size()
+        assert mem.used() < 2 * 1_048_576 && after < initial + 1_048_576
+    }
+    assert mem.used() == 0
+}

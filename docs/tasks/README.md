@@ -21,7 +21,7 @@
 | 10 | [wires](wires.md) | ส่วนที่เหลือของ GraphQL, gRPC และ OpenAPI | เสร็จ · Gemini เขียน Claude ตรวจ |
 | 11 | [system](system.md) | เมนู การตั้งค่า และการเปิดแอป | เสร็จ · Gemini เขียน Claude ตรวจ |
 | 12 | [helper](helper.md) | ผู้ช่วย AI หลายผู้ให้บริการ | เสร็จ · Gemini เขียน Claude ตรวจ |
-| 13 | [grpcscript](grpcscript.md) | สคริปต์ของ gRPC (X15) | กำลังเขียน |
+| 13 | [grpcscript](grpcscript.md) | สคริปต์ของ gRPC (X15) | เสร็จ · Gemini เขียน Claude ตรวจ |
 | 14 | [libscripted](libscripted.md) | ตัวแปลง JavaScript ใช้ไลบรารีที่มีแล้ว | เสร็จ · Gemini เขียน Claude ตรวจ |
 | 15 | [wire](wire.md) | เทียบไบต์ที่ส่งออกกับ Bruno (B11) | เสร็จ · Gemini เขียน Claude ตรวจ |
 | 16 | [copilot](copilot.md) | GitHub Copilot (X17) · ใช้ผ่าน GitHub CLI ได้แล้ว ปุ่มเข้าสู่ระบบด้วย GitHub รอ user ลงทะเบียน OAuth app | เสร็จ · Gemini เขียน Claude ตรวจ |

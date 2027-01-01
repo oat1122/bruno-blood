@@ -1,0 +1,130 @@
+namespace script.api.grpc
+
+test "GrpcMetadataList reads case-insensitively, iterates, converts, and protects copies" {
+    provide { std.tasks.PoolTasks, Mask.Open } {
+        let g = State.new(Request {
+            metadata: [.{ name: "X-Token", value: "abc123" }, .{ name: "content-type", value: "application/grpc" }]
+            ..make_request()
+        })
+        let h = script.api.http.State.new(.{ phase: .BeforeCallStart })
+        let err = run_script(mut g, mut h, r##"
+local m = bru.grpc.request.metadata
+assert(m.get("x-token") == "abc123" and m.get("X-TOKEN") == "abc123" and m.get("missing") == nil and m.get(42) == nil)
+assert(m.one("x-token").key == "X-Token" and m.one("x-token").value == "abc123" and m.one("missing") == nil)
+assert(m.has("x-token") and m.has("x-token", "abc123") and not m.has("x-token", "wrong") and not m.has("missing"))
+assert(m.has({ key = "X-TOKEN" }) and m.indexOf("x-token") == 1 and m.indexOf({ key = "x-token", value = "abc123" }) == 1 and m.indexOf("none") == -1)
+assert(m.count() == 2 and m.idx(2).key == "content-type")
+assert(m.toString() == "X-Token: abc123\ncontent-type: application/grpc")
+local obj = m.toObject()
+assert(obj["X-Token"] == "abc123" and obj["content-type"] == "application/grpc")
+local labelled = m.map(function(e, _, _, ctx) return ctx.prefix .. e.key end, { prefix = "#" })
+assert(#labelled == 2 and labelled[1] == "#X-Token" and labelled[2] == "#content-type")
+local keys = m.reduce(function(acc, e) acc[#acc + 1] = e.key return acc end, {})
+assert(#keys == 2 and keys[1] == "X-Token" and keys[2] == "content-type")
+-- Editing returned entry does not alter store.
+m.one("x-token").value = "edited"
+assert(m.get("x-token") == "abc123")
+"##)?
+        std.test.assert_eq_str("ok", err, "")
+    }
+}
+
+test "GrpcMetadataList writes follow Bruno casing, add, remove, clear, and __proto__ rules" {
+    provide { std.tasks.PoolTasks, Mask.Open } {
+        let g = State.new(Request {
+            metadata: [.{ name: "X-Token", value: "abc123" }, .{ name: "content-type", value: "application/grpc" }]
+            ..make_request()
+        })
+        let h = script.api.http.State.new(.{ phase: .BeforeCallStart })
+        let err = run_script(mut g, mut h, r#"
+local m = bru.grpc.request.metadata
+m.upsert("x-token", "updated")
+local all = m.all()
+assert(#all == 2 and all[1].key == "content-type" and all[2].key == "x-token" and all[2].value == "updated")
+-- Empty or non-string keys are ignored.
+m.upsert("", "ignored")
+m.upsert(42, "ignored")
+assert(m.count() == 2)
+-- add() takes { key, value } or (key, value), ignores bare string.
+m.add({ key = "x-request-id", value = "req-1" })
+m.add("x-single-ignored")
+m.add("x-pair", "two")
+assert(m.get("x-request-id") == "req-1" and m.get("x-pair") == "two" and m.count() == 4)
+-- __proto__ is a plain metadata entry.
+m.upsert("__proto__", "polluted")
+assert(m.get("__proto__") == "polluted")
+m.remove("X-TOKEN")
+m.remove("missing")
+assert(not m.has("x-token"))
+m.clear()
+assert(m.count() == 0 and m.toString() == "")
+"#)?
+        std.test.assert_eq_str("ok", err, "")
+        assert g.request.metadata.is_empty() && g.metadata_changed
+    }
+}
+
+test "GrpcMetadataList handles one key under several casings exactly like Bruno" {
+    provide { std.tasks.PoolTasks, Mask.Open } {
+        // Case 1: upsert with exact key of later match drops earlier casing and updates later in place.
+        let base: Vec<model.Pair> = [.{ name: "X-A", value: "1" }, .{ name: "x-a", value: "2" }, .{ name: "b", value: "3" }]
+        let g1 = State.new(Request { metadata: base.clone(), ..make_request() })
+        let h1 = script.api.http.State.new(.{ phase: .BeforeCallStart })
+        std.test.assert_eq_str("c1", run_script(mut g1, mut h1, r#"
+bru.grpc.request.metadata.upsert("x-a", "new")
+assert(bru.grpc.request.metadata.get("X-A") == "new" and bru.grpc.request.metadata.count() == 2)
+"#)?, "")
+        assert g1.request.metadata.len() == 2 && g1.request.metadata[0].name == "x-a" && g1.request.metadata[0].value == "new" && g1.request.metadata[1].name == "b"
+
+        // Case 2: upsert with exact key of first match updates in place and leaves other casing.
+        let g2 = State.new(Request { metadata: base.clone(), ..make_request() })
+        let h2 = script.api.http.State.new(.{ phase: .BeforeCallStart })
+        std.test.assert_eq_str("c2", run_script(mut g2, mut h2, r#"bru.grpc.request.metadata.upsert("X-A", "new")"#)?, "")
+        assert g2.request.metadata.len() == 3 && g2.request.metadata[0].value == "new" && g2.request.metadata[1].name == "x-a" && g2.request.metadata[1].value == "2"
+
+        // Case 3: upsert with new casing drops first match and appends new key.
+        let g3 = State.new(Request { metadata: base.clone(), ..make_request() })
+        let h3 = script.api.http.State.new(.{ phase: .BeforeCallStart })
+        std.test.assert_eq_str("c3", run_script(mut g3, mut h3, r#"bru.grpc.request.metadata.upsert("X-a", "new")"#)?, "")
+        assert g3.request.metadata.len() == 3 && g3.request.metadata[0].name == "x-a" && g3.request.metadata[1].name == "b" && g3.request.metadata[2].name == "X-a"
+
+        // Case 4: remove drops only the first case-insensitive match.
+        let g4 = State.new(Request { metadata: base.clone(), ..make_request() })
+        let h4 = script.api.http.State.new(.{ phase: .BeforeCallStart })
+        std.test.assert_eq_str("c4", run_script(mut g4, mut h4, r#"bru.grpc.request.metadata.remove("x-a")"#)?, "")
+        assert g4.request.metadata.len() == 2 && g4.request.metadata[0].name == "x-a" && g4.request.metadata[0].value == "2"
+    }
+}
+
+test "metadata writes are refused outside before_call_start and hostile characters are rejected" {
+    provide { std.tasks.PoolTasks, Mask.Open } {
+        for phase in [model.ScriptPhase.BeforeMessageSend, .AfterMessageReceive, .AfterCallEnd] {
+            let g = State.new(make_request())
+            g.phase = phase
+            g.response = make_response()
+            let h = script.api.http.State.new(.{ phase })
+            let err = run_script(mut g, mut h, r#"
+for _, m in ipairs({"upsert", "add", "remove", "clear"}) do
+  local ok, msg = pcall(bru.grpc.request.metadata[m], "x-token", "too-late")
+  assert(not ok and string.find(msg, "metadata." .. m .. "() is not available", 1, true))
+end
+"#)?
+            std.test.assert_eq_str("$phase", err, "")
+            assert g.request.metadata.len() == 1 && g.request.metadata[0].value == "authored"
+        }
+        // Hostile control characters and tampered builtins.
+        let g = State.new(make_request())
+        let h = script.api.http.State.new(.{ phase: .BeforeCallStart })
+        let err = run_script(mut g, mut h, r#"
+for _, bad in ipairs({"a\nb", "a\rb", "a\000b"}) do
+  assert(not pcall(bru.grpc.request.metadata.upsert, bad, "v"))
+  assert(not pcall(bru.grpc.request.metadata.upsert, "k", bad))
+end
+local function evil() error("tampered") end
+type, ipairs, string, table, require = evil, evil, {}, {}, evil
+bru.grpc.request.metadata.upsert("x-safe", "ok")
+assert(bru.grpc.request.metadata.get("X-SAFE") == "ok")
+"#)?
+        std.test.assert_eq_str("tamper", err, "")
+    }
+}

@@ -1,0 +1,170 @@
+namespace script.api.grpc
+
+priv fn no_fill(_ctx: model.contract.ScriptContext, text: str, _format: script.api.bru.Format)
+    -> Result<script.api.bru.Filled, script.engine.Failure> {
+    .Ok(.{ text: text.clone() })
+}
+
+priv fn make_request() -> Request {
+    Request {
+        url: "grpcb.in:9000"
+        method: "/hello.HelloService/SayHello"
+        method_type: "unary"
+        auth_mode: "none"
+        proto_path: "/protos/hello.proto"
+        name: "SayHello"
+        metadata: [.{ name: "X-Token", value: "authored" }]
+    }
+}
+
+priv fn make_response() -> Response {
+    let r = Response {
+        status_code: .Some(0)
+        status_text: .Some("OK")
+        duration: .Some(12)
+        metadata: [.{ name: "content-type", value: "application/grpc" }]
+        trailers: [.{ name: "grpc-status", value: "0" }]
+    }
+    r.received.push_back(.{ data: r#"{"id":1,"reply":"hello"}"#, timestamp: 1700000000 })
+    r
+}
+
+priv fn run_script(mut grpc: State, mut http: script.api.http.State, code: str) -> str
+    needs { std.tasks.Tasks, Mask } fails { script.engine.Failure } {
+    let tmpl = script.engine.Template.new([
+        script.value.module(), script.api.bru.module(), script.api.net.module(), module(), script.expect.module()
+    ], 17)?
+    let json = script.value.library()?
+    let lib = library()?
+    let net_lib = script.api.net.library()?
+    let mem = script.engine.Memory.new()
+    let stop = std.sync.Atomic.new(false)
+    let how = script.engine.Run.new(stop, mem)
+    let prog = script.engine.compile("test.lua", code)?
+    let exp = script.expect.library()?
+    defer exp.release()
+    let g_state = std.sync.Mutex.new(std.mem.replace(mut grpc, State {}))
+    let h_state = std.sync.Mutex.new(std.mem.replace(mut http, script.api.http.State.new(.{ phase: .BeforeCallStart })))
+    let rows = std.sync.Mutex.new(Vec.new<model.contract.TestResult>())
+    let renderer = script.api.bru.Interpolation { fill: no_fill }
+    let ended = scope {
+        let worker = fork { exp.serve() }
+        let res = provide {
+            script.engine.Host.Nothing, script.value.Json(json), script.api.bru.Bru(h_state, renderer)
+            script.api.net.Errands.Nothing, script.api.net.Net(h_state, net_lib)
+            Grpc(g_state, lib), script.expect.Tests(exp, rows, grpc.phase)
+        } {
+            try script.engine.run(tmpl, prog, how)
+        }
+        exp.stop()
+        worker.join_ok()
+        move res
+    }
+    grpc = std.sync.Mutex.into_inner(move g_state)
+    http = std.sync.Mutex.into_inner(move h_state)
+    http.outcome.tests.append_move(std.sync.Mutex.into_inner(move rows))
+    match move ended { .Ok(_) => "", .Err(f) => f.message }
+}
+
+test "bru.grpc.request exposes scalars, fallback authMode, optional protoPath, and read-only enforcement" {
+    provide { std.tasks.PoolTasks, Mask.Open } {
+        let g = State.new(make_request())
+        let h = script.api.http.State.new(.{ phase: .BeforeCallStart })
+        let err = run_script(mut g, mut h, r#"
+assert(bru.grpc.request.url == "grpcb.in:9000")
+assert(bru.grpc.request.method == "/hello.HelloService/SayHello")
+assert(bru.grpc.request.methodType == "unary")
+assert(bru.grpc.request.protoPath == "/protos/hello.proto")
+assert(bru.grpc.request.name == "SayHello")
+assert(bru.grpc.request.authMode == "none")
+assert(bru.grpc.request.messages.count() == 0)
+assert(bru.grpc.request.messages.get() == nil)
+assert(bru.grpc.request.message == nil)
+assert(bru.grpc.response == nil)
+assert(not pcall(function() bru.grpc.request.url = "x" end))
+assert(not pcall(function() bru.grpc.request.message = {} end))
+assert(not pcall(function() bru.grpc.other = 1 end))
+assert(req == nil and res == nil)
+"#)?
+        std.test.assert_eq_str("ok", err, "")
+        // Reflection calls have no protoPath (nil in Lua) and carry their resolved authMode.
+        let g2 = State.new(Request { auth_mode: auth_mode(.Bearer), proto_path: "", ..make_request() })
+        let h2 = script.api.http.State.new(.{ phase: .BeforeCallStart })
+        let err2 = run_script(mut g2, mut h2, r#"
+assert(bru.grpc.request.authMode == "bearer")
+assert(bru.grpc.request.protoPath == nil)
+"#)?
+        std.test.assert_eq_str("reflection", err2, "")
+    }
+}
+
+test "bru.grpc.request.message and messages isolate edits and separate pending from sent" {
+    provide { std.tasks.PoolTasks, Mask.Open } {
+        let g = State.new(Request { method_type: "bidi-streaming", ..make_request() })
+        g.phase = .BeforeMessageSend
+        g.push_sent(.{ data: r#"{"greeting":"first"}"#, timestamp: 1700000000 })
+        g.request.pending = .Some(.{ data: r#"{"greeting":"second"}"#, timestamp: 1700000001 })
+        let h = script.api.http.State.new(.{ phase: .BeforeMessageSend })
+        let err = run_script(mut g, mut h, r#"
+assert(bru.grpc.request.messages.count() == 1)
+assert(bru.grpc.request.messages.get().data.greeting == "first")
+assert(bru.grpc.request.messages.idx(1).timestamp == 1700000000)
+assert(bru.grpc.request.message.data.greeting == "second")
+assert(bru.grpc.request.message.timestamp == 1700000001)
+assert(bru.grpc.response == nil)
+-- Editing returned copies cannot reach host state or later reads.
+local m = bru.grpc.request.message
+m.data.greeting = "tampered"
+m.timestamp = 0
+assert(bru.grpc.request.message.data.greeting == "second")
+assert(bru.grpc.request.message.timestamp == 1700000001)
+local s = bru.grpc.request.messages.get()
+s.data.greeting = "tampered"
+assert(bru.grpc.request.messages.get().data.greeting == "first")
+-- Own keys of message are data and timestamp.
+local keys = {}
+for k in pairs(bru.grpc.request.message) do keys[k] = true end
+assert(keys.data and keys.timestamp)
+"#)?
+        std.test.assert_eq_str("ok", err, "")
+        assert g.request.pending is .Some(p) && p.data == r#"{"greeting":"second"}"#
+    }
+}
+
+test "GrpcMessageList supports get, idx, all, count, find, filter, map, each, reduce, toJSON and has no write methods" {
+    provide { std.tasks.PoolTasks, Mask.Open } {
+        let g = State.new(make_request())
+        g.phase = .AfterCallEnd
+        g.push_sent(.{ data: r#"{"id":1}"#, timestamp: 10 })
+        g.push_sent(.{ data: r#"{"id":2}"#, timestamp: 20 })
+        g.push_sent(.{ data: r#"{"id":3}"#, timestamp: 30 })
+        let h = script.api.http.State.new(.{ phase: .AfterCallEnd })
+        let err = run_script(mut g, mut h, r#"
+local list = bru.grpc.request.messages
+assert(list.count() == 3)
+assert(list.get().data.id == 1 and list.get(3).data.id == 3 and list.get(99) == nil)
+assert(list.idx(2).data.id == 2 and list.idx(0) == nil)
+local copy = list.all()
+copy[#copy + 1] = { data = { id = 99 } }
+assert(list.count() == 3 and #list.toJSON() == 3)
+assert(list.find(function(m) return m.data.id == 2 end).timestamp == 20)
+local matches = list.filter(function(m, _, _, ctx) return m.data.id > ctx.floor end, { floor = 1 })
+assert(#matches == 2 and matches[1].data.id == 2 and matches[2].data.id == 3)
+local ids = list.map(function(m) return m.data.id end)
+assert(#ids == 3 and ids[1] == 1 and ids[3] == 3)
+local seen = 0
+list.each(function(m, i) seen = seen + m.data.id * i end)
+assert(seen == 1*1 + 2*2 + 3*3)
+assert(list.reduce(function(acc, m) return acc + m.data.id end, 0) == 6)
+assert(list.reduce(function(acc, m) return { data = { id = acc.data.id + m.data.id } } end).data.id == 6)
+for _, name in ipairs({"set", "add", "prepend", "delete", "deleteAll"}) do
+  assert(list[name] == nil)
+end
+-- Empty list reduce without initial value throws, empty filter/map/all carry array marker.
+local empty = bru.grpc.response.messages
+assert(empty.count() == 0 and json.encode(empty.all()) == "[]" and json.encode(empty.filter(function() return true end)) == "[]")
+assert(not pcall(empty.reduce, function(a, b) return a end))
+"#)?
+        std.test.assert_eq_str("ok", err, "")
+    }
+}

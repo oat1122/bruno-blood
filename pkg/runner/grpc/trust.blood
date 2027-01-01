@@ -1,0 +1,114 @@
+/// Untrusted gRPC script secret screening (`Mask`), header/status redaction, and twin-check filtering.
+namespace runner.grpc
+
+/// Screens JSON message payloads for untrusted scripts while preserving valid JSON.
+priv layer Screen(veil: view request.send.Veil, stop: view std.sync.Atomic<bool>): script.api.grpc.Mask {
+    fn screen(json: str) -> (str, bool) {
+        let head = model.contract.ResponseHead { status: 200, headers: [.{ name: "Content-Type", value: "application/json" }] }
+        let resp = model.contract.Response { head: move head, body: std.bytes.of_str(json) }
+        if veil.screened(resp, stop) is .Some(safe) {
+            let text = std.text.from_utf8_lossy(safe.body)
+            let changed = text != json
+            (move text, changed)
+        } else {
+            (json.clone(), false)
+        }
+    }
+}
+
+priv fn screen_headers(rows: Vec<model.contract.Header>, veil: Option<request.send.Veil>, stop: std.sync.Atomic<bool>) -> (Vec<model.contract.Header>, bool) {
+    let .Some(v) = veil else { return (rows.clone(), false) }
+    let out: Vec<model.contract.Header> = []
+    let hid = false
+    for h in rows {
+        let value = if std.text.eq_ignore_ascii_case(h.name, "set-cookie") || std.text.eq_ignore_ascii_case(h.name, "cookie") {
+            request.send.HIDDEN.clone()
+        } else {
+            v.shown(h.value, false, stop)
+        }
+        if value != h.value { hid = true }
+        out.push(model.contract.Header { name: h.name.clone(), value })
+    }
+    (out, hid)
+}
+
+priv fn screen_text(text: str, veil: Option<request.send.Veil>, stop: std.sync.Atomic<bool>) -> (str, bool) {
+    let .Some(v) = veil else { return (text.clone(), false) }
+    let safe = v.shown(text, false, stop)
+    let hid = safe != text
+    (safe, hid)
+}
+
+priv fn replace_mark(text: str) -> str { text.replace(request.send.HIDDEN, runner.pipeline.GRPC_OTHER_MARK) }
+
+/// Build a twin `script.api.grpc.State` where every veiled secret uses `GRPC_OTHER_MARK` instead of `<hidden>`.
+priv fn mark_anew_grpc(raw: script.api.grpc.State) -> script.api.grpc.State {
+    let out = raw.clone()
+    out.clear_masks()
+    out.request.url = replace_mark(out.request.url)
+    for row in mut out.request.metadata {
+        row.name = replace_mark(row.name)
+        row.value = replace_mark(row.value)
+    }
+    for h in mut out.response.metadata { h.value = replace_mark(h.value) }
+    for h in mut out.response.trailers { h.value = replace_mark(h.value) }
+    if out.response.status_text.take() is .Some(t) { out.response.status_text = .Some(replace_mark(t)) }
+    out
+}
+
+/// Re-run the hook with `GRPC_OTHER_MARK` and drop any variable change whose `<hidden>` came from a veiled secret.
+priv fn filter_blind(
+    kit: runner.pipeline.Kit, levels: Vec<runner.pipeline.GrpcLevel>,
+    flow: model.ScriptFlow, phase: u64, visit: runner.pipeline.Visit, clock: runner.pipeline.Clock,
+    base: view std.sync.Mutex<Vec<request.send.Job>>, tally: Option<view runner.pipeline.GrpcTally>,
+    shade: runner.pipeline.GrpcShade, veil: request.send.Veil,
+    before_http: script.api.http.State, grpc_snapshot: script.api.grpc.State,
+    mut made: model.contract.ScriptOutcome, mut lost: Vec<str>
+) needs { runner.pipeline.Outside, std.tasks.Tasks } {
+    if !made.changes.any({ c => runner.pipeline.grpc_is_blind(c) }) { return }
+    let alt = veil.with_mark(runner.pipeline.GRPC_OTHER_MARK)
+    let twin_http = std.sync.Mutex.new(before_http.clone())
+    let twin_grpc = std.sync.Mutex.new(mark_anew_grpc(grpc_snapshot))
+    let twin_rows = std.sync.Mutex.new(Vec.new<model.contract.TestResult>())
+    let env = runner.pipeline.GrpcEnv {
+        kit, state: twin_http, grpc: twin_grpc, rows: twin_rows, shade, base, tally, visit, clock
+    }
+    let how = runner.pipeline.grpc_run(kit, visit.stop, tally.is_some())
+    run_twin(env, levels, flow, phase, alt, visit.stop, how)
+    let _ = std.sync.Mutex.into_inner(move twin_grpc)
+    let _ = std.sync.Mutex.into_inner(move twin_rows)
+    let own_state = std.sync.Mutex.into_inner(move twin_http)
+    let own = own_state.outcome.changes
+    for c in mut own { c.suspect = true }
+    for change in made.changes {
+        if runner.pipeline.grpc_is_blind(change) && !own.contains(change) && !lost.contains(change.name) {
+            lost.push(change.name.clone())
+        }
+    }
+    made.changes.retain { change => !runner.pipeline.grpc_is_blind(change) || own.contains(change) }
+}
+
+priv fn run_twin(
+    env: runner.pipeline.GrpcEnv, levels: Vec<runner.pipeline.GrpcLevel>,
+    flow: model.ScriptFlow, phase: u64, alt: request.send.Veil, stop: view std.sync.Atomic<bool>, how: script.engine.Run
+) needs { runner.pipeline.Outside, std.tasks.Tasks } {
+    let count = levels.len()
+    let inward = phase <= 1 || flow is .Sequential
+    provide { Screen(alt, stop) } {
+        for i in 0..count {
+            let idx = if inward { i } else { count - 1 - i }
+            if !levels[idx].has[phase] { continue }
+            let opened = try runner.pipeline.grpc_open(env, levels[idx], phase, how)
+            let .Ok(sess) = move opened else { break }
+            defer runner.pipeline.grpc_close_session(env.kit, move sess)
+            if (try runner.pipeline.grpc_step(env, levels[idx], phase, mut sess, how)) is .Err(_) { break }
+        }
+    }
+}
+
+/// Produce the user-facing Thai notice when untrusted scripts saw veiled secrets.
+priv fn blind_excuse(hid_any: bool, lost: Vec<str>, tests: Vec<model.contract.TestResult>) -> Option<str> {
+    if !lost.is_empty() { return .Some("${runner.pipeline.BLIND} จึงไม่ได้ตั้งค่า ${std.text.join(lost, ", ")}") }
+    if hid_any && tests.any({ t => t.status is .Failed }) { return .Some(runner.pipeline.BLIND.clone()) }
+    .None
+}

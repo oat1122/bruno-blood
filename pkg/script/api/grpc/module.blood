@@ -1,0 +1,128 @@
+/// `bru.grpc` global and `bru.runRequest` refusal for gRPC scripts.
+namespace script.api.grpc
+
+priv const SETUP: str = r#"
+local h, load, set, raise, bru = ..., require, setmetatable, error, bru
+local safe = { type, ipairs, string.lower, table.concat, select, raise, set }
+local restore = json.wrap(function(...) return ... end)
+local req, res
+local function ready()
+  if not req then req, res = load('script.grpc')(h, safe, restore) end
+end
+bru.runRequest = function()
+  raise('bru.runRequest is not supported in gRPC scripts', 0)
+end
+bru.grpc = set({}, {
+  __metatable = false,
+  __index = function(_, k)
+    if k == 'request' then ready() return req end
+    if k == 'response' then
+      if not h.hasResponse() then return nil end
+      ready()
+      return res
+    end
+    return nil
+  end,
+  __newindex = function() raise('bru.grpc properties are read-only', 0) end,
+})
+"#
+
+/// Adds `bru.grpc` and overrides `bru.runRequest` for gRPC VMs.
+/// Install after `script.value.module()`, `script.api.bru.module()`, and `script.api.net.module()`.
+pub fn module() -> script.engine.Module {
+    script.engine.Module {
+        name: "__grpc",
+        functions: [
+            "hasResponse", "reqField", "resField", "metaAll", "metaCount", "metaWrite",
+            "reqMessage", "resMessage", "msgCount", "msgAt",
+        ],
+        lua: SETUP,
+    }
+}
+
+/// Share this compiled library across all gRPC runs of the template.
+pub struct Library { priv code: script.engine.Script }
+
+/// Compile once alongside the gRPC template.
+pub fn library() -> Library fails { script.engine.Failure } {
+    Library { code: script.engine.compile("", LIBRARY)? }
+}
+
+/// Bind `bru.grpc` to one call's `State` mutex.
+pub layer Grpc(state: view std.sync.Mutex<State>, lib: view Library): script.engine.Host
+    needs { script.engine.Host, Mask } {
+    fn module(name: str, at: script.engine.Place) -> Option<script.engine.Script> fails { script.engine.Failure } {
+        if name == LIB_NAME { return .Some(lib.code.clone()) }
+        script.engine.Host.module(name, at)?
+    }
+    fn call(c: script.engine.Call, args: [lua.Value]) -> Vec<lua.Value> fails { script.engine.Failure } {
+        if c.module != "__grpc" { return script.engine.Host.call(c, args)? }
+        match c.function {
+            "reqMessage" => {
+                let .Some(snap) = std.sync.Mutex.with(state, { s => take_pending(s) }) else { return [.Nil] }
+                return finish_message(state, "pending", move snap, c.run)?
+            }
+            "resMessage" => {
+                let .Some(snap) = std.sync.Mutex.with(state, { s => take_current(s) }) else { return [.Nil] }
+                return finish_message(state, "current", move snap, c.run)?
+            }
+            "msgAt" => {
+                let side = arg_str(args, 0)
+                let at = if args.len > 1 { args[1].clone() } else { lua.Value.Nil }
+                let .Some(snap) = std.sync.Mutex.with(state, { s => take_at(s, side, at) }) else { return [.Nil] }
+                return finish_message(state, side, move snap, c.run)?
+            }
+            _ => {}
+        }
+        let out: Result<Vec<lua.Value>, script.engine.Failure> = std.sync.Mutex.with(state) { mut s =>
+            try dispatch(mut s, c, args)
+        }
+        out?
+    }
+    ..
+}
+
+priv fn dispatch(mut s: State, c: script.engine.Call, args: [lua.Value]) -> Vec<lua.Value>
+    fails { script.engine.Failure } {
+    match c.function {
+        "hasResponse" => [.Bool(s.phase is .AfterMessageReceive | .AfterCallEnd)]
+        "reqField" => [req_field(s.request, arg_str(args, 0))]
+        "resField" => [res_field(s, arg_str(args, 0))]
+        "metaAll" => [metadata_entries(s, arg_str(args, 0))]
+        "metaCount" => [.Num(metadata_count(s, arg_str(args, 0)).to_f64())]
+        "metaWrite" => {
+            let op = arg_str(args, 0)
+            let rest = if args.len > 1 { args[1..] } else { args[0..0] }
+            metadata_write(mut s, op, rest)?
+            []
+        }
+        "msgCount" => [.Num(message_count(s, arg_str(args, 0)).to_f64())]
+        _ => fail script.engine.refusal("unknown grpc host call ${c.function}")
+    }
+}
+
+priv fn arg_str(args: [lua.Value], at: u64) -> str {
+    if at < args.len { args[at].to_str() ?? "" } else { "" }
+}
+
+priv fn req_field(r: Request, name: str) -> lua.Value {
+    match name {
+        "url" => lua.Value.from_str(r.url)
+        "method" => lua.Value.from_str(r.method)
+        "methodType" => lua.Value.from_str(r.method_type)
+        "authMode" => lua.Value.from_str(r.auth_mode)
+        "protoPath" => if r.proto_path.is_empty() { .Nil } else { lua.Value.from_str(r.proto_path) }
+        "name" => lua.Value.from_str(r.name)
+        _ => .Nil
+    }
+}
+
+priv fn res_field(s: State, name: str) -> lua.Value {
+    if !(s.phase is .AfterCallEnd) { return .Nil }
+    match name {
+        "statusCode" => match s.response.status_code { .Some(n) => .Num(n.to_f64()), .None => .Nil }
+        "statusText" => match s.response.status_text { .Some(t) => lua.Value.from_str(t), .None => .Nil }
+        "duration" => match s.response.duration { .Some(ms) => .Num(ms.to_f64()), .None => .Nil }
+        _ => .Nil
+    }
+}
