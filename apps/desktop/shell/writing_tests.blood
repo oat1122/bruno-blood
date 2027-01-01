@@ -1,0 +1,245 @@
+// Headless end-to-end tests for Set-as-Variable (05:31), Click URLs (05:32), and Raw `.api` file mode (05:61),
+// including dark & light headless layout checks and secret privacy guarantees.
+namespace desktop.shell
+
+priv fn writing_desk() -> Desk needs { ui.WindowHost, widget.editor.core.rows.Shape } {
+    let d = desk()
+    d.state.launch = false
+    d.state.motion = .Instant
+    step(mut d)
+    d
+}
+
+priv fn check_box_inside(scene: ui.Scene<Msg>, id: ui.Id, w: f32, h: f32) needs { std.r#test.Asserts } {
+    let r = scene.rect_of(id) ?? ui.Rect.zero()
+    assert r.w > 0.0 && r.h > 0.0
+    assert r.x >= -0.5 && r.y >= -0.5 && r.x + r.w <= w + 0.5 && r.y + r.h <= h + 0.5
+}
+
+test "set selection as variable from request body stores variable and replaces text with {{name}}" {
+    provide { ui.WindowHost, widget.editor.core.rows.Shape.Grid(8.0) } {
+        let d = writing_desk()
+        defer d.scene.close()
+        let id = d.state.tabs.active
+        let i = document(d.state, id) ?? 0
+        // Put JSON body with an order value and select `"ord-99"`.
+        let json = "{\"order\": \"ord-99\"}"
+        d.state.documents[i].editor.document.body.mode = .Json
+        d.state.documents[i].editor.set_code(json.clone())
+        let from = json.find("ord-99") ?? 0
+        d.state.documents[i].editor.select_code(from, from + 6)
+        step(mut d)
+        say(mut d, .Bar(.SetVariable))
+        step(mut d)
+        assert d.state.set_var.open && d.state.set_var.value == "ord-99" && !d.state.set_var.secret
+        // Enter variable name and save into Request scope.
+        d.state.set_var.name.set("order_id")
+        say(mut d, .SetVar(.Confirm))
+        step(mut d)
+        assert !d.state.set_var.open
+        assert d.state.documents[i].editor.document.body.json == "{\"order\": \"{{order_id}}\"}"
+        let found = d.state.documents[i].editor.document.pre_vars.find({ v => v.name == "order_id" })
+        assert found is .Some(v) && v.value == "ord-99" && v.secret.is_none()
+    }
+}
+
+test "set selection as variable from response auto-detects secret, masks preview and a11y, and keeps Keychain secret" {
+    provide { ui.WindowHost, widget.editor.core.rows.Shape.Grid(8.0), model.contract.Files.Fake, desktop.response.SavePanel.Fake(.None), desktop.response.body.Pictures.Fake } {
+        let d = writing_desk()
+        defer d.scene.close()
+        let id = d.state.tabs.active
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig456"
+        assert looks_secret(jwt, "")
+        assert looks_secret("sk-madeup1234567890abcdef", "")
+        assert looks_secret("Bearer madeup-token-value", "")
+        assert !looks_secret("https://api.example.com/v1/orders", "")
+        // Feed a finished HTTP response with a JWT in the JSON body.
+        desktop.response.begin(mut d.state.replies, id, .Get, "http://localhost/login", 1)
+        let body_text = "{\"token\": \"$jwt\"}"
+        desktop.response.feed(mut d.state.replies, id, .Headers(model.contract.ResponseHead { status: 200, status_text: "", protocol: .Http11, headers: [.{ name: "content-type", value: "application/json" }], remote: "" }), 2)
+        desktop.response.feed(mut d.state.replies, id, .Body(std.bytes.of_str(body_text)), 3)
+        desktop.response.feed(mut d.state.replies, id, .Finished { timing: .{}, wire_size: body_text.len(), trailers: [] }, 4)
+        // Drive response body preparation directly via desktop.response.perform.
+        for job in move desktop.response.jobs(mut d.state.replies) {
+            let _ = desktop.response.finish(mut d.state.replies, desktop.response.perform(move job))
+        }
+        step(mut d)
+        // Open Set-as-Variable from response text directly (same path as toolbar button / context menu / shortcut).
+        let c = ui.Cmds.new<Msg>()
+        open_set_var(mut d.state, jwt.clone(), .Response, mut c)
+        step(mut d)
+        assert d.state.set_var.open && d.state.set_var.secret && d.state.set_var.auto_secret
+        // Verify raw secret never appears in accessibility tree.
+        let a11y = std.text.from_utf8_slice(d.scene.a11y.curr.name_bytes())?
+        assert !a11y.contains("eyJhbGciOiJIUzI1NiJ9")
+        d.state.set_var.name.set("auth_token")
+        say(mut d, .SetVar(.Confirm))
+        step(mut d)
+        assert !d.state.set_var.open
+        let i = document(d.state, id) ?? 0
+        let stored = d.state.documents[i].editor.document.pre_vars.find({ v => v.name == "auth_token" })
+        assert stored is .Some(v) && v.value.is_empty() && v.secret.is_some()
+        // Re-opening with the same name detects overwrite.
+        open_set_var(mut d.state, "other-value", .Response, mut c)
+        assert var_exists_at(d.state, d.state.set_var.offers[0], "auth_token")
+    }
+}
+
+test "clicking or activating a URL in an editor shows destination dialog and opens browser or creates scratch request" {
+    provide { ui.WindowHost, widget.editor.core.rows.Shape.Grid(8.0) } {
+        let d = writing_desk()
+        defer d.scene.close()
+        let id = d.state.tabs.active
+        let i = document(d.state, id) ?? 0
+        let url = "https://api.example.com/v2/items?page=3"
+        let json = "{\"next\": \"$url\"}"
+        d.state.documents[i].editor.document.body.mode = .Json
+        d.state.documents[i].editor.set_code(json.clone())
+        let at = json.find("https://") ?? 0
+        d.state.documents[i].editor.select_code(at + 4, at + 4)
+        step(mut d)
+        // Keyboard shortcut opens confirmation dialog showing destination.
+        say(mut d, .Bar(.OpenLink))
+        step(mut d)
+        assert d.state.editor_link.open && d.state.editor_link.url == url && !d.state.editor_link.from_response
+        // Choose "Open in browser" -> URL queued in s.links.
+        say(mut d, .EditorLink(.OpenBrowser))
+        step(mut d)
+        assert !d.state.editor_link.open && d.state.links == [url.clone()]
+        // Open link again and choose "New request" -> creates a scratch HTTP tab with that URL.
+        let tabs_before = d.state.tabs.opened.len()
+        say(mut d, .Bar(.OpenLink))
+        step(mut d)
+        say(mut d, .EditorLink(.NewRequest))
+        step(mut d)
+        assert !d.state.editor_link.open && d.state.tabs.opened.len() == tabs_before + 1
+        let new_id = d.state.tabs.active
+        assert new_id != id && is_scratch(d.state, new_id)
+        let new_i = document(d.state, new_id) ?? 0
+        assert d.state.documents[new_i].editor.document.url == url
+    }
+}
+
+test "raw .api mode carries unsaved edits both ways, blocks invalid saves, asks before discarding, and protects unsaved secrets" {
+    provide { ui.WindowHost, widget.editor.core.rows.Shape.Grid(8.0), model.contract.Files.Fake, model.contract.Secrets.Fake, std.tasks.PoolTasks, desktop.catalog.Catalog.Disk("/cache"), Folders.Fake(.None), Scripted, model.contract.Transport.Fake, desktop.response.SavePanel.Fake(.None), desktop.response.body.Pictures.Fake } {
+        let c = ui.Cmds.new<Msg>()
+        let s = opened_shop(mut c)
+        let id = s.tabs.active
+        let i = document(s, id) ?? 0
+        // 1. Unsaved secret refuses raw mode so plaintext never appears on screen.
+        s.documents[i].editor.document.pre_vars.push(.{ id: s.ids.next(), name: "api_key", secret: .Some(model.Sensitive.from_text("top-secret-val")) })
+        on(mut s, .Bar(.EditRaw), mut c)
+        assert !is_raw_active(s, id) && trouble(mut c).contains("Keychain")
+        s.documents[i].editor.document.pre_vars.clear()
+        // 2. Make an unsaved edit in normal view, then open raw `.api` mode -> carried over!
+        s.documents[i].editor.document.url = "http://localhost/edited-normal"
+        edited(mut s, id)
+        on(mut s, .Bar(.EditRaw), mut c)
+        assert is_raw_active(s, id)
+        if s.documents[i].raw is .Some(raw) {
+            assert raw.editor.text().contains("http://localhost/edited-normal")
+            assert raw.problems.is_empty()
+        } else { assert false }
+        // 3. Edit raw `.api` with valid change and switch back -> carried over into normal view and still dirty!
+        if std.mem.take(mut s.documents[i].raw) is .Some(raw) {
+            let next = raw.editor.text().replace("http://localhost/edited-normal", "http://localhost/from-raw")
+            raw.editor.set_text(next)
+            s.documents[i].raw = .Some(move raw)
+            raw_edited(mut s, id)
+        }
+        on(mut s, .Raw(.Leave), mut c)
+        assert !is_raw_active(s, id)
+        assert s.documents[i].editor.document.url == "http://localhost/from-raw"
+        assert dirty(s)
+        // 4. Re-enter raw mode, introduce a syntax error -> save is refused and disk is untouched!
+        on(mut s, .Bar(.EditRaw), mut c)
+        assert is_raw_active(s, id)
+        let before_disk = model.contract.FilesControl.text_of(PATH)
+        if std.mem.take(mut s.documents[i].raw) is .Some(raw) {
+            raw.editor.set_text("broken first line\nurl: http://localhost/bad\n")
+            s.documents[i].raw = .Some(move raw)
+            raw_edited(mut s, id)
+        }
+        assert raw_has_errors(s, id)
+        on(mut s, .Save, mut c)
+        settle(mut s, mut c)
+        assert !trouble(mut c).is_empty()
+        assert model.contract.FilesControl.text_of(PATH) == before_disk
+        // 5. Try to leave raw mode while invalid -> discard confirmation dialog opens; cancel keeps raw, confirm discards.
+        on(mut s, .Raw(.Leave), mut c)
+        assert raw_discard_open(s) && is_raw_active(s, id)
+        on(mut s, .Raw(.CancelDiscard), mut c)
+        assert !raw_discard_open(s) && is_raw_active(s, id)
+        on(mut s, .Raw(.Leave), mut c)
+        on(mut s, .Raw(.ConfirmDiscard), mut c)
+        assert !is_raw_active(s, id) && s.documents[i].editor.document.url == "http://localhost/from-raw"
+        // 6. Valid edit in raw mode saves cleanly to disk.
+        on(mut s, .Bar(.EditRaw), mut c)
+        if std.mem.take(mut s.documents[i].raw) is .Some(raw) {
+            let valid = raw.editor.text().replace("http://localhost/from-raw", "http://localhost/saved-raw")
+            raw.editor.set_text(valid)
+            s.documents[i].raw = .Some(move raw)
+            raw_edited(mut s, id)
+        }
+        assert !raw_has_errors(s, id)
+        on(mut s, .Save, mut c)
+        settle(mut s, mut c)
+        assert trouble(mut c) == "" && !dirty(s)
+        assert model.contract.FilesControl.text_of(PATH) is .Some(on_disk) && on_disk.contains("http://localhost/saved-raw")
+    }
+}
+
+test "headless layout of new dialogs and raw .api view fits in both dark and light themes with zero idle frames" {
+    provide { ui.WindowHost, widget.editor.core.rows.Shape.Grid(8.0) } {
+        let d = writing_desk()
+        defer d.scene.close()
+        let id = d.state.tabs.active
+        let c = ui.Cmds.new<Msg>()
+        for light in [false, true] {
+            d.state.settings.values.look = if light { .Light } else { .Dark }
+            // Set-as-Variable dialog (normal + secret).
+            open_set_var(mut d.state, "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abc", .Response, mut c)
+            step(mut d)
+            let sv_panel = widget.overlay.panel_id(ui.key("root").child("set-var"))
+            check_box_inside(d.scene, sv_panel, 1280.0, 800.0)
+            check_box_inside(d.scene, sv_panel.child("body").child("name"), 1280.0, 800.0)
+            check_box_inside(d.scene, sv_panel.child("body").child("actions").child("save"), 1280.0, 800.0)
+            assert !d.scene.wants_frame()
+            say(mut d, .SetVar(.Close))
+            step(mut d)
+            // Editor Link dialog.
+            open_editor_link(mut d.state, "https://api.example.com/v1/orders", true, mut c)
+            step(mut d)
+            let link_panel = widget.overlay.panel_id(ui.key("root").child("editor-link"))
+            check_box_inside(d.scene, link_panel, 1280.0, 800.0)
+            check_box_inside(d.scene, link_panel.child("body").child("actions").child("new_request"), 1280.0, 800.0)
+            check_box_inside(d.scene, link_panel.child("body").child("actions").child("open_browser"), 1280.0, 800.0)
+            assert !d.scene.wants_frame()
+            say(mut d, .EditorLink(.Close))
+            step(mut d)
+            // Raw `.api` mode + fault button + discard dialog.
+            on(mut d.state, .Bar(.EditRaw), mut c)
+            if document(d.state, id) is .Some(i) && std.mem.take(mut d.state.documents[i].raw) is .Some(raw) {
+                raw.editor.set_text("bad header\n")
+                raw.dirty = true
+                validate_raw(mut raw, theme(d.state).flare)
+                d.state.documents[i].raw = .Some(move raw)
+            }
+            step(mut d)
+            let right = ui.key("root").child("body").child("main").child("panels").child("right")
+            check_box_inside(d.scene, right.child("raw").child("bar").child("fault"), 1280.0, 800.0)
+            check_box_inside(d.scene, right.child("raw").child("bar").child("back"), 1280.0, 800.0)
+            check_box_inside(d.scene, raw_editor_id(), 1280.0, 800.0)
+            assert !d.scene.wants_frame()
+            say(mut d, .Raw(.Leave))
+            step(mut d)
+            let disc = widget.overlay.panel_id(ui.key("root").child("raw-discard"))
+            check_box_inside(d.scene, disc, 1280.0, 800.0)
+            check_box_inside(d.scene, disc.child("body").child("actions").child("stay"), 1280.0, 800.0)
+            check_box_inside(d.scene, disc.child("body").child("actions").child("discard"), 1280.0, 800.0)
+            assert !d.scene.wants_frame()
+            say(mut d, .Raw(.ConfirmDiscard))
+            step(mut d)
+        }
+    }
+}

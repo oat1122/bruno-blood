@@ -1,0 +1,279 @@
+namespace widget.editor.core.edit
+
+/// Maximum bytes scanned in one direction to find a matching bracket, so 50 MB files never stall a frame.
+pub const MATCH_LIMIT: u64 = 65_536u64
+
+priv fn open_partner(ch: u8) -> Option<u8> {
+    match ch {
+        '(' => .Some(')')
+        '[' => .Some(']')
+        '{' => .Some('}')
+        '"' => .Some('"')
+        '\'' => .Some('\'')
+        '`' => .Some('`')
+        _ => .None
+    }
+}
+
+priv fn close_bracket(ch: u8) -> Option<u8> {
+    match ch {
+        ')' => .Some('(')
+        ']' => .Some('[')
+        '}' => .Some('{')
+        _ => .None
+    }
+}
+
+priv fn open_bracket(ch: u8) -> Option<u8> {
+    match ch {
+        '(' => .Some(')')
+        '[' => .Some(']')
+        '{' => .Some('}')
+        _ => .None
+    }
+}
+
+priv fn is_quote(ch: u8) -> bool { ch == '"' || ch == '\'' || ch == '`' }
+
+priv fn is_close_before(ch: u8) -> bool {
+    std.text.is_ascii_space(ch) || ch == ')' || ch == ']' || ch == '}' || ch == ',' || ch == ';' || ch == ':' || ch == '>'
+}
+
+priv fn is_word_before(ch: u8) -> bool { std.text.is_ascii_alnum(ch) || ch == '_' || ch >= 128 }
+
+priv fn byte_at(p: widget.editor.core.store.Pages, offset: u64) -> Option<u8> {
+    if offset >= p.len() { return .None }
+    let spot = p.find(offset)
+    let text: [u8] = p.text(spot.chunk)
+    if spot.at < text.len { .Some(text[spot.at]) } else { .None }
+}
+
+priv fn escaped(p: widget.editor.core.store.Pages, offset: u64) -> bool {
+    let slashes = 0u64
+    let at = offset
+    while at > 0 && slashes < 64 && byte_at(p, at - 1) == .Some('\\') {
+        slashes += 1
+        at -= 1
+    }
+    slashes % 2 == 1
+}
+
+/// Handles typed text with automatic bracket/quote pairing, wrap-selection and closing step-over.
+fn Doc.type_text(mut d: Doc, text: str, pairs: bool, when_ns: u64) {
+    if !pairs || text.len() != 1 {
+        d.insert(text, when_ns)
+        return
+    }
+    let ch = text.byte(0)
+    d.drop()
+    if !d.pick.is_empty() {
+        let .Some(close) = open_partner(ch) else {
+            d.insert(text, when_ns)
+            return
+        }
+        let low = d.pick.low()
+        let high = d.pick.high()
+        let inner = d.text.pages().slice(low, high)
+        let wrapped = std.text.with_capacity(inner.len() + 2)
+        wrapped.push(std.text.from_scalar(ch.to_u32()))
+        wrapped.push(inner)
+        wrapped.push(std.text.from_scalar(close.to_u32()))
+        let after = if d.pick.anchor <= d.pick.head { Pick { anchor: low + 1, head: high + 1 } } else { Pick { anchor: high + 1, head: low + 1 } }
+        d.history.seal()
+        d.change(low, high, wrapped, .Some(after), when_ns)
+        d.history.seal()
+        return
+    }
+    let at = d.pick.head
+    let p = d.text.pages()
+    let next = byte_at(p, at)
+    let prev: Option<u8> = if at > 0 { byte_at(p, at - 1) } else { .None }
+    if (close_bracket(ch).is_some() || is_quote(ch)) && next == .Some(ch) && !escaped(p, at) {
+        d.select(Pick.at(at + 1))
+        return
+    }
+    if open_partner(ch) is .Some(close) && !escaped(p, at) {
+        let open_after = match next { .None => true, .Some(b) => is_close_before(b) }
+        let quote_ok = !is_quote(ch) || match prev { .None => true, .Some(b) => !is_word_before(b) && b != ch }
+        if open_after && quote_ok {
+            let pair = "${std.text.from_scalar(ch.to_u32())}${std.text.from_scalar(close.to_u32())}"
+            d.history.seal()
+            d.change(at, at, pair, .Some(Pick.at(at + 1)), when_ns)
+            return
+        }
+    }
+    d.insert(text, when_ns)
+}
+
+priv fn is_quote_before(ch: u8) -> bool {
+    std.text.is_ascii_space(ch) || ch == '(' || ch == '[' || ch == '{' || ch == ':' || ch == ',' || ch == '=' || ch == ';'
+}
+
+/// Removes an empty adjacent pair around the caret on Backspace. Returns true when a pair was removed.
+fn Doc.erase_pair(mut d: Doc, pairs: bool, when_ns: u64) -> bool {
+    if !pairs || d.draft is .Some(_) || !d.pick.is_empty() { return false }
+    let at = d.pick.head
+    let p = d.text.pages()
+    if at == 0 || at >= p.len() { return false }
+    let (.Some(a), .Some(b)) = (byte_at(p, at - 1), byte_at(p, at)) else { return false }
+    if open_partner(a) != .Some(b) || escaped(p, at - 1) { return false }
+    if is_quote(a) {
+        let before_ok = if at >= 2 { match byte_at(p, at - 2) { .Some(c) => is_quote_before(c), .None => true } } else { true }
+        let after_ok = match byte_at(p, at + 1) { .Some(c) => is_close_before(c), .None => true }
+        if !before_ok || !after_ok { return false }
+    }
+    d.history.seal()
+    d.change(at - 1, at + 1, "", .None, when_ns)
+    true
+}
+
+/// Returns `(open, close)` offsets of the matching bracket pair at or right before `at`, scanning at most `MATCH_LIMIT` bytes.
+pub fn match_pair(p: widget.editor.core.store.Pages, at: u64) -> Option<(u64, u64)> {
+    let len = p.len()
+    if len < 2 { return .None }
+    // Prefer an opener right at the caret, then a closer just before the caret, then closer at caret / opener before.
+    if at < len && byte_at(p, at) is .Some(b) && open_bracket(b).is_some() {
+        if find_partner(p, at, b) is .Some(hit) { return .Some(hit) }
+    }
+    if at > 0 && at - 1 < len && byte_at(p, at - 1) is .Some(b) && close_bracket(b).is_some() {
+        if find_partner(p, at - 1, b) is .Some(hit) { return .Some(hit) }
+    }
+    if at < len && byte_at(p, at) is .Some(b) && close_bracket(b).is_some() {
+        if find_partner(p, at, b) is .Some(hit) { return .Some(hit) }
+    }
+    if at > 0 && at - 1 < len && byte_at(p, at - 1) is .Some(b) && open_bracket(b).is_some() {
+        return find_partner(p, at - 1, b)
+    }
+    .None
+}
+
+priv fn find_partner(p: widget.editor.core.store.Pages, pos: u64, ch: u8) -> Option<(u64, u64)> {
+    if escaped(p, pos) { return .None }
+    let quoted = inside_double_quote(p, pos)
+    if open_bracket(ch) is .Some(want) {
+        let other = scan_forward(p, pos + 1, want, quoted)?
+        .Some((pos, other))
+    } else if close_bracket(ch) is .Some(want) {
+        let other = scan_backward(p, pos, want, quoted)?
+        .Some((other, pos))
+    } else {
+        .None
+    }
+}
+
+/// Checks whether `pos` sits inside double quotes on its own line (bounded to 4 KB lookback).
+priv fn inside_double_quote(p: widget.editor.core.store.Pages, pos: u64) -> bool {
+    let look = std.num.min(pos, 4096u64)
+    let from = pos - look
+    let spot = p.find(from)
+    let chunk = spot.chunk
+    let i = spot.at
+    let left = look
+    let inside = false
+    let esc = false
+    while left > 0 {
+        let bytes: [u8] = p.text(chunk)
+        let stop = std.num.min(bytes.len, i + left)
+        while i < stop {
+            let b = bytes[i]
+            if b == '\n' { inside = false; esc = false }
+            else if esc { esc = false }
+            else if b == '\\' && inside { esc = true }
+            else if b == '"' { inside = !inside }
+            i += 1
+        }
+        left -= stop - spot.at
+        chunk += 1
+        i = 0
+        spot = widget.editor.core.store.Spot { chunk, at: 0 }
+    }
+    inside
+}
+
+priv fn scan_forward(p: widget.editor.core.store.Pages, start: u64, want: u8, in_quote: bool) -> Option<u64> {
+    let total = p.len()
+    if start >= total { return .None }
+    let stack: Vec<u8> = [want]
+    let spot = p.find(start)
+    let chunk = spot.chunk
+    let i = spot.at
+    let offset = start
+    let scanned = 0u64
+    let skip_str = false
+    let esc = false
+    while chunk < p.count() && scanned < MATCH_LIMIT {
+        let bytes: [u8] = p.text(chunk)
+        let room = std.num.min(bytes.len, i + (MATCH_LIMIT - scanned))
+        while i < room {
+            let b = bytes[i]
+            if b == '\n' {
+                if in_quote { return .None }
+                skip_str = false
+                esc = false
+            } else if esc {
+                esc = false
+            } else if b == '\\' && (in_quote || skip_str) {
+                esc = true
+            } else if b == '"' {
+                if in_quote { return .None }
+                skip_str = !skip_str
+            } else if !skip_str {
+                if open_bracket(b) is .Some(close) {
+                    if stack.len() >= 4096 { return .None }
+                    stack.push(close)
+                } else if close_bracket(b).is_some() {
+                    if stack.try_pop() != .Some(b) { return .None }
+                    if stack.is_empty() { return .Some(offset) }
+                }
+            }
+            i += 1
+            offset += 1
+            scanned += 1
+        }
+        chunk += 1
+        i = 0
+    }
+    .None
+}
+
+priv fn scan_backward(p: widget.editor.core.store.Pages, start: u64, want: u8, in_quote: bool) -> Option<u64> {
+    if start == 0 { return .None }
+    let stack: Vec<u8> = [want]
+    let spot = p.find(start - 1)
+    let chunk = spot.chunk
+    let i = spot.at + 1
+    let offset = start
+    let scanned = 0u64
+    let skip_str = false
+    while scanned < MATCH_LIMIT {
+        let bytes: [u8] = p.text(chunk)
+        while i > 0 && scanned < MATCH_LIMIT {
+            i -= 1
+            offset -= 1
+            scanned += 1
+            let b = bytes[i]
+            if b == '\n' {
+                if in_quote { return .None }
+                skip_str = false
+                continue
+            }
+            if b == '"' && !escaped(p, offset) {
+                if in_quote { return .None }
+                skip_str = !skip_str
+                continue
+            }
+            if skip_str { continue }
+            if close_bracket(b) is .Some(open) && !escaped(p, offset) {
+                if stack.len() >= 4096 { return .None }
+                stack.push(open)
+            } else if open_bracket(b).is_some() && !escaped(p, offset) {
+                if stack.try_pop() != .Some(b) { return .None }
+                if stack.is_empty() { return .Some(offset) }
+            }
+        }
+        if chunk == 0 || scanned >= MATCH_LIMIT { break }
+        chunk -= 1
+        i = p.text(chunk).len
+    }
+    .None
+}

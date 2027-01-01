@@ -2,6 +2,10 @@ namespace widget.editor.core.tint
 
 /// Bytes of the longest `{{name}}`, with its braces.
 priv const NAME_MAX: u64 = 257u64
+/// Added to `name_open` when the open `{{` started with `{{?` (non-space right after `?`).
+priv const PROMPT_OPEN: u64 = 1024u64
+/// Added to `name_open` when the open `{{` started with `{{? ` (space right after `?`, so not a prompt).
+priv const PROMPT_SPACE: u64 = 2048u64
 
 /// Where the `{{name}}` that opens at `at` ends.
 pub fn name_end(bytes: [u8], at: u64) -> Option<u64> {
@@ -17,11 +21,25 @@ pub fn name_end(bytes: [u8], at: u64) -> Option<u64> {
     .None
 }
 
+/// Whether `bytes[from..to]` is a prompt variable `{{?ask}}` with a non-empty trimmed prompt label.
+pub fn is_prompt(bytes: [u8], from: u64, to: u64) -> bool {
+    if to < from + 6 || to > bytes.len { return false }
+    if bytes[from] != '{' || bytes[from + 1] != '{' || bytes[from + 2] != '?' { return false }
+    if bytes[to - 2] != '}' || bytes[to - 1] != '}' { return false }
+    !std.text.is_ascii_space(bytes[from + 3]) && !std.text.is_ascii_space(bytes[to - 3])
+}
+
+/// `.Prompt` for `{{?ask}}` and `.Variable` for ordinary `{{name}}`.
+pub fn name_tone(bytes: [u8], from: u64, to: u64) -> Tone {
+    if is_prompt(bytes, from, to) { .Prompt } else { .Variable }
+}
+
 /// What `bytes[from..to]` ends with of a `{{name}}` that may still close behind it: twice its length, plus 1 when its
-/// first closing brace is there. 0 when nothing is open. `before` is the same for the text before `from`.
+/// first closing brace is there, plus prompt flags when it begins with `{{?`. 0 when nothing is open.
 fn name_open(bytes: [u8], from: u64, to: u64, before: u64) -> u64 {
+    let base = before & 1023
     // One byte more than a name that is still open: of three braces the first one is not part of it.
-    if before > 0 && to - from + before / 2 <= NAME_MAX {
+    if base > 0 && to - from + base / 2 <= NAME_MAX {
         let whole = begun(before)
         for b in bytes[from..to] { whole.push(b) }
         return open_at_end(whole.view_of())
@@ -34,36 +52,51 @@ priv fn open_at_end(near: [u8]) -> u64 {
     let inside = near[last + 1..]
     if last == 0 || near[last - 1] != '{' { return if inside.len == 0 { 2 } else { 0 } }
     if inside.len + 2 >= NAME_MAX { return 0 }
+    let flag = 0u64
+    if inside.len >= 1 && inside[0] == '?' {
+        flag = if inside.len >= 2 && std.text.is_ascii_space(inside[1]) { PROMPT_SPACE } else { PROMPT_OPEN }
+    }
     for i in 0..inside.len {
         match inside[i] {
-            '}' => return if i > 0 && i + 1 == inside.len { (inside.len + 2) * 2 + 1 } else { 0 }
+            '}' => return if i > 0 && i + 1 == inside.len { ((inside.len + 2) * 2 + 1) | flag } else { 0 }
             '"' | '\\' | '\n' | '\r' => return 0
             _ => {}
         }
     }
-    (inside.len + 2) * 2
+    ((inside.len + 2) * 2) | flag
 }
 
 /// Where the name that `open` tells of ends in `bytes`, which go on at `from`.
 fn name_rest(bytes: [u8], from: u64, open: u64) -> Option<u64> {
+    let (end, _) = name_rest_toned(bytes, from, open)?
+    .Some(end)
+}
+
+/// Like `name_rest`, also returning whether the completed name is a prompt variable.
+fn name_rest_toned(bytes: [u8], from: u64, open: u64) -> Option<(u64, Tone)> {
     let whole = begun(open)
     let had = whole.len()
     for b in bytes[from..std.num.min(bytes.len, from + NAME_MAX)] { whole.push(b) }
-    if name_end(whole.view_of(), 0) is .Some(end) { return .Some(from + end - had) }
+    if name_end(whole.view_of(), 0) is .Some(end) {
+        return .Some((from + end - had, name_tone(whole.view_of(), 0, end)))
+    }
     // Of three braces the last two open the name.
-    if open == 4 && from < bytes.len && bytes[from] == '{' { name_rest(bytes, from, 2) } else { .None }
+    if (open & 1023) == 4 && from < bytes.len && bytes[from] == '{' { name_rest_toned(bytes, from, 2) } else { .None }
 }
 
 /// Any text that `open` could tell of.
 priv fn begun(open: u64) -> Vec<u8> {
-    let out: Vec<u8> = Vec.filled(open / 2, 'n')
+    let raw = open & 1023
+    let out: Vec<u8> = Vec.filled(raw / 2, 'n')
     out[0] = '{'
-    if open > 2 { out[1] = '{' }
-    if open % 2 == 1 { out[open / 2 - 1] = '}' }
+    if raw > 2 { out[1] = '{' }
+    if open & PROMPT_OPEN != 0 && out.len() > 2 { out[2] = '?' }
+    if open & PROMPT_SPACE != 0 && out.len() > 3 { out[2] = '?'; out[3] = ' ' }
+    if raw % 2 == 1 { out[raw / 2 - 1] = '}' }
     out
 }
 
-/// Adds `from..to` in `tone`, with the `{{name}}` marks in it as variables.
+/// Adds `from..to` in `tone`, with the `{{name}}` and `{{?ask}}` marks in it as variables or prompts.
 pub fn with_names(bytes: [u8], from: u64, to: u64, tone: Tone, mut out: Vec<Span>) {
     let start = from
     let at = from
@@ -72,7 +105,7 @@ pub fn with_names(bytes: [u8], from: u64, to: u64, tone: Tone, mut out: Vec<Span
         if open >= to { break }
         if name_end(bytes, open) is .Some(end) && end <= to {
             if open > start { out.push(Span { start, end: open, tone }) }
-            out.push(Span { start: open, end, tone: .Variable })
+            out.push(Span { start: open, end, tone: name_tone(bytes, open, end) })
             start = end
             at = end
         } else {
