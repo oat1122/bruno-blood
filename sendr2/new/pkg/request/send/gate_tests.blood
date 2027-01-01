@@ -1,0 +1,86 @@
+/// What a second reviewer tried against whole sends.
+namespace request.send
+
+priv fn shop_key(s: Stage) -> Job {
+    let one = asking(s, "/one")
+    one.auth = model.Auth { mode: .ApiKey, api_key: .{ name: "X-Shop-Key", value: .Plain("{{key}}"), place: .Header } }
+    Job { request: one, context: request.prepare.Context { root: "/c", environment: model.Environment { name: "Live", variables: [variable("key", "made-up-key")] } } }
+}
+
+test "gate: an API key of the sign-in does not follow a redirect to another site" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let script = Script { connections: [
+            [reply("302 Found", "Location: http://localhost:PORT/two\r\n", "")], [reply("200 OK", "", "")]
+        ] }
+        let heard = stage(1, script, { s => assert answer_of(whole_send(s, shop_key(s))).head.status == 200 })?
+        assert heard[0].contains("X-Shop-Key: made-up-key\r\n")
+        assert !heard[1].contains("made-up-key")
+    }
+}
+
+test "gate: a bearer token built from the same plain variable stays behind" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let script = Script { connections: [
+            [reply("302 Found", "Location: http://localhost:PORT/two\r\n", "")], [reply("200 OK", "", "")]
+        ] }
+        let heard = stage(1, script, { s =>
+            let job = shop_key(s)
+            job.request.auth = model.Auth { mode: .Bearer, bearer: .Plain("{{key}}") }
+            assert answer_of(whole_send(s, job)).head.status == 200
+        })?
+        assert heard[0].contains("made-up-key") && !heard[1].contains("made-up-key")
+    }
+}
+
+/// A small answer that unpacks to `size` bytes, packed twice.
+priv fn bomb(size: u64) -> Vec<u8> {
+    let zeros = Vec.filled<u8>(size, 0)
+    let once = std.compress.gzip.compress(zeros)
+    let twice = std.compress.gzip.compress(once)
+    let out: Vec<u8> = []
+    out.push_bytes("HTTP/1.1 200 OK\r\nContent-Encoding: gzip, gzip\r\nContent-Length: ${twice.len()}\r\n\r\n")
+    out.push_bytes(twice)
+    out
+}
+
+priv fn bomb_cancelled(size: u64) -> u64 needs {
+    std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.tasks.Tasks
+    model.contract.Secrets, request.cookie.Cookies
+} fails { std.sys.IoError } {
+    let took: u64 = 0
+    let _ = stage(1, Script { connections: [[[.Raw(bomb(size))]]] }, { s =>
+        let id = begin_on(s.hub, "", .Exchange(get(s, "/")))
+        while next_on(s.hub, id) is .Some(event) { if event is .Headers(_) { break } }
+        nap(5)
+        let began = std.perf.now_ns()
+        cancel_on(s.hub, id)
+        let rest = follow(s.hub, id)
+        took = std.perf.now_ns() - began
+        assert endings(rest) == 1 && last(rest) is .Cancelled { .. }
+    })?
+    took
+}
+
+@timeout(ms: 120000)
+test "gate: a cancel ends a send within 50 ms while a small answer unpacks to a large one" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let took = bomb_cancelled(400_000_000)?
+        assert took / 1_000_000 < 50
+    }
+}
+
+@timeout(ms: 120000)
+test "gate: a time limit counts while a small answer unpacks to a large one" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let raw = bomb(400_000_000)
+        let _ = stage(1, Script { connections: [[[.Raw(raw.clone())]]] }, { s =>
+            let request = get(s, "/")
+            request.options.timeout_ms = 100
+            let began = std.perf.now_ns()
+            let events = send(s, move request)
+            let took = (std.perf.now_ns() - began) / 1_000_000
+            assert endings(events) == 1
+            assert took < 200
+        })?
+    }
+}

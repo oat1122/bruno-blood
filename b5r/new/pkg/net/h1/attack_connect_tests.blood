@@ -1,0 +1,85 @@
+namespace net.h1
+
+priv layer Pair: std.sys.Dns {
+    fn resolve(_host: str) -> Vec<str> { ["::1", "127.0.0.1"] }
+}
+
+priv layer Late: std.sys.Dns needs { std.sys.Clock } {
+    fn resolve(_host: str) -> Vec<str> {
+        pause(400)
+        ["127.0.0.1"]
+    }
+}
+
+/// The IPv6 route swallows the SYN: the dial starts and never becomes writable.
+priv layer Blackhole: net.r#loop.Transport needs { net.r#loop.Transport } {
+    let holes: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    fn start(mut io: net.r#loop.Connections, id: std.sys.Token) -> bool {
+        if "${io.target}".contains("127.0.0.1") { return net.r#loop.Transport.start(mut io, id) }
+        holes.store(id.raw, .Release)
+        true
+    }
+    fn close(mut io: net.r#loop.Connections, id: std.sys.Token) {
+        if holes.load(.Acquire) != id.raw { net.r#loop.Transport.close(mut io, id) }
+    }
+    ..
+}
+
+@timeout(ms: 5000)
+test "attack: an unanswered first address leaves room in the connect budget for the second" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks, std.sys.Clock.Live, Pair } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+        let flags = Flags {}
+        let dns = net.r#loop.Resolver.new()
+        defer dns.release()
+        let client = Client.open(dns, flags.stop)?
+        scope {
+            let worker = fork { dns.serve() }
+            let server = fork { host(listener, [[Step.Rest(1), .Give(OK), .Drain]], flags) }
+            let kick = fork { () }
+            let out = provide { net.r#loop.Tcp, Blackhole } {
+                let got = fire(mut client, port, shot(Call { host: "localhost", connect_ns: 1_000_000_000 }))
+                let _ = try client.close()
+                move got
+            }
+            flags.done.store(true, .Release)
+            dns.stop()
+            let _ = kick.join()
+            let _ = worker.join()
+            let _ = server.join()
+            dbg(out.outcome.fault)
+            assert out.outcome.fault is .None && out.outcome.status == 200
+        }
+    }
+}
+
+@timeout(ms: 5000)
+test "attack: cancel during name resolution and during an unanswered dial returns promptly" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks, std.sys.Clock.Live, Late } {
+        for name in ["localhost", "::1"] {
+            let flags = Flags {}
+            let dns = net.r#loop.Resolver.new()
+            defer dns.release()
+            let client = Client.open(dns, flags.stop)?
+            scope {
+                let worker = fork { dns.serve() }
+                let killer = fork { pause(50); flags.stop.store(true, .Release) }
+                let kick = fork { () }
+                let out = provide { net.r#loop.Tcp, Blackhole } {
+                    let got = fire(mut client, 9, shot(Call { host: name.clone(), connect_ns: 2_000_000_000 }))
+                    let _ = try client.close()
+                    move got
+                }
+                dns.stop()
+                let _ = kick.join()
+                let _ = killer.join()
+                let _ = worker.join()
+                assert out.outcome.fault is .Some(.Cancelled) && out.outcome.accepted == 0
+                assert out.outcome.times.total < 150_000_000
+            }
+        }
+    }
+}

@@ -1,0 +1,90 @@
+namespace script.engine
+
+test "review: multiline calls and methods report the call and the closure body" {
+    assert value("local t = {}\nt\n  :missing(\n    1,\n    2)")? ==
+        "Runtime run.lua:3: attempt to call field 'missing' (a nil value)"
+    assert value("local t = {}\nfunction t:m(f)\n f()\nend\nlocal function fail()\n error('body')\nend\nt:m(\n fail\n)")? ==
+        "Runtime run.lua:6: body < run.lua:3 < run.lua:8"
+    provide { std.tasks.PoolTasks } {
+        assert tell("local f = bru.setVar\nf(\n  1\n)")? == "Host run.lua:2: expected text as argument 1"
+        assert tell("local log = print\nlog(\n 'over',\n 'lines'\n)")? == "run.lua:2 over\tlines\nend"
+    }
+}
+
+test "review: a for header and its failing subexpression are distinguishable" {
+    assert value("\nfor i =\n  1,\n  {},\n  2 do\nend")? == "Runtime run.lua:2: 'for' limit must be a number"
+    assert value("\nfor i =\n  1,\n  error('limit'),\n  2 do\nend")? == "Runtime run.lua:4: limit"
+    assert value("local function it()\n error('next')\nend\nfor k,v in\n it,\n {} do\nend")? ==
+        "Runtime run.lua:2: next < run.lua:4"
+}
+
+test "review: a failing metamethod points to the operation in the caller" {
+    assert value("local mt = { __add = function()\n error('bad')\nend }\nlocal t=setmetatable({},mt)\nreturn t\n + 3")? ==
+        "Runtime run.lua:2: bad < run.lua:6"
+    assert value("local t=setmetatable({},{__index=function()\n error('missing',2)\nend})\nreturn t\n .absent")? ==
+        "Runtime run.lua:5: missing"
+    provide { std.tasks.PoolTasks } {
+        let lib = "return function()\n local x\n return x.a\nend"
+        assert tell("local f = require('f')\n\nf()", [("f.lua", lib)])? ==
+            "Runtime f.lua:3: attempt to index a nil value < run.lua:3"
+        assert tell("test('where',function()\n pcall(error,'first')\n error('last')\nend)")? ==
+            "FAIL where run.lua:3 last\nend"
+    }
+}
+
+test "review: a later target in a multiline assignment gets its own line" {
+    assert value("local t\nlocal a\na,\n t.field = 1,2")? ==
+        "Runtime run.lua:4: attempt to index a nil value"
+}
+
+test "review: a table initializer with a nil key blames the key and not the following value" {
+    assert value("local k\nreturn {\n [k] =\n   9\n}")? == "Runtime run.lua:3: table index is nil"
+}
+
+test "review: a trace including tail calls has at most 32 places" {
+    let source = r#"
+        local function leaf() error("leaf") end
+        local function inner(n)
+            if n == 0 then leaf() end
+            outer(n-1)
+        end
+        function outer(n) return inner(n) end
+        outer(20)
+    "#
+    let .Err(f) = try { lonely(source)? } else { return std.r#test.fail_msg("missing leaf error") }
+    assert f.text() == "run.lua:2: leaf"
+    assert f.calls.len() + 1 == 32
+}
+
+test "review: an implicit host conversion error keeps the line of the returned value" {
+    let .Err(f) = try { lonely("local t={}\nt.self=t\nreturn t")? } else { return std.r#test.fail_msg("cycle accepted") }
+    assert f.text() == "run.lua:3: cannot convert cyclic table"
+}
+
+test "review: level two selects the saved tail caller in the last frame" {
+    let prefix = "local function bad()\n error('blame caller',2)\nend\nlocal function f()\n return bad()\nend\n"
+    assert value("${prefix}f()")? == "Runtime run.lua:5: blame caller < run.lua:7"
+    assert value("${prefix}return f()")? == "Runtime run.lua:5: blame caller"
+}
+
+test "review: a small error payload survives and an over-budget one never silently disappears" {
+    let template = Template.new([], 8)?
+    let stop = std.sync.Atomic.new(false)
+    let pool = Memory.new()
+    let how = Run.new(stop, pool, Limits { memory: 100_000 })
+    provide { Host.Nothing } {
+        for size in [100u64, 70_000] {
+            let source = "local data = ('x'):rep($size)\nerror({message='bad',data=data})"
+            let compiled = compile("fail.lua", source)?
+            let .Err(f) = try { run(template, compiled, how)? } else { return std.r#test.fail_msg("no failure") }
+            assert pool.used() == 0
+            if f.kind is .Limit {
+                assert size == 70_000 && f.message.contains("memory")
+            } else {
+                assert f.kind == Kind.Runtime
+                assert "${f.text()} / ${f.value.type_name()}" == "fail.lua:2: bad / table"
+                assert f.value.get_view("data") is .Some(v) && v == lua.Value.from_str("x".repeat(size))
+            }
+        }
+    }
+}

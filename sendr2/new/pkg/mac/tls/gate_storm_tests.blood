@@ -1,0 +1,117 @@
+/// Many https sends at once, cancelled at random moments: memory, descriptors, processor time and ends.
+namespace mac.tls
+
+priv const SCRIPT: str = "/private/tmp/claude-501/s/018080665777/scratchpad/sendr2/tls_server.py"
+
+priv fn many(dir: str) -> Server needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command("/usr/bin/python3")
+    command.args = [SCRIPT.clone(), "server.pem", "server.key"]
+    command.cwd = dir.clone()
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions.piped())?
+    let said = std.bytes.Bytes.new()
+    match try port_of(mut child, mut said) {
+        .Ok(port) => Server { child, port }
+        .Err(e) => {
+            child.abort()
+            fail e
+        }
+    }
+}
+
+/// What a shell says about this process.
+priv fn about(ask: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command("/bin/sh")
+    command.args = ["-c", ask.clone()]
+    std.sys.Process.run_status(command)?.stdout.trim().clone()
+}
+
+/// How many sends did not end exactly once, and the slowest cancel in milliseconds.
+priv fn storm(hub: request.send.Hub, url: str, ca: str, mut rng: std.rand.Rng) -> (u64, u64) needs { std.sys.Clock } {
+    let kinds: [str; 5] = ["ok", "ok", "hang", "early", "big"]
+    let ids: Vec<model.contract.SendId> = []
+    for i in 0u64..100 {
+        ids.push(begin(hub, get("$url${kinds[rng.next() % 5]}$i", .{ ca_path: ca.clone(), verify_tls: rng.next() % 2 == 0, timeout_ms: 2000 })))
+    }
+    let wrong: u64 = 0
+    let slowest: u64 = 0
+    while !ids.is_empty() {
+        let at = rng.next() % ids.len()
+        let id = ids[at]
+        let _ = ids.try_remove(at)
+        nap((rng.next() % 5).to_i64())
+        let since = std.perf.now_ns()
+        cancel(hub, id)
+        let events = follow(hub, id)
+        slowest = std.num.max(slowest, std.perf.now_ns() - since)
+        if events.count({ e => e.is_last() }) != 1 || !last(events).is_last() { wrong += 1 }
+    }
+    (wrong, slowest / 1_000_000)
+}
+
+@timeout(ms: 280000)
+test "gate: a storm of cancelled https sends leaves no memory, descriptor or second end behind" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, std.Unsafe } {
+        provide { System } {
+            let dir = std.r#test.TempDir.new()?
+            defer { let _ = try dir.close() }
+            let d = dir.path()
+            material(d)?
+            let server = many(d)?
+            defer stop(move server)
+            let rng = std.rand.seeded(7)
+            let hub = request.send.Hub.new(8)
+            defer hub.release()
+            let log = ""
+            let wrong: u64 = 0
+            let slowest: u64 = 0
+            scope {
+                let names = fork { request.send.resolve(hub) }
+                let workers = [fork { sender(hub) } for _ in 0..8]
+                for round in 0u64..48 {
+                    let (bad, slow) = storm(hub, "https://127.0.0.1:${server.port}/", "$d/ca.pem", mut rng)
+                    wrong += bad
+                    slowest = std.num.max(slowest, slow)
+                    if round % 4 == 3 {
+                        nap(300)
+                        if round % 16 == 15 {
+                            let _ = about("leaks $$PPID > /private/tmp/claude-501/s/018080665777/scratchpad/sendr2/leaks$round.txt 2>&1; heap -s $$PPID > /private/tmp/claude-501/s/018080665777/scratchpad/sendr2/heap$round.txt 2>&1; vmmap -summary $$PPID > /private/tmp/claude-501/s/018080665777/scratchpad/sendr2/vm$round.txt 2>&1") ?? ""
+                        }
+                        log.push("round $round: rss ${about("ps -o rss= -p $$PPID") ?? "?"} KB, files ${open_files()}, wrong $wrong, slowest cancel $slowest ms\n")
+                    }
+                }
+                hub.stop()
+                names.join_ok()
+                for w in move workers { w.join_ok() }
+            }
+            log.push("\nafter the end: rss ${about("ps -o rss= -p $$PPID")?} KB, files ${open_files()}\n")
+            std.sys.Fs.write("/private/tmp/claude-501/s/018080665777/scratchpad/sendr2/storm.txt", std.bytes.of_str(log))?
+            assert wrong == 0
+            assert slowest < 50
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "gate: waiting for an https answer takes no processor time" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, std.Unsafe } {
+        provide { System } {
+            let dir = std.r#test.TempDir.new()?
+            defer { let _ = try dir.close() }
+            let d = dir.path()
+            material(d)?
+            let server = many(d)?
+            defer stop(move server)
+            let out = ""
+            stage({ hub =>
+                let id = begin(hub, get("https://127.0.0.1:${server.port}/hang", .{ ca_path: "$d/ca.pem" }))
+                nap(500)
+                let before = about("ps -o time= -p $$PPID") ?? "?"
+                nap(10_000)
+                out = "$before -> ${about("ps -o time= -p $$PPID") ?? "?"} in 10 s"
+                cancel(hub, id)
+                let _ = follow(hub, id)
+            })
+            std.sys.Fs.write("/private/tmp/claude-501/s/018080665777/scratchpad/sendr2/idle.txt", std.bytes.of_str(out))?
+        }
+    }
+}

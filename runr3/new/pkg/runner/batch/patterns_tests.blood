@@ -1,0 +1,149 @@
+/// Random collections for servers with habits of their own about cookies: beside each other as one by one.
+namespace runner.batch
+
+priv fn cookie_in(text: str, name: str) -> str {
+    for pair in line_of(text, "cookie:").split(";") {
+        let one = pair.trim().clone()
+        if one.starts_with("$name=") { return one[name.len() + 1..].clone() }
+    }
+    ""
+}
+
+priv fn number_in(text: str, name: str) -> u64 { std.num.parse_u64(cookie_in(text, name)) ?? 0 }
+
+/// The answer to `/w/<habit>/<number>`, from nothing but the request.
+priv fn habit(text: str) -> str {
+    let first = text.split("\r\n")[0].clone()
+    let parts = first.split(" ")[1].split("?")[0].split("/")
+    let k = parts[3].clone()
+    let n = std.num.parse_u64(k) ?? 0
+    let v = std.enc.hex_str(std.crypto.sha1("$first|${line_of(text, "cookie:")}|${line_of(text, "x-v:")}|${text.split("\r\n\r\n")[1]}"))[..6].clone()
+    let body = "{\"v\":\"$v\",\"sid\":\"${cookie_in(text, "sid")}\"}"
+    let past = "Expires=Thu, 01 Jan 1970 00:00:00 GMT"
+    let future = "Expires=Wed, 09 Jun 2037 10:18:14 GMT"
+    match parts[2] {
+        "turn" => {
+            let (a, b) = (number_in(text, "a"), number_in(text, "b"))
+            reply(200, body, if a <= b { "Set-Cookie: a=${a + 1}; Path=/\r\n" } else { "Set-Cookie: b=${b + 1}; Path=/\r\n" })
+        }
+        "until" => {
+            let u = number_in(text, "u")
+            reply(200, body, if u < 5 { "Set-Cookie: u=${u + 1}; Path=/\r\n" } else { "" })
+        }
+        "third" => reply(200, body, if n % 3 == 0 { "Set-Cookie: s=${number_in(text, "s") + 1}; Path=/\r\n" } else { "" })
+        "slide" => reply(200, body, "Set-Cookie: s=${number_in(text, "s")}; Path=/; Max-Age=1000\r\n")
+        "login" => reply(200, body, "Set-Cookie: sid=s$n; Path=/; HttpOnly\r\n")
+        "out" => reply(200, body, "Set-Cookie: sid=; Path=/; Max-Age=0\r\n")
+        "me" => if cookie_in(text, "sid").is_empty() { reply(401, "{}", "Set-Cookie: anon=1; Path=/\r\n") } else { reply(200, body, "") }
+        "wins" => reply(200, body, "Set-Cookie: m=w$n; Path=/; $past; Max-Age=1000\r\n")
+        "loses" => reply(200, body, "Set-Cookie: m=l$n; Path=/; Max-Age=0; $future\r\n")
+        "gone" => reply(200, body, "Set-Cookie: m=; Path=/; $past\r\n")
+        "stays" => reply(200, body, "Set-Cookie: m=f$n; Path=/; $future\r\n")
+        "scoped" => reply(200, body, "Set-Cookie: p=$v; Path=/w/me\r\nSet-Cookie: q=$n; Path=/w\r\n")
+        "enter" => reply(302, "", "Location: /w/me/$n\r\nSet-Cookie: sid=e$n; Path=/\r\n")
+        "leave" => reply(302, "", "Location: /w/plain/$n\r\nSet-Cookie: sid=; Path=/; Max-Age=0\r\n")
+        "chain" => reply(302, "", "Location: /w/enter/$n\r\nSet-Cookie: s=${number_in(text, "s") + 1}; Path=/\r\n")
+        "bad" => reply(500, body, "Set-Cookie: s=${number_in(text, "s") + 1}; Path=/\r\n")
+        _ => reply(200, body, "")
+    }
+}
+
+priv fn tend_habits(listener: std.os.Fd, farm: Farm) needs { std.sys.Net, std.sys.Clock } {
+    while true {
+        let .Ok(fd) = try std.sys.Net.accept(listener) else { return }
+        defer std.sys.Net.close_quiet(move fd)
+        while read(fd) is .Some(text) {
+            let (ms, visit) = farm.field.with { mut f =>
+                f.heard.push(text.clone())
+                let path = text.split(" ")[1].clone()
+                (f.rng.below(4), f.heard.count({ x => x.split(" ")[1] == path }))
+            }
+            if ms > 0 { std.sys.Clock.sleep(std.time.nanos(ms * 700_000)) }
+            if text.contains(" /silent") { let _ = read(fd); break }
+            if text.contains(" /wait") { std.sys.Clock.sleep(std.time.nanos(1_300_000_000)) }
+            let answer = if text.contains(" /w/") { habit(text) } else { speak(text, visit) }
+            if (try std.sys.Net.send(fd, answer)) is .Err(_) { break }
+        }
+    }
+}
+
+@inline
+priv fn grow_habits(workers: u64, act: |Plot| -> ()) needs {
+    std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.tasks.Tasks
+    model.contract.Secrets, request.cookie.Cookies
+} fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let farm = plant([Rule { path: "/" }])
+    defer harvest(move farm)
+    let hub = request.send.Hub.new(workers)
+    defer hub.release()
+    scope {
+        let names = fork { request.send.resolve(hub) }
+        let team = [fork { staff(hub) } for _ in 0u64..workers]
+        let hands = [fork { tend_habits(listener, farm) } for _ in 0u64..workers * 2 + 2]
+        act(Plot { hub, farm, port })
+        hub.stop()
+        for t in move team { t.join_ok() }
+        names.join_ok()
+        for t in move hands { t.cancel() }
+    }
+}
+
+/// The jar without the moments, which are never the same twice.
+priv fn kept_cookies(rows: Vec<request.cookie.Cookie>) -> str {
+    std.text.join(["${c.name}=${c.value} ${c.domain}${c.path} ${c.expires.is_some()}" for c in rows], "; ")
+}
+
+priv const HABITS: [str; 22] = [
+    "plain", "plain", "plain", "plain", "me", "me", "me", "turn", "until", "third", "slide", "login", "out", "wins", "loses", "gone", "stays", "scoped", "enter", "leave", "chain", "bad"
+]
+
+/// 4 to 27 requests, with up to six of the habits.
+priv fn habitual(port: u16, mut d: Luck) -> runner.plan.Suite {
+    let suite = paths(port, ["r$i" for i in 0..4 + d.rng.below(24)])
+    let some = [HABITS[d.rng.below(HABITS.len)].clone() for _ in 0u64..6]
+    let away = one_in(mut d, 3)
+    for row in mut suite.entries {
+        let host = if away && one_in(mut d, 3) { "localhost" } else { "127.0.0.1" }
+        row.request.url = "http://$host:$port/w/${some[d.rng.below(6)]}/${d.rng.below(6)}"
+        if one_in(mut d, 5) { row.request.headers = [.{ name: "X-V", value: "{{a}}" }] }
+        if one_in(mut d, 8) { row.request.headers.push(.{ name: "Cookie", value: "own=1" }) }
+        if one_in(mut d, 6) { row.request.post_vars = [.{ name: "a", value: if one_in(mut d, 3) { "res.headers['set-cookie']" } else { "res.body.v" } }] }
+        if one_in(mut d, 4) { row.request.assertions = [.{ expression: "res.body.sid", operator: .IsNotEmpty }] }
+        match d.rng.below(14) {
+            0 | 1 => row.request.method = .Post
+            2 => row.request.method = .Options
+            3 => row.request.parallel = .Alone
+            _ => {}
+        }
+    }
+    suite
+}
+
+@timeout(ms: 280000)
+test "whatever habits a server has about cookies, a run beside each other ends as one by one" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, Steps.Checks } {
+        let (rows, beside, again) = (0u64, 0u64, 0u64)
+        grow_habits(8) { p =>
+            for seed in 1u64..501 {
+                let d = Luck { rng: std.rand.seeded(seed), cookies: true }
+                let suite = habitual(p.port, mut d)
+                let rounds = 1 + d.rng.below(2).to_u32()
+                let one = seen(p, suite, Options { serial: true, rounds })
+                let many = seen(p, suite, Options { rounds, per_host: 1 + d.rng.below(16).to_u32() })
+                std.test.assert_eq_str("seed $seed", many.text, one.text)
+                std.test.assert_eq_str("seed $seed: rows", "${many.rows == one.rows}", "true")
+                std.test.assert_eq_str("seed $seed: variables", "${many.layers == one.layers && many.changes == one.changes}", "true")
+                std.test.assert_eq_str("seed $seed: cookies", kept_cookies(many.cookies), kept_cookies(one.cookies))
+                std.test.assert_eq_str("seed $seed: writes", "${many.posts}", "${one.posts}")
+                rows += one.rows.len()
+                beside += many.overlapped
+                again += many.again
+            }
+        }?
+        std.sys.Stdio.eprintln("rows $rows beside $beside again $again")
+        assert beside * 4 > rows
+    }
+}

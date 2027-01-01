@@ -1,0 +1,97 @@
+namespace script.engine
+
+priv fn count_late(stop: std.sync.Atomic<bool>, extra: std.sync.Atomic<u64>) {
+    if raised(stop) { let _ = extra.fetch_add(1, .Relaxed) }
+}
+
+priv layer ReviewSignals(stop: view std.sync.Atomic<bool>, extra: view std.sync.Atomic<u64>): Host needs { Host } {
+    fn print(_line: str, _at: Place) {
+        count_late(stop, extra)
+        raise(stop)
+    }
+    fn module(_name: str, _at: Place) -> Option<Script> {
+        count_late(stop, extra)
+        .None
+    }
+    ..
+}
+
+priv fn signal_during_print(source: str, limits: Limits = Limits {}) -> str fails { Failure } {
+    let template = Template.new([], 11)?
+    let compiled = compile("stop.lua", source)?
+    let stop = std.sync.Atomic.new(false)
+    let extra = std.sync.Atomic.new(0u64)
+    let memory = Memory.new()
+    let result = provide { Host.Nothing, ReviewSignals(stop, extra) } {
+        try { run(template, compiled, Run.new(stop, memory, limits))? }
+    }
+    let end = match result {
+        .Ok(_) => "end",
+        .Err(f) => told(f),
+    }
+    "$end / ${extra.load(.Acquire)} late callbacks / ${memory.used()} bytes"
+}
+
+test "review: stopping in print prevents the next print and normal return" {
+    assert signal_during_print("print('stop')\nprint('late')")? ==
+        "Cancelled stop.lua:1: script cancelled / 0 late callbacks / 0 bytes"
+}
+
+test "review: no require callback after the host cancels" {
+    assert signal_during_print("print('stop')\nrequire('late')")? ==
+        "Cancelled stop.lua:1: script cancelled / 0 late callbacks / 0 bytes"
+}
+
+test "review: cancellation inside a tostring hook stops the outer print" {
+    let src = "local function show()\n print('stop')\n return 'late'\nend\nprint(setmetatable({}, {__tostring=show}))"
+    assert signal_during_print(src)? ==
+        "Cancelled stop.lua:2: script cancelled < stop.lua:5 / 0 late callbacks / 0 bytes"
+}
+
+test "review: native operations observe a stop even under nested protected calls" {
+    let operations: Vec<str> = [
+        "while true do end",
+        "s:find(('a*'):rep(8)..'b')",
+        "string.rep('ab',120000)",
+        "table.concat(t,',')",
+        "table.sort(t)",
+        "string.format('%q',s)",
+        "string.gsub(s,'a',function() while true do end end)",
+        "local a=setmetatable({}, {__index=function() while true do end end}) return a.key",
+    ]
+    let setup = "local s=('a'):rep(90000) local t={} for i=1,5000 do t[i]=5001-i end "
+    for op in operations {
+        let src = "$setup print('stop') pcall(pcall,function() $op end) print('late')"
+        let result = signal_during_print(src, Limits { steps: 500_000 })?
+        assert result.starts_with("Cancelled stop.lua:1: script cancelled")
+        assert result.ends_with(" / 0 late callbacks / 0 bytes")
+    }
+}
+
+test "review: require does not resolve a malformed byte as a different module" {
+    provide { std.tasks.PoolTasks } {
+        let src = "local ok = pcall(require, string.char(255)) print(ok)"
+        assert tell(src, [("�.lua", "print('wrong module')")])? == "run.lua:1 false\nend"
+    }
+}
+
+test "review: require does not discard a suffix when asking the host" {
+    provide { std.tasks.PoolTasks } {
+        let prefix = "a".repeat(4096)
+        let src = "local ok = pcall(require, ('a'):rep(4096)..'b') print(ok)"
+        let result = tell(src, [("$prefix.lua", "print('wrong module')")])?
+        assert result.replace(prefix, "<prefix>") == "run.lua:1 false\nend"
+    }
+}
+
+test "review: a cached false module and a cyclic import stay local to a run" {
+    provide { std.tasks.PoolTasks } {
+        let src = "assert(require('no')==false and require('no')==false)\nassert(not pcall(require,'a'))"
+        let modules: [(str, str)] = [
+            ("no.lua","print('once') return false"),
+            ("a.lua","require('b')"),
+            ("b.lua","require('a')"),
+        ]
+        assert tell(src, modules)? == "no.lua:1 once\nend"
+    }
+}

@@ -1,0 +1,77 @@
+namespace script.engine
+
+@derive(Copy)
+priv enum ReviewTurn { Clean, InCall, Before, Refused, InChild }
+
+@derive(Copy)
+priv struct ReviewBatch {
+    template: view Template
+    sample: view Script
+    child: view Script
+    pool: view Memory
+}
+
+priv layer ReviewSwitch(turn: ReviewTurn, stop: view std.sync.Atomic<bool>, batch: ReviewBatch): Host needs { Host } {
+    fn call(c: Call, args: [lua.Value]) -> Vec<lua.Value> fails { Failure } {
+        if c.module != "mirror" || args.len() != 1 || args[0] != .Num(123.0) { return Host.call(c, args)? }
+        match turn {
+            .InCall => raise(stop),
+            .Refused => fail refusal("declined"),
+            .InChild => {
+                let asked = std.sync.Atomic.new(false)
+                provide { Host.Nothing, Stopper(stop, asked) } {
+                    run(batch.template, batch.child, c.run.inside())?
+                }
+            },
+            _ => (),
+        }
+        [.Num(123.0)]
+    }
+    ..
+}
+
+priv fn review_turn(batch: ReviewBatch, turn: ReviewTurn) -> str {
+    let stop = std.sync.Atomic.new(turn is .Before)
+    let how = Run.new(stop, batch.pool)
+    let result = provide { Host.Nothing, ReviewMirror, ReviewSwitch(turn, stop, batch) } {
+        try { eval(batch.template, batch.sample, how)? }
+    }
+    match result {
+        .Ok(v) if turn is .Clean && v == .Num(123.0) => "ok",
+        .Err(f) if turn is .Refused && f.kind is .Host && f.message == "declined" => "ok",
+        .Err(f) if turn is .Before | .InCall | .InChild && f.kind is .Cancelled => "ok",
+        .Err(f) => told(f),
+        _ => "unexpected success",
+    }
+}
+
+test "review: eight workers share a template and chunk across failures and cancellations" {
+    let template = Template.new([review_module(), Module { name: "child", functions: ["stop"] }], 31)?
+    let sample = compile("worker.lua", r#"
+        assert(mirror.kind({}) == 'table' and ('abc'):upper() == 'ABC')
+        assert(leak == nil and not getmetatable(_G) and not mirror.changed and not child.changed)
+        local copy = mirror.copy
+        mirror.changed, child.changed, leak = true, true, 1
+        string.upper, getmetatable('').__index = nil, {}
+        pcall, type, mirror.copy, child.stop = nil, nil, nil, nil
+        setmetatable(_G, {__index=function() return 9 end})
+        return copy(123)
+    "#)?
+    let child = compile("child.lua", "assert(not leak) pcall(pcall,child.stop) error('continued')")?
+    let pool = Memory.new(2_000_000)
+    let batch = ReviewBatch { template, sample, child, pool }
+    provide { std.tasks.PoolTasks } {
+        for round in 0u64..10 {
+            let results = std.tasks.run_workers(8) { i =>
+                let turn: ReviewTurn = match (round + i) % 5 {
+                    0 => .Clean, 1 => .InCall, 2 => .Before, 3 => .Refused, _ => .InChild,
+                }
+                review_turn(batch, turn)
+            }
+            for result in results { assert result == "ok" }
+            assert pool.used() == 0
+        }
+    }
+    assert review_turn(batch, .Clean) == "ok"
+    assert pool.used() == 0
+}

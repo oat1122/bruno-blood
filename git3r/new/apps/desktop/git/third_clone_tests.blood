@@ -1,0 +1,178 @@
+namespace desktop.git
+
+test "clone names exclude user info even when the remote has no path" {
+    let s = cloning("https://person:sample-pass@localhost/", "/work")
+    assert !goal_of(s.clone).contains("sample-pass")
+}
+
+test "the remote query is not copied into a clone folder name" {
+    let s = cloning("https://localhost/team/งาน.git?project=sample", "/work")
+    assert goal_of(s.clone) == "/work/งาน"
+}
+
+test "a failed clone leaves no password in the worker reply or form" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("third")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let installation = installed(dir)?
+        std.sys.write_text("$dir/site", "existing file")?
+        provide { collection.git.Mac(installation), Bin(dir), store.disk.Disk } {
+            let s = cloning("https://person:sample-pass@localhost/site.git", dir)
+            tell(mut s, .Go)
+            for order in move orders(mut s) {
+                let done = carried(move order)
+                assert done.result is .Err(p) && !p.message.contains("sample-pass")
+                if done.order.task is .Clone { address, .. } { assert !address.contains("sample-pass") }
+                receive(mut s, move done)
+            }
+            assert std.sys.Fs.read_text("$dir/site")? == "existing file"
+            assert !s.clone.address.value.contains("sample-pass")
+        }
+    }
+}
+
+test "only actual manifests count and a cyclic link is never followed" {
+    provide { std.sys.Host, store.disk.Trash.Missing, store.disk.Disk } {
+        let tmp = std.r#test.TempDir.with_prefix("third")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        std.sys.Fs.make_dir_all("$dir/site/real")?
+        std.sys.write_text("$dir/site/real/collection.api", "collection 1\nname: A\n")?
+        std.sys.Fs.symlink("$dir/site", "$dir/site/cycle")?
+        std.sys.Fs.symlink("$dir/site/real", "$dir/site/alias")?
+        let expected = [Found { path: "$dir/site/real", is_ours: true }]
+        assert collections_in("$dir/site") == expected
+        std.sys.Fs.symlink("missing", "$dir/site/collection.api")?
+        assert collections_in("$dir/site") == expected
+    }
+}
+
+test "a directory named bruno.json does not trigger an import" {
+    provide { std.sys.Host, store.disk.Trash.Missing, store.disk.Disk } {
+        let tmp = std.r#test.TempDir.with_prefix("third")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        std.sys.Fs.make_dir_all("$dir/bruno.json")?
+        std.sys.write_text("$dir/bruno.json/doc", "regular content")?
+        assert collections_in(dir).is_empty()
+    }
+}
+
+test "the fifth level below root is searched but the sixth is not" {
+    provide { std.sys.Host, store.disk.Trash.Missing, store.disk.Disk } {
+        let tmp = std.r#test.TempDir.with_prefix("third")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        for name in ["a/b/c/d/e", "a/b/c/d/f/g"] {
+            std.sys.Fs.make_dir_all("$dir/$name")?
+            std.sys.write_text("$dir/$name/collection.api", "collection 1\nname: A\n")?
+        }
+        assert collections_in(dir) == [Found { path: "$dir/a/b/c/d/e", is_ours: true }]
+    }
+}
+
+priv layer WideTree(count: std.sync.Atomic<u64>): model.contract.Files needs { model.contract.Files } {
+    fn list(path: str) -> Vec<model.contract.FileInfo> fails { model.contract.FileError } {
+        let i = count.fetch_add(1, .AcqRel)
+        if path == "/site" { return [model.contract.FileInfo { name: "$n", kind: .Folder } for n in 0..4010] }
+        if i >= 3999 { return [model.contract.FileInfo { name: "bruno.json" }] }
+        []
+    }
+    ..
+}
+
+priv fn check_wide_tree(count: std.sync.Atomic<u64>) needs { std.r#test.Asserts } {
+    provide { model.contract.Files.Fake, WideTree(count) } {
+        assert collections_in("/site").len() == 1 && count.load(.Acquire) == 4000
+    }
+}
+
+test "a wide tree stops after exactly four thousand folders" {
+    check_wide_tree(std.sync.Atomic.new(0u64))
+}
+
+test "switching folders before handing off cannot strand a clone in progress" {
+    let s = cloning("/tmp/example", "/work")
+    tell(mut s, .Go)
+    follow(mut s, "/elsewhere")
+    let waiting = orders(mut s)
+    assert s.clone.number.is_none() || waiting.any({ o => o.task is .Clone { .. } })
+}
+
+test "stop before delivery does not open a late success over the current collection" {
+    let s = cloning("/tmp/example", "/work")
+    tell(mut s, .Go)
+    let pending = orders(mut s)
+    let first = pending.pop()?
+    tell(mut s, .Stop)
+    assert stops(mut s) && s.halted == first.number
+    receive(mut s, Done { order: move first, seen: .None, result: .Ok(.Cloned([.{ path: "/work/example", is_ours: true }])) })
+    assert arrived(mut s).is_none()
+}
+
+test "closing then cloning again ignores the previous completion" {
+    let s = cloning("/tmp/example", "/work")
+    tell(mut s, .Go)
+    let pending = orders(mut s)
+    let first = pending.pop()?
+    tell(mut s, .Close)
+    begin_clone(mut s, "/work")
+    s.clone.address = filled("/tmp/next")
+    tell(mut s, .Go)
+    let remaining = orders(mut s)
+    let next = remaining.pop()?
+    assert first.number < next.number && stops(mut s) && s.halted == first.number
+    receive(mut s, Done { order: move first, seen: .None, result: .Ok(.Cloned([.{ path: "/work/example", is_ours: true }])) })
+    assert arrived(mut s).is_none() && s.clone.number == .Some(next.number)
+    receive(mut s, Done { order: move next, seen: .None, result: .Ok(.Cloned([])) })
+    assert arrived(mut s).is_none() && s.clone.came.is_some() && !s.away
+}
+
+test "a local clone with a submodule declaration opens without approving its programs" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("third")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let installation = installed(dir)?
+        provide { collection.git.Mac(installation), Bin(dir), store.disk.Disk } {
+            std.sys.Fs.make_dir_all("$dir/src/ร้าน กาแฟ")?
+            std.sys.Fs.create_dir("$dir/dest")?
+            let repo = collection.git.init("$dir/src/ร้าน กาแฟ")?
+            std.sys.write_text("${repo.root}/collection.api", "collection 1\nname: Shop\n")?
+            std.sys.write_text("${repo.root}/.gitmodules", "[submodule \"nested\"]\n path = nested\n url = $dir/nested\n")?
+            let _ = collection.git.commit(repo, "base", ["collection.api", ".gitmodules"])?
+            program("${repo.root}/.git/hooks/post-checkout", "echo ran > '$dir/ran'")?
+            let s = cloning(repo.root, "$dir/dest")
+            tell(mut s, .Go)
+            settle_orders(mut s)
+            let found = arrived(mut s).get()?
+            let page = page_of(found.path)
+            assert found.is_ours && page.seen.risks.contains(.Submodules)
+            assert !may_write(page) && !std.sys.Fs.exists("$dir/ran")?
+        }
+    }
+}
+
+test "no password in local clone configuration or reflog after a file rewrite" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("third")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let installation = installed(dir)?
+        provide { collection.git.Mac(installation), Bin(dir), store.disk.Disk } {
+            std.sys.Fs.make_dir_all("$dir/src/site.git")?
+            let repo = collection.git.init("$dir/src/site.git")?
+            std.sys.write_text("${repo.root}/collection.api", "collection 1\nname: Shop\n")?
+            let _ = collection.git.commit(repo, "base", ["collection.api"])?
+            std.sys.write_text("$dir/settings", "[url \"file://$dir/src/\"]\n insteadOf = https://person:sample-pass@localhost/\n")?
+            let s = cloning("https://person:sample-pass@localhost/site.git", dir)
+            tell(mut s, .Go)
+            settle_orders(mut s)
+            assert s.clone.came.is_some()
+            let git = "$dir/site/.git"
+            assert !std.sys.Fs.read_text("$git/logs/HEAD")?.contains("sample-pass")
+            assert !std.sys.Fs.read_text("$git/config")?.contains("sample-pass")
+        }
+    }
+}

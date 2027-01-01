@@ -1,0 +1,89 @@
+/// What the API promises about waiting: for a name, for a reader that is slow, and for someone who asks for a timeline.
+namespace request.send
+
+test "gate: the time limit counts while a name is looked up" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let hub = Hub.new(1)
+        defer hub.release()
+        scope {
+            let names = fork { provide { Slow } { resolve(hub) } }
+            let worker = fork { staff(hub) }
+            let request = model.contract.WireRequest { method: .Get, url: "http://slow.test:9/" }
+            request.options.timeout_ms = 100
+            let began = std.perf.now_ns()
+            let all = follow(hub, begin_on(hub, "", .Exchange(move request)))
+            let took = (std.perf.now_ns() - began) / 1_000_000
+            hub.stop()
+            names.join_ok()
+            worker.join_ok()
+            assert reason(all) is .Some((.Timeout, .Resolve)) && endings(all) == 1
+            assert took >= 100 && took < 200
+        }
+    }
+}
+
+/// How many bytes wait for the reader, and the largest piece.
+priv fn waiting_bytes(hub: Hub) -> (u64, u64) {
+    hub.board.with { mut b =>
+        let (all, most) = (0u64, 0u64)
+        for x in b.inboxes { for e in x.events { if e is .Body(data) { all += data.len(); most = std.num.max(most, data.len()) } } }
+        (all, most)
+    }
+}
+
+@timeout(ms: 60000)
+test "gate: a cancel is quick while half a gigabyte waits to be read" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        // Everything but the last byte, so that the send is not over.
+        let raw = answered("200 OK", "", "br", std.enc.hex_decode_vec(WHOLE_BR)?)
+        let _ = raw.pop()?
+        let _ = stage(1, Script { connections: [[[.Raw(raw), .Hang]]] }, { s =>
+            let id = begin_on(s.hub, "", .Exchange(get(s, "/")))
+            let (all, most) = (0u64, 0u64)
+            for _ in 0u64..2000 {
+                let (now, piece) = waiting_bytes(s.hub)
+                all = now
+                most = piece
+                if all > 500_000_000 { break }
+                nap(5)
+            }
+            assert all > 500_000_000 && most <= JOINED
+            let began = std.perf.now_ns()
+            cancel_on(s.hub, id)
+            let returned = (std.perf.now_ns() - began) / 1_000_000
+            let rest = follow(s.hub, id)
+            let ended = (std.perf.now_ns() - began) / 1_000_000
+            assert rest.len() == 1 && last(rest) is .Cancelled { .. }
+            assert (returned < 50, ended < 50) == (true, true)
+        })?
+    }
+}
+
+@timeout(ms: 60000)
+test "gate: the timelines of the last 256 sends are kept, each for one asker" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+        let over = std.sync.Atomic.new(false)
+        let kept: Vec<u64> = []
+        scope {
+            let server = fork { odd(listener, over) }
+            let staged = try stage(1, Script { connections: [] }, { s =>
+                let ids: Vec<model.contract.SendId> = []
+                for i in 0u64..300 {
+                    let id = begin_on(s.hub, "", .Whole(Job { request: model.Request { url: "http://127.0.0.1:$port/a$i" } }))
+                    let _ = follow(s.hub, id)
+                    ids.push(id)
+                }
+                kept = [timeline_on(s.hub, id).exchanges.len() for id in ids]
+                kept.push(timeline_on(s.hub, ids[299]).exchanges.len())
+            })
+            over.store(true, .Release)
+            server.join_ok()
+            let _ = staged?
+        }
+        assert [i for i in 0u64..301 if kept[i] == 1] == [i for i in 44u64..300]
+    }
+}

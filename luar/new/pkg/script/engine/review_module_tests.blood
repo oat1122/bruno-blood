@@ -1,0 +1,99 @@
+namespace script.engine
+
+priv fn review_module() -> script.engine.Module {
+    script.engine.Module {
+        name: "mirror"
+        functions: ["copy"]
+        lua: r#"
+            local host, kind = ..., type
+            return {
+                copy = host.copy,
+                kind = function(t) return kind(host.copy(t)) end
+            }
+        "#
+    }
+}
+
+priv layer ReviewMirror: script.engine.Host needs { script.engine.Host } {
+    fn call(c: script.engine.Call, args: [lua.Value]) -> Vec<lua.Value> fails { script.engine.Failure } {
+        if c.module != "mirror" { return script.engine.Host.call(c, args)? }
+        if args.is_empty() { fail script.engine.refusal("missing argument") }
+        [args[0].clone()]
+    }
+    ..
+}
+
+test "review: a module copies raw entries without executing table hooks" {
+    let template = script.engine.Template.new([review_module()], 23)?
+    let sample = script.engine.compile("mirror.lua", r#"
+        local calls = 0
+        local function change(t)
+            calls = calls + 1
+            rawset(t, 'x', 42)
+            return 'changed'
+        end
+        local mt = {__tostring=change, __index=change, __gc=change, __pairs=change, __len=change}
+        local source = setmetatable({x=7, nested={flag=false}}, mt)
+        local check, copy = mirror.kind, mirror.copy
+        local ok, why = pcall(copy)
+        assert(not ok and why == 'missing argument')
+        assert(copy(nil) == nil and select('#',copy(nil)) == 1)
+        assert(not pcall(copy, {f=function() end}))
+        local cycle = {}
+        cycle[cycle] = true
+        assert(not pcall(copy, cycle))
+        local result = copy(source)
+        assert(getmetatable(result) == nil and result.x == 7 and result.nested.flag == false)
+        result.nested.flag = true
+        assert(not source.nested.flag and calls == 0)
+        assert(not _G['mirror.'] and not _G['mirror.copy'] and not _G['mirror='])
+        type, tostring, pcall, mirror.copy = change, change, change, change
+        getmetatable('').__index = {upper=change}
+        assert(check(source) == 'table' and calls == 0)
+        return 'ok'
+    "#)?
+    let stop = std.sync.Atomic.new(false)
+    let memory = script.engine.Memory.new()
+    provide { script.engine.Host.Nothing, ReviewMirror } {
+        for _ in 0..2 {
+            assert script.engine.eval(template, sample, script.engine.Run.new(stop, memory))? == lua.Value.from_str("ok")
+        }
+    }
+    assert memory.used() == 0
+}
+
+test "review: a caught binary table stays identical and its hooks stay dormant on error" {
+    let script = compile("throw.lua", r#"local function trap() error("hook") end
+local t = setmetatable({message="raw", bytes=string.char(0,255)}, {__index=trap, __tostring=trap})
+local ok,e = xpcall(function() error(t) end, function(v) return v end)
+assert(not ok and rawequal(t,e))
+error(e)"#)?
+    let stop = std.sync.Atomic.new(false)
+    let memory = Memory.new()
+    let result = provide { Host.Nothing } { try { run(Template.new([], 3)?, script, Run.new(stop, memory))? } }
+    let .Err(f) = result else { return std.r#test.fail_msg("missing throw") }
+    assert f.text() == "throw.lua:5: raw"
+    assert f.value.get_view("bytes") is .Some(bs) && bs == .Str([0, 255])
+    assert memory.used() == 0
+}
+
+test "review: no implicit system modules or loaders via string methods or globals" {
+    assert value(r#"
+        for _, k in ipairs({'debug','load','loadfile','loadstring','dofile','io','os','package',
+                            'getfenv','setfenv','coroutine','clock','execute','getenv','dump'}) do
+            assert(not rawget(_G,k) and not ('')[k] and not pcall(require,k))
+        end
+        return _VERSION
+    "#)? == "Lua 5.1"
+}
+
+test "review: functions are opaque in results and cannot be called through the host" {
+    assert lonely("return function() return 9 end")? == .Function
+    provide { std.tasks.PoolTasks } {
+        assert tell(r#"
+            bru.setVar('saved', function() return 9 end)
+            local ok,why = pcall(bru.getVar, 'saved')
+            assert(not ok and why == 'cannot pass opaque function value into Lua')
+        "#)? == "end"
+    }
+}

@@ -1,0 +1,143 @@
+namespace request.websocket
+
+priv const DONE: str = "HTTP/1.1 403 No\r\nContent-Length: 0\r\n\r\n"
+
+priv fn asked(move job: request.send.Job) -> (str, Log) needs {
+    std.sys.Clock, std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Random, std.tasks.Tasks
+    request.cookie.Cookies, model.contract.Secrets
+} fails { std.sys.IoError } {
+    let (saw, log) = bout(move job, [.Raw(std.bytes.of_str(DONE))], [])?
+    (if saw.heads.is_empty() { "" } else { saw.heads[0].clone() }, move log)
+}
+
+@timeout(ms: 15000)
+test "review handshake: a sign-in written into the address is used, as HTTP does" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let job = simple_job()
+        job.request.url = "ws://fake:p%40ss@127.0.0.1:PORT/x"
+        let (head, _) = asked(move job)?
+        dbg(head.clone())
+        assert head.contains("Authorization: Basic ${std.enc.base64_str("fake:p@ss", .Standard)}\r\n")
+    }
+}
+
+@timeout(ms: 15000)
+test "review handshake: Host with port, Origin and typed Host" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let job = simple_job()
+        job.request.url = "ws://127.0.0.1:PORT/a%20b/c?q=1&r=%2F"
+        job.request.settings.encode_url = false
+        job.request.headers = [.{ name: "Origin", value: "https://site.test" }, .{ name: "Upgrade", value: "h2c" }, .{ name: "connection", value: "close" }, .{ name: "Content-Type", value: "text/plain" }]
+        let (head, log) = asked(move job)?
+        dbg(head.clone())
+        assert head.starts_with("GET /a%20b/c?q=1&r=%2F HTTP/1.1\r\n")
+        assert head.contains("Host: 127.0.0.1:") && head.contains("Origin: https://site.test\r\n")
+        assert !head.contains("h2c") && !head.contains("close")
+        assert last(log) is .Failed(_)
+        let own = simple_job()
+        own.request.headers = [.{ name: "Host", value: "inner.test" }]
+        let (second, _) = asked(move own)?
+        assert second.contains("Host: inner.test\r\n") && second.split("Host:").len() == 2
+    }
+}
+
+@timeout(ms: 15000)
+test "review handshake: headers copied from a browser do not stop the connection" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let refused = ""
+        for (name, value) in [("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="), ("Sec-WebSocket-Extensions", "permessage-deflate; client_max_window_bits"), ("Sec-WebSocket-Version", "13"), ("Sec-WebSocket-Protocol", "")] {
+            let job = simple_job()
+            job.request.headers = [.{ name: name.clone(), value: value.clone() }]
+            let (head, log) = asked(move job)?
+            if head.is_empty() { refused.push("$name: $value -> "); if last(log) is .Failed(f) { refused.push("${f.detail}; ") } }
+        }
+        dbg(refused.clone())
+        assert refused == ""
+    }
+}
+
+@timeout(ms: 15000)
+test "review handshake: a variable cannot add a line, wherever it stands" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        for bad in ["a\r\nX-Evil: 1", "a\nX-Evil: 1", "a\rX-Evil: 1", "a\0b", "a b\r\n\r\nGET /evil HTTP/1.1"] {
+            for place in 0u64..8 {
+                let job = simple_job()
+                job.request.settings.encode_url = place % 2 == 0
+                job.request.pre_vars = [.{ name: "v", value: bad.clone() }]
+                match place {
+                    0 | 1 => job.request.url = "ws://127.0.0.1:PORT/{{v}}?q={{v}}"
+                    2 => job.request.headers = [.{ name: "X-A", value: "{{v}}" }]
+                    3 => job.request.headers = [.{ name: "{{v}}", value: "x" }]
+                    4 => job.request.headers = [.{ name: "Sec-WebSocket-Protocol", value: "{{v}}" }]
+                    5 => job.request.auth = .{ mode: .Bearer, bearer: .Plain("{{v}}") }
+                    6 => job.request.auth = .{ mode: .ApiKey, api_key: .{ name: "{{v}}", value: .Plain("{{v}}"), place: .Header } }
+                    _ => {
+                        job.request.settings.encode_url = false
+                        job.request.auth = .{ mode: .ApiKey, api_key: .{ name: "k", value: .Plain("{{v}}"), place: .Query } }
+                    }
+                }
+                let (head, log) = asked(move job)?
+                assert !head.contains("\nX-Evil") && !head.contains("\rX-Evil") && !head.contains("\nGET /evil") && !head.contains("\0")
+                assert last(log) is .Failed(_)
+            }
+        }
+    }
+}
+
+@timeout(ms: 15000)
+test "review handshake: broken 101 answers are refused and say why" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let base = "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+        for reply in [
+            "HTTP/1.1 101 S\r\n$base\r\n"
+            "HTTP/1.1 101 S\r\n${base}Sec-WebSocket-Accept: AAAAAAAAAAAAAAAAAAAAAAAAAAA=\r\n\r\n"
+            "HTTP/1.0 101 S\r\n${base}Sec-WebSocket-Accept: AAAAAAAAAAAAAAAAAAAAAAAAAAA=\r\n\r\n"
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi"
+            "HTTP/1.1 204 No\r\n\r\n", "nonsense\r\n\r\n", ""
+        ] {
+            let (_, log) = bout(simple_job(), [.Raw(std.bytes.of_str(reply)), .Rest(30)], [])?
+            dbg(last(log).clone())
+            assert last(log) is .Failed(_)
+        }
+    }
+}
+
+@timeout(ms: 15000)
+test "review handshake: an early hint, odd letter case and a length on the 101 do no harm" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let steps: Vec<Step> = [.Raw(std.bytes.of_str("HTTP/1.1 103 Early\r\nLink: </a>\r\n\r\n")), .Accept(""), .Raw(plain_frame(1, "x")), .Raw(close_frame(1000, ""))]
+        let (_, log) = bout(simple_job(), steps, [])?
+        assert last(log) is .Closed { code: 1000, .. } && count_heard(log) == 1
+    }
+}
+
+@timeout(ms: 15000)
+test "review handshake: Digest answers a 401 once and does not go on for ever" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let ask = std.bytes.of_str("HTTP/1.1 401 No\r\nWWW-Authenticate: Digest realm=\"r\", nonce=\"n\", qop=\"auth\"\r\nContent-Length: 0\r\n\r\n")
+        let job = simple_job()
+        job.request.auth = .{ mode: .Digest, digest: .{ username: "u", password: .Plain("fake-pass") } }
+        let (saw, log) = bout(job.clone(), [.Raw(ask.clone()), .Refresh, .Accept(""), .Raw(close_frame(1000, ""))], [])?
+        assert saw.heads.len() == 2 && saw.heads[1].contains("Authorization: Digest username=\"u\"")
+        assert last(log) is .Closed { code: 1000, .. }
+        let (again, end) = bout(move job, [.Raw(ask.clone()), .Refresh, .Raw(ask.clone())], [])?
+        assert again.heads.len() == 2 && last(end) is .Failed(_)
+        assert end.events.any { e => e is .Refused { status: 401, .. } }
+    }
+}
+
+@timeout(ms: 15000)
+test "review handshake: redirects end, and a cookie of the first answer goes along" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let steps: Vec<Step> = []
+        for i in 0u64..12 { steps.push(.Raw(std.bytes.of_str("HTTP/1.1 302 M\r\nLocation: /$i\r\nSet-Cookie: s$i=1\r\nContent-Length: 0\r\n\r\n"))); steps.push(.Refresh) }
+        let (saw, log) = bout(simple_job(), steps, [.Idle(1500), .Halt])?
+        dbg((saw.heads.len(), log.events.len(), last(log).clone()))
+        assert saw.heads.len() >= 6 && saw.heads[5].contains("Cookie: ") && saw.heads[5].contains("s4=1")
+        assert log.events.any { e => e is .Refused { status: 302, .. } }
+        let still = simple_job()
+        still.request.settings.follow_redirects = false
+        let (one, end) = bout(move still, [.Raw(std.bytes.of_str("HTTP/1.1 302 M\r\nLocation: /n\r\nContent-Length: 0\r\n\r\n"))], [])?
+        assert one.heads.len() == 1 && end.events.any({ e => e is .Refused { status: 302, .. } })
+    }
+}

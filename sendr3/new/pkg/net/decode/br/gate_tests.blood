@@ -1,0 +1,116 @@
+/// Streams an independent writer made, and what the decoder of macOS gave for them.
+namespace net.decode.br
+
+priv const FOLDER: str = "/private/tmp/claude-501/s/018080665777/scratchpad/sendr3/"
+
+priv fn number_at(data: [u8], at: u64) -> u64 { std.bytes.load_u32_le(data, at).to_u64() }
+
+/// Decodes `coded` in pieces of random size. Fails with `Unsupported` when a step gives too much or gets nowhere.
+priv fn cut(coded: [u8], seed: u64, limit: u64) -> Vec<u8> fails { net.decode.Error } {
+    let rng = std.rand.seeded(seed)
+    let most: u64 = [2u64, 30, 700, 20_000, 1 << 40][seed % 5]
+    let d = Decoder.new(limit)
+    let out: Vec<u8> = []
+    let held: Vec<u8> = []
+    let given = 0u64
+    let idle = 0u64
+    while !d.done() {
+        let before = out.len()
+        let (used, short) = d.step(held, mut out)?
+        if out.len() - before > STEP + WORD_ROOM { fail .Unsupported }
+        idle = if used == 0 && out.len() == before && !short { idle + 1 } else { 0 }
+        if idle > 4 { fail .Unsupported }
+        held = held.view_of()[used..].to_vec()
+        if !short { continue }
+        if given == coded.len { fail .Closed }
+        let count = std.num.min(1 + rng.next() % most, coded.len - given)
+        held.push_bytes(coded[given..given + count])
+        given += count
+    }
+    if !held.is_empty() || given < coded.len { fail .Invalid }
+    out
+}
+
+priv fn all_of(name: str, theirs: bool) -> (u64, Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read("$FOLDER$name")?
+    let at = 0u64
+    let count = 0u64
+    let wrong: Vec<str> = []
+    while at < data.len() {
+        let size = number_at(data, at)
+        let gives = number_at(data, at + 8)
+        let crc = number_at(data, at + 12)
+        let coded: [u8] = data.view_of()[at + 16..at + 16 + size]
+        at += 16 + size
+        count += 1
+        for seed in count..count + 3 {
+            match try cut(coded, seed, gives) {
+                .Ok(out) => { if out.len() != gives || std.hash.crc32(out).to_u64() != crc { wrong.push("$name $count seed $seed: another output") } }
+                .Err(e) => wrong.push("$name $count seed $seed: $e")
+            }
+        }
+        if gives > 0 && !((try cut(coded, count, gives - 1)) is .Err(.Limit)) { wrong.push("$name $count: over the limit") }
+        if theirs {
+            match try brotli.decompress(coded, gives) {
+                .Ok(out) => { if out.len() != gives || std.hash.crc32(out).to_u64() != crc { wrong.push("$name $count: the package gives something else") } }
+                .Err(e) => wrong.push("$name $count: the package says $e")
+            }
+        }
+    }
+    (count, wrong)
+}
+
+@timeout(ms: 900000)
+test "random valid streams give what macOS gives, however they are cut" {
+    provide { std.sys.Host } {
+        let (count, wrong) = all_of("valid.bin", true)?
+        assert wrong == []
+        assert count == 4000
+    }
+}
+
+@timeout(ms: 900000)
+test "every word, every change of it and every size of the window give what macOS gives" {
+    provide { std.sys.Host } {
+        let (count, wrong) = all_of("special.bin", true)?
+        assert wrong == []
+        assert count == 12
+    }
+}
+
+@timeout(ms: 1800000)
+test "every flipped bit gives the same bytes as in macOS or an error in both" {
+    provide { std.sys.Host } {
+        let data = std.sys.Fs.read("${FOLDER}damage.bin")?
+        let at = 0u64
+        let streams = 0u64
+        let flips = 0u64
+        let whole = 0u64
+        let wrong: Vec<str> = []
+        while at < data.len() {
+            let size = number_at(data, at)
+            let coded = data.view_of()[at + 4..at + 4 + size].to_vec()
+            at += 4 + size
+            streams += 1
+            for bit in 0..size * 8 {
+                let ok = data[at] == 1
+                let crc = number_at(data, at + 1)
+                at += 5
+                flips += 1
+                coded[bit >> 3] = coded[bit >> 3] ^ (1u64 << (bit & 7)).to_u8()
+                let same = match try cut(coded, bit, 2_000_000) {
+                    .Ok(out) => ok && std.hash.crc32(out).to_u64() == crc
+                    .Err(e) => !ok && e != .Unsupported
+                }
+                if ok { whole += 1 }
+                if !same && wrong.len() < 20 { wrong.push("stream $streams bit $bit, macOS ok $ok") }
+                coded[bit >> 3] = coded[bit >> 3] ^ (1u64 << (bit & 7)).to_u8()
+            }
+            for end in 0..size {
+                if !((try cut(coded.view_of()[..end], end, 2_000_000)) is .Err(.Closed)) { wrong.push("stream $streams cut at $end") }
+            }
+        }
+        std.sys.Fs.write("${FOLDER}damage.txt", std.bytes.of_str("streams $streams flips $flips whole $whole wrong ${wrong.len()}\n"))?
+        assert wrong == []
+    }
+}

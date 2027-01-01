@@ -1,0 +1,72 @@
+/// PKCS#12 files whose inner file is written in pieces, as BER allows and older tools do.
+namespace mac.tls
+
+priv fn wrap(tag: u8, content: [u8]) -> Vec<u8> {
+    let n = content.len
+    let out: Vec<u8> = [tag]
+    if n < 128 { out.push(n.to_u8()) } else { out.push_bytes([0x83u8, (n >> 16 & 255).to_u8(), (n >> 8 & 255).to_u8(), (n & 255).to_u8()]) }
+    out.push_bytes(content)
+    out
+}
+
+/// The same, with an end that is marked instead of a length.
+priv fn wrap_open(tag: u8, content: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [tag, 0x80u8]
+    out.push_bytes(content)
+    out.push_bytes([0u8, 0])
+    out
+}
+
+@derive(Copy, Eq, Show)
+priv enum Form { Pieces, OpenPieces, OpenAll }
+
+/// The file `der` with its inner file in pieces of `size` bytes.
+priv fn in_pieces(der: [u8], size: u64, form: Form) -> Vec<u8> {
+    let held = content(der, [1, 1, 0], OCTET_STRING)
+    let parts: Vec<u8> = []
+    let at = 0u64
+    while at < held.len {
+        let end = std.num.min(at + size, held.len)
+        parts.push_bytes(wrap(OCTET_STRING, held[at..end]))
+        at = end
+    }
+    let octets = if form == .Pieces { wrap(0x24, parts) } else { wrap_open(0x24, parts) }
+    let safe = wrap(0x06, content(der, [1, 0], 0x06))
+    safe.push_bytes(if form == .OpenAll { wrap_open(0xa0, octets) } else { wrap(0xa0, octets) })
+    let all = wrap(INTEGER, content(der, [0], INTEGER))
+    all.push_bytes(if form == .OpenAll { wrap_open(SEQUENCE, safe) } else { wrap(SEQUENCE, safe) })
+    if dig(der, [2]) is .Some(mac) { all.push_bytes(wrap(SEQUENCE, der[mac.from..mac.to])) }
+    if form == .OpenAll { wrap_open(SEQUENCE, all) } else { wrap(SEQUENCE, all) }
+}
+
+@timeout(ms: 300000)
+test "a PKCS#12 file in pieces cannot ask for more rounds than a whole one" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, std.Unsafe } {
+        provide { System } {
+            let dir = std.r#test.TempDir.new()?
+            defer { let _ = try dir.close() }
+            let d = dir.path()
+            material(d)?
+            let said: Vec<str> = []
+            for rounds in [2048u64, 2_000_001, 12_000_000] {
+                openssl(d, "pkcs12 -export -in me.pem -inkey me.key -out one.p12 -passout pass:made-up -iter $rounds -nomaciter")?
+                let der = std.sys.Fs.read("$d/one.p12")?
+                assert most_rounds(der) == rounds
+                for form in [Form.Pieces, .OpenPieces, .OpenAll] {
+                    for size in [100u64, 1000] {
+                        let file = in_pieces(der, size, form)
+                        std.sys.Fs.write("$d/pieces.p12", file)?
+                        let began = std.perf.now_ns()
+                        let why = turned_down(d, .Pfx { path: "$d/pieces.p12" })
+                        let ms = (std.perf.now_ns() - began) / 1_000_000
+                        let refused = why.contains("more than 2,000,000 rounds")
+                        // Port 9 of this Mac answers nobody, so "Refused" says that macOS opened the file.
+                        if rounds > MOST_ROUNDS && !refused { said.push("$rounds rounds, $form of $size: found ${most_rounds(file)}, $ms ms, $why") }
+                        if rounds == 2048 && !why.contains("Refused") { said.push("$rounds rounds, $form of $size: not opened, $why") }
+                    }
+                }
+            }
+            assert std.text.join(said, "\n") == ""
+        }
+    }
+}

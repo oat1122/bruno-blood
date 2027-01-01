@@ -1,0 +1,159 @@
+/// Which spellings of a secret still show in the timeline.
+namespace request.send
+
+/// Everything a timeline can show, as it is.
+priv fn raw_text(r: model.contract.SendResult) -> str {
+    let out = ""
+    for x in r.timeline.exchanges {
+        out.push("${x.sent.url}\n")
+        for h in x.sent.headers { out.push("${h.name}: ${h.value}\n") }
+        out.push(std.text.from_utf8_lossy(x.sent.body))
+        if x.head is .Some(head) {
+            out.push("\n${head.status_text} ${head.remote}\n")
+            for h in head.headers { out.push("${h.name}: ${h.value}\n") }
+        }
+        out.push(std.text.from_utf8_lossy(x.body))
+        for line in x.log { out.push("\n${line.text}") }
+        if x.failure is .Some(f) { out.push("\n${f.detail}") }
+    }
+    out
+}
+
+priv fn percent(text: str) -> str {
+    let out = ""
+    std.url.encode_component(mut out, text)
+    out
+}
+
+/// The timeline of a send whose first server says `echo` in a header and in its body.
+priv fn echoed(echo: str) -> str needs {
+    std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.tasks.Tasks
+    model.contract.Secrets, request.cookie.Cookies
+} fails { std.sys.IoError } {
+    let out = ""
+    let _ = stage(1, Script { connections: [[reply("302 Found", "Location: /two\r\nX-Echo: $echo\r\n", "body $echo end"), reply("200 OK", "", "")]] }, { s =>
+        let context = request.prepare.Context { root: "/c", environment: model.Environment { name: "Live", variables: [secret_variable("word")] } }
+        let one = asking(s, "/one")
+        one.headers = [model.Pair { name: "X-Word", value: "{{word}}" }]
+        out = raw_text(whole_send(s, Job { request: one, context }))
+    })?
+    move out
+}
+
+test "gate: forms of a secret that a server says back" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let hard = "aB3/x+y&z=<q>'é"
+        put_secret("Live", "word", hard)?
+        let once_more = percent(hard)
+        let forms: Vec<(str, str)> = [
+            ("as it is", hard.clone()), ("percent-encoded", once_more.clone()), ("percent-encoded in lower case", "aB3%2fx%2by%26z%3d%3cq%3e%27%c3%a9")
+            ("percent-encoded twice", percent(once_more)), ("percent-encoded three times", percent(percent(once_more)))
+            ("JSON as PHP writes it", "aB3\\/x+y&z=<q>'\\u00e9"), ("JSON as Go writes it", "aB3/x+y\\u0026z=\\u003cq\\u003e'é"), ("JSON as Python writes it", "aB3/x+y&z=<q>'\\u00e9")
+            ("JSON as .NET writes it", "aB3/x\\u002By\\u0026z=\\u003Cq\\u003E\\u0027\\u00E9")
+            ("HTML", "aB3/x+y&amp;z=&lt;q&gt;&#39;é"), ("HTML with numbers", "aB3&#x2F;x+y&#38;z=&#60;q&#62;&#x27;&#xE9;")
+            ("base64", std.enc.base64_str(hard, .Standard)), ("base64 of name and secret", std.enc.base64_str("ann:$hard", .Standard)), ("hex", std.enc.hex_str(std.bytes.of_str(hard)))
+        ]
+        let shows: Vec<str> = []
+        for (name, echo) in forms {
+            let text = echoed(echo)?
+            assert text.contains("X-Echo: ") && text.contains("body ") && text.contains("X-Word: <hidden>")
+            if text.contains(echo) { shows.push(name.clone()) }
+        }
+        std.sys.Fs.write("/private/tmp/claude-501/s/018080665777/scratchpad/sendr3/shows.txt", std.bytes.of_str("$shows\n"))?
+        for name in ["as it is", "percent-encoded", "percent-encoded in lower case"] { assert !shows.contains(name) }
+    }
+}
+
+test "gate: a JSON answer does not tell a secret, whichever way its escapes are written" {
+    let m = mask(["aB3/x+y&z"])
+    for text in ["aB3\\/x+y&z", "aB3/x+y\\u0026z", "aB3\\u002Fx\\u002By\\u0026z", "aB3\\u002fx\\u002by\\u0026z"] { assert masked(m, "\"$text\"") == "\"<hidden>\"" }
+}
+
+test "gate: a login page that gets the whole address as the way back does not tell the key" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        put_secret("Live", "word", "made/up+key==")?
+        let back = percent("/one?key=${percent("made/up+key==")}")
+        let script = Script { connections: [[reply("302 Found", "Location: /login?next=$back\r\n", ""), reply("200 OK", "", "")]] }
+        let text = ""
+        let heard = stage(1, script, { s =>
+            let context = request.prepare.Context { root: "/c", environment: model.Environment { name: "Live", variables: [secret_variable("word")] } }
+            text = raw_text(whole_send(s, Job { request: asking(s, "/one?key={{word}}"), context }))
+        })?
+        assert heard[0].starts_with("GET /one?key=") && heard[1].starts_with("GET /login?next=")
+        let _ = dbg(text.clone())
+        assert !text.contains("made%252Fup")
+    }
+}
+
+test "gate: the API key of a sign-in is hidden in the address of a login page" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        model.contract.Secrets.put(.{ folder: "/c", name: "shop" }, model.Secret.new("made/up+key=="))?
+        let back = percent("/one?key=${percent("made/up+key==")}")
+        let script = Script { connections: [[reply("302 Found", "Location: /login?next=$back\r\n", ""), reply("200 OK", "", "")]] }
+        let text = ""
+        let _ = stage(1, script, { s =>
+            let one = asking(s, "/one")
+            one.auth = model.Auth { mode: .ApiKey, api_key: .{ name: "key", value: .Stored("shop"), place: .Query } }
+            text = raw_text(whole_send(s, Job { request: one, context: request.prepare.Context { root: "/c" } }))
+        })?
+        assert text.contains("/one?key=<hidden>") && !text.contains("made%252Fup")
+    }
+}
+
+test "gate: secrets that overlap are hidden to their last character" {
+    assert masked(mask(["=a1", "a1b2c3d4"]), "key=a1b2c3d4") == "key<hidden>"
+}
+
+test "gate: a secret of one letter takes no harmless header away on the way to another site" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        put_secret("Live", "flag", "a")?
+        let script = Script { connections: [[reply("307 Temporary Redirect", "Location: http://localhost:PORT/two\r\n", "")], [reply("200 OK", "", "")]] }
+        let heard = stage(1, script, { s =>
+            let context = request.prepare.Context { root: "/c", environment: model.Environment { name: "Live", variables: [secret_variable("flag")] } }
+            let one = asking(s, "/one?f={{flag}}")
+            one.method = .Post
+            one.body = model.Body { mode: .Json, json: "{}" }
+            assert answer_of(whole_send(s, Job { request: one, context })).head.status == 200
+        })?
+        let _ = dbg(heard[0].clone())
+        let _ = dbg(heard[1].clone())
+        assert heard[0].contains("Content-Type: application/json") && heard[1].contains("Content-Type: application/json")
+    }
+}
+
+test "gate: a secret that lies across the end of what is kept of a redirect body does not show in part" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let word = "made-up-secret-word"
+        put_secret("Live", "word", word)?
+        let body = Vec.filled<u8>(ASIDE_LIMIT - word.len() + 1, 46u8)
+        body.push_bytes(word)
+        body.append_move(Vec.filled<u8>(100_000, 46u8))
+        let text = ""
+        let first: Vec<Act> = [.Raw(answered("302 Found", "Location: /two\r\n", "gzip", std.compress.gzip.compress(body)))]
+        let _ = stage(1, Script { connections: [[move first, reply("200 OK", "", "")]] }, { s =>
+            let context = request.prepare.Context { root: "/c", environment: model.Environment { name: "Live", variables: [secret_variable("word")] } }
+            let one = asking(s, "/one")
+            one.headers = [model.Pair { name: "X-Word", value: "{{word}}" }]
+            text = raw_text(whole_send(s, Job { request: one, context }))
+        })?
+        let at = std.bytes.find(text, 0, text.len(), "made-up")
+        assert text[at..std.num.min(at + 18, text.len())] == ""
+    }
+}
+
+test "gate: a long secret that lies across the end of what is shown of a sent body does not show in part" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let word = "made-up-${std.text.from_utf8_lossy(Vec.filled<u8>(10_000, 120u8))}"
+        put_secret("Live", "word", word)?
+        let text = ""
+        let _ = stage(1, Script { connections: [[reply("200 OK", "", "")]] }, { s =>
+            let context = request.prepare.Context { root: "/c", environment: model.Environment { name: "Live", variables: [secret_variable("word")] } }
+            let one = asking(s, "/one")
+            one.method = .Post
+            one.body = model.Body { mode: .Text, text: "${std.text.from_utf8_lossy(Vec.filled<u8>(SHOWN - 500, 46u8))}{{word}} end" }
+            text = raw_text(whole_send(s, Job { request: one, context }))
+        })?
+        let at = std.bytes.find(text, 0, text.len(), "made-up")
+        assert text.len() - at == 0
+    }
+}

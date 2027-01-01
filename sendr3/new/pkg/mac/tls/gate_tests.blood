@@ -1,0 +1,159 @@
+/// Which sends share a connection, and what thousands of dropped handshakes leave behind.
+namespace mac.tls
+
+priv const MANY: str = "/private/tmp/claude-501/s/018080665777/scratchpad/sendr3/tls_many.py"
+priv const NOTES: str = "/private/tmp/claude-501/s/018080665777/scratchpad/sendr3/"
+
+/// A server that serves many connections at once and says which request came over which.
+priv fn many(dir: str, more: str) -> Server needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command("/bin/sh")
+    command.args = ["-c", GUARDED, "sh", "/usr/bin/python3", "-I", MANY, "server.pem", "server.key"]
+    for word in more.split(" ") { if !word.is_empty() { command.args.push(word.clone()) } }
+    command.cwd = dir.clone()
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions.piped())?
+    let said = std.bytes.Bytes.new()
+    match try port_of(mut child, mut said) {
+        .Ok(port) => Server { child, port }
+        .Err(e) => {
+            child.abort()
+            fail e
+        }
+    }
+}
+
+/// The value of `name=` in the line of the server that has the path.
+priv fn told(text: str, path: str, name: str) -> str {
+    for line in text.split("\n") {
+        if !line.ends_with("path=$path") { continue }
+        for word in line.split(" ") { if word.starts_with("$name=") { return word[name.len() + 1..].clone() } }
+    }
+    "nothing"
+}
+
+@timeout(ms: 60000)
+test "gate: a connection is only shared by sends with the same place and the same settings" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, std.Unsafe } {
+        provide { System } {
+            let dir = std.r#test.TempDir.new()?
+            defer { let _ = try dir.close() }
+            let d = dir.path()
+            material(d)?
+            std.sys.Fs.write("$d/copy.pem", std.bytes.of_str(std.sys.Fs.read_text("$d/ca.pem")?))?
+            let server = many(d, "")?
+            defer stop(move server)
+            let base = model.contract.WireOptions { ca_path: "$d/ca.pem", timeout_ms: 5000 }
+            let client: Option<model.CertificateFiles> = .Some(.Pem { cert: "$d/me.pem", key: "$d/me.key" })
+            let cases: Vec<(str, str, model.contract.WireOptions, bool)> = [
+                ("same", "127.0.0.1", base.clone(), true)
+                ("time", "127.0.0.1", .{ timeout_ms: 4000, ..base.clone() }, true)
+                ("name", "localhost", base.clone(), false)
+                ("loose", "127.0.0.1", .{ verify_tls: false, ..base.clone() }, false)
+                ("alone", "127.0.0.1", .{ system_cas: false, ..base.clone() }, false)
+                ("copy", "127.0.0.1", .{ ca_path: "$d/copy.pem", ..base.clone() }, false)
+                ("cert", "127.0.0.1", .{ certificate: client.clone(), ..base.clone() }, false)
+            ]
+            let text = ""
+            stage({ hub =>
+                for (name, host, options, _) in cases {
+                    for (path, by, at) in [("$name-a", base.clone(), "127.0.0.1".clone()), ("$name-b", options.clone(), host.clone()), ("$name-c", base.clone(), "127.0.0.1".clone())] {
+                        let events = send(hub, get("https://$at:${server.port}/$path", by))
+                        if !(last(events) is .Finished { .. }) { text.push("$path: ${last(events)}\n") }
+                    }
+                }
+                text.push(heard(mut server, "path=/cert-c"))
+            })
+            std.sys.Fs.write("${NOTES}reuse.txt", std.bytes.of_str(text))?
+            for (name, _, _, shared) in cases {
+                let one = told(text, "/$name-a", "conn")
+                let two = told(text, "/$name-b", "conn")
+                let three = told(text, "/$name-c", "conn")
+                assert one != "nothing" && two != "nothing" && three != "nothing"
+                if (one == two) != shared { let _ = dbg(name.clone()) }
+                assert (one == two) == shared && (two == three) == shared
+            }
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "gate: a session kept from an earlier connection opens no door for other settings" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, std.Unsafe } {
+        provide { System } {
+            let dir = std.r#test.TempDir.new()?
+            defer { let _ = try dir.close() }
+            let d = dir.path()
+            material(d)?
+            authority(d, "other")?
+            let notes = ""
+            for version in ["", "tls12"] {
+                let server = many(d, "- $version")?
+                defer stop(move server)
+                let strict = many(d, "ca.pem $version")?
+                defer stop(move strict)
+                stage({ hub =>
+                    let url = "https://127.0.0.1:${server.port}/bye"
+                    for _ in 0u64..3 { assert last(send(hub, get(url, .{ verify_tls: false }))) is .Finished { .. } }
+                    let checked = reason(send(hub, get(url, .{ timeout_ms: 3000 })))
+                    assert checked is .Some(f) && f.kind is .Tls(.UnknownIssuer)
+                    for _ in 0u64..3 { assert last(send(hub, get(url, .{ ca_path: "$d/ca.pem" }))) is .Finished { .. } }
+                    let other = reason(send(hub, get(url, .{ ca_path: "$d/other.pem", timeout_ms: 3000 })))
+                    assert other is .Some(f) && f.kind is .Tls(.UnknownIssuer)
+                    let door = "https://127.0.0.1:${strict.port}/bye"
+                    let known = model.contract.WireOptions { ca_path: "$d/ca.pem", certificate: .Some(.Pem { cert: "$d/me.pem", key: "$d/me.key" }) }
+                    for _ in 0u64..3 { assert last(send(hub, get(door, known))) is .Finished { .. } }
+                    let nobody = reason(send(hub, get("$door-without", .{ ca_path: "$d/ca.pem", timeout_ms: 3000 })))
+                    assert nobody is .Some(f) && f.kind is .Tls(.NeedsCertificate)
+                    let again = begin(hub, get("$door-again", known))
+                    assert last(follow(hub, again)) is .Finished { .. }
+                    let said = heard(mut strict, "path=/bye-again")
+                    notes.push(said)
+                    assert !said.contains("bye-without")
+                })
+            }
+            std.sys.Fs.write("${NOTES}resumed.txt", std.bytes.of_str(notes))?
+        }
+    }
+}
+
+priv fn shell(dir: str, script: str) needs { std.sys.Process } {
+    let command = std.sys.command("/bin/sh")
+    command.args = ["-c", script.clone()]
+    command.cwd = dir.clone()
+    let _ = try std.sys.Process.run_status(command)
+}
+
+@timeout(ms: 60000)
+test "gate: a path that leads to a pipe instead of a file does not hold a cancel back" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, std.Unsafe } {
+        provide { System } {
+            let dir = std.r#test.TempDir.new()?
+            defer { let _ = try dir.close() }
+            let d = dir.path()
+            shell(d, "mkfifo pipe")
+            let took: Vec<u64> = []
+            let _ = beside("", { deaf =>
+                let pipe = "$d/pipe"
+                for options in [
+                    model.contract.WireOptions { ca_path: pipe.clone(), timeout_ms: 500 }
+                    .{ certificate: .Some(.Pem { cert: pipe.clone(), key: pipe.clone() }), timeout_ms: 500 }
+                ] {
+                    stage({ hub =>
+                        scope {
+                            // Somebody writes to the pipe after two seconds, or this test would never end.
+                            let rescue = fork { shell(d, "sleep 2; for i in 1 2 3; do (echo x > pipe) & done; sleep 1; kill $$(jobs -p) 2>/dev/null") }
+                            let id = begin(hub, get("https://127.0.0.1:$deaf/", options))
+                            nap(100)
+                            let since = std.perf.now_ns()
+                            cancel(hub, id)
+                            let _ = follow(hub, id)
+                            took.push((std.perf.now_ns() - since) / 1_000_000)
+                            rescue.join_ok()
+                        }
+                    })
+                }
+            })?
+            std.sys.Fs.write("${NOTES}pipe.txt", std.bytes.of_str("$took ms\n"))?
+            for ms in took { assert ms < 50 }
+        }
+    }
+}

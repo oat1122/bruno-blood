@@ -1,0 +1,164 @@
+/// Stops that arrive in the middle of something.
+namespace runner.batch
+
+/// Stops the run at the first wait of a kind.
+priv layer Halt(stop: Stop, at: Wait, log: std.sync.Mutex<Log>): Reports {
+    fn emit(move event: Event) {
+        if event is .Waiting { why, .. } && why == at { stop.cancel() }
+        log.with { mut out =>
+            match move event {
+                .State(phase) => out.states.push(phase)
+                .Waiting { why, .. } => out.waits.push(why)
+                .Running(at) => out.running.push(at)
+                .Result { result, reason, .. } => {
+                    out.rows.push(move result)
+                    out.reasons.push(move reason)
+                }
+            }
+        }
+    }
+}
+
+priv fn halting(r: Run, at: Wait, hub: request.send.Hub, log: std.sync.Mutex<Log>) -> Summary needs {
+    Steps, request.cookie.Cookies, std.tasks.Tasks
+} {
+    request.cookie.Cookies.clear("")
+    provide { request.send.Sends.Live(hub), Halt(r.stop, at, log) } { run(r.suite, r.options, r.stop) }
+}
+
+priv fn halted(p: Plot, suite: runner.plan.Suite, at: Wait) -> Case needs { Steps, request.cookie.Cookies, std.tasks.Tasks } {
+    let stop = Stop.new()
+    defer stop.release()
+    let options = Options {}
+    let log = std.sync.Mutex.new(Log {})
+    let summary = halting(Run { suite, options, stop, rounds: 1 }, at, p.hub, log)
+    Case { summary: move summary, log: log.into_inner() }
+}
+
+@timeout(ms: 30000)
+test "review S1: an answer that a cookie made worthless is not reported when the stop comes before it is asked again" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, Steps.Checks } {
+        let rules: Vec<Rule> = [
+            .{ path: "/login", headers: "Set-Cookie: sid=1; Path=/\r\n" }, .{ path: "/a", when: "sid=1" }, .{ path: "/b", when: "sid=1" }
+        ]
+        grow(4, move rules) { p =>
+            let suite = paths(p.port, ["login", "a", "b"])
+            std.test.assert_eq_str("serial", codes(walk(p, suite, Options { serial: true })), "200 200 200")
+            let out = halted(p, suite, .Cookies)
+            assert out.log.rows.len() == 3
+            let stale = codes(out).contains("401")
+            std.test.assert_eq_str("rows after the stop", if stale { codes(out) } else { "no stale answer" }, "no stale answer")
+        }?
+    }
+}
+
+@timeout(ms: 30000)
+test "review S5: a stop keeps the cookie of the login when a worthless answer brought another" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, Steps.Checks } {
+        let rules: Vec<Rule> = [
+            .{ path: "/login", headers: "Set-Cookie: sid=1; Path=/\r\n" }
+            .{ path: "/a", when: "sid=1", denied_headers: "Set-Cookie: sid=nobody; Path=/\r\n" }
+        ]
+        grow(4, move rules) { p =>
+            let suite = paths(p.port, ["login", "a"])
+            let _ = walk(p, suite, Options {})
+            std.test.assert_eq_str("without a stop", request.cookie.Cookies.header("http://127.0.0.1/"), "sid=1")
+            let _ = halted(p, suite, .Cookies)
+            std.test.assert_eq_str("after a stop", request.cookie.Cookies.header("http://127.0.0.1/"), "sid=1")
+        }?
+    }
+}
+
+@timeout(ms: 30000)
+test "review S2: a failure beside others is not reported as final when the stop comes before its second try" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, Steps.Checks } {
+        let rules: Vec<Rule> = [.{ path: "/busy", torn: 1, wait_ms: 40 }, .{ path: "/ok", wait_ms: 40 }]
+        grow(4, move rules) { p =>
+            let suite = paths(p.port, ["ok", "busy", "ok"])
+            std.test.assert_eq_str("without a stop", codes(walk(p, suite, Options {})), "200 200 200")
+            p.farm.field.with { mut f => f.hits = [0, 0] }
+            let out = halted(p, suite, .Retry)
+            assert out.log.rows.len() == 3 && hits(p.farm, "/busy") == 1
+            let final = codes(out).contains("failed")
+            std.test.assert_eq_str("rows after the stop", if final { codes(out) } else { "no failure" }, "no failure")
+        }?
+    }
+}
+
+/// When a second hand stops the run: after some milliseconds, or when the first address of the server gets its nth visit.
+@derive(Copy)
+priv enum Moment { After(u64), Visit(u64) }
+
+priv fn pull_plug(p: Plot, stop: Stop, moment: Moment) -> u64 needs { std.sys.Clock } {
+    match moment {
+        .After(ms) => std.sys.Clock.sleep(std.time.nanos(ms * 1_000_000))
+        .Visit(n) => while p.farm.field.with({ f => f.hits[0] }) < n { std.sys.Clock.sleep(std.time.nanos(1_000_000)) }
+    }
+    let now = std.perf.now_ns()
+    stop.cancel()
+    now
+}
+
+/// The run and the microseconds it went on after the stop.
+priv fn cut(p: Plot, suite: runner.plan.Suite, moment: Moment) -> (Case, u64) needs {
+    Steps, request.cookie.Cookies, std.tasks.Tasks, std.sys.Clock
+} {
+    request.cookie.Cookies.clear("")
+    let stop = Stop.new()
+    defer stop.release()
+    scope {
+        let hand = fork { pull_plug(p, stop, moment) }
+        let out = provide { request.send.Sends.Live(p.hub) } { execute(suite, Options {}, stop) }
+        let ended = std.perf.now_ns()
+        (out, ended.saturating_sub(hand.join_ok()) / 1000)
+    }
+}
+
+@timeout(ms: 30000)
+test "review S3: a stop while the second try waits for a server that never answers ends within 200 ms" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, Steps.Checks } {
+        let rules: Vec<Rule> = [.{ path: "/busy", torn: 1, wait_ms: 40, silent_from: 2 }, .{ path: "/ok", wait_ms: 40 }]
+        grow(4, move rules) { p =>
+            let suite = paths(p.port, ["ok", "busy", "ok", "ok", "ok", "ok"])
+            suite.entries[4].request.method = .Post
+            let (out, took) = cut(p, suite, .Visit(2))
+            assert dbg(took) < 200_000
+            assert out.log.states == [.Idle, .Running, .Stopping, .Done]
+            std.test.assert_eq_str("rows", codes(out), "200 cancelled 200 200 skipped skipped")
+            let s = out.summary
+            assert s.passed == 3 && s.errors == 1 && s.skipped == 2 && s.failed == 0 && s.stopped == "cancelled"
+            assert out.log.running.len() == 5 && hits(p.farm, "/busy") == 2
+        }?
+    }
+}
+
+@timeout(ms: 120000)
+test "review S4: a stop at 200 random moments reports every request once, in order, and only answers of the serial run" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, Steps.Checks } {
+        let rules: Vec<Rule> = [.{ path: "/" }]
+        let slowest = 0u64
+        let kinds = (0u64, 0u64, 0u64)
+        grow(8, move rules) { p =>
+            for seed in 1000u64..1200 {
+                // With cookies S1 shows what goes wrong, so there only the counts are compared.
+                let d = Luck { rng: std.rand.seeded(seed), cookies: seed % 2 == 0 }
+                let suite = mixture(p.port, mut d)
+                let whole = seen(p, suite, Options { serial: true })
+                let (out, took) = cut(p, suite, .After(d.rng.below(40)))
+                slowest = std.num.max(slowest, took)
+                assert [r.request for r in out.log.rows] == [e.request.id for e in suite.entries]
+                let s = out.summary
+                assert s.passed + s.failed + s.errors + s.skipped == suite.entries.len()
+                kinds = (kinds.0 + s.passed + s.failed, kinds.1 + s.errors, kinds.2 + s.skipped)
+                assert out.log.states[out.log.states.len() - 1] is .Done
+                let i = 0u64
+                for row in move out.log.rows {
+                    if !d.cookies && row.outcome is .Answered(_) { assert normalize(move row) == whole.rows[i] }
+                    i += 1
+                }
+            }
+        }?
+        dbg(kinds)
+        assert dbg(slowest) < 200_000
+    }
+}

@@ -1,0 +1,169 @@
+namespace request.prepare
+
+priv fn ready(r: model.Request, rows: Vec<model.Variable>) -> model.contract.WireRequest fails { Error } {
+    let s = request.vars.Scope { layers: [.{ level: .Runtime, variables: rows.clone() }] }
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed } { wire(r, .{}, mut s)? }
+}
+
+priv fn bytes(w: model.contract.WireRequest) -> str {
+    let .Whole(.Bytes(data)) = w.body else { return "not bytes" }
+    std.text.from_utf8(data) ?? "not text"
+}
+
+test "A1 a variable that is already escaped for JSON is not escaped again" {
+    let r = model.Request { url: "localhost", body: .{ mode: .Json, json: r#"{"payload":"{{x}}"}"# } }
+    let w = ready(r, [.{ name: "x", value: r#"{\"a\":1}"# }])?
+    assert bytes(w) == r#"{"payload":"{\"a\":1}"}"#
+}
+
+test "A2 a variable inside a password typed into a Bruno file is filled in" {
+    let r = model.Request { url: "localhost", auth: .{ mode: .Bearer, bearer: model.Sensitive.from_text("tenant-{{x}}") } }
+    let s = request.vars.Scope { layers: [.{ level: .Runtime, variables: [.{ name: "x", value: "1" }] }], unlock: opened }
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let w = wire(r, .{}, mut s)?
+        for h in w.headers { if h.name == "Authorization" { assert h.value == "Bearer tenant-1" } }
+    }
+}
+
+priv fn opened(v: model.Sensitive) -> Option<str> {
+    if v is .Unsaved(secret) && secret == model.Secret.new("tenant-{{x}}") { return .Some("tenant-{{x}}") }
+    .None
+}
+
+test "A3 one generated value is used for every place of the same variable in a field" {
+    let r = model.Request { url: "localhost", body: .{ mode: .Text, text: "{{id}} {{id}}" } }
+    let both = bytes(ready(r, [.{ name: "id", value: "{{$$guid}}" }])?).split(" ")
+    assert both[0] == both[1]
+}
+
+test "A4 a slash in a path parameter stays a slash" {
+    let r = model.Request { url: "http://localhost/files/:path", path_params: [.{ name: "path", value: "a/b c.txt" }] }
+    assert ready(r, [])?.url == "http://localhost/files/a/b%20c.txt"
+}
+
+test "A5 a variable that holds several parameters is several parameters" {
+    let r = model.Request { url: "http://localhost/a?{{filters}}&z=1" }
+    assert ready(r, [.{ name: "filters", value: "a=1&b=2" }])?.url == "http://localhost/a?a=1&b=2&z=1"
+    r.query_params = [.{ name: "{{filters}}", value: "" }, .{ name: "z", value: "1" }]
+    assert ready(r, [.{ name: "filters", value: "a=1&b=2" }])?.url.contains("?a=1&b=2")
+}
+
+test "A5 a table value that holds several parameters goes out as Bruno sends it" {
+    let r = model.Request { url: "http://localhost/a?q={{x}}", query_params: [.{ name: "q", value: "{{x}}" }] }
+    assert ready(r, [.{ name: "x", value: "1&b=2" }])?.url == "http://localhost/a?q=1&b=2"
+}
+
+test "A11 path segments that are already encoded, broken or encoded slashes" {
+    let r = model.Request { url: "http://localhost/a%2Fb/50%20off%/ก%E0%B8%81/a+b/%zz" }
+    assert ready(r, [])?.url == "http://localhost/a%2Fb/50%20off%25/%E0%B8%81%E0%B8%81/a%2Bb/%25zz"
+}
+
+test "path parameters: off, empty, Thai, prefix of another name and next to a colon" {
+    let r = model.Request {
+        url: "http://localhost/:a/:ab/:x:y/:off/:ไทย"
+        path_params: [
+            .{ name: "a", value: "1" }, .{ name: "ab", value: "2" }, .{ name: "x", value: "9" }
+            .{ name: "off", value: "7", enabled: false }, .{ name: "ไทย", value: "ก" }
+        ]
+    }
+    assert ready(r, [])?.url == "http://localhost/1/2/%3Ax%3Ay/%3Aoff/%E0%B8%81"
+}
+
+test "headers people set replace ours in any letter case and once" {
+    let r = model.Request { url: "localhost", method: .Get, body: .{ mode: .Json, json: "{}" }, headers: [
+        .{ name: "host", value: "other" }, .{ name: "accept-encoding", value: "br" }, .{ name: "CONTENT-TYPE", value: "text/x" }
+        .{ name: "content-length", value: "9" }, .{ name: "connection", value: "close" }, .{ name: "ACCEPT", value: "a/b" }
+    ] }
+    let w = ready(r, [])?
+    for want in [("host", "other"), ("accept-encoding", "br"), ("content-type", "text/x"), ("connection", "close"), ("accept", "a/b")] {
+        let seen = 0u64
+        for h in w.headers { if std.text.eq_ignore_ascii_case(h.name, want.0) { seen += 1; assert h.value == want.1 } }
+        assert seen == 1
+    }
+    assert bytes(w) == "{}"
+}
+
+test "CR, LF and NUL that arrive through variables are refused everywhere they would split a message" {
+    let bad: Vec<model.Variable> = [.{ name: "x", value: "a\r\nInjected: 1" }]
+    let head = model.Request { url: "localhost", headers: [.{ name: "A", value: "{{x}}" }] }
+    assert (try ready(head, bad)) is .Err(.Header)
+    let name = model.Request { url: "localhost", headers: [.{ name: "{{x}}", value: "1" }] }
+    assert (try ready(name, bad)) is .Err(.Header)
+    let token = model.Request { url: "localhost", auth: .{ mode: .Bearer, bearer: .Plain("{{x}}") } }
+    assert (try ready(token, bad)) is .Err(.Auth)
+    let user = model.Request { url: "localhost", auth: .{ mode: .Wsse, wsse: .{ username: "{{x}}", password: .Plain("p") } } }
+    assert (try ready(user, bad)) is .Err(.Auth)
+    let part = model.Request { url: "localhost", body: .{ mode: .Multipart, parts: [.{ name: "f", value: .Files(["{{x}}"]) }] } }
+    assert (try ready(part, bad)) is .Err(.Multipart | .File)
+    let there = model.Request { url: "http://localhost/{{x}}?{{x}}" }
+    assert !ready(there, bad)?.url.contains("\n")
+}
+
+test "multipart names and file names with quotes and Thai" {
+    let r = model.Request { url: "localhost", body: .{ mode: .Multipart, parts: [
+        .{ name: "a\"b", value: .Text("{{x}}") }, .{ name: "ไฟล์", value: .Files(["dir/ก \"1\".txt"]) }
+    ] } }
+    let w = ready(r, [.{ name: "x", value: "3" }])?
+    let .Multipart { boundary: _, parts } = w.body else { assert false; return }
+    assert parts[0].headers[0].value == "form-data; name=\"a\\\"b\""
+    assert parts[0].content == .Bytes(std.bytes.of_str("3"))
+    assert parts[1].headers[0].value == "form-data; name=\"ไฟล์\"; filename=\"ก \\\"1\\\".txt\""
+}
+
+test "variables that go round, or hold unfinished braces, end" {
+    let rows: Vec<model.Variable> = [
+        .{ name: "a", value: "{{b}}x" }, .{ name: "b", value: "{{a}}y" }, .{ name: "c", value: "{{" }, .{ name: "d", value: "}}{{d}}" }
+        .{ name: "e", value: "{{f}}{{f}}" }, .{ name: "f", value: "{{g}}{{g}}" }, .{ name: "g", value: "1" }
+    ]
+    let r = model.Request { url: "localhost", body: .{ mode: .Text, text: "{{a}}|{{c}}n}}|{{d}}|{{e}}|{{}}|{{no}}|{{{g}}}" } }
+    let text = bytes(ready(r, rows)?)
+    assert text.contains("|1111|{{}}|{{no}}|{{{g}}}")
+}
+
+test "doubling variables forty deep does not take the machine down" {
+    let rows: Vec<model.Variable> = [.{ name: "v0", value: "xxxxxxxx" }]
+    for i in 1..41 { rows.push(.{ name: "v$i", value: "{{v${i - 1}}}{{v${i - 1}}}" }) }
+    let r = model.Request { url: "localhost", body: .{ mode: .Text, text: "{{v40}}" } }
+    assert bytes(ready(r, rows)?).len() < 16777216
+}
+
+test "the nearest layer wins and a value that is off does not hide the one below" {
+    let ctx = Context {
+        collection: .{ defaults: .{ pre_vars: [.{ name: "v", value: "collection" }, .{ name: "w", value: "collection" }] } }
+        folders: [.{ defaults: .{ pre_vars: [.{ name: "v", value: "outer" }] } }, .{ defaults: .{ pre_vars: [.{ name: "v", value: "inner" }, .{ name: "w", value: "off", enabled: false }] } }]
+        environment: .{ variables: [.{ name: "w", value: "environment" }] }
+    }
+    let r = model.Request { url: "http://localhost/{{v}}/{{w}}" }
+    let s = request.vars.Scope {}
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        assert wire(r, ctx, mut s)?.url == "http://localhost/inner/environment"
+    }
+}
+
+test "A7 a prompt in a digest sign-in is asked for" {
+    let r = model.Request { url: "http://localhost", auth: .{ mode: .Digest, digest: .{ username: "{{?user}}", password: .Plain("{{?pass}}") } } }
+    assert prompts(r, .{}, []) == ["?user", "?pass"]
+}
+
+test "a prompt in basic sign-in and in a body is asked for" {
+    let r = model.Request { url: "http://localhost", auth: .{ mode: .Basic, basic: .{ username: "{{?user}}", password: .Plain("{{?pass}}") } }, body: .{ mode: .Json, json: "{{?body}}" } }
+    let found = prompts(r, .{}, [])
+    assert found.contains("?user") && found.contains("?pass") && found.contains("?body")
+}
+
+test "errors and debug text carry no password" {
+    let r = model.Request { url: "http://localhost", auth: .{ mode: .Basic, basic: .{ username: "u", password: .Unsaved(model.Secret.new("hunter2")) } } }
+    let .Err(e) = try ready(r, []) else { assert false; return }
+    assert !"$e".contains("hunter2")
+    assert !"${model.Secret.new("hunter2")}".contains("hunter2")
+}
+
+test "A5 a parameter without an equals sign in the address stays without one" {
+    let r = model.Request { url: "http://localhost/a?flag&x=", query_params: [.{ name: "flag" }, .{ name: "x" }] }
+    assert ready(r, [])?.url == "http://localhost/a?flag&x="
+}
+
+test "A5 a variable that holds several parameters keeps them with encoding off, as imported" {
+    let r = model.Request { url: "http://localhost/a?{{filters}}", query_params: [.{ name: "{{filters}}" }], settings: .{ encode_url: false } }
+    assert ready(r, [.{ name: "filters", value: "a=1&b=2" }])?.url == "http://localhost/a?a=1&b=2"
+}

@@ -1,0 +1,200 @@
+/// The page against the run behind it: marks, counts, sizes and changes while requests overlap, go out again, fail and are stopped.
+namespace desktop.runner
+
+priv struct Stand { busy: u64 = 0, heard: Vec<str> = [] }
+
+priv fn cookie_of(text: str) -> str {
+    for row in text.split("\r\n") {
+        if std.text.lower(row).starts_with("cookie:") && row.contains("sid=") { return row.split("sid=")[1].split(";")[0].trim().clone() }
+    }
+    ""
+}
+
+priv fn page(status: u16, headers: str, body: str) -> str { "HTTP/1.1 $status OK\r\nContent-Length: ${body.len()}\r\n$headers\r\n$body" }
+
+priv fn told_by_stand(text: str, crowd: u64) -> str {
+    let path = text.split(" ")[1].clone()
+    let sid = cookie_of(text)
+    if path.starts_with("/login/") { return page(200, "Set-Cookie: sid=${path[7..]}; Path=/\r\n", "{\"ok\":true}") }
+    if path == "/me" { return if sid.is_empty() { page(401, "", "") } else { page(200, "", "{\"id\":1,\"price\":100,\"sid\":\"$sid\"}") } }
+    if path == "/flaky" { return if crowd > 1 { page(503, "", "crowded") } else { page(200, "", "alone") } }
+    if path == "/bad" { return page(500, "", "broken") }
+    page(200, "", "{\"id\":1,\"price\":100}")
+}
+
+priv fn attend(listener: std.os.Fd, stand: std.sync.Mutex<Stand>) needs { std.sys.Net, std.sys.Clock } {
+    while true {
+        let .Ok(fd) = try std.sys.Net.accept(listener) else { return }
+        defer std.sys.Net.close_quiet(move fd)
+        loop {
+            let rx = std.bytes.Bytes.new()
+            let text = ""
+            while !text.contains("\r\n\r\n") {
+                let .Ok(n) = try std.sys.Net.recv_upto(fd, mut rx, 8192) else { break }
+                if n == 0 { break }
+                text = std.text.from_utf8_lossy(rx.view_of())
+            }
+            if !text.contains("\r\n\r\n") { break }
+            let crowd = stand.with { mut s => s.busy += 1; s.heard.push(text.split("\r\n")[0].clone()); s.busy }
+            std.sys.Clock.sleep(std.time.nanos(if text.contains(" /slow") { 60_000_000 } else { 4_000_000 }))
+            crowd = std.num.max(crowd, stand.with { mut s => s.busy -= 1; s.busy + 1 })
+            if (try std.sys.Net.send(fd, told_by_stand(text, crowd))) is .Err(_) { break }
+        }
+    }
+}
+
+/// The page after the run, what the run gave to the variables, and what the page showed on the way.
+priv struct Shown { page: State, changes: Vec<model.contract.VarChange>, went: Vec<str> }
+
+priv fn asked_of(port: u16, closed: u16, names: Vec<str>) -> runner.plan.Suite {
+    let suite = runner.plan.Suite {}
+    let ids = model.Ids.new()
+    for name in names {
+        let at = if name == "nobody" { closed } else { port }
+        let r = model.Request { id: ids.next(), name: name.clone(), url: "http://127.0.0.1:$at/$name", settings: .{ timeout: .Millis(5000) } }
+        if name == "write" { r.method = .Post }
+        if name == "wrong" { r.assertions = [.{ expression: "res.body.price", value: "7" }] }
+        if name == "me" { r.post_vars = [.{ name: "got", value: "res.body.sid" }] }
+        suite.entries.push(.{ path: "$name.api", request: move r })
+    }
+    suite
+}
+
+priv fn played(move suite: runner.plan.Suite, move options: runner.batch.Options, halt_after: u64) -> Shown needs {
+    mac.tls.System, model.contract.Files, model.contract.Secrets, request.cookie.Cookies
+    std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Dns, std.sys.Random, std.sys.Clock, std.tasks.Tasks
+} {
+    let s = begun(suite.entries.len())
+    s.rows = [Row {} for _ in 0..suite.entries.len() * options.rounds.to_u64()]
+    let halts = std.sync.Channel.new<u64>(0)
+    defer halts.release()
+    let told = std.sync.Channel.new<Done>(0)
+    defer told.release()
+    work(.Fire { run: 2, suite: move suite, options: move options }, halts, { move d =>
+        if halt_after > 0 && d is .Progress { now, .. } && now >= halt_after { let _ = halts.send(2) }
+        let _ = told.send(move d)
+    })
+    let went: Vec<str> = []
+    let changes: Vec<model.contract.VarChange> = []
+    while told.try_recv() is .Ok(d) {
+        if d is .Progress { steps, .. } {
+            for step in steps {
+                went.push("${step.row} ${match step.what { .Waiting(why) => std.text.show(why), .Running => "sent", .Over(_) => "over" }}")
+            }
+        }
+        if finish(mut s, move d) is .Keep(c) { changes = move c }
+    }
+    Shown { page: move s, changes, went }
+}
+
+/// `200 passed 11 B`, row by row.
+priv fn marks(s: State, sizes: bool) -> str {
+    std.text.join([
+        "${r.status} ${match r.mark { .Passed => "passed", .Failed => "failed", .Skipped => "skipped", .Running => "running", .Waiting(_) => "waiting" }}${if sizes { " ${r.size} B" } else { "" }}"
+        for r in s.rows
+    ], ", ")
+}
+
+priv fn cleared(move stand: std.sync.Mutex<Stand>) { let _ = stand.into_inner() }
+
+@inline
+priv fn with_stand(act: |u16, u16, std.sync.Mutex<Stand>| -> ()) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let gone = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    let closed = try std.sys.Net.local_port(gone)
+    std.sys.Net.close_quiet(move gone)
+    let nobody = closed?
+    let stand = std.sync.Mutex.new<Stand>(Stand {})
+    defer cleared(move stand)
+    scope {
+        let hands = [fork { attend(listener, stand) } for _ in 0u64..36]
+        act(port, nobody, stand)
+        for t in move hands { t.cancel() }
+    }
+}
+
+priv fn names_of(text: str) -> Vec<str> { [w.clone() for w in text.split(" ")] }
+
+@timeout(ms: 60000)
+test "the page of a run beside each other ends with the marks, counts and changes of one by one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Files.Fake, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, std.os.Libc } {
+        provide { std.Unsafe } { provide { mac.tls.System } {
+            with_stand { port, closed, _stand =>
+                let names = names_of("login/made-up-1 me me me flaky flaky flaky bad write wrong slow slow nobody plain login/made-up-2 me plain me")
+                for round in 0..5 {
+                    request.cookie.Cookies.clear("")
+                    let one = played(asked_of(port, closed, names), .{ serial: true, rounds: 2 }, 0)
+                    request.cookie.Cookies.clear("")
+                    let many = played(asked_of(port, closed, names), .{ rounds: 2 }, 0)
+                    std.test.assert_eq_str("round $round", marks(many.page, false), marks(one.page, false))
+                    std.test.assert_eq_str("round $round: variables", std.text.show(many.changes), std.text.show(one.changes))
+                    std.test.assert_eq_str("round $round: counts", std.text.show(many.page.tally()), std.text.show(one.page.tally()))
+                    assert many.page.tally().done() == 36 && !many.page.is_running()
+                    let .Some(total) = many.page.total else { assert false; return }
+                    assert !total.stopped && !total.bailed && total.beside > 0.0
+                    for r in many.page.rows { assert r.mark is .Skipped || r.took > 0 && r.start + r.took <= total.elapsed + 50_000_000 }
+                }
+            }?
+        } }
+    }
+}
+
+@timeout(ms: 60000)
+test "the size on the page is the size of the answer, also when a cookie in it is hidden" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Files.Fake, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, std.os.Libc } {
+        provide { std.Unsafe } { provide { mac.tls.System } {
+            with_stand { port, closed, _stand =>
+                let out = played(asked_of(port, closed, names_of("login/1 plain me")), .{}, 0)
+                // {"ok":true}, {"id":1,"price":100}, {"id":1,"price":100,"sid":"1"}
+                std.test.assert_eq_str("sizes", marks(out.page, true), "200 passed 11 B, 200 passed 20 B, 200 passed 30 B")
+            }?
+        } }
+    }
+}
+
+@timeout(ms: 60000)
+test "after a stop every row is over, and the page says of each whether it was sent" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Files.Fake, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, std.os.Libc } {
+        provide { std.Unsafe } { provide { mac.tls.System } {
+            for serial in [true, false] {
+                with_stand { port, closed, stand =>
+                    let out = played(asked_of(port, closed, ["slow/$i" for i in 0..60]), .{ serial, per_host: 8 }, 100_000_000)
+                    let s = out.page
+                    let .Some(total) = s.total else { assert false; return }
+                    assert total.stopped && !s.is_running() && s.tally().done() == 60 && s.tally().failed == 0
+                    let heard = stand.with { x => x.heard.clone() }
+                    let wrong: Vec<str> = []
+                    for i in 0..60 {
+                        let .Some(told) = s.rows[i].report else { assert false; return }
+                        let reached = heard.any({ line => line.contains("/slow/$i ") })
+                        let said = match s.rows[i].mark { .Passed => "answered", _ => told.get().reason.clone() }
+                        if said == "cancelled" && reached || said == "answered" && !reached { wrong.push("$i $said") }
+                        if !(said == "answered" || said == "stopped" || said == "cancelled") { wrong.push("$i $said") }
+                    }
+                    std.test.assert_eq_str("serial $serial", std.text.join(wrong, ", "), "")
+                    assert s.tally().passed > 0 && s.tally().skipped > 0
+                }?
+            }
+        } }
+    }
+}
+
+@timeout(ms: 60000)
+test "a request that never left has no bar over the time of the others" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Files.Fake, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, std.os.Libc } {
+        provide { std.Unsafe } { provide { mac.tls.System } {
+            with_stand { port, closed, stand =>
+                let suite = asked_of(port, closed, names_of("slow/1 slow/2 plain slow/3"))
+                suite.context.root = "/fixture"
+                suite.context.environment = .{ name: "local", variables: [.{ name: "key", secret: .Some(.Stored("key")) }] }
+                suite.entries[2].request.headers = [.{ name: "X-Key", value: "{{key}}" }]
+                let s = played(move suite, .{}, 0).page
+                std.test.assert_eq_str("marks", marks(s, false), "200 passed, 200 passed, 0 failed, 200 passed")
+                assert !stand.with({ x => x.heard.any({ line => line.contains("/plain") }) })
+                std.test.assert_eq_str("it was under way for", "${s.rows[2].took} ns", "0 ns")
+            }?
+        } }
+    }
+}

@@ -1,0 +1,114 @@
+namespace runner.pipeline
+
+priv fn range_of(move samples: Vec<u64>) -> str {
+    samples.sort()
+    "${samples[samples.len() / 2]} [${samples[0]},${samples[samples.len() - 1]}]"
+}
+
+priv fn scaled_job(keys: u64) -> request.send.Job {
+    let source = priced_job(["function tests() test('status', function() expect(res.status).to.equal(200) end) end"])
+    for i in 0..keys {
+        source.context.environment.variables.push(.{ name: "k$i", secret: .Some(.Unsaved(model.Secret.new("sample-code-$i-end"))) })
+        source.request.headers.push(.{ name: "X-Row-$i", value: "{{k$i}}" })
+    }
+    source
+}
+
+priv fn timed_answer(kit: Kit, source: request.send.Job, body: Vec<u8>) -> (u64, u64)
+    needs { std.tasks.Tasks, std.sys.Clock, std.r#test.Asserts } {
+    let stop = std.sync.Atomic.new(false)
+    let v = Visit { path: "size.api", stop, time: now() }
+    let j = source.clone()
+    let head = model.contract.ResponseHead { status: 200, headers: [.{ name: "Content-Type", value: "application/json" }] }
+    let result = model.contract.SendResult { request: j.request.id, outcome: .Answered(.{ head, body: body.clone() }) }
+    let allocated = std.perf.heap_bytes()
+    let start = std.perf.now_ns()
+    let p = before(kit, mut j, v)
+    assert p.refused.is_none()
+    let r = after(kit, move p, mut result, v)
+    let took = (std.perf.now_ns() - start) / 1000
+    let used = std.perf.heap_bytes() - allocated
+    assert r.outcome.tests.len() == 1 && went_well(r) && result.outcome is .Answered(a) && a.body == body
+    assert kit.memory.used() == 0
+    (took, used)
+}
+
+priv fn priced_answer(kit: Kit, size: u64) -> str needs { std.tasks.Tasks, std.sys.Clock, std.r#test.Asserts } {
+    let counts = [0u64, 1, 50, 200]
+    let jobs = [scaled_job(n) for n in counts]
+    let tail = "sample-code-0-end\"}"
+    let prefix = "{\"text\":\""
+    let body = std.bytes.of_str("$prefix${"x".repeat(size - prefix.len() - tail.len())}$tail")
+    let micros: Vec<Vec<u64>> = [[], [], [], []]
+    let bytes: Vec<Vec<u64>> = [[], [], [], []]
+    for round in 0u64..12 {
+        for order in 0..jobs.len() {
+            let i = (round + order) % jobs.len()
+            let (took, used) = timed_answer(kit, jobs[i], body)
+            if round > 0 { micros[i].push(took); bytes[i].push(used) }
+        }
+    }
+    let log = "$size bytes, peak RSS ${std.perf.peak_rss_bytes() ?? 0}\n"
+    for i in 0..jobs.len() {
+        log.push("  keys=${counts[i]} us=${range_of(micros[i].clone())} allocated=${range_of(bytes[i].clone())}\n")
+    }
+    log
+}
+
+@tag("slow")
+@timeout(ms: 120000)
+test "measure the script pipeline on a large answer with up to two hundred keys" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let kit = Kit.new()?
+        let log = ""
+        scope {
+            let searches = fork { kit.serve() }
+            for size in [1024u64, 1048576, 4194304] { log.push(priced_answer(kit, size)) }
+            kit.stop()
+            searches.join_ok()
+        }
+        kit.release()
+        std.sys.Stdio.write_out(log)?
+    }
+}
+
+priv fn quick_run(t: Town, suite: runner.plan.Suite) -> runner.batch.Summary
+    needs { request.cookie.Cookies, std.tasks.Tasks, std.sys.Clock } {
+    let stop = runner.batch.Stop.new()
+    defer stop.release()
+    provide { request.send.Sends.Live(t.hub), CountOnly, runner.batch.Steps.Scripts(t.kit, .{ time: now() }) } {
+        runner.batch.run(suite, .{}, stop)
+    }
+}
+
+@tag("slow")
+@timeout(ms: 120000)
+test "measure a thousand immediate replies with and without one script each" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let log = ""
+        town(16) { t =>
+            let code = CHECKS.replace("ok", "flag").replace("true", "false").replace("True", "False")
+            let sets = [suite_of(t, [("/slow/0", lua.clone()) for _ in 0..1000]) for lua in ["", code]]
+            let times: Vec<Vec<u64>> = [[], []]
+            let overlaps: Vec<Vec<u64>> = [[], []]
+            let resident: Vec<Vec<u64>> = [[], []]
+            for round in 0u64..12 {
+                for order in 0u64..2 {
+                    let i = (round + order) % 2
+                    let s = quick_run(t, sets[i])
+                    let rss = std.perf.rss_bytes() ?? 0
+                    assert s.passed == 1000 && s.tests_passed == 1000 * i && s.retried == 0 && s.resent == 0
+                    assert heard(t).len() == 1000 && t.kit.memory.used() == 0
+                    if round == 0 { continue }
+                    times[i].push(s.elapsed_ns / 1000)
+                    overlaps[i].push(s.overlapped)
+                    resident[i].push(rss)
+                }
+            }
+            for i in 0u64..2 {
+                log.push("$i test per GET: us ${range_of(times[i].clone())}, overlapped ${range_of(overlaps[i].clone())}, RSS ${range_of(resident[i].clone())}\n")
+            }
+        }?
+        std.sys.Stdio.write_out("${log}peak RSS ${std.perf.peak_rss_bytes() ?? 0}\n")?
+    }
+}

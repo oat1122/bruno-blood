@@ -1,0 +1,123 @@
+/// A key that takes long to open keeps the worker busy, and a cancel has to wait for it.
+namespace mac.tls
+
+/// How long a cancel takes that comes 30 ms after a send with this client certificate began.
+priv fn cancelled(d: str, files: model.CertificateFiles) -> u64
+    needs { std.sys.Host, System, std.tasks.Tasks, model.contract.Secrets, request.cookie.Cookies } fails { std.sys.IoError } {
+    let took = 0u64
+    let _ = beside("", { deaf =>
+        stage({ hub =>
+            let options = model.contract.WireOptions { ca_path: "$d/ca.pem", certificate: .Some(files.clone()), passphrase: model.Secret.new("made-up") }
+            let id = begin(hub, get("https://127.0.0.1:$deaf/", options))
+            nap(30)
+            let since = std.perf.now_ns()
+            cancel(hub, id)
+            let _ = follow(hub, id)
+            took = (std.perf.now_ns() - since) / 1_000_000
+        })
+    })?
+    took
+}
+
+@timeout(ms: 120000)
+test "gate: a cancel ends a send within 50 ms while the key of a client certificate is opened" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, std.Unsafe } {
+        provide { System } {
+            let dir = std.r#test.TempDir.new()?
+            defer { let _ = try dir.close() }
+            let d = dir.path()
+            material(d)?
+            let notes = ""
+            let slowest = 0u64
+            // 600,000 rounds with SHA-256 is what OWASP asks for, 5,000,000 the most this app takes.
+            for (rounds, hash) in [(2048u64, "hmacWithSHA256"), (600_000, "hmacWithSHA256"), (5_000_000, "hmacWithSHA512")] {
+                openssl(d, "pkcs8 -topk8 -in me.key -out slow$rounds.key -passout pass:made-up -v2 aes-256-cbc -v2prf $hash -iter $rounds")?
+                let took = cancelled(d, .Pem { cert: "$d/me.pem", key: "$d/slow$rounds.key" })?
+                notes.push("PEM, $rounds rounds of $hash: cancel took $took ms\n")
+                slowest = std.num.max(slowest, took)
+            }
+            std.sys.Fs.write("${NOTES}rounds-pem.txt", std.bytes.of_str(notes))?
+            assert slowest < 50
+        }
+    }
+}
+
+@timeout(ms: 120000)
+test "gate: a cancel ends a send within 50 ms while a PKCS#12 file is opened" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, std.Unsafe } {
+        provide { System } {
+            let dir = std.r#test.TempDir.new()?
+            defer { let _ = try dir.close() }
+            let d = dir.path()
+            material(d)?
+            let notes = ""
+            let slowest = 0u64
+            for rounds in [2048u64, 600_000, 5_000_000] {
+                openssl(d, "pkcs12 -export -in me.pem -inkey me.key -out slow$rounds.p12 -passout pass:made-up -iter $rounds")?
+                let took = cancelled(d, .Pfx { path: "$d/slow$rounds.p12" })?
+                notes.push("PKCS#12, $rounds rounds: cancel took $took ms\n")
+                slowest = std.num.max(slowest, took)
+            }
+            std.sys.Fs.write("${NOTES}rounds-pfx.txt", std.bytes.of_str(notes))?
+            assert slowest < 50
+        }
+    }
+}
+
+/// The file with its private key changed at random: a bit, a byte, the end, or a piece taken out.
+priv fn damaged(block: Block, mut rng: std.rand.Rng) -> str {
+    let der = block.der.clone()
+    let at = rng.next() % der.len()
+    match rng.next() % 4 {
+        0 => { der[at] = der[at] ^ (1u8 << (rng.next() % 8).to_u8()) }
+        1 => { der[at] = (rng.next() & 255).to_u8() }
+        2 => der.truncate(at)
+        _ => {
+            let rest = der.view_of()[std.num.min(at + 1 + rng.next() % 4, der.len())..].to_vec()
+            der.truncate(at)
+            der.append_move(move rest)
+        }
+    }
+    let head = if block.lock.is_empty() { "" } else if rng.next() % 4 == 0 { "DEK-Info: ${block.lock[..rng.next() % block.lock.len()]}\n" } else { "DEK-Info: ${block.lock}\n" }
+    "-----BEGIN ${block.label}-----\n$head${std.enc.base64_str(der, .Standard)}\n-----END ${block.label}-----\n"
+}
+
+@timeout(ms: 120000)
+test "gate: a damaged key file is refused and never ends the app" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, std.Unsafe } {
+        provide { System } {
+            let dir = std.r#test.TempDir.new()?
+            defer { let _ = try dir.close() }
+            let d = dir.path()
+            material(d)?
+            openssl(d, "rsa -in rsa.key -traditional -out rsa-old.key")?
+            openssl(d, "ec -in me.key -out me-old.key")?
+            openssl(d, "ec -in me.key -no_public -out me-short.key")?
+            openssl(d, "pkcs8 -topk8 -in me.key -out me-locked.key -passout pass:made-up")?
+            openssl(d, "rsa -in rsa.key -traditional -aes256 -out rsa-old-locked.key -passout pass:made-up")?
+            let rng = std.rand.seeded(31)
+            let (taken, refused) = (0u64, 0u64)
+            let chain = certificates(std.sys.Fs.read("$d/me.pem")?)
+            for name in ["me.key", "rsa.key", "rsa-old.key", "me-old.key", "me-short.key", "me-locked.key", "rsa-old-locked.key"] {
+                let whole = blocks(std.sys.Fs.read("$d/$name")?)
+                let block = whole[whole.len() - 1].clone()
+                for _ in 0u64..400 {
+                    let files = Papers { key: std.bytes.of_str(damaged(block, mut rng)), passphrase: "made-up" }
+                    match try private_key(files, chain[0], name) {
+                        .Ok(key) => {
+                            Cf.release(key)
+                            taken += 1
+                        }
+                        .Err(e) => {
+                            assert e.kind is .InvalidRequest && !e.detail.contains("made-up")
+                            refused += 1
+                        }
+                    }
+                }
+            }
+            for one in chain { Cf.release(one) }
+            std.sys.Fs.write("${NOTES}keys.txt", std.bytes.of_str("taken $taken refused $refused\n"))?
+            assert refused > 1000
+        }
+    }
+}

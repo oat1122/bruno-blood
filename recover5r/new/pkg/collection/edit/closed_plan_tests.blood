@@ -1,0 +1,116 @@
+namespace collection.edit
+
+test "a conflict at a later step is reported even when the first step never ran" {
+    provide { model.contract.Files.Fake, std.tasks.PoolTasks } {
+        put_shop()
+        let _ = stop_after_notes(new_pair("/shop/New.api", ONE, SCRIPT), 0)?
+        model.contract.FilesControl.put("/shop/New.api", EXTERNAL)
+        let first = left_in("/shop")?
+        assert text_at("/shop/New.api") == EXTERNAL && text_at("/shop/New.lua") == "nothing"
+        assert left_in("/shop")? == "" && model.contract.Files.unfinished()?.is_empty()
+        assert first == "New.api true"
+    }
+}
+
+test "an occupied request destination leaves both steps of a rename alone" {
+    provide { model.contract.Files.Fake, std.tasks.PoolTasks } {
+        put_shop()
+        assert (provide { Dying(1) } { try rename("/shop/One.api", "Uno", "") }).is_err()
+        model.contract.FilesControl.put("/shop/Uno.api", EXTERNAL)
+        let before = everything_in_shop()?
+        let left = left_in("/shop")?
+        let intact = everything_in_shop()? == before
+        assert text_at("/shop/Uno.api") == EXTERNAL && text_at("/shop/One.api") == ONE
+        assert left_in("/shop")? == "" && model.contract.Files.unfinished()?.is_empty()
+        assert "intact=$intact left=$left" == "intact=true left=Uno.api true"
+    }
+}
+
+test "a conflict cannot become permission to discard a script when the journal is writable again" {
+    provide { model.contract.Files.Fake, std.tasks.PoolTasks } {
+        put_shop()
+        model.contract.FilesControl.trash_to("/bin")
+        let _ = stop_after_notes(new_pair("/shop/New.api", ONE, SCRIPT), 1)?
+        model.contract.FilesControl.put("/shop/New.api", EXTERNAL)
+        let first = provide { CannotWithdraw, Clinging } { left_in("/shop")? }
+        assert first.contains("New.api") && text_at("/shop/New.lua") == SCRIPT
+        model.contract.Files.move_to("/shop/New.api", "/shop/Kept.api")?
+        let second = left_in("/shop")?
+        assert text_at("/shop/Kept.api") == EXTERNAL
+        assert "retained=${text_at("/shop/New.lua") == SCRIPT} second=$second" == "retained=true second="
+    }
+}
+
+priv layer NoJournalTruncate: std.sys.Fs needs { std.sys.Fs } {
+    fn truncate(_fd: std.os.Fd, _length: u64) fails { std.sys.IoError } { fail std.sys.io_of(std.os.EACCES, "") }
+    ..
+}
+
+test "overlapping plans settle in one open when journal truncation and removal both fail" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks, HandsOnDisk } {
+        let temp = std.r#test.TempDir.with_prefix("overlap")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let top = temp.path()
+        let shop = "$top/shop"
+        let plans = "$top/plans"
+        found(top)
+        let copying = new_pair("$shop/Copy.api", ONE, SCRIPT)
+        let saving: Vec<Step> = [
+            .Write { path: "$shop/One.api", was: .Some(ONE.clone()), now: EXTERNAL.clone() }
+            .Write { path: "$shop/Copy.lua", was: .None, now: "-- pending" }
+        ]
+        provide { AtticOnDisk("$top/bin") } {
+            provide { store.disk.Disk, store.disk.Journal(plans) } {
+                model.contract.Files.enter(shop)?
+                let copy = begin(copying)?
+                let save = begin(saving)?
+                let _ = do_step(copying[0])?
+                model.contract.Files.release(copy)
+                let _ = do_step(saving[0])?
+                model.contract.Files.release(save)
+                assert model.contract.Files.unfinished()?[0].0 == save
+            }
+            provide { NoJournalTruncate } {
+                let first = provide { store.disk.Disk, store.disk.Journal(plans), Clinging } { left_in(shop)? }
+                let once = disk_snapshot(top)?
+                let script = std.sys.Fs.read_text("$shop/Copy.lua") ?? "absent"
+                let second = provide { store.disk.Disk, store.disk.Journal(plans), Clinging } { left_in(shop)? }
+                let again = std.sys.Fs.read_text("$shop/Copy.lua") ?? "absent"
+                if once != disk_snapshot(top)? { std.r#test.fail_msg("first=$script [$first] second=$again [$second]") }
+            }
+        }
+    }
+}
+
+priv layer SwitchAfterMove(shop: str): model.contract.Files needs { model.contract.Files } {
+    fn move_to(from: str, to: str) fails { model.contract.FileError } {
+        if from == "$shop/One.api" { fail model.contract.FileError { path: to.clone(), kind: .NoSpace } }
+        model.contract.Files.move_to(from, to)?
+        if from == "$shop/One.lua" {
+            model.contract.Files.move_to(to, "$shop/kept.lua")?
+            model.contract.Files.create(to, "outside")?
+        }
+    }
+    ..
+}
+
+test "two windows waiting for the same move cannot roll a replacement back into the original pair" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, HandsOnDisk, store.disk.Trash.Missing } {
+        let temp = std.r#test.TempDir.with_prefix("windows")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let top = temp.path()
+        found(top)
+        let shop = "$top/shop"
+        provide { store.disk.Disk, store.disk.Journal("$top/plans") } {
+            model.contract.Files.enter(shop)?
+            let first = begin([.Move { from: "$shop/One.lua", to: "$shop/Sub/One.lua" }, .Move { from: "$shop/One.api", to: "$shop/Sub/One.api" }])?
+            defer model.contract.Files.release(first)
+            let other = provide { SwitchAfterMove(shop) } { try move_into("$shop/One.api", "$shop/Sub") }
+            assert other.is_err() && std.sys.Fs.read_text("$shop/kept.lua")? == SCRIPT
+            assert std.sys.Fs.read_text("$shop/One.api")? == ONE
+            let original = std.sys.Fs.read_text("$shop/One.lua") ?? "missing"
+            let moved = std.sys.Fs.read_text("$shop/Sub/One.lua") ?? "missing"
+            assert "One.lua=$original Sub/One.lua=$moved" == "One.lua=missing Sub/One.lua=outside"
+        }
+    }
+}

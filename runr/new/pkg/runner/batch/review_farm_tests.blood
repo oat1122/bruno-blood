@@ -1,0 +1,153 @@
+/// The server of the review tests: a table of addresses, and what it heard.
+namespace runner.batch
+
+/// One address. `%n` in `body` and `headers` is the number of the visit, from 1.
+priv struct Rule {
+    path: str
+    /// Text the head of a request must hold, else the answer has the status `denied`.
+    when: str = ""
+    denied: u16 = 401
+    denied_headers: str = ""
+    status: u16 = 200
+    body: str = "ok"
+    headers: str = ""
+    /// Before the answer.
+    wait_ms: u64 = 0
+    /// From this visit on it never answers. 0 always answers.
+    silent_from: u64 = 0
+    /// More requests than this at the same moment get 429.
+    crowd: u64 = 0
+    /// Visits after these get 410.
+    visits: u64 = 0
+    /// These first visits end in the middle of the body.
+    torn: u64 = 0
+}
+
+priv struct Field {
+    heard: Vec<str> = []
+    hits: Vec<u64> = []
+    open: u64 = 0
+    peak: u64 = 0
+    rng: std.rand.Rng = std.rand.seeded(1)
+}
+
+priv struct Farm {
+    rules: Vec<Rule>
+    field: std.sync.Mutex<Field>
+}
+
+priv fn plant(move rules: Vec<Rule>) -> Farm {
+    let hits = Vec.filled<u64>(rules.len(), 0)
+    Farm { rules: move rules, field: std.sync.Mutex.new(Field { hits: move hits }) }
+}
+
+priv fn harvest(move farm: Farm) {
+    let Farm { field, .. } = move farm
+    let _ = field.into_inner()
+}
+
+priv fn hits(farm: Farm, path: str) -> u64 {
+    let .Some(i) = farm.rules.find_index({ r => r.path == path }) else { return 0 }
+    farm.field.with { f => f.hits[i] }
+}
+
+priv fn answer_to(rule: Rule, text: str, visit: u64, open: u64) -> str {
+    if rule.visits > 0 && visit > rule.visits { return reply(410, "gone", "") }
+    if rule.crowd > 0 && open > rule.crowd { return reply(429, "crowded", "") }
+    if !text.contains(rule.when) { return reply(rule.denied, "denied", rule.denied_headers) }
+    reply(rule.status, rule.body.replace("%n", "$visit"), rule.headers.replace("%n", "$visit"))
+}
+
+priv fn attend(fd: std.os.Fd, farm: Farm, text: str) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let path = text.split("\r\n")[0].split(" ")[1].split("?")[0].clone()
+    if path.starts_with("/m/") {
+        let ms = farm.field.with { mut f => f.heard.push(text.clone()); f.rng.below(4) }
+        std.sys.Clock.sleep(std.time.nanos(ms * 1_000_000))
+        return (try std.sys.Net.send(fd, grind(text))) is .Ok(_)
+    }
+    let .Some(i) = farm.rules.find_index({ r => r.path == path }) else {
+        return (try std.sys.Net.send(fd, reply(404, "nothing at $path", ""))) is .Ok(_)
+    }
+    let rule = farm.rules[i]
+    let (visit, open) = farm.field.with { mut f =>
+        f.heard.push(text.clone())
+        f.hits[i] += 1
+        f.open += 1
+        f.peak = std.num.max(f.peak, f.open)
+        (f.hits[i], f.open)
+    }
+    if rule.wait_ms > 0 { std.sys.Clock.sleep(std.time.nanos(rule.wait_ms * 1_000_000)) }
+    let silent = rule.silent_from > 0 && visit >= rule.silent_from
+    if silent { let _ = read(fd) }
+    farm.field.with { mut f => f.open -= 1 }
+    if silent { return false }
+    if visit <= rule.torn {
+        let _ = try std.sys.Net.send(fd, "HTTP/1.1 200 OK\r\nContent-Length: 90\r\n\r\nhalf")
+        return false
+    }
+    (try std.sys.Net.send(fd, answer_to(rule, text, visit, open))) is .Ok(_)
+}
+
+/// One hand of the server: a connection at a time, until it is cancelled.
+priv fn tend(listener: std.os.Fd, farm: Farm) needs { std.sys.Net, std.sys.Clock } {
+    while true {
+        let .Ok(fd) = try std.sys.Net.accept(listener) else { return }
+        defer std.sys.Net.close_quiet(move fd)
+        while read(fd) is .Some(text) { if !attend(fd, farm, text) { break } }
+    }
+}
+
+@derive(Copy)
+priv struct Plot { hub: view request.send.Hub, farm: view Farm, port: u16 }
+
+/// Runs `act` with `workers` workers of a hub and the server for `rules`.
+@inline
+priv fn grow(workers: u64, move rules: Vec<Rule>, act: |Plot| -> ()) needs {
+    std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.tasks.Tasks
+    model.contract.Secrets, request.cookie.Cookies
+} fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let farm = plant(move rules)
+    defer harvest(move farm)
+    let hub = request.send.Hub.new(workers)
+    defer hub.release()
+    scope {
+        let names = fork { request.send.resolve(hub) }
+        let team = [fork { staff(hub) } for _ in 0u64..workers]
+        let hands = [fork { tend(listener, farm) } for _ in 0u64..workers * 2 + 2]
+        act(Plot { hub, farm, port })
+        hub.stop()
+        for t in move team { t.join_ok() }
+        names.join_ok()
+        for t in move hands { t.cancel() }
+    }
+}
+
+priv fn paths(port: u16, names: Vec<str>) -> runner.plan.Suite {
+    let suite = list(names)
+    suite.context.options.timeout_ms = 10_000
+    for row in mut suite.entries { row.request.url = "http://127.0.0.1:$port/${row.request.name}" }
+    suite
+}
+
+/// One run over the network with an empty jar and a server that starts to count again.
+priv fn walk(p: Plot, suite: runner.plan.Suite, options: Options) -> Case needs { Steps, request.cookie.Cookies, std.tasks.Tasks } {
+    request.cookie.Cookies.clear("")
+    p.farm.field.with { mut f => f = Field { hits: Vec.filled<u64>(p.farm.rules.len(), 0) } }
+    provide { request.send.Sends.Live(p.hub) } { example(suite, options) }
+}
+
+/// How each row ended, in order: its status, `failed`, `cancelled` or `skipped`.
+priv fn codes(c: Case) -> str {
+    let out: Vec<str> = []
+    for row in c.log.rows {
+        out.push(match row.outcome {
+            .Answered(a) => "${a.head.status}"
+            .Failed(f) => if f.kind is .Cancelled { "cancelled" } else { "failed" }
+            .Skipped => "skipped"
+        })
+    }
+    std.text.join(out, " ")
+}

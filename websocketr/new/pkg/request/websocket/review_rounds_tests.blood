@@ -1,0 +1,135 @@
+namespace request.websocket
+
+@derive(Show)
+priv struct Held { files: u64, threads: u64, regions: u64, rss: u64 }
+
+priv fn held() -> Held needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let files = (std.sys.Fs.list("/dev/fd") ?? []).len()
+    let rss = std.perf.rss_bytes() ?? 0
+    Held { files, threads: counted("exec /bin/ps -M -p $$PPID | /usr/bin/wc -l")?, regions: counted("/usr/bin/vmmap $$PPID 2>/dev/null | /usr/bin/wc -l")?, rss }
+}
+
+priv fn counted(script: str) -> u64 needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", script.replace("exec ", "")]
+    let text = std.sys.Process.run_status(cmd)?.stdout.trim().clone()
+    std.num.parse_u64(text) ?? 0
+}
+
+/// Every connection ends in another way, by its number.
+priv fn serve_rounds(listener: std.os.Fd, rounds: u64) needs { std.sys.Net, std.tasks.Tasks } {
+    for i in 0u64..rounds { let _ = try one_round(listener, i % 6) }
+}
+
+priv fn one_round(listener: std.os.Fd, way: u64) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    let head = head_of(fd)?
+    if way == 0 { std.sys.Net.send(fd, DONE)?; return }
+    if way == 1 { return }
+    std.sys.Net.send(fd, switching(head, "")?)?
+    std.sys.Net.send(fd, plain_frame(1, "hello"))?
+    if way == 2 { return }
+    if way == 3 { std.sys.Net.send(fd, close_frame(1000, ""))? }
+    if way == 4 { std.sys.Net.send(fd, [193u8, 0u8])? }
+    let rx = std.bytes.Bytes.new()
+    while std.sys.Net.recv_upto(fd, mut rx, 65536)? > 0 { rx.clear() }
+}
+
+priv fn use_rounds(port: u16, rounds: u64) -> str needs { Sockets } {
+    let ends = ""
+    for i in 0u64..rounds {
+        let job = simple_job()
+        job.request.url = "ws://127.0.0.1:$port/"
+        let id = Sockets.open(move job)
+        while Sockets.next(id) is .Some(e) {
+            if i % 6 == 5 && e is .Opened { .. } { Sockets.cancel(id) }
+            if i < 6 && e.is_last() { ends.push(match e { .Closed { code, .. } => "$code ", .Failed(f) => "${f.kind} ", _ => "cancelled " }) }
+        }
+        assert Sockets.next(id) is .None
+    }
+    ends
+}
+
+priv fn many(hub: Hub, rounds: u64) -> str needs {
+    std.sys.Clock, std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Random, std.tasks.Tasks, request.cookie.Cookies, model.contract.Secrets
+} fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    scope {
+        let peer = fork { serve_rounds(listener, rounds) }
+        let worker = fork { sender(hub)? }
+        let ends = provide { Sockets.Live(hub) } { use_rounds(port, rounds) }
+        hub.stop()
+        let done = worker.join()
+        peer.join_ok()
+        done?
+        assert hub.board.with({ mut b => b.lines.len() }) == 0
+        ends
+    }
+}
+
+@timeout(ms: 60000)
+test "review rounds: 200 lines with every kind of end leave no descriptor, thread or region" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let seen: Vec<Held> = []
+        for rounds in [30u64, 204, 204] {
+            let hub = Hub.new(1)
+            defer hub.release()
+            let ends = many(hub, rounds)?
+            let h = held()?
+            dbg(ends)
+            dbg("$h")
+            seen.push(move h)
+        }
+        assert seen[2].files <= seen[1].files && seen[2].threads <= seen[1].threads
+        assert seen[2].regions <= seen[1].regions + 20
+    }
+}
+
+priv fn hellos(hub: Hub, count: u64) needs {
+    mac.tls.System, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, model.contract.Secrets, request.cookie.Cookies
+} fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    scope {
+        let worker = fork { secure_worker(hub)? }
+        let slowest = 0u64
+        let begin = std.perf.now_ns()
+        for i in 0u64..count {
+            let job = simple_job()
+            // Through a proxy that never answers, and to a TLS server that never answers.
+            if i % 2 == 0 { job.request.url = "wss://127.0.0.1:$port/" } else {
+                job.request.url = "ws://127.0.0.1:9/"
+                job.context.options.proxy = .Through("${if i % 4 == 1 { "http" } else { "socks5" }}://127.0.0.1:$port")
+            }
+            if (try cancel_mid_hello(hub, listener, move job)) is .Ok(took) { slowest = std.num.max(slowest, took) } else { slowest = std.u64.MAX }
+        }
+        hub.stop()
+        worker.join()?
+        // Each round needs the worker again, so this includes the end of the one before.
+        let each = (std.perf.now_ns() - begin) / count
+        dbg((slowest, each))
+        assert slowest < 50000000 && each < 50000000
+    }
+}
+
+@timeout(ms: 60000)
+test "review rounds: 100 cancelled TLS and proxy greetings leave nothing behind and end at once" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory, std.Unsafe } {
+        provide { mac.tls.System } {
+            let seen: Vec<Held> = []
+            for count in [20u64, 100, 100] {
+                let hub = Hub.new(1)
+                defer hub.release()
+                hellos(hub, count)?
+                let h = held()?
+                dbg("$h")
+                seen.push(move h)
+            }
+            assert seen[2].files <= seen[1].files && seen[2].threads <= seen[1].threads + 4
+        }
+    }
+}

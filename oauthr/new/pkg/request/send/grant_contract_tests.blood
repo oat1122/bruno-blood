@@ -1,0 +1,139 @@
+namespace request.send
+
+@timeout(ms: 10000)
+test "password grant with extras, form answer and a preexisting cookie" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let form = "access_token=made-up%2Ba&token_type=bEaReR&expires_in=300"
+        let token = reply("200 OK", "Content-Type: application/x-www-form-urlencoded\r\n", form)
+        let heard = stage(1, Script { connections: [[token, reply("200 OK", "", "orders")]] }, { s =>
+            let r = signing(s, "/orders")
+            r.auth.oauth2.grant = .Password
+            r.auth.oauth2.username = "a+b"
+            r.auth.oauth2.password = .Unsaved(model.Secret.new(" a+% "))
+            r.auth.oauth2.token_extras = [
+                .{ name: "X-Tenant", value: "red", place: .Header }, .{ name: "team", value: "a b", place: .Query }
+                .{ name: "resource", value: "user:data" }
+            ]
+            request.cookie.Cookies.keep(r.url, ["pref=fish; Path=/"])
+            let (events, t) = whole_events(s, Job { request: r })
+            assert body_of(events) == "orders" && last(events) is .Finished { .. }
+            let sent = std.text.from_utf8_lossy(t.exchanges[0].sent.body)
+            let body = std.text.from_utf8_lossy(t.exchanges[0].body)
+            assert !sent.contains("+a%2B%25+") && !sent.contains("made-up-client-key") && !body.contains("made-up")
+        })?
+        assert heard.len() == 2 && heard[0].starts_with("POST /token?team=a+b ")
+        assert heard[0].contains("X-Tenant: red\r\n") && !heard[0].contains("Cookie:")
+        assert heard[0].contains("grant_type=password&username=a%2Bb&password=+a%2B%25+")
+        assert heard[0].contains("client_id=shop&client_secret=made-up-client-key&resource=user%3Adata")
+        assert heard[1].contains("Authorization: Bearer made-up+a\r\n") && heard[1].contains("Cookie: pref=fish")
+    }
+}
+
+test "Basic form-encodes both client fields before joining them" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let heard = stage(1, Script { connections: [[issued(GOOD)]] }, { s =>
+            let r = signing(s, "/")
+            r.auth.oauth2.credentials = .BasicHeader
+            r.auth.oauth2.client_id = "test:app"
+            r.auth.oauth2.client_secret = .Unsaved(model.Secret.new("p+ q%"))
+            let (events, _) = whole_events(s, Job { request: r, aim: .SignIn })
+            assert last(events) is .Finished { .. }
+        })?
+        assert heard.len() == 1 && !heard[0].contains("client_secret=")
+        let want = std.enc.base64_str("test%3Aapp:p%2B+q%25", .Standard)
+        assert heard[0].contains("Authorization: Basic $want\r\n")
+    }
+}
+
+test "the sign-in exchange has no network events of its own in the pane" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let exposed: Vec<model.contract.SendEvent> = []
+        let heard = stage(1, Script { connections: [[issued(GOOD)]] }, { s =>
+            let (events, past) = whole_events(s, Job { request: signing(s, "/"), aim: .SignIn })
+            assert past.exchanges.len() == 1 && events.any({ e => e is .Token { .. } }) && last(events) is .Finished { .. }
+            exposed = [e.clone() for e in events if e is .Connected { .. } | .RequestSent { .. } | .TlsDone { .. } | .Headers(_) | .Body(_)]
+        })?
+        assert heard.len() == 1
+        assert exposed == []
+    }
+}
+
+@timeout(ms: 10000)
+test "both code flows exchange exactly the browser code and protect it" {
+    for pkce in [false, true] {
+        provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+            let challenge = ""
+            let heard = stage(1, Script { connections: [[issued(GOOD), reply("200 OK", "", "ok")]] }, { s =>
+                let r = browsing(s)
+                r.auth.oauth2.pkce = pkce
+                r.auth.oauth2.callback_url = "https://localhost/back?team=red"
+                r.auth.oauth2.state = "trial"
+                r.auth.oauth2.authorization_extras = [.{ name: "prompt", value: "choose", place: .Query }]
+                let id = begin_on(s.hub, "", .Whole(Job { request: r, attended: true }))
+                while next_on(s.hub, id) is .Some(e) {
+                    if e is .SignIn { address, callback, .. } {
+                        assert address.contains("state=trial&prompt=choose")
+                        assert address.contains("code_challenge_method=S256") == pkce
+                        if pkce { challenge = address.split("code_challenge=")[1].split("&")[0].clone() }
+                        answer_on(s.hub, id, "$callback&state=trial&code=made-up%2Bfirst")
+                        answer_on(s.hub, id, "$callback&state=trial&code=made-up-second")
+                    }
+                    if e.is_last() { assert e is .Finished { .. } }
+                }
+                let past = timeline_on(s.hub, id)
+                let sent = std.text.from_utf8_lossy(past.exchanges[0].sent.body)
+                assert !sent.contains("made-up") && past.exchanges.len() == 2
+                let keys = try model.contract.Secrets.keys("")
+                assert keys is .Ok(all) && all.len() == 1 && held(all[0]).get("code").is_empty()
+            })?
+            assert heard.len() == 2 && heard[0].contains("code=made-up%2Bfirst") && !heard[0].contains("second")
+            assert heard[0].contains("code_verifier=") == pkce
+            if pkce {
+                let verifier = heard[0].split("code_verifier=")[1].split("&")[0].clone()
+                assert verifier.len() == 64 && std.enc.base64_str(std.crypto.sha256(verifier), .UrlNoPad) == challenge
+            }
+        }
+    }
+}
+
+test "implicit sign-in must obtain the selected ID token before sending" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let ended: Vec<model.contract.SendEvent> = []
+        let heard = stage(1, once(OK), { s =>
+            let r = browsing(s)
+            r.auth.oauth2.grant = .Implicit
+            r.auth.oauth2.token_source = .IdToken
+            r.auth.oauth2.callback_url = "https://localhost/back"
+            r.auth.oauth2.state = "trial"
+            let id = begin_on(s.hub, "", .Whole(Job { request: r, attended: true }))
+            while next_on(s.hub, id) is .Some(e) {
+                if e is .SignIn { callback, .. } { answer_on(s.hub, id, "$callback#access_token=made-up-a&state=trial") }
+                if e.is_last() { ended.push(e.clone()) }
+            }
+        })?
+        assert heard == []
+        assert last(ended) is .Failed { failure, .. } && failure.kind is .SignIn
+    }
+}
+
+test "implicit uses its token over URL credentials and needs no token endpoint" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let heard = stage(1, once(OK), { s =>
+            let r = browsing(s)
+            r.url = "http://ann:made-up-ignored@127.0.0.1:${s.port}/data"
+            r.auth.oauth2.grant = .Implicit
+            r.auth.oauth2.token_url = ""
+            r.auth.oauth2.state = "here"
+            r.auth.oauth2.callback_url = "https://localhost/back"
+            let id = begin_on(s.hub, "", .Whole(Job { request: r, attended: true }))
+            while next_on(s.hub, id) is .Some(e) {
+                if e is .SignIn { callback, .. } { answer_on(s.hub, id, "$callback#state=here&access_token=made-up-i&token_type=BEARER") }
+                if e.is_last() { assert e is .Finished { .. } }
+            }
+            let past = timeline_on(s.hub, id)
+            assert past.exchanges.len() == 1 && !"$past".contains("made-up")
+        })?
+        assert heard.len() == 1 && heard[0].starts_with("GET /data ")
+        assert heard[0].contains("Authorization: Bearer made-up-i\r\n") && !heard[0].contains("Basic ")
+    }
+}

@@ -1,0 +1,176 @@
+/// The most that an answer may unpack to, to the byte, also when nobody is shown it.
+namespace request.send
+
+/// Brotli that gives exactly 512 MB of zeros, and one byte more.
+priv const WHOLE_BR: str = "cfffff7f002000e2b18072effff1ffff1f000880782ca0dcfb7ffcffff070002201e0b28f7fe1fffffff01800088c702cabdffc7ffff7f002000e2b18072effff1ffff1f000880782ca0dcfb7ffcffff070002201e0b28f7fe1fffffff01800088c702cabdffc7ffff7f002000e2b18072effff1ffff1f000880782ca0dcfb7ffcffff070002201e0b28f7fe1fffffff01800088c702cabdffc7ffff7f002000e2b18072effff1ffff1f000880782ca0dcfb7ffcffff070002201e0b28f7fe1fffffff01800088c702cabdffc7ffff7f002000e2b18072effff1ffff1f000880782ca0dcfb7ffcffff070002201e0b28f7fe1fffffff01800088c702cabdffc7ffff7f002000e2b18072effff1ffff1f000880782ca0dcfb7ffcffff070002201e0b28f7fe1fffffff01800088c702cabdffc7ffff7f002000e2b18072effff1ffff1f000880782ca0dcfb7ffcffff070002201e0b28f7fe1fffffff01800088c702cabdffc7ffff7f002000e2b18072effff1ffff1f000880782ca0dcfb7ffcffff070002201e0b28f7fe1fffffff01800088c702cabdff37"
+priv const MORE_BR: str = "cfffff7f002000e2b18072effff1ffff1f000880782ca0dcfb7ffcffff070002201e0b28f7fe1fffffff01800088c702cabdffc7ffff7f002000e2b18072effff1ffff1f000880782ca0dcfb7ffcffff070002201e0b28f7fe1fffffff01800088c702cabdffc7ffff7f002000e2b18072effff1ffff1f000880782ca0dcfb7ffcffff070002201e0b28f7fe1fffffff01800088c702cabdffc7ffff7f002000e2b18072effff1ffff1f000880782ca0dcfb7ffcffff070002201e0b28f7fe1fffffff01800088c702cabdffc7ffff7f002000e2b18072effff1ffff1f000880782ca0dcfb7ffcffff070002201e0b28f7fe1fffffff01800088c702cabdffc7ffff7f002000e2b18072effff1ffff1f000880782ca0dcfb7ffcffff070002201e0b28f7fe1fffffff01800088c702cabdffc7ffff7f002000e2b18072effff1ffff1f000880782ca0dcfb7ffcffff070002201e0b28f7fe1fffffff01800088c702cabdffc7ffff7f002000e2b18072effff1ffff1f000880782ca0dcfb7ffcffff070002201e0b28f7fe1fffffff01800088c702cabdff0700800003"
+
+priv const HERE: str = "/private/tmp/claude-501/s/018080665777/scratchpad/sendr3/"
+
+priv fn answered(status: str, more: str, coding: str, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes("HTTP/1.1 $status\r\n${more}Content-Encoding: $coding\r\nContent-Length: ${body.len}\r\n\r\n")
+    out.push_bytes(body)
+    out
+}
+
+/// Zeros in every coding that unpack to the limit and to one byte more.
+priv fn at_the_limit() -> Vec<(str, Vec<u8>, Vec<u8>)> fails { std.Malformed } {
+    let zeros = Vec.filled<u8>(BODY_LIMIT + 1, 0u8)
+    let data = zeros.view_of()
+    [
+        ("br", std.enc.hex_decode_vec(WHOLE_BR)?, std.enc.hex_decode_vec(MORE_BR)?)
+        ("gzip", std.compress.gzip.compress(data[..BODY_LIMIT]), std.compress.gzip.compress(data))
+        ("zstd", std.compress.zstd.compress(data[..BODY_LIMIT]), std.compress.zstd.compress(data))
+        ("deflate", std.compress.deflate.deflate_zlib(data[..BODY_LIMIT]), std.compress.deflate.deflate_zlib(data))
+    ]
+}
+
+@timeout(ms: 300000)
+test "gate: a body of exactly the limit arrives and one byte more does not, in every coding" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let wrong: Vec<str> = []
+        for (coding, whole, more) in at_the_limit()? {
+            for (body, wanted) in [(whole.clone(), "whole"), (more.clone(), "FailureKind.TooLarge")] {
+                let (size, why) = (0u64, "")
+                let _ = stage(1, Script { connections: [[[.Raw(answered("200 OK", "", coding, body))]]] }, { s =>
+                    let id = begin_on(s.hub, "", .Exchange(get(s, "/")))
+                    while next_on(s.hub, id) is .Some(event) {
+                        if event is .Body(data) { size += data.len() }
+                        if event is .Failed { failure, .. } { why = "${failure.kind}" }
+                        if event is .Finished { .. } { why = "whole" }
+                    }
+                })?
+                if why != wanted { wrong.push("$coding: $why instead of $wanted") }
+                assert size <= BODY_LIMIT && (wanted != "whole" || size == BODY_LIMIT)
+            }
+        }
+        assert std.text.join(wrong, "; ") == ""
+    }
+}
+
+@timeout(ms: 300000)
+test "gate: a redirect with a body up to the limit is followed, one with more ends the send, and neither fills the memory" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let bodies = at_the_limit()?
+        let notes = ""
+        let wrong: Vec<str> = []
+        for (coding, whole, more) in bodies {
+            for (body, followed) in [(whole.clone(), true), (more.clone(), false)] {
+                let script = Script { connections: [[[.Raw(answered("302 Found", "Location: /two\r\n", coding, body))], reply("200 OK", "", "")]] }
+                let before = std.perf.rss_bytes() ?? 0
+                let (kept, why, after) = (0u64, "", 0u64)
+                let heard = stage(1, script, { s =>
+                    let done = whole_send(s, Job { request: asking(s, "/one") })
+                    after = std.perf.rss_bytes() ?? 0
+                    kept = done.timeline.exchanges[0].body.len()
+                    why = match done.outcome { .Failed(f) => "${f.kind}", _ => "whole" }
+                })?
+                notes.push("$coding followed $followed: heard ${heard.len()}, $why, the timeline keeps $kept bytes, memory ${before / 1_048_576} -> ${after / 1_048_576} MB\n")
+                std.sys.Fs.write("${HERE}limit-redirect.txt", std.bytes.of_str(notes))?
+                assert heard.len() == if followed { 2u64 } else { 1u64 }
+                let wanted = if followed { "whole" } else { "FailureKind.TooLarge" }
+                if why != wanted { wrong.push("$coding: $why instead of $wanted") }
+                assert kept <= 1_048_576
+            }
+        }
+        assert std.text.join(wrong, "; ") == ""
+    }
+}
+
+/// The most memory of this process until `over`, in MB.
+priv fn highest(over: std.sync.Atomic<bool>) -> u64 needs { std.sys.Clock } {
+    let most = 0u64
+    while !over.load(.Acquire) {
+        most = std.num.max(most, (std.perf.rss_bytes() ?? 0) / 1_048_576)
+        nap(2)
+    }
+    most
+}
+
+@timeout(ms: 300000)
+test "gate: 409 bytes in the answer to a digest challenge do not fill the memory" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let script = Script { connections: [[[.Raw(answered("401 Unauthorized", CHALLENGE, "br", std.enc.hex_decode_vec(WHOLE_BR)?))], reply("200 OK", "", "")]] }
+        let before = (std.perf.rss_bytes() ?? 0) / 1_048_576
+        let (most, kept) = (0u64, 0u64)
+        let _ = stage(1, script, { s =>
+            let over = std.sync.Atomic.new(false)
+            scope {
+                let watch = fork { highest(over) }
+                let done = whole_send(s, Job { request: digest_for(s, "/") })
+                for x in done.timeline.exchanges { kept += x.body.len() }
+                over.store(true, .Release)
+                most = watch.join_ok()
+            }
+        })?
+        std.sys.Fs.write("${HERE}limit-challenge.txt", std.bytes.of_str("memory $before -> $most MB, the timeline keeps $kept bytes\n"))?
+        assert kept <= 1_048_576
+        assert most < before + 100
+    }
+}
+
+/// Sends `head` and `size` plain bytes to the first request of every connection, and a short answer to the next.
+priv fn pour(listener: std.os.Fd, head: str, size: u64, over: std.sync.Atomic<bool>) needs { std.sys.Net, std.sys.Clock } {
+    let piece = Vec.filled<u8>(1_048_576, 46u8)
+    while !raised(over) {
+        let .Ok(fd) = try std.sys.Net.accept_nonblocking(listener) else {
+            nap(1)
+            continue
+        }
+        defer std.sys.Net.close_quiet(move fd)
+        let _ = try std.sys.Net.set_nonblocking(fd, false)
+        if hear(fd) is .None { continue }
+        if (try std.sys.Net.send(fd, "HTTP/1.1 $head\r\nContent-Length: $size\r\n\r\n")) is .Err(_) { continue }
+        let left = size
+        while left > 0 {
+            let n = std.num.min(left, piece.len())
+            if (try std.sys.Net.send(fd, piece.view_of()[..n])) is .Err(_) { break }
+            left -= n
+        }
+        if hear(fd) is .Some(_) { let _ = try std.sys.Net.send(fd, OK) }
+    }
+}
+
+/// How many plain bytes arrive, how the send ends, and the body of the first answer in the timeline.
+priv fn poured(head: str, size: u64) -> (u64, str, u64) needs {
+    std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Dns, std.tasks.Tasks
+    model.contract.Secrets, request.cookie.Cookies
+} fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let port = std.sys.Net.local_port(listener)?
+    let over = std.sync.Atomic.new(false)
+    let (got, why, kept) = (0u64, "", 0u64)
+    scope {
+        let server = fork { pour(listener, head, size, over) }
+        let staged = try stage(1, Script { connections: [] }, { s =>
+            let id = begin_on(s.hub, "", .Whole(Job { request: model.Request { url: "http://127.0.0.1:$port/" } }))
+            while next_on(s.hub, id) is .Some(event) {
+                if event is .Body(data) { got += data.len() }
+                if event is .Failed { failure, .. } { why = "${failure.kind}" }
+                if event is .Finished { .. } { why = "whole" }
+            }
+            kept = timeline_on(s.hub, id).exchanges[0].body.len()
+        })
+        over.store(true, .Release)
+        server.join_ok()
+        let _ = staged?
+    }
+    (got, move why, kept)
+}
+
+@timeout(ms: 300000)
+test "gate: a plain body of exactly the limit arrives and one byte more does not, also on the way to another address" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let (got, why, _) = poured("200 OK", BODY_LIMIT)?
+        assert (got, why) == (BODY_LIMIT, "whole")
+        let (more, ends, _) = poured("200 OK", BODY_LIMIT + 1)?
+        assert more <= BODY_LIMIT + 1 && ends == "FailureKind.TooLarge"
+        let (shown, led, kept) = poured("302 Found\r\nLocation: /two", BODY_LIMIT)?
+        assert (shown, led) == (2u64, "whole") && kept <= 1_048_576
+        let (none, stays, held) = poured("302 Found\r\nLocation: /two", BODY_LIMIT + 1)?
+        assert (none, stays) == (0u64, "FailureKind.TooLarge") && held <= 1_048_576
+    }
+}

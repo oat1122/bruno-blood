@@ -1,0 +1,186 @@
+namespace desktop.response
+
+priv fn during_layout(mut s: State, tab: model.Id, move msg: desktop.response.body.Msg) {
+    let _ = on(mut s, tab, .Stream(.Body(move msg)), mut ui.Cmds.new<Msg>())
+}
+
+priv fn review_selection(mut s: State, tab: model.Id, data: str) {
+    begin_stream(mut s, tab, "ws://localhost/first", 0)
+    hear_line(mut s, tab, .Batch([heard(1, data)]), .{ wall: NOON, ahead: NOON }, 1)
+    row_action(mut s, tab, 0)
+}
+
+test "copy and save still take a selected message evicted during layout" {
+    provide { SavePanel.Fake(.Some("one.txt")) } {
+        let s = initial()
+        let tab = tab_id()
+        let data = "abc".repeat(100000)
+        review_selection(mut s, tab, data)
+        assert jobs(mut s).len() == 1
+        hear_line(mut s, tab, .Batch([heard(i, "next") for i in 2u64..10002]), .{ wall: NOON, ahead: NOON }, 2)
+        assert s.streams[0].stream.shows_body() && s.streams[0].stream.messages == 10000
+        during_layout(mut s, tab, .Copy)
+        during_layout(mut s, tab, .Save)
+        let saved = jobs(mut s)
+        assert (saved.len(), s.copied.is_some()) == (1, true)
+        assert saved[0] is .Save { bytes, .. } && bytes == bytes_of(data)
+        assert s.copied == .Some(data)
+    }
+}
+
+test "clearing events keeps the open detail copyable while a worker has it" {
+    let s = initial()
+    let tab = tab_id()
+    let data = "abc".repeat(100000)
+    begin(mut s, tab, .Get, "http://localhost/watch", 0)
+    feed(mut s, tab, .Headers(head_of(200, STREAM)), 1)
+    feed(mut s, tab, .Body(bytes_of("data: $data\r\n\r\n")), 2)
+    row_action(mut s, tab, 0)
+    let _ = on(mut s, tab, .Stream(.Clear), mut ui.Cmds.new<Msg>())
+    assert s.replies[0].flow.list.shows_body()
+    during_layout(mut s, tab, .Copy)
+    assert s.copied.is_some()
+    assert s.copied == .Some(data)
+}
+
+test "search started during layout finds the new text and ignores the previous selection" {
+    provide { ui.WindowHost, widget.editor.core.rows.Shape.Host, SavePanel.Fake(.None), model.contract.Files.Fake, desktop.response.body.Pictures.Fake } {
+        let r = Rig.new()
+        defer r.close()
+        let tab = r.app.tab
+        let data = "abc\n".repeat(70000)
+        review_selection(mut r.app.s, tab, "$data old")
+        let first = jobs(mut r.app.s)
+        hear_line(mut r.app.s, tab, .Closed { code: 1000, reason: "", by_us: false }, .{ wall: NOON, ahead: NOON }, 2)
+        begin_stream(mut r.app.s, tab, "ws://localhost/second", 3)
+        hear_line(mut r.app.s, tab, .Opened { status: 101, headers: [], protocol: "", timing: time_of(1) }, .{ wall: NOON, ahead: NOON }, 4)
+        hear_line(mut r.app.s, tab, .Batch([heard(4, "$data unique")]), .{ wall: NOON, ahead: NOON }, 4)
+        row_action(mut r.app.s, tab, 3)
+        let second = jobs(mut r.app.s)
+        assert first.len() == 1 && second.len() == 1
+        r.scene.invalidate()
+        let _ = r.rest()
+        r.press(["stream", "detail", "content", "body", "tools", "search"])
+        r.send(.Commit { text: "unique" })
+        for j in move second { let _ = finish(mut r.app.s, perform(move j)) }
+        for j in move first { let _ = finish(mut r.app.s, perform(move j)) }
+        r.scene.invalidate()
+        let _ = r.rest()
+        assert r.app.s.streams[0].stream.body.text().ends_with("unique")
+        assert r.words().contains("1/1")
+    }
+}
+
+test "two saves retain their own bytes after reconnect and tab close" {
+    provide { SavePanel.Fake(.Some("file")) } {
+        let s = initial()
+        let tab = tab_id()
+        let data = "x".repeat(300000)
+        review_selection(mut s, tab, data)
+        let _ = jobs(mut s)
+        during_layout(mut s, tab, .Save)
+        cut(mut s, tab, 2)
+        begin_stream(mut s, tab, "ws://localhost/next", 3)
+        hear_line(mut s, tab, .Batch([heard(4, "after")]), .{ wall: NOON, ahead: NOON }, 4)
+        row_action(mut s, tab, 2)
+        during_layout(mut s, tab, .Save)
+        forget(mut s, tab)
+        let saved = jobs(mut s)
+        assert saved.len() == 2
+        assert saved[0] is .Save { bytes, .. } && bytes == bytes_of(data)
+        assert saved[1] is .Save { bytes, .. } && bytes == bytes_of("after")
+    }
+}
+
+test "a new answer before the panel and another before the file write leave both saves intact" {
+    provide { ui.WindowHost, widget.editor.core.rows.Shape.Grid(8.0), SavePanel.Fake(.Some("/sample")), model.contract.Files.Fake, desktop.response.body.Pictures.Fake } {
+        let r = Rig.new()
+        defer r.close()
+        r.answer(200, STREAM, "data: earlier\n\n")
+        row_action(mut r.app.s, r.app.tab, 0)
+        during_layout(mut r.app.s, r.app.tab, .Save)
+        r.answer(200, "text/plain", "middle")
+        let _ = on(mut r.app.s, r.app.tab, .Body(.Save), mut ui.Cmds.new<Msg>())
+        r.answer(200, "text/plain", "later")
+        let queue = jobs(mut r.app.s)
+        assert queue.len() == 2
+        r.answer(200, "text/plain", "latest")
+        let seen: Vec<str> = []
+        for j in move queue {
+            assert finish(mut r.app.s, perform(move j)) is .Some(.Success(_))
+            seen.push(model.contract.FilesControl.text_of("/sample").get()?)
+        }
+        assert seen == ["earlier", "middle"]
+    }
+}
+
+test "a binary frame carrying UTF8 copies the same text before and after layout" {
+    provide { SavePanel.Fake(.None), model.contract.Files.Fake, desktop.response.body.Pictures.Fake } {
+        let s = initial()
+        let tab = tab_id()
+        let text = "hello".repeat(60000)
+        begin_stream(mut s, tab, "ws://localhost/binary", 1)
+        hear_line(mut s, tab, .Batch([.Heard { at: 2, message: .Binary(bytes_of(text)) }]), .{ wall: NOON, ahead: NOON }, 2)
+        row_action(mut s, tab, 0)
+        during_layout(mut s, tab, .Copy)
+        let before = std.mem.take(mut s.copied)
+        for job in move jobs(mut s) { let _ = finish(mut s, perform(move job)) }
+        during_layout(mut s, tab, .Copy)
+        assert s.copied == .Some(text)
+        assert before.is_some()
+        assert before == s.copied
+    }
+}
+
+priv service PanelEvents {
+    fn arrived() -> Vec<model.contract.SendEvent>
+}
+
+priv layer Arriving: SavePanel, PanelEvents {
+    let events: Shared<Mutex<Vec<model.contract.SendEvent>>> = Shared.new_mutex(Vec.new<model.contract.SendEvent>())
+    fn choose(name: str) -> Option<str> {
+        events.with_mutex { mut pending =>
+            pending.push(.Headers(head_of(200, "text/plain")))
+            pending.push(.Body(bytes_of("next answer")))
+            pending.push(.Finished { timing: time_of(2), wire_size: 11, trailers: [] })
+        }
+        .Some("/sample/$name")
+    }
+    fn arrived() -> Vec<model.contract.SendEvent> { events.with_mutex { mut pending => std.mem.take(mut pending) } }
+}
+
+test "a response queued during the modal save panel cannot change the file" {
+    provide { Arriving, model.contract.Files.Fake, desktop.response.body.Pictures.Fake } {
+        model.contract.FilesControl.put("/sample/message.txt", "previous file")
+        let s = initial()
+        let tab = tab_id()
+        review_selection(mut s, tab, "save me")
+        during_layout(mut s, tab, .Save)
+        begin(mut s, tab, .Get, "http://localhost/new", 1)
+        let queue = jobs(mut s)
+        for event in move PanelEvents.arrived() { feed(mut s, tab, move event, 2) }
+        assert s.reply(tab).get()?.body.text() == "next answer"
+        assert queue.len() == 1
+        for job in move queue { assert finish(mut s, perform(move job)) is .Some(.Success(_)) }
+        assert model.contract.FilesControl.text_of("/sample/message.txt") == .Some("save me")
+    }
+}
+
+test "an event still in detail can be saved after newer events fill the list" {
+    provide { SavePanel.Fake(.Some("/event.txt")) } {
+        let s = initial()
+        let tab = tab_id()
+        let data = "abc".repeat(100000)
+        begin(mut s, tab, .Get, "http://localhost/watch", 0)
+        feed(mut s, tab, .Headers(head_of(200, STREAM)), 1)
+        feed(mut s, tab, .Body(bytes_of("data: $data\n\n")), 2)
+        row_action(mut s, tab, 0)
+        assert jobs(mut s).len() == 1
+        feed(mut s, tab, .Body(bytes_of("data: later\n\n".repeat(10000))), 3)
+        assert s.replies[0].flow.list.shows_body() && s.replies[0].flow.list.dropped == 1
+        during_layout(mut s, tab, .Save)
+        let files = jobs(mut s)
+        assert files.len() == 1
+        assert files[0] is .Save { bytes, .. } && bytes == bytes_of(data)
+    }
+}

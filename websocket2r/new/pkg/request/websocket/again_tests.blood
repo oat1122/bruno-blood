@@ -1,0 +1,216 @@
+namespace request.websocket
+
+priv enum Tail { HalfClose, More, Full }
+
+/// Never reads after the upgrade, so a large message of the client stays stuck.
+priv fn stuck_peer(listener: std.os.Fd, tail: Tail) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, switching(head_of(fd)?, "")?)?
+    std.sys.Clock.sleep(.{ ns: 300000000 })
+    if tail is .Full {
+        let bytes: Vec<u8> = []
+        for _ in 0u64..9000 { bytes.push_bytes([130u8, 0u8]) }
+        std.sys.Net.send(fd, bytes)?
+    } else { std.sys.Net.send(fd, close_frame(1009, "too big"))? }
+    if tail is .HalfClose { std.sys.Net.shutdown_write(fd)? }
+    if tail is .More { std.sys.Clock.sleep(.{ ns: 100000000 }); std.sys.Net.send(fd, plain_frame(1, "late"))? }
+    std.sys.Clock.sleep(.{ ns: 7000000000 })
+}
+
+priv fn burned(hub: Hub, tail: Tail) -> (u64, Log) needs {
+    std.sys.Clock, std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Random, std.tasks.Tasks, request.cookie.Cookies, model.contract.Secrets, std.sys.Process
+} fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    scope {
+        let peer = fork { let _ = try stuck_peer(listener, tail) }
+        let worker = fork { sender(hub)? }
+        let (used, log) = provide { Sockets.Live(hub) } {
+            let id = opened_at(port)
+            assert Sockets.say(id, .Binary(Vec.filled<u8>(16777216, 7)))
+            std.sys.Clock.sleep(.{ ns: 1000000000 })
+            let before = try cpu_ms()
+            std.sys.Clock.sleep(.{ ns: 3000000000 })
+            let after = try cpu_ms()
+            let spent = if before is .Ok(a) && after is .Ok(b) { b - a } else { std.u64.MAX }
+            if tail is .Full { Sockets.cancel(id) }
+            (spent, gather(id))
+        }
+        hub.stop()
+        let done = worker.join()
+        peer.join_ok()
+        done?
+        (used, move log)
+    }
+}
+
+@tag("slow")
+@timeout(ms: 60000)
+test "a stuck write costs no processor time while the line ends or the inbox is full" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let busy = ""
+        for (name, tail) in [("half close", Tail.HalfClose), ("more data", Tail.More), ("full inbox", Tail.Full)] {
+            let hub = Hub.new(1)
+            defer hub.release()
+            let (used, log) = burned(hub, tail)?
+            dbg((name.clone(), used, last(log).clone()))
+            if used > 300 { busy.push("$name: $used ms of 3000; ") }
+        }
+        assert busy == ""
+    }
+}
+
+@timeout(ms: 15000)
+test "a broken frame after our own Close is a protocol failure" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let (_, log) = bout(simple_job(), [.Accept(""), .Want(8), .Raw([193u8, 0]), .Rest(300)], [.Idle(200), .Shut(1000, "")])?
+        dbg((log.elapsed / 1000000, last(log).clone()))
+        assert last(log) is .Failed(f) && f.kind is .Protocol
+    }
+}
+
+/// Floods; answers pings or not; answers a Close or not.
+priv fn flooder(listener: std.os.Fd, answers: bool) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, switching(head_of(fd)?, "")?)?
+    std.sys.Clock.sleep(.{ ns: 300000000 })
+    let bytes: Vec<u8> = []
+    for _ in 0u64..9000 { bytes.push_bytes([130u8, 0u8]) }
+    std.sys.Net.send(fd, bytes)?
+    let f = Frames {}
+    loop {
+        let got = frame(mut f, fd)?
+        if answers && got.opcode == 9 { std.sys.Net.send(fd, plain_frame(10, got.payload))? }
+        if answers && got.opcode == 8 { std.sys.Net.send(fd, plain_frame(8, got.payload))?; return }
+    }
+}
+
+priv struct Leave { keep: u64, answers: bool, rest_ms: u64 }
+
+priv fn leaving(hub: Hub, plan: Leave) -> Log needs {
+    std.sys.Clock, std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Random, std.tasks.Tasks, request.cookie.Cookies, model.contract.Secrets
+} fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    scope {
+        let peer = fork { let _ = try flooder(listener, plan.answers) }
+        let worker = fork { sender(hub)? }
+        let log = provide { Sockets.Live(hub) } {
+            let job = simple_job()
+            job.request.url = "ws://127.0.0.1:$port/"
+            job.request.settings.keep_alive_ms = plan.keep
+            let id = Sockets.open(move job)
+            std.sys.Clock.sleep(.{ ns: 1000000000 })
+            assert Sockets.close(id, 1000, "bye")
+            std.sys.Clock.sleep(.{ ns: (plan.rest_ms * 1000000).to_i64() })
+            gather(id)
+        }
+        hub.stop()
+        let done = worker.join()
+        peer.join_ok()
+        done?
+        log
+    }
+}
+
+@tag("slow")
+@timeout(ms: 30000)
+test "a Close with a full inbox ends, and a reader away for 6 s keeps the answer of the server" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let lost = ""
+        for plan in [Leave { keep: 295, answers: false, rest_ms: 100 }, Leave { keep: 0, answers: true, rest_ms: 2000 }, Leave { keep: 0, answers: true, rest_ms: 6000 }] {
+            let hub = Hub.new(1)
+            defer hub.release()
+            let log = leaving(hub, plan)?
+            dbg("keep=${plan.keep} answers=${plan.answers} rest=${plan.rest_ms} waited_ms=${log.elapsed / 1000000} heard=${count_heard(log)} ${last(log)}")
+            let code = if last(log) is .Closed { code, .. } { code } else { 0u16 }
+            let right = if plan.answers { 1000u16 } else { 1006u16 }
+            if code != right || count_heard(log) != 9000 { lost.push("away ${plan.rest_ms} ms: $code with ${count_heard(log)} of 9000; ") }
+        }
+        assert lost == ""
+    }
+}
+
+/// Echoes numbered messages in the order they came and closes after the last one.
+priv fn numbered(listener: std.os.Fd, count: u64) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, switching(head_of(fd)?, "")?)?
+    let f = Frames {}
+    for _ in 0u64..count {
+        let got = frame(mut f, fd)?
+        if got.opcode == 9 { continue }
+        std.sys.Net.send(fd, plain_frame(got.opcode, got.payload))?
+    }
+    std.sys.Net.send(fd, close_frame(1000, "done"))?
+    let _ = frame(mut f, fd)?
+}
+
+priv fn counted_out(hub: Hub, count: u64) -> str needs {
+    std.sys.Clock, std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Random, std.tasks.Tasks, request.cookie.Cookies, model.contract.Secrets
+} fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    scope {
+        let peer = fork { numbered(listener, count)? }
+        let worker = fork { sender(hub)? }
+        let wrong = provide { Sockets.Live(hub) } {
+            let id = opened_at(port)
+            scope {
+                let writer = fork {
+                    for i in 0u64..count {
+                        while !Sockets.say(id, .Text("$i")) { std.sys.Clock.sleep(.{ ns: 200000 }) }
+                    }
+                }
+                let wrong = in_order(id, count)
+                writer.join_ok()
+                wrong
+            }
+        }
+        hub.stop()
+        let done = worker.join()
+        let served = peer.join()
+        done?
+        served?
+        wrong
+    }
+}
+
+priv fn in_order(id: model.contract.SendId, count: u64) -> str needs { Sockets, std.sys.Clock } {
+    let said = 0u64
+    let heard = 0u64
+    let batches = 0u64
+    let end = ""
+    while Sockets.next(id) is .Some(event) {
+        if !end.is_empty() { return "an event after the end" }
+        if event.is_last() { end = "$event"; continue }
+        let .Batch(items) = event else { return "an odd event" }
+        batches += 1
+        if batches % 40 == 0 { std.sys.Clock.sleep(.{ ns: 20000000 }) }
+        for item in items {
+            if item is .Said { message, .. } { if message != .Text("$said") { return "Said $said is wrong" }; said += 1 }
+            if item is .Heard { message, .. } {
+                if message != .Text("$heard") { return "Heard $heard is wrong" }
+                heard += 1
+                if heard > said { return "Heard before Said at $heard" }
+            }
+        }
+    }
+    dbg((said, heard, batches, end.clone()))
+    if said == count && heard == count && end.contains("1000") { "" } else { "said $said heard $heard end $end" }
+}
+
+@timeout(ms: 30000)
+test "60,000 numbered messages with a halting reader come once and in order, and nothing follows the end" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let hub = Hub.new(1)
+        defer hub.release()
+        let wrong = counted_out(hub, 60000)?
+        assert wrong == ""
+    }
+}

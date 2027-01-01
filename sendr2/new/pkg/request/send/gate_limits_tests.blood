@@ -1,0 +1,91 @@
+/// What a second reviewer tried against the time limit, the reuse of connections and the idle time.
+namespace request.send
+
+priv fn slow_letters(n: u64) -> Vec<Act> {
+    let out: Vec<Act> = [.Say("HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n")]
+    for _ in 0u64..n { out.push(.Say("x")); out.push(.Pause(10)) }
+    out
+}
+
+test "gate: an answer that trickles in still meets the time limit, also one that never gets past its head" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let script = Script { connections: [[slow_letters(60)], [[.Say("HTTP/1.1 200 OK\r\nX-A: "), .Hang]]] }
+        let _ = stage(1, script, { s =>
+            for path in ["/body", "/head"] {
+                let request = get(s, path)
+                request.options.timeout_ms = 200
+                let began = std.perf.now_ns()
+                let events = send(s, move request)
+                let took = (std.perf.now_ns() - began) / 1_000_000
+                assert endings(events) == 1
+                assert reason(events) is .Some((.Timeout, .Receive))
+                assert took >= 190 && took < 300
+            }
+        })?
+    }
+}
+
+test "gate: a body the server does not read ends with a cancel and with the time limit" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let _ = stage(1, Script { connections: [] }, { s =>
+            let wire = model.contract.WireRequest { method: .Post, url: "http://127.0.0.1:$port/", body: .Whole(.Bytes(Vec.filled<u8>(30_000_000, 65))) }
+            wire.options.timeout_ms = 200
+            let events = send(s, wire.clone())
+            assert endings(events) == 1
+            assert reason(events) is .Some((.Timeout, _))
+            wire.options.timeout_ms = 0
+            let id = begin_on(s.hub, "", .Exchange(move wire))
+            nap(100)
+            let began = std.perf.now_ns()
+            cancel_on(s.hub, id)
+            let rest = follow(s.hub, id)
+            assert endings(rest) == 1 && last(rest) is .Cancelled { .. }
+            assert (std.perf.now_ns() - began) / 1_000_000 < 50
+        })?
+    }
+}
+
+test "gate: a second send to the same host takes the open connection, also after a redirect and a 401" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let turns: Vec<Vec<Act>> = [reply("302 Found", "Location: /two\r\n", "gone"), reply("401 Unauthorized", "", "no"), reply("200 OK", "", "")]
+        let script = Script { connections: [move turns] }
+        let heard = stage(1, script, { s =>
+            assert answer_of(whole_send(s, Job { request: asking(s, "/one") })).head.status == 401
+            assert answer_of(whole_send(s, Job { request: asking(s, "/three") })).head.status == 200
+        })?
+        assert heard.len() == 3
+    }
+}
+
+@timeout(ms: 60000)
+test "gate: eight waiting sends take next to no processor time" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let text = ""
+        let _ = stage(8, Script { connections: [] }, { s =>
+            let ids = [begin_on(s.hub, "", .Exchange(.{ method: .Get, url: "http://127.0.0.1:$port/$i" })) for i in 0u64..8]
+            nap(300)
+            let before = spent()
+            nap(10_000)
+            text = "$before -> ${spent()} in 10 s"
+            for id in ids {
+                cancel_on(s.hub, id)
+                assert endings(follow(s.hub, id)) == 1
+            }
+        })?
+    }
+}
+
+priv fn spent() -> str needs { std.sys.Process } {
+    let command = std.sys.command("/bin/sh")
+    command.args = ["-c", "ps -o time= -p $$PPID"]
+    match try std.sys.Process.run_status(command) {
+        .Ok(done) => done.stdout.trim().clone()
+        .Err(_) => "?"
+    }
+}

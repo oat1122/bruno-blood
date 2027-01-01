@@ -1,0 +1,92 @@
+namespace request.send
+
+priv const EVENT_TYPE: str = "Content-Type: text/event-stream\r\n"
+priv const EVENT_START: str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+
+test "only a complete final event head permits a long wait" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        for prefix in [
+            "HTTP/1.1 103 Early Hints\r\n$EVENT_TYPE\r\nHTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n"
+            "HTTP/1.1 302 Found\r\nLocation: /more\r\n${EVENT_TYPE}Content-Length: 2\r\n\r\n"
+            "HTTP/1.1 401 Unauthorized\r\n$EVENT_TYPE\r\n"
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n$EVENT_TYPE"
+            "${EVENT_START}X-Partial: y"
+        ] {
+            let timed = false
+            let _ = stage(1, once_with([.Say(prefix.clone()), .Pause(350)]), { s =>
+                timed = failure_of(whole_send(s, short_of_time(s, true))).kind is .Timeout
+            })?
+            std.r#test.assert_msg(timed, prefix)
+        }
+    }
+}
+
+test "a second conflicting Content-Type cannot remove the ordinary first type's deadline" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let accepted = false
+        let _ = stage(1, once_with([.Say("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n$EVENT_TYPE\r\n"), .Pause(350), .Say("late")]), { s =>
+            let done = whole_send(s, short_of_time(s, true))
+            accepted = done.outcome is .Answered(a) && a.head.header("content-type") == .Some("text/plain") && a.body == std.bytes.of_str("late")
+        })?
+        assert !accepted
+    }
+}
+
+test "a token or schema asked for on the way to a watched send stays limited" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let limited = false
+        let heard = stage(1, once_with([.Say("$EVENT_START\r\n"), .Pause(400), .Say(GOOD.clone())]), { s =>
+            let r = signing(s, "/shop")
+            r.settings.timeout = .Millis(150)
+            let result = whole_send(s, Job { request: r, attended: true })
+            limited = failure_of(result).kind is .SignIn && result.timeline.exchanges[0].failure is .Some(f) && f.kind is .Timeout
+        })?
+        assert limited && heard.len() == 1 && heard[0].starts_with("POST /token ")
+        let _ = stage(1, once_with(ten_events("text/event-stream")), { s =>
+            let job = request.graphql.question(short_of_time(s, true))
+            limited = failure_of(whole_send(s, move job)).kind is .Timeout
+        })?
+        assert limited
+    }
+}
+
+test "redirect then Digest then delayed gzip events through the local proxy" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let z = std.compress.gzip.compress(std.bytes.of_str("data: one\n\n"))
+        let acts: Vec<Act> = [.Say("${EVENT_START}Content-Encoding: gzip\r\nContent-Length: ${z.len()}\r\n\r\n"), .Pause(350), .Raw(move z)]
+        let script = Script { connections: [[reply("302 Found", "Location: /two\r\n$EVENT_TYPE", ""), reply("401 Unauthorized", "$CHALLENGE$EVENT_TYPE", ""), acts]] }
+        let ok = false
+        let heard = stage(1, script, { s =>
+            let r = digest_for(s, "/one")
+            r.settings.timeout = .Millis(150)
+            let (events, timeline) = whole_events(s, Job { request: r, attended: true, context: behind(s) })
+            ok = body_of(events) == "data: one\n\n" && timeline.exchanges.len() == 3 && last(events) is .Finished { .. }
+        })?
+        assert heard.len() == 3 && heard[0].starts_with("GET http://127.0.0.1:") && ok
+    }
+}
+
+priv fn stop_before_data(s: Stage) -> bool needs { std.sys.Clock } {
+    provide { Sends.Live(s.hub) } {
+        let id = Sends.send(short_of_time(s, true))
+        while Sends.next(id) is .Some(e) { if e is .Headers(_) { break } }
+        nap(250)
+        Sends.cancel(id)
+        Sends.cancel(id)
+        let ended = follow(s.hub, id)
+        endings(ended) == 1 && last(ended) is .Cancelled { .. }
+    }
+}
+
+test "cancel twice before any data then reuse the worker for an ordinary send" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let script = Script { connections: [[[.Say("$EVENT_START\r\n"), .Hang]], [[.Say(OK.clone())]]] }
+        let ok = false
+        let heard = stage(1, script, { s =>
+            ok = stop_before_data(s)
+            let next = whole_send(s, short_of_time(s, true))
+            ok = ok && answer_of(next).body == std.bytes.of_str("ok")
+        })?
+        assert ok && heard.len() == 2
+    }
+}

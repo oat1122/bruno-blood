@@ -1,0 +1,82 @@
+namespace script.engine
+
+test "review: printing invalid UTF-8 counts the actual host line" {
+    provide { std.tasks.PoolTasks } {
+        let src = "pcall(print, string.char(255))"
+        assert tell(src, [], Limits { printed: 4 })? == "run.lua:1 �\nend"
+        assert tell(src, [], Limits { printed: 2 })? == "Limit run.lua:1: script exceeded maximum printed output"
+    }
+}
+
+test "review: child sees bytes already printed by the parent" {
+    provide { std.tasks.PoolTasks } {
+        let actual = tell("print('abc')\nbru.run('i.lua')", [("i.lua", "print('xyz')")], Limits { printed: 7 })?
+        assert actual == "run.lua:1 abc\nLimit run.lua:2: i.lua:1: script exceeded maximum printed output"
+    }
+}
+
+test "review: parent sees bytes already printed by the child" {
+    provide { std.tasks.PoolTasks } {
+        let actual = tell("bru.run('i.lua')\nprint('abc')", [("i.lua", "print('xyz')")], Limits { printed: 7 })?
+        assert actual == "i.lua:1 xyz\nLimit run.lua:2: script exceeded maximum printed output"
+    }
+}
+
+test "review: work that fits once cannot be done by both parent and child" {
+    let work = "for i=1,7000 do end"
+    let limits = Limits { steps: 10_000 }
+    provide { std.tasks.PoolTasks } {
+        assert tell(work, [], limits)? == "end"
+        let actual = tell("bru.run('i.lua')\n$work", [("i.lua", work)], limits)?
+        assert actual == "Limit run.lua:2: script exceeded maximum execution steps"
+    }
+}
+
+test "review: exhausting shared steps inside nested pcall stops the top level" {
+    provide { std.tasks.PoolTasks } {
+        let actual = tell("pcall(pcall,bru.run,'i.lua')\nprint('continued')",
+            [("i.lua", "while true do end")], Limits { steps: 10_000 })?
+        assert actual == "Limit run.lua:1: i.lua:1: script exceeded maximum execution steps"
+    }
+}
+
+test "review: nested failure refunds the pool and repeated runs can still use it" {
+    let template = Template.new(doubles(), 31)?
+    let scripts: Vec<Script> = [
+        compile("root", "bru.run('child')")?,
+        compile("child", "local x=('a'):rep(80000) error({message='bad', x=x})")?,
+        compile("short", "assert(1==1)")?,
+    ]
+    let memory = Memory.new(400_000)
+    let stop = std.sync.Atomic.new(false)
+    let how = Run.new(stop, memory)
+    provide { std.tasks.PoolTasks } {
+        for _ in 0..4 {
+            let shelf = std.sync.Mutex.new(Shelf {})
+            let result = try { play(World { template, scripts, shelf }, "root", how)? }
+            let _ = std.sync.Mutex.into_inner(move shelf)
+            let .Err(f) = result else { return std.r#test.fail_msg("missing nested failure") }
+            assert f.message == "child:1: bad"
+            assert memory.used() == 0
+            assert alone(template, scripts[2], how) == "end"
+            assert memory.used() == 0
+        }
+    }
+}
+
+test "review: nested handlers and metamethods cannot swallow native limits" {
+    let src = r#"
+        local mt = {__call=function()
+            xpcall(function() error("message") end, function()
+                pcall(pcall, string.rep, 'ab', 2^62)
+            end)
+        end}
+        pcall(setmetatable({},mt))
+        print('continued')
+    "#
+    provide { std.tasks.PoolTasks } {
+        let actual = tell(src, [], Limits { memory: 100_000 })?
+        assert actual.starts_with("Limit run.lua:4: script exceeded maximum memory limit")
+        assert !actual.contains("continued") && !actual.contains("still taken")
+    }
+}

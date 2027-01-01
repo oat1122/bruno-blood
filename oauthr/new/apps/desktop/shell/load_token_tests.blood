@@ -1,0 +1,97 @@
+namespace desktop.shell
+
+priv layer RunLog: runner.batch.Reports {
+    fn emit(move _event: runner.batch.Event) {}
+}
+
+@timeout(ms: 10000)
+test "collection runs never ask for a browser" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, runner.batch.Steps.Checks, RunLog, request.cookie.Cookies.Memory, Browser } {
+        let suite = runner.plan.Suite {}
+        for grant in [model.Oauth2Grant.AuthorizationCode, .Implicit] {
+            let job = load_login("http://localhost/orders")
+            job.request.auth.oauth2.grant = grant
+            job.request.auth.oauth2.authorization_url = "https://localhost/login"
+            suite.entries.push(.{ request: job.request.clone() })
+        }
+        let stop = runner.batch.Stop.new()
+        defer stop.release()
+        let _ = runner.batch.run(suite, runner.batch.Options {}, stop)
+        let log = Watched.seen()
+        assert log.jobs.len() == 2 && log.visits.is_empty()
+        for job in log.jobs { assert !job.attended && job.aim is .Send && job.request.auth.mode is .Oauth2 }
+    }
+}
+
+priv fn load_login(url: str) -> request.send.Job {
+    let oauth2 = model.Oauth2 { grant: .ClientCredentials, client_id: "made-up-app", token_url: "http://localhost/token" }
+    let auth = model.Auth { mode: .Oauth2, oauth2 }
+    request.send.Job { request: .{ url: url.clone(), auth }, context: .{ root: "/made-up" } }
+}
+
+priv fn store_for_load(job: request.send.Job) needs { model.contract.Secrets } fails { model.contract.SecretError, request.auth.oauth2.Refusal } {
+    let plan = request.auth.oauth2.plan(job.request.auth.oauth2, mut request.vars.Scope {})?
+    let token = request.auth.oauth2.Token { fields: [.{ name: "access_token", value: "made-up-saved" }] }
+    model.contract.Secrets.put(request.auth.oauth2.slot(plan, job.context.root), token.pack())?
+}
+
+test "load looks up an existing token using the active environment" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, model.contract.Secrets.Fake } {
+        let job = load_login("http://localhost:8765/orders")
+        assert (try runner.load.engine.prepare(job)) is .Err(.SignIn)
+        store_for_load(job)?
+        assert (try runner.load.engine.prepare(job)) is .Ok(_)
+        job.context.environment = .{ name: "local", variables: [.{ name: "client", value: "made-up-app" }] }
+        job.request.auth.oauth2.client_id = "{{client}}"
+        let rebound = try runner.load.engine.prepare(job)
+        assert rebound is .Ok(_)
+    }
+}
+
+test "load can use a stored client secret and an existing token" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, model.contract.Secrets.Fake } {
+        let job = load_login("http://localhost:8765/orders")
+        store_for_load(job)?
+        model.contract.Secrets.put(.{ folder: "/made-up", name: "client-key" }, model.Secret.new("made-up-key"))?
+        job.request.auth.oauth2.client_secret = .Stored("client-key")
+        assert (try runner.load.engine.prepare(job)) is .Ok(_)
+    }
+}
+
+@timeout(ms: 20000)
+test "a loopback load reuses the stored token on each request" {
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, net.r#loop.Tcp } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let job = load_login("http://127.0.0.1:$port/orders")
+        store_for_load(job)?
+        let target = runner.load.engine.prepare(job)?
+        let consent = target.destination().consent("")?
+        let stop = std.sync.Atomic.new(false)
+        let options = runner.load.engine.Options { count: 24, connections: 1 }
+        scope {
+            let server = fork {
+                let fd = std.sys.Net.accept(listener)?
+                defer std.sys.Net.close_quiet(move fd)
+                let count = 0u64
+                for _ in 0u64..options.count {
+                    let data = std.bytes.Bytes.new()
+                    while !std.text.from_utf8_lossy(data.view_of()).contains("\r\n\r\n") {
+                        if std.sys.Net.recv(fd, mut data)? == 0 { break }
+                    }
+                    let text = std.text.from_utf8_lossy(data.view_of())
+                    if text.starts_with("GET /orders ") && text.contains("Authorization: Bearer made-up-saved\r\n") { count += 1 }
+                    std.sys.Net.send(fd, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")?
+                }
+                count
+            }
+            let kick = fork { () }
+            let result = try runner.load.engine.run(target, consent, .{ options, stop })
+            kick.join_ok()
+            let received = server.join()?
+            assert result is .Ok(r) && r.requests == options.count && r.failures == 0
+            assert received == options.count
+        }
+    }
+}

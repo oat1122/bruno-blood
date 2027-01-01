@@ -1,0 +1,159 @@
+namespace desktop.shell
+
+priv fn burst(listener: std.os.Fd, count: u64) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = accept_review(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    if count == 1 {
+        std.sys.Net.send(fd, b"\x82\x7f\x00\x00\x00\x00\x03\xc0\x00\x00")?
+        let block = Vec.filled<u8>(1048576, 42)
+        for _ in 0..60 { std.sys.Net.send(fd, block)? }
+    } else {
+        let bytes = std.bytes.Bytes.new()
+        for _ in 0..count { bytes.push_bytes(b"\x81\x02ok") }
+        std.sys.Net.send(fd, bytes.view_of())?
+    }
+    std.sys.Net.send(fd, b"\x88\x02\x03\xe8")?
+    let _ = std.sys.Net.recv_upto(fd, mut std.bytes.Bytes.new(), 128)?
+}
+
+priv fn receive_burst(line: Line, mut page: desktop.response.stream.State) -> u64 needs { request.websocket.Sockets, std.sys.Clock } {
+    let received = 0u64
+    listen(line, { => 0u64 }) { move completion =>
+        if move completion is .Spoken { events, when, .. } {
+            for event in move events {
+                if event is .Batch(items) { received += items.len() }
+                desktop.response.stream.hear(mut page, move event, when, 1)
+            }
+        }
+    }
+    received
+}
+
+priv fn live_burst(hub: request.websocket.Hub, port: u16, mut page: desktop.response.stream.State) -> u64 needs { std.sys.Clock } {
+    provide { request.websocket.Sockets.Live(hub) } { receive_burst(review_line(port), mut page) }
+}
+
+@timeout(ms: 60000)
+test "loopback bursts through the window listener up to fifty thousand rows and sixty MiB" {
+    provide { std.sys.Host, Darwin, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        for count in [100u64, 10000, 50000, 1] {
+            let hub = request.websocket.Hub.new(1)
+            defer hub.release()
+            let page = desktop.response.stream.initial()
+            desktop.response.stream.begin(mut page, "ws://127.0.0.1:$port", 0)
+            let before = counters().bytes
+            let start = std.perf.now_ns()
+            let got = 0u64
+            scope {
+                let peer = fork { burst(listener, count)? }
+                let worker = fork { telephone(hub) }
+                got = live_burst(hub, port, mut page)
+                hub.stop()
+                worker.join_ok()
+                peer.join()?
+            }
+            let ms = (std.perf.now_ns() - start) / 1_000_000
+            let after = counters().bytes
+            std.sys.Stdio.write_out("received=$got retained=${page.messages} elapsed_ms=$ms footprint_before=$before footprint_after=$after\n")?
+            assert got == count && page.code == 1000
+            assert page.messages == std.num.min(count, 9999)
+            if count == 1 {
+                let action = desktop.response.stream.on(mut page, .List { event: .Pick(1), height: 220.0 }, 1, mut ui.Cmds.new<desktop.response.stream.Msg>())
+                assert action is .Prepare { bytes } && bytes.len() == 60 * 1048576
+            }
+        }
+    }
+}
+
+priv fn drain_line(line: Line) -> u64 needs { request.websocket.Sockets, std.sys.Clock } {
+    let ends = 0u64
+    listen(line, { => 0u64 }) { move result =>
+        if result is .Spoken { events, .. } { for event in events { if event.is_last() { ends += 1 } } }
+    }
+    ends
+}
+
+@timeout(ms: 30000)
+test "two hundred sequential opens and closes reuse one worker" {
+    let hub = request.websocket.Hub.new(1)
+    defer hub.release()
+    provide { std.sys.Host, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } { check_many(hub)? }
+}
+
+priv fn check_many(hub: request.websocket.Hub) needs {
+    std.r#test.Asserts, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, model.contract.Secrets, request.cookie.Cookies, std.sys.Stdio
+} fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let ends = 0u64
+    let start = std.perf.now_ns()
+    scope {
+        let worker = fork { telephone(hub) }
+        let peer = fork { for _ in 0..200 { burst(listener, 0)? } }
+        provide { request.websocket.Sockets.Live(hub) } {
+            for _ in 0..200 { ends += drain_line(review_line(port)) }
+        }
+        hub.stop()
+        worker.join_ok()
+        peer.join()?
+    }
+    let ms = (std.perf.now_ns() - start) / 1_000_000
+    std.sys.Stdio.write_out("terminal_events=$ends elapsed_ms=$ms\n")?
+    assert ends == 200
+}
+
+priv fn silent_peer(listener: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = accept_review(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    let buf = std.bytes.Bytes.new()
+    while std.sys.Net.recv_upto(fd, mut buf, 256)? > 0 { buf.clear() }
+}
+
+@timeout(ms: 30000)
+test "shutdown releases sixteen listeners when the servers ignore Close" {
+    let hub = request.websocket.Hub.new(SOCKETS)
+    defer hub.release()
+    provide { std.sys.Host, Darwin, std.tasks.PoolTasks, model.contract.Secrets.Fake, request.cookie.Cookies.Memory } { check_idle(hub)? }
+}
+
+priv fn check_idle(hub: request.websocket.Hub) needs {
+    std.r#test.Asserts, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, model.contract.Secrets, request.cookie.Cookies, Darwin, std.sys.Stdio
+} fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let ends = 0u64
+    let opened = 0u64
+    let start = 0u64
+    let idle = 0u64
+    provide { request.websocket.Sockets.Live(hub) } {
+        let lines = [review_line(port) for _ in 0..SOCKETS]
+        scope {
+            let workers = [fork { telephone(hub) } for _ in 0..SOCKETS]
+            let peers = [fork { let _ = try silent_peer(listener) } for _ in 0..SOCKETS]
+            for line in lines {
+                while request.websocket.Sockets.next(line.id) is .Some(event) {
+                    if event is .Opened { .. } { opened += 1; break }
+                }
+            }
+            let readers = [fork { drain_line(lines[i]) } for i in 0..SOCKETS]
+            let before = counters()
+            std.sys.Clock.sleep(std.time.millis(2000))
+            idle = counters().cpu - before.cpu
+            for line in lines { let _ = request.websocket.Sockets.close(line.id, 1000, "") }
+            std.sys.Clock.sleep(std.time.millis(50))
+            start = std.perf.now_ns()
+            hub.stop()
+            for t in move readers { ends += t.join_ok() }
+            for t in move workers { t.join_ok() }
+            for t in move peers { t.join_ok() }
+        }
+    }
+    let ms = (std.perf.now_ns() - start) / 1_000_000
+    std.sys.Stdio.write_out("opened=$opened terminal_events=$ends shutdown_ms=$ms idle_2s_cpu_us=$idle\n")?
+    assert opened == SOCKETS && ends == SOCKETS
+}

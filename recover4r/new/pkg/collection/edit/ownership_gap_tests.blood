@@ -1,0 +1,181 @@
+namespace collection.edit
+
+priv fn stop_after_notes(steps: Vec<Step>, count: u64) -> str needs { model.contract.Files } fails { Error } {
+    let name = begin(steps)?
+    defer model.contract.Files.release(name)
+    for i in 0..count { let _ = do_step(steps[i])? }
+    name.clone()
+}
+
+priv fn pending_save(folder: str) -> Vec<Step> {
+    [
+        .Write { path: "$folder/One.api", was: .Some(ONE.clone()), now: EXTERNAL.clone() }
+        .Write { path: "$folder/One.lua", was: .Some("old"), now: "app" }
+    ]
+}
+
+test "an in-place edit with a restored future mtime survives roll forward" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks, store.disk.Trash.Missing } {
+        let temp = std.r#test.TempDir.with_prefix("clock")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = "${temp.path()}/shop"
+        let path = "$root/One.lua"
+        let stamp = std.time.Timestamp { ns: 2_100_000_000_000_000_000 }
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.write_text("$root/One.api", ONE)?
+        std.sys.write_text(path, "old")?
+        std.sys.Fs.set_times(path, .Omit, .At { value: stamp })?
+        provide { store.disk.Disk, store.disk.Journal("${temp.path()}/plans") } {
+            model.contract.Files.enter(root)?
+            let _ = stop_after_notes(pending_save(root), 1)?
+        }
+        write_into(path, "EXT")?
+        std.sys.Fs.set_times(path, .Omit, .At { value: stamp })?
+        provide { store.disk.Disk, store.disk.Journal("${temp.path()}/plans") } {
+            let left = left_in(root)?
+            let once = std.sys.Fs.read_text(path)?
+            assert left_in(root)? == "" && std.sys.Fs.read_text(path)? == once
+            assert "$once left=$left" == "EXT left=One.lua true"
+        }
+    }
+}
+
+test "another program adding a file inside the original draft keeps that file in place" {
+    provide { model.contract.Files.Fake, std.tasks.PoolTasks } {
+        put_shop()
+        let _ = provide { Dying(2) } { try duplicate("/shop/Sub", "Copy", []) }
+        let drafts = ["/shop/${f.name}" for f in model.contract.Files.list("/shop")? if f.name.starts_with(DRAFT)]
+        assert drafts.len() == 1
+        let path = "${drafts[0]}/Keep.api"
+        model.contract.FilesControl.put(path, "outside")
+        let left = recover("/shop")
+        assert left_in("/shop")? == ""
+        assert "${text_at(path)} conflicts=${left.len()}" == "outside conflicts=1"
+    }
+}
+
+test "an external rename in the gap before the last note stays effective" {
+    provide { model.contract.Files.Fake, std.tasks.PoolTasks } {
+        put_shop()
+        model.contract.Files.trash("/shop/One.lua")?
+        let steps = pending_save("/shop")
+        steps[1] = .Write { path: "/shop/One.lua", was: .None, now: "app" }
+        let name = begin(steps)?
+        let _ = do_step(steps[0])?
+        model.contract.Files.create("/shop/One.lua", "app")?
+        model.contract.Files.release(name)
+        assert model.contract.Files.progress(name)?.len() == 1
+        model.contract.Files.move_to("/shop/One.lua", "/shop/Kept.lua")?
+        let left = left_in("/shop")?
+        assert left_in("/shop")? == "" && text_at("/shop/Kept.lua") == "app"
+        assert "${text_at("/shop/One.lua")} left=$left" == "nothing left=One.lua true"
+    }
+}
+
+test "an unjournaled save in a second window cannot complete the first windows pending step" {
+    provide { model.contract.Files.Fake, std.tasks.PoolTasks } {
+        put_shop()
+        let name = begin(new_pair("/shop/Copy.api", ONE, SCRIPT))?
+        let (count, problem) = replace([.{ path: "/shop/Copy.lua", was: "", text: SCRIPT.clone() }])
+        assert count == 1 && problem.is_none()
+        assert left_in("/shop")? == "" && text_at("/shop/Copy.lua") == SCRIPT
+        model.contract.Files.release(name)
+        let left = left_in("/shop")?
+        assert left_in("/shop")? == ""
+        assert "kept=${text_at("/shop/Copy.lua") == SCRIPT} left=$left" == "kept=true left=Copy.lua true"
+    }
+}
+
+priv layer TakenThenDenied: model.contract.Files needs { model.contract.Files } {
+    fn remember(plan: [u8]) -> str fails { model.contract.FileError } {
+        let name = model.contract.Files.remember(plan)?
+        assert model.contract.Files.claim(name)?
+        name
+    }
+    fn claim(name: str) -> bool fails { model.contract.FileError } {
+        fail model.contract.FileError { path: name.clone(), kind: .Denied }
+    }
+    ..
+}
+
+test "a denied claim must not release or drop another windows plan" {
+    provide { model.contract.Files.Fake } {
+        put_shop()
+        let result = provide { TakenThenDenied } { try begin(new_pair("/shop/Copy.api", ONE, SCRIPT)) }
+        assert result is .Err(.Disk(_))
+        let plans = model.contract.Files.unfinished()?
+        assert plans.len() == 1
+        assert !model.contract.Files.claim(plans[0].0)?
+    }
+}
+
+priv layer FailAfterMove: model.contract.Files needs { model.contract.Files } {
+    fn move_to(from: str, to: str) fails { model.contract.FileError } {
+        if from == "/shop/One.api" {
+            model.contract.Files.move_to("/shop/Uno.lua", "/shop/Mine.lua")?
+            model.contract.Files.create("/shop/Uno.lua", "outside")?
+            fail model.contract.FileError { path: to.clone(), kind: .NoSpace }
+        }
+        model.contract.Files.move_to(from, to)?
+    }
+    ..
+}
+
+test "immediate rollback cannot move a replacement from the destination" {
+    provide { model.contract.Files.Fake, std.tasks.PoolTasks } {
+        put_shop()
+        let result = provide { FailAfterMove } { try rename("/shop/One.api", "Uno", "") }
+        assert result.is_err()
+        reopen("/shop")?
+        reopen("/shop")?
+        assert text_at("/shop/Mine.lua") == SCRIPT
+        assert "${text_at("/shop/Uno.lua")} ${text_at("/shop/One.lua")}" == "outside nothing"
+    }
+}
+
+priv layer CoarseVolume(old: u64, current: u64): store.disk.Renames needs { store.disk.Renames } {
+    fn look(place: str) -> std.sys.Stat fails { std.sys.IoError } {
+        let stat = store.disk.Renames.look(place)?
+        if stat.inode == current {
+            stat.inode = old
+            stat.modified = std.time.Timestamp { ns: 1_800_000_000_000_000_000 }
+            stat.changed = stat.modified
+        }
+        stat
+    }
+    ..
+}
+
+test "same tick edits and inode reuse cannot turn foreign bytes into the pending save" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks, store.disk.LibSystem, store.disk.Trash.Missing } {
+        let after: Vec<str> = []
+        for kind in ["in place", "reused"] {
+            let temp = std.r#test.TempDir.with_prefix("tick")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            let dir = temp.path()
+            let root = "$dir/shop"
+            let path = "$root/One.lua"
+            std.sys.Fs.make_dir_all(root)?
+            std.sys.write_text("$root/One.api", ONE)?
+            std.sys.write_text(path, "old")?
+            let old = std.sys.Fs.stat(path)?.inode
+            provide { store.disk.Renames.Mac, CoarseVolume(old, old) } {
+                provide { store.disk.Volume, store.disk.Journal("$dir/plans") } {
+                    model.contract.Files.enter(root)?
+                    let _ = stop_after_notes(pending_save(root), 1)?
+                }
+            }
+            if kind == "in place" { write_into(path, "EXT")? } else { std.sys.write_text(path, "EXT")? }
+            let now = std.sys.Fs.stat(path)?.inode
+            assert (now == old) == (kind == "in place")
+            provide { store.disk.Renames.Mac, CoarseVolume(old, now) } {
+                provide { store.disk.Volume, store.disk.Journal("$dir/plans") } {
+                    let left = left_in(root)?
+                    assert left_in(root)? == ""
+                    after.push("$kind ${std.sys.Fs.read_text(path)?} left=$left")
+                }
+            }
+        }
+        assert std.text.join(after, ", ") == "in place EXT left=One.lua true, reused EXT left=One.lua true"
+    }
+}

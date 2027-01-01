@@ -1,0 +1,112 @@
+namespace net.websocket
+
+priv fn outcome(bytes: [u8]) -> (Vec<WsEvent>, bool, u16) {
+    let ws = WsClient {}
+    let events: Vec<WsEvent> = []
+    let failed = (try receive(mut ws, bytes, mut events)) is .Err(_)
+    let code = if (ws.flags & WS_FLAG_CLOSE_CODE) != 0 { ws.pending_close_code } else { 0u16 }
+    (move events, failed, code)
+}
+
+test "review wire: every first byte with every kind of length follows RFC 6455" {
+    for b0 in 0u64..256 {
+        for b1 in [0u64, 1, 2, 125, 126, 127, 128, 129, 254, 255] {
+            let bytes: Vec<u8> = [b0.to_u8(), b1.to_u8()]
+            bytes.push_bytes(Vec.filled<u8>(140, 0))
+            let opcode = b0 & 15
+            let control = opcode >= 8
+            let known = opcode <= 2 || (opcode >= 8 && opcode <= 10)
+            let legal = (b0 & 112) == 0 && known && b1 < 126 && !(control && b0 < 128) && opcode != 0
+            // A Close with one byte, or with the code 0.
+            if opcode == 8 && b1 > 0 { legal = false }
+            let size = 2 + (if b1 < 126 { b1 } else { 140u64 })
+            let (_, failed, code) = outcome(bytes.view_of()[..size])
+            if failed == legal || (failed && code != 1002) { dbg((b0, b1, failed, code)) }
+            assert failed != legal
+            assert !failed || code == 1002
+        }
+    }
+}
+
+test "review wire: exactly the close codes that may be on the wire are taken" {
+    for code in 0u64..65536 {
+        let legal = (code >= 1000 && code <= 1003) || (code >= 1007 && code <= 1014) || (code >= 3000 && code <= 4999)
+        let (events, failed, answer) = outcome([136u8, 2, (code >> 8).to_u8(), (code & 255).to_u8()])
+        assert failed != legal
+        assert events.len() == (if legal { 1u64 } else { 0u64 })
+        assert answer == (if legal { code.to_u16() } else { 1002u16 })
+    }
+}
+
+test "review wire: text cut anywhere, also inside a character and in fragments of nothing" {
+    let text: [u8] = "aé€🌻ก"
+    for i in 0u64..=text.len {
+        for j in i..=text.len {
+            let b = std.bytes.Bytes.new()
+            http.ws_encode_frame_into(mut b, false, 1, text[..i], .None)
+            http.ws_encode_frame_into(mut b, true, 9, [], .None)
+            http.ws_encode_frame_into(mut b, false, 0, text[i..j], .None)
+            http.ws_encode_frame_into(mut b, true, 10, "late", .None)
+            http.ws_encode_frame_into(mut b, true, 0, text[j..], .None)
+            let bytes = b.into_vec()
+            for cut in 0u64..=bytes.len() {
+                let ws = WsClient {}
+                let events: Vec<WsEvent> = []
+                receive(mut ws, bytes.view_of()[..cut], mut events)?
+                receive(mut ws, bytes.view_of()[cut..], mut events)?
+                assert events == [WsEvent.Ping([]), .Pong(std.bytes.of_str("late")), .Message(.Text("aé€🌻ก"))]
+            }
+        }
+    }
+}
+
+test "review wire: UTF-8 that is wrong ends with 1007, whole or in fragments" {
+    let wrong: Vec<Vec<u8>> = [[192u8, 128], [237, 160, 128], [244, 144, 128, 128], [240, 128, 128, 128], [255], [128], [226, 130], [240, 159, 140]]
+    for bad in wrong {
+        let (_, failed, code) = outcome(http.ws_encode_frame(true, 1, bad, .None).view_of())
+        assert failed && code == 1007
+        for i in 0u64..=bad.len() {
+            let b = std.bytes.Bytes.new()
+            http.ws_encode_frame_into(mut b, false, 1, bad.view_of()[..i], .None)
+            http.ws_encode_frame_into(mut b, true, 0, bad.view_of()[i..], .None)
+            let (events, cut, answer) = outcome(b.view_of())
+            assert cut && answer == 1007 && events.is_empty()
+        }
+        let reason: Vec<u8> = [3, 232]
+        reason.push_bytes(bad)
+        let (_, closed, told) = outcome(http.ws_encode_frame(true, 8, reason, .None).view_of())
+        assert closed && told == 1007
+    }
+}
+
+test "review wire: a new message inside another, and a continuation of nothing, end with 1002" {
+    for bytes in [[1u8, 1, 97, 129, 1, 98], [2u8, 1, 97, 130, 1, 98], [1u8, 1, 97, 1, 1, 98], [128u8, 1, 97, 0, 0, 0], [129u8, 0, 128, 0, 0, 0]] {
+        let (_, failed, code) = outcome(bytes)
+        assert failed && code == 1002
+    }
+}
+
+test "review wire: what follows a Close is ignored, and what came before damage is kept" {
+    let b = std.bytes.Bytes.new()
+    http.ws_encode_frame_into(mut b, true, 1, "one", .None)
+    http.ws_encode_frame_into(mut b, true, 8, [3u8, 232], .None)
+    http.ws_encode_frame_into(mut b, true, 1, "two", .None)
+    b.push_bytes([255u8, 255, 255])
+    let (events, failed, _) = outcome(b.view_of())
+    assert !failed && events.len() == 2 && events[0] == .Message(.Text("one"))
+    let (kept, broken, code) = outcome([129u8, 1, 97, 193, 0])
+    assert broken && code == 1002 && kept.len() == 1
+}
+
+test "review wire: the limit of a message counts its fragments before the bytes are there" {
+    let ws = WsClient {}
+    let events: Vec<WsEvent> = []
+    let b = std.bytes.Bytes.new()
+    http.ws_encode_frame_into(mut b, false, 2, [1u8, 2, 3], .None)
+    b.push_byte(128)
+    b.push_byte(127)
+    b.push_u64_be(LIMIT)
+    let result = try receive(mut ws, b.view_of(), mut events)
+    dbg("a second fragment of $LIMIT bytes is announced: refused at once: ${result is .Err(_)}")
+    assert result is .Err(_)
+}

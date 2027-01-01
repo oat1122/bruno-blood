@@ -1,0 +1,138 @@
+namespace collection.git
+
+// fcbc859^ for the paired discard runs.
+priv fn previous_discard(repo: Repo, reviewed: Vec<Change>) needs { Git, std.sys.Fs, model.contract.Files } fails { Problem } {
+    let now = whole(repo)?
+    if now.merging || now.rebasing || now.cherry_picking { fail issue(.Conflict, "Finish or abort the operation in progress first.") }
+    let known = Set.new<str>()
+    for f in now.files { let _ = known.insert(as_listed(f)) }
+    for f in reviewed {
+        file_path(f.path)?
+        if f.conflict || !known.contains(as_listed(f)) || f.print.is_none() || f.print != fingerprint(repo, f.path) { fail outdated() }
+    }
+    let (leave, back): (Vec<str>, Vec<str>) = ([], [])
+    for f in reviewed {
+        let split = f.staged != "." && f.unstaged != "."
+        if !split && (f.staged != "." || f.unstaged == "A" || f.unstaged == "R") {
+            leave.push(f.path.clone())
+            if f.staged == "R" { leave.push(f.previous.clone()) }
+        }
+        if split || f.staged != "A" && f.staged != "C" && f.unstaged != "A" && f.unstaged != "?" {
+            back.push(if !split && !f.previous.is_empty() { f.previous.clone() } else { f.path.clone() })
+        }
+    }
+    each_few(repo, ["reset", "-q", "--"], leave)?
+    let gone = try previous_trash(repo, reviewed)
+    let blocked = [path.clone() for path in back if is_there(repo, path)]
+    each_few(repo, ["checkout-index", "-u", "--"], [path.clone() for path in back if !blocked.contains(path)])?
+    gone?
+    if !blocked.is_empty() { fail issue(.Refused, "${blocked[0]} did not come back, because something else has its place.") }
+}
+priv fn previous_trash(repo: Repo, files: Vec<Change>) needs { std.sys.Fs, model.contract.Files } fails { Problem } {
+    for f in files {
+        // Where Git misses the file, another one may be in its place, which has a row of its own.
+        if f.staged == "D" || f.unstaged == "D" { continue }
+        if f.print != fingerprint(repo, f.path) { fail outdated() }
+        to_trash(repo, f.path)?
+    }
+}
+
+priv fn timing_line(label: str, move samples: Vec<u64>) needs { std.sys.Stdio } {
+    samples.sort()
+    let middle = (samples[5] + samples[6]) / 2
+    std.sys.Stdio.eprintln("$label ns min/median/max ${samples[0]}/$middle/${samples[11]}")
+}
+
+priv fn ten_hooks(repo: Repo) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for name in ["pre-commit", "commit-msg", "post-commit", "post-merge", "pre-push",
+        "pre-merge-commit", "pre-rebase", "post-checkout", "applypatch-msg", "post-rewrite"] {
+        script("${repo.root}/.git/hooks/$name", "exit 0")?
+    }
+}
+
+priv fn measure_action(repo: Repo, files: Vec<str>) needs { Git, std.sys.Fs } fails { Problem } {
+    if files.is_empty() { let _ = pull(repo, .FastForward, Transfer {})? }
+    else { let _ = commit(repo, "batch", files)? }
+}
+
+priv fn counted_action(repo: Repo, files: Vec<str>, calls: std.sync.Atomic<u64>) needs { Git, std.sys.Fs } fails { Problem } {
+    provide { Counted(calls) } { measure_action(repo, files)? }
+}
+
+priv fn guarded_action(repo: Repo, files: Vec<str>, options: (std.sync.Atomic<u64>, Seal)) needs { Git, std.sys.Fs } fails { Problem } {
+    provide { Counted(options.0), Agreed(repo, .Some(options.1.clone())) } { measure_action(repo, files)? }
+}
+
+@tag("slow")
+@timeout(ms: 180000)
+test "paired timing of ten hooks on pull and two hundred new files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("third")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let installation = isolated(dir)?
+        provide { Mac(installation) } {
+            let (a, b) = pair(dir)?
+            ten_hooks(b)?
+            let agreed = programs(b)?
+            assert agreed.risks.len() == 10
+            for action in ["pull", "commit"] {
+                let (before, after): (Vec<u64>, Vec<u64>) = ([], [])
+                for i in 0..26 {
+                    let files: Vec<str> = []
+                    if action == "pull" {
+                        let _ = edit(a, "update $i")?
+                        push(a, Transfer {})?
+                    } else {
+                        for n in 0..200 {
+                            std.sys.write_text("${b.root}/$i-$n.api", "value")?
+                            files.push("$i-$n.api")
+                        }
+                    }
+                    let options = (std.sync.Atomic.new(0u64), agreed.seal.clone())
+                    let guarded = i % 4 == 1 || i % 4 == 2
+                    let start = std.perf.now_ns()
+                    if guarded { guarded_action(b, files, options)? } else { counted_action(b, files, options.0)? }
+                    let elapsed = std.perf.now_ns() - start
+                    if i < 2 { std.sys.Stdio.eprintln("$action agreed=$guarded git calls=${options.0.load(.Acquire)}") }
+                    else if guarded { after.push(elapsed) } else { before.push(elapsed) }
+                    assert status(b)?.files.is_empty()
+                }
+                timing_line("$action before", move before)
+                timing_line("$action after", move after)
+            }
+        }
+    }
+}
+
+@tag("slow")
+@timeout(ms: 180000)
+test "paired timing of discard with five thousand index entries" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("third")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let installation = isolated(dir)?
+        std.sys.Fs.create_dir("$dir/bin")?
+        provide { Mac(installation), Bin("$dir/bin"), store.disk.Disk } {
+            let repo = started(dir, "shop")?
+            for i in 1..5000 { std.sys.write_text("${repo.root}/$i.api", "v")? }
+            change(repo.root, ["add", "-A"])?
+            change(repo.root, ["commit", "-qm", "many"])?
+            let (before, after): (Vec<u64>, Vec<u64>) = ([], [])
+            for i in 0..26 {
+                play(repo, "doc=changed add")?
+                let was = reviewed(repo)?
+                assert was.len() == 1
+                let guarded = i % 4 == 1 || i % 4 == 2
+                let start = std.perf.now_ns()
+                if guarded { discard(repo, was)? } else { previous_discard(repo, was)? }
+                let elapsed = std.perf.now_ns() - start
+                if i >= 2 { if guarded { after.push(elapsed) } else { before.push(elapsed) } }
+                assert status(repo)?.files.is_empty()
+            }
+            timing_line("discard before", move before)
+            timing_line("discard after", move after)
+        }
+    }
+}

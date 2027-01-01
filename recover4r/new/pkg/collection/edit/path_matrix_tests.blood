@@ -1,0 +1,134 @@
+namespace collection.edit
+
+priv fn disk_snapshot(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let meta = try { std.sys.Fs.lstat(path)? } catch {
+        std.sys.IoError { kind, .. } if kind is .NotFound | .NotDir => return "absent"
+        e => fail e
+    }
+    if meta.kind is .Symlink { return "link ${meta.inode} ${std.sys.Fs.read_link(path)?}" }
+    if meta.kind is .File { return "file ${meta.inode} ${std.sys.Fs.read_text(path)?}" }
+    let children = ["${item.name} ${disk_snapshot("$path/${item.name}")?}" for item in std.sys.Fs.list(path)?]
+    children.sort()
+    "folder ${meta.inode} ${std.text.join(children, "\n")}"
+}
+
+priv fn link_file(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.link_os(std.path.OsPath.from_str(from), std.path.OsPath.from_str(to))?
+}
+
+priv fn change_path(path: str, top: str, edit: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let current: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+    let folder = current is .Some(info) && info.kind is .Dir
+    if (edit >= 3 && current.is_none()) || (folder && (edit == 1 || edit >= 6)) { return false }
+    if current.is_none() { std.sys.Fs.make_dir_all(above(path))? }
+    if edit == 3 && folder {
+        std.sys.write_text("$path/Keep.api", "outside")?
+        return true
+    }
+    let text = if folder || current.is_none() { "outside" } else { std.sys.Fs.read_text(path)? }
+    if edit == 3 { write_into(path, "outside")?; return true }
+    if edit == 7 && current is .Some(info) {
+        write_into(path, text)?
+        std.sys.Fs.set_times(path, .Omit, .At { value: info.modified })?
+        return true
+    }
+    let kept = "$top/kept"
+    if current.is_some() { std.sys.Fs.rename(path, kept)? }
+    match edit {
+        0 => {
+            if folder { std.sys.Fs.make_dir_all("$top/ext")?; std.sys.write_text("$top/ext/Keep.api", "outside")? }
+            else { std.sys.write_text("$top/ext", text)? }
+            std.sys.Fs.symlink("$top/ext", path)?
+        }
+        1 => {
+            std.sys.write_text("$top/ext", text)?
+            link_file("$top/ext", path)?
+        }
+        2 => if folder {
+            std.sys.Fs.make_dir_all(path)?
+            std.sys.write_text("$path/Keep.api", "outside")?
+        } else { std.sys.write_text(path, text)? }
+        4 => {}
+        5 => if folder { std.sys.Fs.remove_tree(kept)? } else { std.sys.Fs.remove(kept)? }
+        6 => link_file(kept, path)?
+        _ => {}
+    }
+    if (edit == 1 || edit == 2) && current is .Some(info) {
+        std.sys.Fs.set_times(path, .Omit, .At { value: info.modified })?
+    }
+    true
+}
+
+priv fn interrupted_paths(shop: str, t: Trial) -> Vec<str> needs { std.tasks.Tasks, model.contract.Files }
+    fails { model.contract.FileError, std.json.Bad } {
+    model.contract.Files.enter(shop)?
+    provide { Fatal(t.cut + 1) } {
+        if t.action == 12 { let _ = try move_into("$shop/One.api", "${above(shop)}/other") }
+        else if t.action == 13 {
+            let doc: collection.format.Document = .Folder(model.Folder { name: "Extra" })
+            let _ = try create(shop, mut doc)
+        } else { let _: Option<()> = try change(shop, t.action) }
+    }
+    let plans = model.contract.Files.unfinished()?
+    if plans.is_empty() { return [] }
+    let plan = std.json.decode<Plan>(std.text.from_utf8_lossy(plans[0].1))?
+    let names: Vec<str> = []
+    for path in targets(plan) { if !names.contains(path) { names.push(path.clone()) } }
+    names
+}
+
+priv fn disk_case(top: str, t: Trial) -> str needs { std.sys.Fs, std.tasks.Tasks, Hands, model.contract.Files }
+    fails { std.sys.IoError, std.Malformed, model.contract.FileError, std.json.Bad } {
+    found(top)
+    std.sys.Fs.make_dir_all("$top/other")?
+    let shop = "$top/shop"
+    let names = interrupted_paths(shop, t)?
+    if t.index >= names.len() { return "end" }
+    let path = names[t.index]
+    if !change_path(path, top, t.edit)? { return "inapplicable" }
+    let watched = [path.clone(), "$top/kept", "$top/ext"]
+    let before = [disk_snapshot(x)? for x in watched]
+    reopen(shop)?
+    let once = disk_snapshot(top)?
+    let after = [disk_snapshot(x)? for x in watched]
+    reopen(shop)?
+    if once != disk_snapshot(top)? { return "second open" }
+    if before != after { return "changed" }
+    ""
+}
+
+@timeout(ms: 180000)
+test "each target at each cut keeps external paths and bytes across two disk opens" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks, HandsOnDisk } {
+        let issues: Vec<str> = []
+        let tried: u64 = 0
+        let repeated: u64 = 0
+        let cases = ["symlink", "hardlink", "replace", "edit", "rename", "delete", "relink", "rewrite"]
+        for action in 0u64..14 {
+            for cut in 0u64..8 {
+                for index in 0u64..5 {
+                    let end = false
+                    for edit in 0..cases.len() {
+                        let temp = std.r#test.TempDir.with_prefix("paths")?
+                        defer std.r#test.TempDir.close_quiet(move temp)
+                        let dir = temp.path()
+                        let issue = provide { AtticOnDisk("$dir/top/bin") } {
+                            provide { store.disk.Disk, store.disk.Journal("$dir/plans") } {
+                                disk_case("$dir/top", Trial { action, cut, index, edit })?
+                            }
+                        }
+                        if issue == "end" { end = true; break }
+                        if issue == "inapplicable" { continue }
+                        tried += 1
+                        if issue == "second open" { repeated += 1 }
+                        if !issue.is_empty() { issues.push("$action/$cut/$index ${cases[edit]}") }
+                    }
+                    if end { break }
+                }
+            }
+        }
+        let _ = dbg("cases=$tried changed=${issues.len()} second=$repeated")
+        assert tried > 300
+        assert std.text.join(issues, ", ") == ""
+    }
+}
