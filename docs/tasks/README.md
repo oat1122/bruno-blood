@@ -17,10 +17,10 @@
 | 6 | [closing](closing.md) | ปิดแท็บ บันทึกอัตโนมัติ และเส้นแบ่งหน้าจอ | เขียนแล้ว รอตรวจ |
 | 7 | [spaces](spaces.md) | workspace หลายอัน และค้นหาข้าม collection | เขียนแล้ว รอตรวจ |
 | 8 | [writing](writing.md) | ช่องแก้โค้ด | กำลังเขียน |
-| 9 | [runs](runs.md) | หน้ารันทั้งชุดและ tag · แสดงเหตุที่ request ต้องรอด้วย (`runner.batch.outlook`, `Event.Waiting`) | กำลังเขียน |
+| 9 | [runs](runs.md) | หน้ารันทั้งชุดและ tag · แสดงเหตุที่ request ต้องรอด้วย (`runner.batch.outlook`, `Event.Waiting`) | เขียนแล้ว รอตรวจ |
 | 10 | [wires](wires.md) | ส่วนที่เหลือของ GraphQL, gRPC และ OpenAPI | กำลังเขียน |
 | 11 | [system](system.md) | เมนู การตั้งค่า และการเปิดแอป | กำลังเขียน |
-| 12 | [helper](helper.md) | ผู้ช่วย AI หลายผู้ให้บริการ | ยังไม่เริ่ม |
+| 12 | [helper](helper.md) | ผู้ช่วย AI หลายผู้ให้บริการ | กำลังเขียน |
 | 13 | [grpcscript](grpcscript.md) | สคริปต์ของ gRPC (X15) | ยังไม่เริ่ม |
 | 14 | [libscripted](libscripted.md) | ตัวแปลง JavaScript ใช้ไลบรารีที่มีแล้ว | ยังไม่เริ่ม |
 | 15 | [wire](wire.md) | เทียบไบต์ที่ส่งออกกับ Bruno (B11) | ยังไม่เริ่ม |
