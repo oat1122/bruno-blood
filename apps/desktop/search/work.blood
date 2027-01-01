@@ -3,8 +3,11 @@ namespace desktop.search
 /// Work is ordered so a file list is handed over just once per opening.
 pub enum Work {
     Sources(Vec<collection.search.Source>)
-    Find { number: u64, folder: str, words: Vec<str> }
+    Members(Vec<collection.search.MemberRef>)
+    Invalidate(str)
+    Find { number: u64, folder: str, raw: str = "", words: Vec<str> }
     Walk { number: u64, folder: str }
+    WalkMany { number: u64, folders: Vec<str>, home: str }
 }
 
 /// Worker mailbox, cancellation number and incremental replies for one window.
@@ -25,6 +28,11 @@ pub fn Worker.release(move w: Worker) { w.work.release(); w.replies.release() }
 /// Cancels work even when the next query is empty or the window is closing.
 pub fn Worker.stop(w: Worker) { w.current.store(0, .Release); w.work.close() }
 
+/// Tells the worker to drop cached entries for a folder that changed on disk.
+pub fn Worker.invalidate(w: Worker, folder: str) {
+    if !folder.is_empty() { let _ = w.work.try_send(.Invalidate(folder.clone())) }
+}
+
 /// Hands off a new query or cancels an obsolete one without waiting for disk.
 pub fn dispatch(mut s: State, w: Worker, folder: str) {
     let before = w.current.load(.Acquire)
@@ -32,17 +40,47 @@ pub fn dispatch(mut s: State, w: Worker, folder: str) {
     w.current.store(s.number, .Release)
     if s.number == 0 { let _ = w.work.send(.Sources([])); return }
     if !s.sources.is_empty() { let _ = w.work.send(.Sources(std.mem.take(mut s.sources))) }
+    if !s.members.is_empty() { let _ = w.work.send(.Members(std.mem.take(mut s.members))) }
     if s.results is .Some(rows) {
-        let _ = w.work.send(.Walk { number: s.number, folder: rows.folder.clone() })
+        if !rows.roots.is_empty() {
+            let _ = w.work.send(.WalkMany { number: s.number, folders: rows.roots.clone(), home: rows.home.clone() })
+        } else {
+            let _ = w.work.send(.Walk { number: s.number, folder: rows.folder.clone() })
+        }
     } else if !s.words.is_empty() {
-        let _ = w.work.send(.Find { number: s.number, folder: folder.clone(), words: s.words.clone() })
+        let _ = w.work.send(.Find { number: s.number, folder: folder.clone(), raw: s.query.value.clone(), words: s.words.clone() })
     }
 }
 
-/// Scans one set of files and wakes the window for each batch.
+/// Scans one set of active-collection files and wakes the window for each batch.
 pub fn contents(w: Worker, items: [collection.search.Source], job: Work, wake: || -> ())
     needs { model.contract.Files, std.tasks.Tasks } {
-    let .Find { number, folder, words } = job else { return }
+    let .Find { number, folder, words, .. } = job else { return }
+    let query = collection.search.Query { number, folder: folder.clone(), words: words.clone(), current: w.current }
+    collection.search.search(items, query) { move hits =>
+        if w.replies.send(.More { number, hits: move hits }) is .Ok(_) { wake() }
+    }
+    if w.current.load(.Acquire) == number {
+        let _ = w.replies.send(.Done { number, skipped: 0 })
+        wake()
+    }
+}
+
+/// Searches other workspace collections lazily (first hits first) and then scans inside active-collection files.
+pub fn search_all(
+    w: Worker,
+    items: [collection.search.Source],
+    members: [collection.search.MemberRef],
+    mut ws_index: collection.search.WorkspaceIndex,
+    job: Work,
+    wake: || -> ()
+) needs { model.contract.Files, std.tasks.Tasks } {
+    let .Find { number, folder, raw, words } = job else { return }
+    if !members.is_empty() {
+        ws_index.search(members, folder, raw, words, number, w.current) { move hits =>
+            if w.replies.send(.MemberHits { number, hits: move hits }) is .Ok(_) { wake() }
+        }
+    }
     let query = collection.search.Query { number, folder: folder.clone(), words: words.clone(), current: w.current }
     collection.search.search(items, query) { move hits =>
         if w.replies.send(.More { number, hits: move hits }) is .Ok(_) { wake() }

@@ -1,0 +1,95 @@
+namespace collection.search
+
+test "workspace index reads nothing before search and finds requests across other members" {
+    provide { model.contract.Files.Fake, std.tasks.PoolTasks } {
+        model.contract.FilesControl.put("/work/shop/collection.api", "collection 1\nname: Shop\n")
+        model.contract.FilesControl.put("/work/shop/orders.api", "http 1\nname: List Orders\nmethod: GET\nurl: https://shop.test/orders\n")
+        model.contract.FilesControl.put("/work/billing/collection.api", "collection 1\nname: Billing\n")
+        model.contract.FilesControl.put("/work/billing/invoices/create.api", "http 1\nname: Create Invoice\nmethod: POST\nurl: https://bill.test/invoices\n")
+        model.contract.FilesControl.put("/work/billing/invoices/folder.api", "folder 1\nname: Invoices\n")
+
+        let idx = WorkspaceIndex.new()
+        assert idx.loads() == 0
+
+        let members = [
+            MemberRef { folder: "/work/shop", name: "Shop" }
+            MemberRef { folder: "/work/billing", name: "Billing" }
+            MemberRef { folder: "/work/missing", name: "Missing", there: false }
+        ]
+        let current = std.sync.Atomic.new(1u64)
+        let hits: Vec<MemberHit> = []
+        // Empty query reads nothing
+        idx.search(members, "/work/shop", "", [], 1, current) { move b => hits.append_move(move b) }
+        assert idx.loads() == 0 && hits.is_empty()
+
+        // Non-empty query loads only non-active present members and finds Billing's request
+        idx.search(members, "/work/shop", "invoice", ["invoice"], 1, current) { move b => hits.append_move(move b) }
+        assert idx.loads() == 1 && hits.len() == 2
+        assert hits.any({ h => h.folder == "/work/billing" && h.collection_name == "Billing" && h.path == "invoices/create.api" && h.name == "Create Invoice" })
+
+        // Second search reuses the cached index without re-scanning disk
+        hits.clear()
+        idx.search(members, "/work/shop", "billing post", ["billing", "post"], 1, current) { move b => hits.append_move(move b) }
+        assert idx.loads() == 1 && hits.len() == 1 && hits[0].path == "invoices/create.api"
+
+        // Invalidation triggers reload on next search
+        model.contract.FilesControl.put("/work/billing/refund.api", "http 1\nname: Refund\nmethod: POST\nurl: https://bill.test/refund\n")
+        idx.invalidate("/work/billing")
+        hits.clear()
+        idx.search(members, "/work/shop", "refund", ["refund"], 1, current) { move b => hits.append_move(move b) }
+        assert idx.loads() == 2 && hits.len() == 1 && hits[0].path == "refund.api"
+    }
+}
+
+@tag("slow")
+@timeout(ms: 120000)
+test "workspace search across 10 members with 5000 requests each returns first hits under 20 ms after first look" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { store.disk.Trash.Missing } { provide { store.disk.Disk } {
+            let tmp = std.r#test.TempDir.with_prefix("ws-search-bench")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let dir = std.r#test.TempDir.path(tmp)
+            let members: Vec<MemberRef> = []
+            for m in 0..10 {
+                let col = "$dir/member-$m"
+                std.sys.Fs.make_dir_all(col)?
+                std.sys.write_text("$col/collection.api", "collection 1\nname: Member $m\n")?
+                for i in 0..5000 {
+                    if i % 250 == 0 { std.sys.Fs.make_dir_all("$col/g${i / 250}")? }
+                    let p = "$col/g${i / 250}/req-$i.api"
+                    std.sys.write_text(p, "http 1\nname: Order $m-$i\nmethod: GET\nurl: https://api.test/m$m/orders/$i\n")?
+                }
+                members.push(.{ folder: col, name: "Member $m" })
+            }
+            let idx = WorkspaceIndex.new()
+            assert idx.loads() == 0
+            let current = std.sync.Atomic.new(1u64)
+            // First look warms the index across all 10 members (50,000 requests)
+            let warm_start = std.perf.now_ns()
+            let warm_hits = 0u64
+            idx.search(members, "", "order 9-4999", ["order", "9-4999"], 1, current) { move b => warm_hits += b.len() }
+            let warm_ms = (std.perf.now_ns() - warm_start) / 1_000_000
+            assert idx.loads() == 10 && warm_hits == 1
+            // Subsequent searches: measure time to first hit batch and total time
+            let first_us: Vec<u64> = []
+            let total_us: Vec<u64> = []
+            for _ in 0..10 {
+                let t0 = std.perf.now_ns()
+                let first = 0u64
+                let count = 0u64
+                idx.search(members, "", "order", ["order"], 1, current) { move b =>
+                    if first == 0 { first = (std.perf.now_ns() - t0) / 1000 }
+                    count += b.len()
+                }
+                let dt = (std.perf.now_ns() - t0) / 1000
+                first_us.push(first)
+                total_us.push(dt)
+                assert count == 50_000
+            }
+            first_us.sort()
+            total_us.sort()
+            std.sys.Stdio.write_out("ws_search_50k warm_ms=$warm_ms first_median_us=${first_us[5]} total_median_us=${total_us[5]}\n")?
+            assert first_us[5] < 20_000
+        } }
+    }
+}

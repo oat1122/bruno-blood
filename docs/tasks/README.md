@@ -14,12 +14,12 @@
 | 3 | [tree](tree.md) | คัดลอก เลือกหลายแถว และลากข้าม collection | เขียนแล้ว รอตรวจ |
 | 4 | [envs](envs.md) | หน้า environment และไฟล์ `.env` | เขียนแล้ว รอตรวจ |
 | 5 | [signin](signin.md) | token, auth ที่รับมาจากโฟลเดอร์ และ certificate | เขียนแล้ว รอตรวจ |
-| 6 | [closing](closing.md) | ปิดแท็บ บันทึกอัตโนมัติ และเส้นแบ่งหน้าจอ | กำลังเขียน |
-| 7 | [spaces](spaces.md) | workspace หลายอัน และค้นหาข้าม collection | กำลังเขียน |
+| 6 | [closing](closing.md) | ปิดแท็บ บันทึกอัตโนมัติ และเส้นแบ่งหน้าจอ | เขียนแล้ว รอตรวจ |
+| 7 | [spaces](spaces.md) | workspace หลายอัน และค้นหาข้าม collection | เขียนแล้ว รอตรวจ |
 | 8 | [writing](writing.md) | ช่องแก้โค้ด | กำลังเขียน |
 | 9 | [runs](runs.md) | หน้ารันทั้งชุดและ tag · แสดงเหตุที่ request ต้องรอด้วย (`runner.batch.outlook`, `Event.Waiting`) | กำลังเขียน |
-| 10 | [wires](wires.md) | ส่วนที่เหลือของ GraphQL, gRPC และ OpenAPI | ยังไม่เริ่ม |
-| 11 | [system](system.md) | เมนู การตั้งค่า และการเปิดแอป | ยังไม่เริ่ม |
+| 10 | [wires](wires.md) | ส่วนที่เหลือของ GraphQL, gRPC และ OpenAPI | กำลังเขียน |
+| 11 | [system](system.md) | เมนู การตั้งค่า และการเปิดแอป | กำลังเขียน |
 | 12 | [helper](helper.md) | ผู้ช่วย AI หลายผู้ให้บริการ | ยังไม่เริ่ม |
 | 13 | [grpcscript](grpcscript.md) | สคริปต์ของ gRPC (X15) | ยังไม่เริ่ม |
 | 14 | [libscripted](libscripted.md) | ตัวแปลง JavaScript ใช้ไลบรารีที่มีแล้ว | ยังไม่เริ่ม |

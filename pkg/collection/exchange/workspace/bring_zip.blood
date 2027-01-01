@@ -1,0 +1,149 @@
+namespace collection.exchange.workspace
+
+/// Format detected inside a workspace ZIP archive.
+@derive(Copy, Eq, Show)
+pub enum ZipKind { Bruno, Own }
+
+/// Lightweight preview metadata for a workspace ZIP archive.
+pub struct ZipSummary {
+    kind: ZipKind
+    name: str
+    collections: u64 = 0
+    environments: u64 = 0
+    notes: Vec<collection.exchange.bruno.Issue> = []
+}
+
+/// Inspects ZIP bytes in memory without touching disk. Returns `Some` when the ZIP is a Bruno or bruno-blood workspace.
+pub fn inspect_zip(bytes: [u8]) -> Option<ZipSummary> {
+    let files = try { collection.exchange.archive.read(bytes)? } catch { _ => return .None }
+    if files.any({ f => f.path == "workspace.yml" }) { return inspect_bruno_zip(files) }
+    if files.any({ f => f.path == "workspace.api" }) { return inspect_own_zip(files) }
+    .None
+}
+
+/// Imports either a Bruno workspace ZIP (`workspace.yml`) or a bruno-blood workspace ZIP (`workspace.api`) into `parent`.
+/// Unpacks in memory via `collection.exchange.archive.read`; unreadable members are named in `Saved.report`, never skipped silently.
+pub fn bring_zip(bytes: [u8], parent: str, mut ids: model.Ids) -> collection.exchange.Saved
+    needs { model.contract.Files, model.contract.Secrets } fails { collection.edit.Error } {
+    let files = try { collection.exchange.archive.read(bytes)? } catch {
+        e => fail .Broken(model.Problem { kind: .Unreadable, line: 1, detail: zip_error_text(e) })
+    }
+    if files.any({ f => f.path == "workspace.yml" }) {
+        return bring_bruno_zip(files, parent, mut ids)?
+    }
+    if files.any({ f => f.path == "workspace.api" }) {
+        return bring_own_zip(files, parent, mut ids)?
+    }
+    fail .Broken(model.Problem { kind: .WrongKind, line: 1, detail: "ไม่พบ workspace.yml หรือ workspace.api ที่ราก ZIP" })
+}
+
+priv struct BrunoMemberParsed {
+    name: str
+    remote: str
+    source: str
+    imported: Option<collection.exchange.bruno.Import> = .None
+    absent_remote: bool = false
+}
+
+priv struct BrunoZipParsed {
+    workspace: model.Workspace
+    environments: Vec<model.Environment>
+    members: Vec<BrunoMemberParsed>
+    report: Vec<collection.exchange.bruno.Issue>
+}
+
+priv fn parse_bruno_zip(files: Vec<collection.exchange.archive.File>) -> BrunoZipParsed fails { model.Problem } {
+    provide { model.contract.Files.Fake } {
+        populate_virtual("/archive", files)?
+        let ids = model.Ids.new()
+        let report: Vec<collection.exchange.bruno.Issue> = []
+        let (w, warnings) = opened("/archive", mut ids)?
+        for p in warnings { report.push(.{ path: "workspace.yml", problem: p.clone() }) }
+        let links = std.mem.take(mut w.collections)
+        let environments = shared("/archive", mut ids, mut report)
+        let parsed_members: Vec<BrunoMemberParsed> = []
+        let seen: Vec<str> = []
+        for link in links {
+            let source = collection.workspace.place_of("/archive", link.path)
+            if link.path.trim().is_empty() || seen.contains(source) { continue }
+            seen.push(source.clone())
+            let name = if link.name.is_empty() { (std.path.file_name(source) ?? "").clone() } else { link.name.clone() }
+            if !source.starts_with("/archive/") && source != "/archive" {
+                report.push(.{ path: name.clone(), problem: .{ kind: .Unreadable, line: 1, detail: "collection $name ชี้ออกนอก ZIP จึงไม่ได้นำเข้า" } })
+                continue
+            }
+            if (try model.contract.Files.enter(source)) is .Err(_) {
+                if link.remote.is_empty() {
+                    report.push(.{ path: name.clone(), problem: .{ kind: .Unreadable, line: 1, detail: "ไม่พบ collection $name ใน ZIP จึงไม่ได้นำเข้า" } })
+                } else {
+                    parsed_members.push(.{ name, remote: link.remote.clone(), source, absent_remote: true })
+                }
+                continue
+            }
+            match move try collection.exchange.bruno.read(source, mut ids) {
+                .Ok(found) => parsed_members.push(.{ name, remote: link.remote.clone(), source, imported: .Some(move found) })
+                .Err(p) => report.push(.{ path: name.clone(), problem: .{ kind: p.kind, line: p.line, detail: "อ่าน collection $name ใน ZIP ไม่ได้: ${p.detail}" } })
+            }
+        }
+        BrunoZipParsed { workspace: w, environments, members: parsed_members, report }
+    }
+}
+
+priv fn bring_bruno_zip(files: Vec<collection.exchange.archive.File>, parent: str, mut ids: model.Ids) -> collection.exchange.Saved
+    needs { model.contract.Files, model.contract.Secrets } fails { collection.edit.Error } {
+    let parsed = match move try parse_bruno_zip(files) { .Ok(v) => move v, .Err(p) => fail .Broken(p) }
+    parsed.report.push(.{ path: "ZIP", problem: .{ kind: .PlainSecret, detail: "นำเข้าจาก ZIP โดยไม่เก็บค่าลับ · ให้ใส่รหัสใหม่" } })
+    provide { collection.exchange.any.NoKeys } {
+        let out = collection.exchange.save_workspace(parsed.workspace, parsed.environments, parsed.report, parent)?
+        for m in move parsed.members {
+            if m.absent_remote {
+                let folder = collection.workspace.place_of(out.folder, collection.edit.file_name(m.name))
+                if (try collection.workspace.enlist(out.folder, m.name, folder, m.remote)) is .Err(_) {
+                    note(mut out, m.name, "เพิ่ม collection ${m.name} ในรายการของ workspace ไม่ได้")
+                }
+                continue
+            }
+            let .Some(found) = move m.imported else { continue }
+            let saved = try { collection.exchange.save(move found, out.folder)? } catch {
+                _ => { note(mut out, m.name, "นำเข้า collection ${m.name} ไม่สำเร็จ เพราะเขียนลงดิสก์ไม่ได้"); continue }
+            }
+            out.requests += saved.requests
+            collection.exchange.scripts.include_member(mut out, mut saved)
+            out.report.append_move(std.mem.take(mut saved.report))
+            out.bare.append_move(std.mem.take(mut saved.bare))
+            if (try collection.workspace.enlist(out.folder, m.name, saved.folder, m.remote)) is .Err(_) {
+                note(mut out, m.name, "เพิ่ม collection ${m.name} ในรายการของ workspace ไม่ได้")
+            }
+        }
+        let _ = ids.next()
+        out
+    }
+}
+
+priv fn populate_virtual(root: str, files: [collection.exchange.archive.File]) needs { model.contract.Files } fails { model.Problem } {
+    for f in files {
+        let full = "$root/${f.path}"
+        let parent = std.path.parent(full) ?? root
+        if (try model.contract.Files.make_folder(parent)) is .Err(_) || (try model.contract.Files.create(full, f.data)) is .Err(_) {
+            fail model.Problem { kind: .Unreadable, line: 1, detail: "จัดเรียงไฟล์ใน ZIP ไม่ได้" }
+        }
+    }
+}
+
+priv fn inspect_bruno_zip(files: Vec<collection.exchange.archive.File>) -> Option<ZipSummary> {
+    let parsed = match move try parse_bruno_zip(files) { .Ok(v) => move v, .Err(_) => return .None }
+    .Some(ZipSummary { kind: .Bruno, name: parsed.workspace.name, collections: parsed.members.len(), environments: parsed.environments.len(), notes: parsed.report })
+}
+
+priv fn zip_error_text(e: collection.exchange.archive.Error) -> str {
+    match e {
+        .Encrypted => "เปิด ZIP ที่เข้ารหัสไม่ได้"
+        .Method => "ZIP ต้องใช้วิธี stored หรือ deflate"
+        .Link | .Path => "ZIP มีลิงก์หรือชื่อไฟล์ที่ใช้ไม่ได้"
+        .Collision => "ZIP มีชื่อไฟล์หรือโฟลเดอร์ชนกัน"
+        .Limit | .Size => "ZIP มีขนาดหรือจำนวนไฟล์เกินกำหนด หรือขนาดไม่ตรง"
+        .Checksum => "ข้อมูลใน ZIP เสียหาย"
+        .Nested => "พบ ZIP ซ้อนกัน"
+        _ => "โครงสร้าง ZIP ไม่ถูกต้องหรือไม่รองรับ"
+    }
+}

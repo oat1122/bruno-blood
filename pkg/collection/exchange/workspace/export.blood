@@ -1,0 +1,152 @@
+namespace collection.exchange.workspace
+
+priv struct ExportError { why: str }
+
+priv struct ExportPack {
+    writer: collection.exchange.archive.Builder = collection.exchange.archive.Builder.new()
+    issues: Vec<collection.exchange.bruno.Issue> = []
+    visited: u64 = 0
+}
+
+/// Exports the workspace at `root`, its shared environments and every readable member collection into one portable ZIP at `to`.
+/// Secrets, `.env`, `.git`, `node_modules` and symlinks are omitted and reported. Unreadable or missing members are named explicitly.
+pub fn export_zip(root: str, to: str) -> Result<Vec<collection.exchange.bruno.Issue>, str> needs { model.contract.Files } {
+    let pack = ExportPack {}
+    try {
+        model.contract.Files.enter(root)?
+        let w = try { collection.workspace.read(root, mut model.Ids.new())? } catch {
+            p => fail ExportError { why: "อ่าน workspace.api ไม่ได้: ${p.detail}" }
+        }
+        if (try model.contract.Files.info("$root/.env")) is .Ok(.Some(_)) {
+            pack.issues.push(.{ path: ".env", problem: .{ kind: .PlainSecret, detail: "ไม่รวมไฟล์ .env ของ workspace ใน ZIP" } })
+        }
+        pack_shared_environments(mut pack, root)?
+        let members = collection.workspace.members(root, w)
+        let portable_links: Vec<model.Link> = []
+        let used_names = Set.new<str>()
+        for m in members {
+            pack_member(mut pack, m, mut portable_links, mut used_names)?
+        }
+        let clean_workspace = model.Workspace { name: w.name.clone(), collections: portable_links, specs: [], docs: w.docs.clone() }
+        if !w.specs.is_empty() {
+            pack.issues.push(.{ path: "workspace.api", problem: .{ kind: .WrongKind, detail: "ไม่ได้รวมรายการไฟล์ spec เฉพาะเครื่องใน ZIP" } })
+        }
+        let ws_text = collection.format.write(.Workspace(clean_workspace)) ?? { fail ExportError { why: "เขียน workspace.api ไม่ได้" } }
+        add_entry(mut pack, "workspace.api", std.bytes.of_str(ws_text))?
+        let bytes = pack.writer.finish()
+        if bytes.len() > 134217728 { fail ExportError { why: "ZIP เกิน 128 MiB" } }
+        let entries = try { collection.exchange.archive.list(bytes)? } catch { _ => fail ExportError { why: "ตรวจความถูกต้องของ ZIP ไม่ผ่าน" } }
+        if !entries.any({ e => !e.folder && e.path == "workspace.api" }) { fail ExportError { why: "ไม่พบ workspace.api ใน ZIP" } }
+        model.contract.Files.write(to, bytes)?
+    } catch {
+        ExportError { why } => return .Err(why.clone())
+        _ => return .Err("อ่าน workspace หรือเขียน ZIP ไม่ได้")
+    }
+    .Ok(move pack.issues)
+}
+
+priv fn pack_shared_environments(mut pack: ExportPack, root: str)
+    needs { model.contract.Files } fails { model.contract.FileError, ExportError } {
+    let .Ok(files) = try model.contract.Files.list("$root/environments") else { return }
+    files.sort_by { a, b => a.name.cmp(b.name) }
+    for f in files {
+        let rel = "environments/${f.name}"
+        if f.name.starts_with(".") || !(f.kind is .File) || !f.name.ends_with(".api") {
+            pack.issues.push(.{ path: rel, problem: .{ kind: .WrongKind, detail: "ข้ามไฟล์ซ่อนหรือไฟล์ที่ไม่ใช่ environment (.api)" } })
+            continue
+        }
+        let .Ok(bytes) = try model.contract.Files.read("$root/$rel") else {
+            pack.issues.push(.{ path: rel, problem: .{ kind: .Unreadable, detail: "อ่านไฟล์ environment ไม่ได้ จึงข้ามไว้" } })
+            continue
+        }
+        match portable_api(bytes, rel, mut pack.issues) {
+            .Ok(text) => add_entry(mut pack, rel, std.bytes.of_str(text))?
+            .Err(why) => pack.issues.push(.{ path: rel, problem: .{ kind: .Unreadable, detail: why } })
+        }
+    }
+}
+
+priv fn pack_member(mut pack: ExportPack, m: collection.workspace.Member, mut links: Vec<model.Link>, mut used: Set<str>)
+    needs { model.contract.Files } fails { model.contract.FileError, ExportError } {
+    let slot = unique_slot(m.name, mut used)
+    if !m.there {
+        if !m.remote.is_empty() {
+            links.push(.{ name: m.name.clone(), path: "collections/$slot", remote: m.remote.clone() })
+            pack.issues.push(.{ path: m.name.clone(), problem: .{ kind: .Unreadable, detail: "collection ${m.name} ยังไม่ได้ clone ในเครื่อง จึงรวมเฉพาะที่อยู่ Git remote" } })
+        } else {
+            pack.issues.push(.{ path: m.name.clone(), problem: .{ kind: .Unreadable, detail: "ไม่พบ collection ${m.name} ในเครื่อง จึงไม่ได้รวมใน ZIP" } })
+        }
+        return
+    }
+    let staged: Vec<(str, Vec<u8>)> = []
+    match try collect_member_files(m.folder, "collections/$slot", mut staged, mut pack.issues, mut pack.visited) {
+        .Ok(_) => {
+            for (path, data) in move staged { add_entry(mut pack, path, data)? }
+            links.push(.{ name: m.name.clone(), path: "collections/$slot", remote: m.remote.clone() })
+        }
+        .Err(e) => {
+            pack.issues.push(.{ path: m.name.clone(), problem: .{ kind: .Unreadable, detail: "ข้าม collection ${m.name} เพราะอ่านไม่ได้: ${e.why}" } })
+        }
+    }
+}
+
+priv fn collect_member_files(folder: str, prefix: str, mut out: Vec<(str, Vec<u8>)>, mut issues: Vec<collection.exchange.bruno.Issue>, mut visited: u64)
+    needs { model.contract.Files } fails { ExportError } {
+    let .Ok(_) = try model.contract.Files.enter(folder) else { fail ExportError { why: "เปิดโฟลเดอร์ไม่ได้" } }
+    let .Ok(main_bytes) = try model.contract.Files.read("$folder/collection.api") else { fail ExportError { why: "อ่าน collection.api ไม่ได้" } }
+    let main = collection.format.read(main_bytes, mut model.Ids.new()) ?? { fail ExportError { why: "รูปแบบ collection.api ไม่ถูกต้อง" } }
+    if !main.can_save() { fail ExportError { why: "collection.api มีข้อผิดพลาด" } }
+    let .Collection(col) = main.document else { fail ExportError { why: "ไม่ใช่ collection.api" } }
+    let ignore = col.config.ignore.clone()
+    let pending: Vec<str> = [""]
+    while !pending.is_empty() {
+        let rel_dir = pending.pop() ?? { break }
+        let full_dir = if rel_dir.is_empty() { folder.clone() } else { "$folder/$rel_dir" }
+        let .Ok(files) = try model.contract.Files.list(full_dir) else { fail ExportError { why: "อ่านรายการไฟล์ในโฟลเดอร์ไม่ได้" } }
+        files.sort_by { a, b => a.name.cmp(b.name) }
+        for f in files {
+            visited += 1
+            if visited > 16384 { fail ExportError { why: "เกิน 16,384 รายการ" } }
+            let rel = if rel_dir.is_empty() { f.name.clone() } else { "$rel_dir/${f.name}" }
+            let zip_path = "$prefix/$rel"
+            if f.name.starts_with(".") || f.name == "node_modules" || ignore.any({ x => x == f.name || x == rel || x == "$rel/" || x == "${f.name}/" }) && rel != "collection.api" {
+                issues.push(.{ path: zip_path, problem: .{ kind: .PlainSecret, detail: if f.name == ".env" { "ไม่รวมไฟล์ .env ใน ZIP" } else { "ข้ามไฟล์ซ่อนหรือรายการที่ยกเว้น" } } })
+            } else if f.kind is .Folder {
+                pending.push(rel)
+            } else if !(f.kind is .File) || !rel.ends_with(".api") && !rel.ends_with(".lua") {
+                issues.push(.{ path: zip_path, problem: .{ kind: .WrongKind, detail: "ไม่รวมลิงก์และไฟล์อื่น" } })
+            } else {
+                let .Ok(bytes) = try model.contract.Files.read("$folder/$rel") else { fail ExportError { why: "อ่าน $rel ไม่ได้" } }
+                if rel.ends_with(".lua") { out.push((zip_path, bytes)) }
+                else {
+                    match portable_api(bytes, zip_path, mut issues) {
+                        .Ok(text) => out.push((zip_path, std.bytes.of_str(text)))
+                        .Err(why) => if rel == "collection.api" { fail ExportError { why } } else {
+                            issues.push(.{ path: zip_path, problem: .{ kind: .Unreadable, detail: why } })
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn add_entry(mut pack: ExportPack, path: str, data: [u8]) fails { ExportError } {
+    try { pack.writer.add(path, data)? } catch {
+        collection.exchange.archive.Error.Limit => fail ExportError { why: "ไฟล์ใหญ่หรือมีจำนวนเกินขนาด ZIP ที่กำหนด" }
+        collection.exchange.archive.Error.Nested => fail ExportError { why: "ไม่รวมไฟล์ ZIP ซ้อนกัน ($path)" }
+        _ => fail ExportError { why: "เพิ่มไฟล์ $path ลงใน ZIP ไม่ได้" }
+    }
+}
+
+priv fn unique_slot(name: str, mut used: Set<str>) -> str {
+    let base = collection.edit.file_name(name)
+    let cand = base.clone()
+    let n = 2u64
+    while used.contains(cand.lower()) {
+        cand = "$base-$n"
+        n += 1
+    }
+    let _ = used.insert(cand.lower())
+    cand
+}
